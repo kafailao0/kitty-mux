@@ -1,0 +1,642 @@
+"""Workspace state, remote context detection, and ownership tracking for kitty-shpool."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+SSH_BIN = (
+    '/usr/local/bin/ssh'
+    if (sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh'))
+    else (shutil.which('ssh') or 'ssh')
+)
+LOCAL_HOST_ALIAS = 'local'
+
+_LOCK = threading.Lock()
+_OS_WINDOW_WORKSPACES: dict[int, dict[str, Any]] = globals().get('_OS_WINDOW_WORKSPACES', {})
+_WS_OWNERS_CACHE: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
+_WS_OWNERS_VERSION: int = 0
+
+OPEN_WORKSPACES_FILE = os.path.expanduser('~/.local/state/kitty/open-workspaces.json')
+
+
+def is_local_host(host: str | None) -> bool:
+    return bool(host and host.strip().lower() == LOCAL_HOST_ALIAS)
+
+
+def find_local_shpool() -> str | None:
+    found = shutil.which('shpool')
+    if found and os.access(found, os.X_OK):
+        return found
+    for cand in (
+        os.path.expanduser('~/.local/bin/shpool'),
+        os.path.expanduser('~/.cargo/bin/shpool'),
+        '/usr/local/bin/shpool',
+        '/opt/homebrew/bin/shpool',
+        '/usr/bin/shpool',
+    ):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _local_shpool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if sys.platform.startswith('linux'):
+        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    return env
+
+# Options that take a following argument in `ssh` CLI parsing
+_SSH_VALUE_OPTS = frozenset(
+    'BbcDEeFIiJLlmOopQRSWw'
+)
+
+
+# --- OS-window <-> workspace registry ---
+
+def register_os_window_workspace(
+    os_wid: int,
+    *,
+    host: str,
+    ws_id: str,
+    ws_name: str,
+    client_id: str,
+    owner_host: str,
+    generation: int = 1,
+    next_pane_seq: int = 2,
+    detached: bool = False,
+    detaching: bool = False,
+    taken_over_by: str = '',
+) -> None:
+    with _LOCK:
+        _OS_WINDOW_WORKSPACES[os_wid] = {
+            'os_wid': os_wid,
+            'host': host,
+            'ws_id': ws_id,
+            'ws_name': ws_name or ws_id,
+            'client_id': client_id,
+            'owner_host': owner_host,
+            'generation': int(generation),
+            'next_pane_seq': int(next_pane_seq),
+            'detached': bool(detached),
+            'detaching': bool(detaching),
+            'taken_over_by': taken_over_by,
+        }
+        if not detached and host and ws_id:
+            prev_entry = _WS_OWNERS_CACHE.get(host)
+            prev_map = dict(prev_entry[0]) if prev_entry else {}
+            cur_info = prev_map.get(ws_id)
+            cur_gen = int(cur_info.get('generation') or 0) if isinstance(cur_info, dict) else 0
+            if int(generation) >= cur_gen:
+                prev_map[ws_id] = {
+                    'owner_client_id': client_id,
+                    'owner_host': owner_host,
+                    'name': ws_name or ws_id,
+                    'generation': int(generation),
+                }
+                _WS_OWNERS_CACHE[host] = (prev_map, time.monotonic())
+
+
+def get_os_window_workspace(os_wid: int | None) -> dict[str, Any] | None:
+    if os_wid is None:
+        return None
+    with _LOCK:
+        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        return dict(meta) if meta else None
+
+
+def all_os_window_workspaces() -> dict[int, dict[str, Any]]:
+    with _LOCK:
+        return {k: dict(v) for k, v in _OS_WINDOW_WORKSPACES.items()}
+
+
+def find_os_window_for_workspace(host: str, ws_id: str) -> int | None:
+    with _LOCK:
+        for os_wid, meta in _OS_WINDOW_WORKSPACES.items():
+            if meta.get('host') == host and meta.get('ws_id') == ws_id:
+                return os_wid
+    return None
+
+
+def update_os_window_workspace_name(os_wid: int, new_name: str) -> bool:
+    clean = (new_name or '').strip()
+    if not clean:
+        return False
+    with _LOCK:
+        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        if meta and meta.get('ws_name') != clean:
+            meta['ws_name'] = clean
+            return True
+    return False
+
+
+def allocate_next_pane_seq(os_wid: int) -> int:
+    with _LOCK:
+        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        if not meta:
+            return 1
+        seq = max(1, int(meta.get('next_pane_seq') or 1))
+        meta['next_pane_seq'] = seq + 1
+        return seq
+
+
+def mark_os_window_detached(os_wid: int, new_owner_host: str = '') -> None:
+    with _LOCK:
+        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        if meta:
+            meta['detached'] = True
+            meta['detaching'] = False
+            meta['taken_over_by'] = new_owner_host
+
+
+def set_os_window_detaching(os_wid: int, detaching: bool) -> None:
+    with _LOCK:
+        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        if meta:
+            meta['detaching'] = bool(detaching)
+
+
+def mark_all_workspaces_detaching() -> None:
+    with _LOCK:
+        for meta in _OS_WINDOW_WORKSPACES.values():
+            meta['detaching'] = True
+
+
+def unregister_os_window_workspace(os_wid: int) -> None:
+    with _LOCK:
+        _OS_WINDOW_WORKSPACES.pop(os_wid, None)
+
+
+# --- External telemetry piggyback hook for WS_OWNERS ---
+
+def feed_ws_owners(host: str, owners: dict[str, dict[str, Any]]) -> None:
+    """Allow an external telemetry poller to feed WS_OWNERS without duplicate SSH calls."""
+    global _WS_OWNERS_VERSION
+    if not host or not isinstance(owners, dict):
+        return
+    with _LOCK:
+        merged = dict(owners)
+        prev_entry = _WS_OWNERS_CACHE.get(host)
+        if prev_entry:
+            for ws_id, prev_info in prev_entry[0].items():
+                if not isinstance(prev_info, dict):
+                    continue
+                new_info = merged.get(ws_id)
+                if isinstance(new_info, dict):
+                    prev_gen = int(prev_info.get('generation') or 0)
+                    new_gen = int(new_info.get('generation') or 0)
+                    if prev_gen > new_gen:
+                        merged[ws_id] = prev_info
+        _WS_OWNERS_CACHE[host] = (merged, time.monotonic())
+        _WS_OWNERS_VERSION += 1
+
+
+def get_ws_owners(host: str) -> tuple[dict[str, dict[str, Any]] | None, float]:
+    with _LOCK:
+        entry = _WS_OWNERS_CACHE.get(host)
+        if entry is None:
+            return (None, 0.0)
+        return (dict(entry[0]), entry[1])
+
+
+def get_ws_owners_version() -> int:
+    with _LOCK:
+        return _WS_OWNERS_VERSION
+
+
+def clear_ws_owners_cache() -> None:
+    global _WS_OWNERS_VERSION
+    with _LOCK:
+        _WS_OWNERS_CACHE.clear()
+        _WS_OWNERS_VERSION += 1
+
+
+# --- Open-workspaces snapshot across Kitty Cmd+Q restarts ---
+
+def save_open_workspaces_snapshot(boss: Any) -> list[dict[str, Any]]:
+    """Persist currently attached remote workspace OS windows for auto-reattach on next launch."""
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    os_map = getattr(boss, 'os_window_map', {}) or {}
+    with _LOCK:
+        snap = dict(_OS_WINDOW_WORKSPACES)
+    for os_wid, meta in snap.items():
+        if os_wid not in os_map:
+            continue
+        if meta.get('detached'):
+            continue
+        host = (meta.get('host') or '').strip()
+        ws_id = (meta.get('ws_id') or '').strip()
+        if not host or not ws_id or (host, ws_id) in seen:
+            continue
+        seen.add((host, ws_id))
+        items.append({
+            'host': host,
+            'ws_id': ws_id,
+            'ws_name': meta.get('ws_name') or ws_id,
+        })
+    try:
+        os.makedirs(os.path.dirname(OPEN_WORKSPACES_FILE), mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.open-ws-', dir=os.path.dirname(OPEN_WORKSPACES_FILE))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'version': 1, 'workspaces': items}, f, indent=2)
+            os.replace(tmp, OPEN_WORKSPACES_FILE)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(tmp)
+    except OSError:
+        pass
+    return items
+
+
+def load_open_workspaces_snapshot() -> list[dict[str, Any]]:
+    try:
+        with open(OPEN_WORKSPACES_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        rows = data.get('workspaces')
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def clear_open_workspaces_snapshot() -> None:
+    with suppress(OSError):
+        if os.path.exists(OPEN_WORKSPACES_FILE):
+            os.unlink(OPEN_WORKSPACES_FILE)
+
+
+# --- Remote context detection ---
+
+def _extract_host_from_ssh_cmdline(cmdline: list[str]) -> tuple[str | None, str | None]:
+    """Extract (host, shpool_session) from a kitty window's cmdline."""
+    if not cmdline:
+        return (None, None)
+
+    # 1. Direct kitty_mux/ssh.py (or legacy kitty_shpool/ssh.py, shpool_ssh.py) invocation
+    for idx, arg in enumerate(cmdline):
+        base = os.path.basename(arg)
+        if base in ('ssh.py', 'shpool_ssh.py') and (
+            base == 'shpool_ssh.py' or 'kitty_mux' in arg or 'kitty_shpool' in arg
+        ):
+            session: str | None = None
+            host: str | None = None
+            i = idx + 1
+            while i < len(cmdline):
+                tok = cmdline[i]
+                if tok in ('--session', '-s') and i + 1 < len(cmdline):
+                    session = cmdline[i + 1]
+                    i += 2
+                elif tok.startswith('--session='):
+                    session = tok.split('=', 1)[1]
+                    i += 1
+                elif tok in ('--dir', '-d', '--ws-id', '--client-id') and i + 1 < len(cmdline):
+                    i += 2
+                elif tok.startswith(('--dir=', '--ws-id=', '--client-id=')):
+                    i += 1
+                elif tok.startswith('-'):
+                    i += 1
+                else:
+                    if host is None:
+                        host = tok
+                    i += 1
+            if host:
+                return (host, session)
+
+    # 2. Direct `ssh` or `kitten ssh` invocation
+    ssh_idx: int | None = None
+    for idx, arg in enumerate(cmdline):
+        base = os.path.basename(arg)
+        if base == 'ssh':
+            ssh_idx = idx
+            break
+    if ssh_idx is not None:
+        i = ssh_idx + 1
+        host = None
+        while i < len(cmdline):
+            tok = cmdline[i]
+            if tok == '--':
+                if i + 1 < len(cmdline):
+                    host = cmdline[i + 1]
+                break
+            if tok.startswith('-') and len(tok) > 1:
+                if len(tok) == 2 and tok[1] in _SSH_VALUE_OPTS:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            host = tok
+            break
+        if host:
+            if '@' in host:
+                host = host.split('@', 1)[1]
+            return (host, None)
+
+    return (None, None)
+
+
+def detect_remote_context(window: Any) -> dict[str, str | None]:
+    """Return {'host': str|None, 'session': str|None, 'cwd': str|None} for a Kitty window."""
+    if window is None:
+        return {'host': None, 'session': None, 'cwd': None}
+
+    uv = getattr(window, 'user_vars', None) or {}
+    host = (uv.get('shpool_host') or '').strip() or None
+    session = (uv.get('shpool_session') or '').strip() or None
+    cwd = (uv.get('remote_cwd') or '').strip() or None
+
+    if not host:
+        child = getattr(window, 'child', None)
+        if child is not None:
+            for attr in ('foreground_cmdline', 'cmdline'):
+                cl = getattr(child, attr, None)
+                if cl:
+                    p_host, p_sess = _extract_host_from_ssh_cmdline(list(cl))
+                    if p_host:
+                        host = p_host
+                        if not session and p_sess:
+                            session = p_sess
+                        break
+        if not host:
+            cl = getattr(window, 'cmdline', None)
+            if cl:
+                p_host, p_sess = _extract_host_from_ssh_cmdline(list(cl))
+                if p_host:
+                    host = p_host
+                    if not session and p_sess:
+                        session = p_sess
+
+    if host and not cwd:
+        reported = getattr(window, 'last_reported_cwd', None)
+        if not reported:
+            child = getattr(window, 'child', None)
+            if child is not None:
+                reported = getattr(child, 'last_reported_cwd', None)
+        if isinstance(reported, str) and reported.startswith('/'):
+            cwd = reported
+
+    # Keep local workspace panes normalized to host='local' even if a shell
+    # originally started over SSH emits its prior KITTY_SSH_HOST on prompt.
+    os_wid = getattr(window, 'os_window_id', None)
+    if os_wid is not None:
+        ws_meta = get_os_window_workspace(os_wid)
+        if ws_meta and is_local_host(ws_meta.get('host')):
+            host = LOCAL_HOST_ALIAS
+
+    return {'host': host, 'session': session, 'cwd': cwd}
+
+
+# --- Remote shpool session & SSH ControlMaster helpers ---
+
+def is_control_master_alive(host: str) -> bool:
+    """Pure local check against the existing SSH ControlMaster socket (zero network I/O)."""
+    if is_local_host(host):
+        return bool(find_local_shpool())
+    try:
+        res = subprocess.run(
+            [SSH_BIN, '-O', 'check', host],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str]]:
+    """Return [(name, status), ...] from local or remote `shpool list`."""
+    if not host:
+        return []
+    if is_local_host(host):
+        shpool_bin = find_local_shpool()
+        if not shpool_bin:
+            return []
+        try:
+            res = subprocess.run(
+                [shpool_bin, 'list'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_local_shpool_env(),
+                check=False,
+            )
+            if res.returncode != 0:
+                return []
+            sessions: list[tuple[str, str]] = []
+            for idx, line in enumerate(res.stdout.splitlines()):
+                line = line.strip()
+                if not line or (idx == 0 and line.upper().startswith('NAME')):
+                    continue
+                parts = line.split()
+                if parts:
+                    sessions.append((parts[0], ' '.join(parts[1:]) if len(parts) > 1 else ''))
+            return sessions
+        except Exception:
+            return []
+    if not is_control_master_alive(host):
+        return []
+    try:
+        res = subprocess.run(
+            [
+                SSH_BIN,
+                '-n',
+                '-T',
+                '-o', 'ControlMaster=no',
+                '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=1',
+                host,
+                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do [ -x "$b" ] && exec "$b" list; done\' 2>/dev/null',
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        sessions: list[tuple[str, str]] = []
+        for idx, line in enumerate(res.stdout.splitlines()):
+            line = line.strip()
+            if not line or (idx == 0 and line.upper().startswith('NAME')):
+                continue
+            parts = line.split()
+            if parts:
+                name = parts[0]
+                status = ' '.join(parts[1:]) if len(parts) > 1 else ''
+                sessions.append((name, status))
+        return sessions
+    except Exception:
+        return []
+
+
+def next_unique_session_name(host: str, open_sessions: set[str], prefix: str = 's') -> str:
+    """Pick the lowest unused shpool session name across both local Kitty panes and remote shpool list."""
+    used = set(open_sessions)
+    for name, _status in list_remote_sessions(host, timeout=0.6):
+        used.add(name)
+    n = 1
+    while True:
+        candidate = f'{prefix}{n}'
+        if candidate not in used:
+            return candidate
+        n += 1
+
+
+def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -> tuple[bool, str]:
+    """Kill one or more local or remote `shpool` sessions."""
+    clean = [s.strip() for s in sessions if s and s.strip()]
+    if not host or not clean:
+        return (True, '')
+    if is_local_host(host):
+        shpool_bin = find_local_shpool()
+        if not shpool_bin:
+            return (False, 'shpool not found')
+        try:
+            res = subprocess.run(
+                [shpool_bin, 'kill', *clean],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_local_shpool_env(),
+                check=False,
+            )
+        except Exception as err:
+            return (False, str(err))
+        if res.returncode == 0:
+            return (True, '')
+        err = (res.stderr or res.stdout or '').strip()
+        if 'not found' in err.lower():
+            return (True, '')
+        return (False, err or f'shpool kill exited {res.returncode}')
+    quoted = ' '.join(shlex.quote(s) for s in clean)
+    try:
+        res = subprocess.run(
+            [
+                SSH_BIN,
+                '-n',
+                '-T',
+                '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=3',
+                host,
+                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+                'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
+                '[ -x "$b" ] && exec "$b" kill "$@"; done; echo "shpool not found" >&2; exit 127\' _ ' + quoted,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as err:
+        return (False, str(err))
+    if res.returncode == 0:
+        return (True, '')
+    err = (res.stderr or res.stdout or '').strip()
+    if 'not found' in err.lower() and 'shpool not found' not in err.lower():
+        return (True, '')
+    return (False, err or f'ssh exited {res.returncode}')
+
+
+def _parse_ssh_config_hosts(path: str, hosts: set[str], visited: set[str]) -> None:
+    real = os.path.realpath(path)
+    if real in visited:
+        return
+    visited.add(real)
+    ssh_dir = os.path.expanduser('~/.ssh')
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        parts = s.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0].lower()
+        if key == 'include':
+            for raw_pat in parts[1:]:
+                pat = os.path.expanduser(raw_pat.strip('"').strip("'"))
+                if not os.path.isabs(pat):
+                    pat = os.path.join(ssh_dir, pat)
+                for matched in sorted(glob.glob(pat)):
+                    if os.path.isfile(matched):
+                        _parse_ssh_config_hosts(matched, hosts, visited)
+        elif key == 'host':
+            for h in parts[1:]:
+                h = h.strip('"').strip("'")
+                if h and '*' not in h and '?' not in h and not h.startswith('!'):
+                    hosts.add(h)
+
+
+def _ssh_config_hosts() -> set[str]:
+    hosts: set[str] = set()
+    _parse_ssh_config_hosts(os.path.expanduser('~/.ssh/config'), hosts, set())
+    return hosts
+
+
+def reset_ssh_control_masters(hosts: set[str] | None = None) -> list[str]:
+    """Close active/stale SSH ControlMaster sockets cleanly."""
+    targets = set(hosts or ()) | _ssh_config_hosts()
+    closed: list[str] = []
+    for host in sorted(targets):
+        if not host or is_local_host(host):
+            continue
+        try:
+            res = subprocess.run(
+                [SSH_BIN, '-O', 'exit', host],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                closed.append(host)
+        except Exception:
+            pass
+
+    ssh_dir = os.path.expanduser('~/.ssh')
+    try:
+        for entry in os.listdir(ssh_dir):
+            if entry.startswith('cm-'):
+                full = os.path.join(ssh_dir, entry)
+                alive = False
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.3)
+                        s.connect(full)
+                        alive = True
+                except OSError:
+                    alive = False
+                if not alive:
+                    try:
+                        os.unlink(full)
+                        closed.append(entry)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    clear_ws_owners_cache()
+    return closed

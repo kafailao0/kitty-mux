@@ -1,0 +1,41 @@
+# Copy to ~/.config/kitty/kitty_mux.toml to customize per-machine settings
+# outside the kitty-mux git repository.
+
+[features]
+workspaces = true       # shpool local & remote window-level workspaces
+telemetry = true        # async local & remote CPU/RAM/Disk statusbar pill
+session_prefill = true  # autosave last.kitty-session + restore foreground commands
+open_url = true         # OSC 1337 SetUserVar=open_url HTTP(S) URL opener
+
+[statusbar]
+# Extra home directories to abbreviate as `~` in tab titles
+home_dirs = []
+
+# Regex patterns (with 1 capture group) to shorten structured workspace paths
+# path_workspace_patterns = ["^/work/trees/([^/]+)(?:/.*)?$"]
+
+# Process argv substrings that automatically hide Kitty's bottom bar on that tab
+# auto_hide_patterns = ["my-fullscreen-tui"]
+
+# Local process basenames recognized as AI agents for idle badge detection
+agent_commands = ["agy", "antigravity-cli", "claude", "codex"]
+
+# Map raw SSH hostnames to shorter display labels
+[statusbar.host_aliases]
+# "workstation.internal.example" = "devbox"
+
+# Map hostnames (raw or alias) to Catppuccin Mocha color names or "#RRGGBB"
+# Palette: blue, pink, green, maroon, teal, peach, mauve, lavender, yellow, red
+[statusbar.host_colors]
+# devbox = "blue"
+# homelab = "mauve"
+
+[session_prefill]
+# Bare commands rewritten when prefilling restored prompts
+[session_prefill.resume_commands]
+agy = "agy -c"
+
+[hotkeys]
+# Optional extra hotkey descriptions for custom bindings or plugins:
+# "kitten kitty_mux/kitten.py my_action" = ["tools", "My custom plugin action", 25]
+[hotkeys.descriptions]

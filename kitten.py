@@ -1,0 +1,1208 @@
+"""Unified Kitty kitten for kitty-mux.
+
+Built-in actions:
+  - Workspaces / shpool: pick, attach_workspace, new_workspace, open_workspace_payload,
+                         new_tab, new_local_tab, split, split_full, vsplit, hsplit,
+                         close_pane, detach_workspace, reset_ssh
+  - Navigation & UI:     nav, next_alert, hotkeys, toggle_bar, popup_shell,
+                         save_session, reload_config
+  - Extensibility:       Any unrecognized action is delegated to external plugins in
+                         `~/.config/kitty/kitty_mux.d/*.py` via `handle_action(...)`.
+"""
+
+from __future__ import annotations
+
+import base64
+from contextlib import suppress
+import ctypes
+import importlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from kittens.tui.handler import result_handler
+from kitty.boss import Boss
+from kitty.constants import config_dir, version as KITTY_VERSION
+from kitty.fast_data_types import (
+    add_timer,
+    current_focused_os_window_id,
+    focus_os_window,
+    get_os_window_size,
+    remove_timer,
+    wakeup_main_loop,
+)
+try:
+    from kitty.fast_data_types import get_os_window_geometry
+except ImportError:
+    get_os_window_geometry = None  # Kitty <0.50 / Linux
+from kitty.notifications import OnlyWhen
+from kitty.utils import log_error
+
+_PKG_PARENT = (
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if '__file__' in globals()
+    else config_dir
+)
+_PKG_DIR = os.path.join(_PKG_PARENT, 'kitty_mux')
+if _PKG_PARENT not in sys.path:
+    sys.path.insert(0, _PKG_PARENT)
+
+from kitty_mux import config as mux_config
+from kitty_mux import mux as shpool_mux
+from kitty_mux import plugins as mux_plugins
+from kitty_mux import session_prefill as mux_session_prefill
+from kitty_mux import state as shpool_state
+from kitty_mux import telemetry
+
+
+def _find_kitten() -> str:
+    found = shutil.which('kitten')
+    if found:
+        return found
+    for cand in (
+        '/opt/homebrew/bin/kitten',
+        '/usr/local/bin/kitten',
+        '/Applications/kitty.app/Contents/MacOS/kitten',
+        '/usr/bin/kitten',
+    ):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return 'kitten'
+
+
+def _resolve_popup_conf() -> str:
+    user_conf = os.path.join(config_dir, 'popup.conf')
+    if os.path.exists(user_conf):
+        return user_conf
+    return os.path.join(_PKG_DIR, 'popup.conf')
+
+
+KITTEN_BIN = _find_kitten()
+PYTHON_BIN = (
+    '/usr/bin/python3'
+    if (sys.platform == 'darwin' and os.path.exists('/usr/bin/python3'))
+    else (shutil.which('python3') or '/usr/bin/python3')
+)
+SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
+KMUX_SCRIPT = os.path.join(_PKG_DIR, 'kmux.py')
+HOTKEYS_PANEL_SCRIPT = os.path.join(_PKG_DIR, 'hotkeys_panel.py')
+STATE_DIR = os.path.expanduser('~/.local/state/kitty')
+
+HOTKEYS_PANEL_LINES = 34
+HOTKEYS_PANEL_COLUMNS = 118
+DEFAULT_HOTKEYS_WIDTH_PT = 1044
+DEFAULT_HOTKEYS_HEIGHT_PT = 662
+SP_PANEL_LINES = 22
+SP_PANEL_COLUMNS = 82
+DEFAULT_SP_WIDTH_PT = 730
+DEFAULT_SP_HEIGHT_PT = 435
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_double), ('y', ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [('width', ctypes.c_double), ('height', ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [('origin', _CGPoint), ('size', _CGSize)]
+
+
+def _restore_focus_os_window(target_os_wid: int | None) -> None:
+    if target_os_wid is None:
+        return
+    with suppress(Exception):
+        focus_os_window(target_os_wid)
+
+    def _recheck(_tid: int) -> None:
+        with suppress(Exception):
+            if current_focused_os_window_id() != target_os_wid:
+                focus_os_window(target_os_wid)
+
+    with suppress(Exception):
+        add_timer(_recheck, 0.06, False)
+
+
+def _stop_hotkeys_focus_watcher(boss: Boss) -> None:
+    prev_tid = getattr(boss, '_hotkeys_focus_timer_id', None)
+    if prev_tid is not None:
+        with suppress(Exception):
+            remove_timer(prev_tid)
+        boss._hotkeys_focus_timer_id = None
+
+
+def _start_hotkeys_focus_watcher(boss: Boss, visible_flag: str, target_os_wid: int | None) -> None:
+    _stop_hotkeys_focus_watcher(boss)
+    started_t = time.monotonic()
+
+    def _tick(tid: int) -> None:
+        if not os.path.exists(visible_flag):
+            with suppress(Exception):
+                remove_timer(tid)
+            if getattr(boss, '_hotkeys_focus_timer_id', None) == tid:
+                boss._hotkeys_focus_timer_id = None
+            _restore_focus_os_window(target_os_wid)
+            return
+        if (time.monotonic() - started_t) > 600.0:
+            with suppress(Exception):
+                remove_timer(tid)
+            if getattr(boss, '_hotkeys_focus_timer_id', None) == tid:
+                boss._hotkeys_focus_timer_id = None
+
+    boss._hotkeys_focus_timer_id = add_timer(_tick, 0.04, True)
+
+
+def _send_panel_rc(
+    rc_sock: str,
+    cmd: str,
+    payload: dict[str, Any] | None = None,
+    no_response: bool = False,
+) -> dict[str, Any] | None:
+    if not rc_sock or not os.path.exists(rc_sock):
+        return None
+    req: dict[str, Any] = {'cmd': cmd, 'version': list(KITTY_VERSION[:3])}
+    if payload:
+        req['payload'] = payload
+    if no_response:
+        req['no_response'] = True
+    frame = b'\x1bP@kitty-cmd' + json.dumps(req, separators=(',', ':')).encode('utf-8') + b'\x1b\\'
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.8)
+            s.connect(rc_sock)
+            s.sendall(frame)
+            if no_response:
+                return {'ok': True}
+            buf = b''
+            while b'\x1b\\' not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        start = buf.find(b'@kitty-cmd')
+        if start == -1:
+            return None
+        end = buf.find(b'\x1b\\', start)
+        if end == -1:
+            return None
+        return json.loads(buf[start + len(b'@kitty-cmd') : end].decode('utf-8'))
+    except Exception:
+        return None
+
+
+def _get_display_info_for_point(cx: float, cy: float) -> tuple[float, float, float, float, float, str] | None:
+    if sys.platform != 'darwin':
+        return None
+    try:
+        cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+        cg.CGGetOnlineDisplayList.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        cg.CGGetOnlineDisplayList.restype = ctypes.c_int32
+        cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayBounds.restype = _CGRect
+        cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+        displays = (ctypes.c_uint32 * 16)()
+        count = ctypes.c_uint32(0)
+        if cg.CGGetOnlineDisplayList(16, displays, ctypes.byref(count)) != 0 or count.value == 0:
+            return None
+        chosen_id = displays[0]
+        chosen_rect = cg.CGDisplayBounds(chosen_id)
+        for i in range(count.value):
+            did = displays[i]
+            r = cg.CGDisplayBounds(did)
+            if r.origin.x <= cx <= r.origin.x + r.size.width and r.origin.y <= cy <= r.origin.y + r.size.height:
+                chosen_id = did
+                chosen_rect = r
+                break
+        scale = 2.0
+        if chosen_rect.size.width > 0:
+            pw = cg.CGDisplayPixelsWide(chosen_id)
+            if pw > 0:
+                scale = float(pw) / float(chosen_rect.size.width)
+        return (
+            float(chosen_rect.origin.x),
+            float(chosen_rect.origin.y),
+            float(chosen_rect.size.width),
+            float(chosen_rect.size.height),
+            scale,
+            '',
+        )
+    except Exception:
+        return None
+
+
+def _compute_centered_panel_placement(
+    boss: Boss,
+    panel_columns: int,
+    panel_lines: int,
+    default_w_pt: int,
+    default_h_pt: int,
+) -> tuple[int | None, dict[str, Any]]:
+    os_wid = current_focused_os_window_id()
+    if os_wid is None:
+        tm = boss.active_tab_manager
+        os_wid = getattr(tm, 'os_window_id', None) if tm is not None else None
+    if os_wid is None or get_os_window_geometry is None:
+        return (os_wid, {'edge': 'center-sized'})
+    try:
+        geom = get_os_window_geometry(os_wid)
+        if not geom:
+            return (os_wid, {'edge': 'center-sized'})
+        sz = get_os_window_size(os_wid) or {}
+        scale = float(sz.get('xscale') or 2.0)
+        win_x = float(geom['left'])
+        win_y = float(geom['top'])
+        win_w = float(geom['width'])
+        win_h = float(geom['height'])
+        cell_w = float(sz.get('cell_width') or (9 * scale))
+        cell_h = float(sz.get('cell_height') or (19 * scale))
+        panel_w_px = int(round((panel_columns * cell_w) + 28 * scale))
+        panel_h_px = int(round((panel_lines * cell_h) + 20 * scale))
+
+        disp = _get_display_info_for_point(
+            win_x / scale + (win_w / scale) / 2.0,
+            win_y / scale + (win_h / scale) / 2.0,
+        )
+        if disp is None:
+            return (os_wid, {'edge': 'center-sized'})
+        dx, dy, dw, dh, dscale, out_name = disp
+        win_x_px = (win_x - dx) * dscale
+        win_y_px = (win_y - dy) * dscale
+        win_w_px = win_w * dscale
+        win_h_px = win_h * dscale
+        if win_w > dw * 1.1:
+            win_x_px = win_x - dx * dscale
+            win_y_px = win_y - dy * dscale
+            win_w_px = win_w
+            win_h_px = win_h
+        margin_left = max(0, int(round(win_x_px + (win_w_px - panel_w_px) / 2.0)))
+        margin_top = max(0, int(round(win_y_px + (win_h_px - panel_h_px) / 2.0)))
+        return (
+            os_wid,
+            {
+                'edge': 'none',
+                'margin_left': margin_left,
+                'margin_top': margin_top,
+                'output_name': out_name,
+            },
+        )
+    except Exception:
+        return (os_wid, {'edge': 'center-sized'})
+
+
+def main(args: list[str]) -> str:
+    return ''
+
+
+def _collect_open_sessions_for_host(boss: Boss, host: str) -> set[str]:
+    sessions: set[str] = set()
+    for w in boss.all_windows:
+        ctx = shpool_state.detect_remote_context(w)
+        if ctx['host'] == host and ctx['session']:
+            sessions.add(ctx['session'])
+    return sessions
+
+
+def _launch_remote_shpool(
+    boss: Boss,
+    host: str,
+    session: str,
+    cwd: str | None,
+    launch_type: str,
+    location: str | None = None,
+    ws_id: str | None = None,
+    ws_name: str | None = None,
+    client_id: str | None = None,
+) -> None:
+    launch_args: list[str] = [
+        f'--type={launch_type}',
+        f'--var=shpool_host={host}',
+        f'--var=shpool_session={session}',
+    ]
+    if ws_id:
+        launch_args.append(f'--var=shpool_ws_id={ws_id}')
+    if ws_name:
+        launch_args.append(f'--var=shpool_ws_name={ws_name}')
+    if cwd:
+        launch_args.append(f'--var=remote_cwd={cwd}')
+    if location:
+        launch_args.append(f'--location={location}')
+    launch_args.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--session', session])
+    if ws_id:
+        launch_args.extend(['--ws-id', ws_id])
+    if client_id:
+        launch_args.extend(['--client-id', client_id])
+    if cwd:
+        launch_args.extend(['--dir', cwd])
+    launch_args.append(host)
+    boss.launch(*launch_args)
+
+
+def _notify(boss: Boss, target_window_id: int, title: str, body: str) -> None:
+    target = boss.window_id_map.get(target_window_id) or boss.active_window
+    if target is None:
+        return
+    with suppress(Exception):
+        nc = boss.notification_manager.create_notification_cmd()
+        nc.title = title
+        nc.body = body
+        nc.only_when = OnlyWhen.always
+        boss.notification_manager.notify_with_command(nc, target.id)
+
+
+@result_handler(no_ui=True)
+def handle_result(args: list[str], answer: str, target_window_id: int, boss: Boss) -> None:
+    action = args[1] if len(args) > 1 else 'vsplit'
+    window = boss.window_id_map.get(target_window_id) or boss.active_window
+    tab = boss.active_tab
+
+    if action == 'hotkeys':
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        kpid = os.getpid()
+        panel_group = f'kitty-hotkeys-panel-{kpid}'
+        pid_file = os.path.join(STATE_DIR, f'hotkeys-panel-{kpid}.pid')
+        rc_sock = os.path.join(STATE_DIR, f'hotkeys-panel-rc-{kpid}.sock')
+        visible_flag = os.path.join(STATE_DIR, f'hotkeys-panel-visible-{kpid}')
+        popup_conf = _resolve_popup_conf()
+
+        panel_pid: int | None = None
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, encoding='utf-8') as f:
+                    cand_pid = int(f.read().strip())
+                os.kill(cand_pid, 0)
+                if os.path.getmtime(HOTKEYS_PANEL_SCRIPT) > os.path.getmtime(pid_file):
+                    with suppress(OSError):
+                        os.kill(cand_pid, signal.SIGTERM)
+                    with suppress(OSError):
+                        os.unlink(pid_file)
+                else:
+                    panel_pid = cand_pid
+            except (OSError, ValueError):
+                with suppress(OSError):
+                    os.unlink(pid_file)
+
+        os_wid, placement = _compute_centered_panel_placement(
+            boss,
+            HOTKEYS_PANEL_COLUMNS,
+            HOTKEYS_PANEL_LINES,
+            DEFAULT_HOTKEYS_WIDTH_PT,
+            DEFAULT_HOTKEYS_HEIGHT_PT,
+        )
+        os_wid_str = str(os_wid or '')
+        use_persistent = sys.platform == 'darwin'
+
+        if not use_persistent and panel_pid is not None:
+            _stop_hotkeys_focus_watcher(boss)
+            with suppress(OSError):
+                os.kill(panel_pid, signal.SIGTERM)
+            for p in (pid_file, visible_flag):
+                with suppress(OSError):
+                    if os.path.exists(p):
+                        os.unlink(p)
+            _restore_focus_os_window(os_wid)
+            return
+
+        if use_persistent and panel_pid is not None and os.path.exists(rc_sock):
+            if os.path.exists(visible_flag):
+                shown_wid = ''
+                with suppress(OSError):
+                    with open(visible_flag, encoding='utf-8') as f:
+                        shown_wid = f.read().strip()
+                if shown_wid == os_wid_str:
+                    _stop_hotkeys_focus_watcher(boss)
+                    _send_panel_rc(rc_sock, 'resize-os-window', {'action': 'hide'}, no_response=False)
+                    with suppress(OSError):
+                        os.unlink(visible_flag)
+                    _restore_focus_os_window(os_wid)
+                    return
+
+            os_panel_opts = [
+                f"edge={placement.get('edge', 'none')}",
+                'layer=overlay',
+                'focus-policy=exclusive',
+                f'lines={HOTKEYS_PANEL_LINES}',
+                f'columns={HOTKEYS_PANEL_COLUMNS}',
+            ]
+            if placement.get('edge') == 'none':
+                os_panel_opts.extend([
+                    f"margin-left={int(placement.get('margin_left', 0))}",
+                    f"margin-top={int(placement.get('margin_top', 0))}",
+                    'margin-right=0',
+                    'margin-bottom=0',
+                ])
+                if placement.get('output_name'):
+                    os_panel_opts.append(f"output-name={placement['output_name']}")
+
+            r1 = _send_panel_rc(
+                rc_sock,
+                'resize-os-window',
+                {'action': 'os-panel', 'incremental': True, 'os_panel': os_panel_opts},
+            )
+            r2 = _send_panel_rc(rc_sock, 'resize-os-window', {'action': 'show'})
+            if r1 and r1.get('ok') and r2 and r2.get('ok'):
+                with suppress(OSError):
+                    with open(visible_flag, 'w', encoding='utf-8') as f:
+                        f.write(os_wid_str)
+                _start_hotkeys_focus_watcher(boss, visible_flag, os_wid)
+                with suppress(OSError):
+                    os.kill(panel_pid, signal.SIGUSR1)
+                return
+
+        if panel_pid is not None and not os.path.exists(rc_sock):
+            with suppress(OSError):
+                os.kill(panel_pid, signal.SIGTERM)
+            with suppress(OSError):
+                os.unlink(pid_file)
+        with suppress(OSError):
+            if os.path.exists(rc_sock):
+                os.unlink(rc_sock)
+        with suppress(OSError):
+            with open(visible_flag, 'w', encoding='utf-8') as f:
+                f.write(os_wid_str)
+        _start_hotkeys_focus_watcher(boss, visible_flag, os_wid)
+
+        cmd = [KITTEN_BIN, 'panel']
+        if use_persistent:
+            cmd.extend(['--single-instance', f'--instance-group={panel_group}', '--toggle-visibility'])
+        cmd.extend([
+            f"--edge={placement.get('edge', 'none')}",
+            '--layer=overlay',
+            '--focus-policy=exclusive',
+            f'--lines={HOTKEYS_PANEL_LINES}',
+            f'--columns={HOTKEYS_PANEL_COLUMNS}',
+        ])
+        if os.path.exists(popup_conf):
+            cmd.extend(['-c', popup_conf])
+        if use_persistent:
+            cmd.append(f'--listen-on=unix:{rc_sock}')
+        if placement.get('edge') == 'none':
+            cmd.extend([
+                f"--margin-left={int(placement.get('margin_left', 0))}",
+                f"--margin-top={int(placement.get('margin_top', 0))}",
+                '--margin-right=0',
+                '--margin-bottom=0',
+            ])
+            if placement.get('output_name'):
+                cmd.append(f"--output-name={placement['output_name']}")
+        cmd.extend([
+            PYTHON_BIN,
+            HOTKEYS_PANEL_SCRIPT,
+            os.path.join(config_dir, 'kitty.conf'),
+            pid_file,
+            rc_sock if use_persistent else '',
+            visible_flag,
+            str(kpid),
+        ])
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except Exception as err:
+            log_error(f'kitty_mux hotkeys popup failed: {err}')
+        boss.launch('--type=overlay', '--title=Kitty Hotkeys', PYTHON_BIN, HOTKEYS_PANEL_SCRIPT)
+        return
+
+    if action == 'reload_config':
+        with suppress(Exception):
+            mux_config.reload_config()
+        with suppress(Exception):
+            if 'kitty_mux.state' in sys.modules:
+                _ks = sys.modules['kitty_mux.state']
+                _saved = dict(getattr(_ks, '_OS_WINDOW_WORKSPACES', {}))
+                _ks = importlib.reload(_ks)
+                if _saved:
+                    _ks._OS_WINDOW_WORKSPACES.update(_saved)
+            for _mod_name in (
+                'kitty_mux.config',
+                'kitty_mux.plugins',
+                'kitty_mux.mux',
+                'kitty_mux.tab_bar_helper',
+                'kitty_mux.tab_bar',
+            ):
+                if _mod_name in sys.modules:
+                    importlib.reload(sys.modules[_mod_name])
+        with suppress(Exception):
+            mux_plugins.reload_plugins(boss)
+        with suppress(Exception):
+            from kitty.tab_bar import clear_caches as clear_tab_bar_caches
+            clear_tab_bar_caches()
+        boss.load_config_file()
+        for tm in boss.all_tab_managers:
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+        return
+
+    if action == 'save_session':
+        mux_session_prefill.save_session_action(boss, target_window_id)
+        return
+
+    if action == 'reset_ssh':
+        with suppress(Exception):
+            boss.close_shared_ssh_connections()
+        hosts = set()
+        for w in boss.all_windows:
+            ctx = telemetry.detect_remote_context(w)
+            if ctx['host']:
+                hosts.add(ctx['host'])
+        closed = telemetry.reset_ssh_control_masters(hosts)
+        summary = ', '.join(closed) if closed else 'no active sockets'
+        _notify(boss, target_window_id, 'SSH ControlMaster reset', f'Cleared: {summary}')
+        for tm in boss.all_tab_managers:
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+        return
+
+    if action == 'toggle_bar':
+        try:
+            tm = boss.active_tab_manager
+            if tm is None:
+                return
+            active_tab = getattr(tm, 'active_tab', None) or tab
+            new_hidden = not bool(getattr(tm, 'tab_bar_hidden', False))
+            if active_tab is not None and getattr(active_tab, 'id', None) is not None:
+                auto_hidden = any(
+                    telemetry.is_window_auto_hide_bar(w)
+                    for w in (getattr(active_tab, 'windows', None) or ())
+                )
+                telemetry.set_tab_bar_override(
+                    active_tab.id, None if new_hidden == auto_hidden else new_hidden
+                )
+            telemetry.apply_tab_bar_visibility_for_tm(tm, new_hidden)
+        except Exception as err:
+            log_error(f'kitty_mux toggle_bar failed: {err}')
+        return
+
+    if action == 'nav':
+        raw_dir = args[2] if len(args) > 2 else 'left'
+        direction = {'up': 'top', 'down': 'bottom'}.get(raw_dir, raw_dir)
+        if tab is not None:
+            cur_name = getattr(tab, '_current_layout_name', '') or getattr(
+                getattr(tab, 'current_layout', None), 'name', ''
+            )
+            if cur_name == 'stack':
+                with suppress(Exception):
+                    tab.goto_layout('splits')
+            with suppress(Exception):
+                tab.neighboring_window(direction)
+        return
+
+    if action == 'next_alert':
+        tm = boss.active_tab_manager
+        if tm is None:
+            return
+        tabs = list(getattr(tm, 'tabs', ()))
+        if not tabs:
+            return
+        cur_idx = getattr(tm, 'active_tab_idx', 0)
+        n = len(tabs)
+        for offset in range(1, n + 1):
+            cand = tabs[(cur_idx + offset) % n]
+            alert_win = None
+            for w in getattr(cand, 'windows', ()):
+                uv = getattr(w, 'user_vars', None) or {}
+                st = (uv.get('agent_status') or '').strip()
+                in_grace = telemetry.is_window_in_shpool_attach_grace(w)
+                if st == 'running' or in_grace:
+                    continue
+                if (
+                    getattr(w, 'needs_attention', False)
+                    or telemetry.get_notification(w.id) is not None
+                    or st in ('done', 'needs_input', 'error')
+                ):
+                    alert_win = w
+                    break
+            if alert_win is not None:
+                tm.set_active_tab(cand)
+                with suppress(Exception):
+                    cand.set_active_window(alert_win)
+                return
+        _notify(boss, target_window_id, 'Kitty', 'No active notifications or alerts')
+        return
+
+    if action == 'popup_shell':
+        ctx = telemetry.detect_remote_context(window)
+        if not ctx['host'] or telemetry.is_local_host(ctx['host']):
+            boss.launch('--type=overlay', '--cwd=current')
+            return
+        host = ctx['host']
+        cwd = ctx['cwd']
+        launch_args = ['--type=overlay', PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--auto']
+        if cwd:
+            launch_args.extend(['--dir', cwd])
+        launch_args.append(host)
+        boss.launch(*launch_args)
+        return
+
+    if action == 'pick':
+        os_wid_cur = getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        ctx = shpool_state.detect_remote_context(window)
+        pick_host = (ws_meta.get('host') if ws_meta else None) or ctx['host']
+        popup_conf = _resolve_popup_conf()
+
+        kpid = os.getpid()
+        kitty_sock = getattr(boss, 'listening_on', '') or ''
+        if not kitty_sock:
+            xdg_rt = os.environ.get('XDG_RUNTIME_DIR', '')
+            candidates = [f'/tmp/kitty-{kpid}']
+            if xdg_rt:
+                candidates.extend([f'{xdg_rt}/kitty-{kpid}', f'{xdg_rt}/kitty'])
+            for cand_sock in candidates:
+                if os.path.exists(cand_sock):
+                    kitty_sock = f'unix:{cand_sock}'
+                    break
+
+        if kitty_sock:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            panel_group = f'kitty-sp-panel-{kpid}'
+            pid_file = os.path.join(STATE_DIR, f'sp-panel-{kpid}.pid')
+            rc_sock = os.path.join(STATE_DIR, f'sp-panel-rc-{kpid}.sock')
+            visible_flag = os.path.join(STATE_DIR, f'sp-panel-visible-{kpid}')
+            host_file = os.path.join(STATE_DIR, f'sp-panel-host-{kpid}')
+
+            panel_pid = None
+            if os.path.exists(pid_file):
+                try:
+                    with open(pid_file, encoding='utf-8') as f:
+                        cand_pid = int(f.read().strip())
+                    os.kill(cand_pid, 0)
+                    if os.path.getmtime(KMUX_SCRIPT) > os.path.getmtime(pid_file):
+                        with suppress(OSError):
+                            os.kill(cand_pid, signal.SIGTERM)
+                        with suppress(OSError):
+                            os.unlink(pid_file)
+                    else:
+                        panel_pid = cand_pid
+                except (OSError, ValueError):
+                    with suppress(OSError):
+                        os.unlink(pid_file)
+
+            os_wid, placement = _compute_centered_panel_placement(
+                boss,
+                SP_PANEL_COLUMNS,
+                SP_PANEL_LINES,
+                DEFAULT_SP_WIDTH_PT,
+                DEFAULT_SP_HEIGHT_PT,
+            )
+            os_wid_str = str(os_wid or '')
+
+            def _start_sp_focus_watcher() -> None:
+                prev_tid = getattr(boss, '_sp_focus_timer_id', None)
+                if prev_tid is not None:
+                    with suppress(Exception):
+                        remove_timer(prev_tid)
+                    boss._sp_focus_timer_id = None
+                started_t = time.monotonic()
+
+                def _sp_focus_tick(tid: int) -> None:
+                    if not os.path.exists(visible_flag):
+                        with suppress(Exception):
+                            remove_timer(tid)
+                        if getattr(boss, '_sp_focus_timer_id', None) == tid:
+                            boss._sp_focus_timer_id = None
+                        _restore_focus_os_window(os_wid)
+                        return
+                    try:
+                        with open(visible_flag, encoding='utf-8') as f:
+                            state_txt = f.read().strip()
+                    except OSError:
+                        state_txt = ''
+                    if state_txt == 'opened':
+                        with suppress(Exception):
+                            remove_timer(tid)
+                        if getattr(boss, '_sp_focus_timer_id', None) == tid:
+                            boss._sp_focus_timer_id = None
+                        with suppress(OSError):
+                            os.unlink(visible_flag)
+                        return
+                    if (time.monotonic() - started_t) > 600.0:
+                        with suppress(Exception):
+                            remove_timer(tid)
+                        if getattr(boss, '_sp_focus_timer_id', None) == tid:
+                            boss._sp_focus_timer_id = None
+
+                boss._sp_focus_timer_id = add_timer(_sp_focus_tick, 0.04, True)
+
+            use_persistent = sys.platform == 'darwin'
+
+            if not use_persistent and panel_pid is not None:
+                prev_tid = getattr(boss, '_sp_focus_timer_id', None)
+                if prev_tid is not None:
+                    with suppress(Exception):
+                        remove_timer(prev_tid)
+                    boss._sp_focus_timer_id = None
+                with suppress(OSError):
+                    os.kill(panel_pid, signal.SIGTERM)
+                for p in (pid_file, visible_flag):
+                    with suppress(OSError):
+                        if os.path.exists(p):
+                            os.unlink(p)
+                _restore_focus_os_window(os_wid)
+                return
+
+            if use_persistent and panel_pid is not None and os.path.exists(rc_sock):
+                if os.path.exists(visible_flag):
+                    shown_wid = ''
+                    with suppress(OSError):
+                        with open(visible_flag, encoding='utf-8') as f:
+                            shown_wid = f.read().strip()
+                    if shown_wid == os_wid_str:
+                        prev_tid = getattr(boss, '_sp_focus_timer_id', None)
+                        if prev_tid is not None:
+                            with suppress(Exception):
+                                remove_timer(prev_tid)
+                            boss._sp_focus_timer_id = None
+                        _send_panel_rc(rc_sock, 'resize-os-window', {'action': 'hide'}, no_response=False)
+                        with suppress(OSError):
+                            os.unlink(visible_flag)
+                        _restore_focus_os_window(os_wid)
+                        return
+
+                with suppress(OSError):
+                    with open(host_file, 'w', encoding='utf-8') as f:
+                        f.write(pick_host or '')
+
+                os_panel_opts = [
+                    f"edge={placement.get('edge', 'none')}",
+                    'layer=overlay',
+                    'focus-policy=exclusive',
+                    f'lines={SP_PANEL_LINES}',
+                    f'columns={SP_PANEL_COLUMNS}',
+                ]
+                if placement.get('edge') == 'none':
+                    os_panel_opts.extend([
+                        f"margin-left={int(placement.get('margin_left', 0))}",
+                        f"margin-top={int(placement.get('margin_top', 0))}",
+                        'margin-right=0',
+                        'margin-bottom=0',
+                    ])
+                    if placement.get('output_name'):
+                        os_panel_opts.append(f"output-name={placement['output_name']}")
+
+                r1 = _send_panel_rc(
+                    rc_sock,
+                    'resize-os-window',
+                    {'action': 'os-panel', 'incremental': True, 'os_panel': os_panel_opts},
+                )
+                r2 = _send_panel_rc(rc_sock, 'resize-os-window', {'action': 'show'})
+                if r1 and r1.get('ok') and r2 and r2.get('ok'):
+                    with suppress(OSError):
+                        with open(visible_flag, 'w', encoding='utf-8') as f:
+                            f.write(os_wid_str)
+                    _start_sp_focus_watcher()
+                    with suppress(OSError):
+                        os.kill(panel_pid, signal.SIGUSR1)
+                    return
+
+            if panel_pid is not None and not os.path.exists(rc_sock):
+                with suppress(OSError):
+                    os.kill(panel_pid, signal.SIGTERM)
+                with suppress(OSError):
+                    os.unlink(pid_file)
+            with suppress(OSError):
+                if os.path.exists(rc_sock):
+                    os.unlink(rc_sock)
+            with suppress(OSError):
+                with open(host_file, 'w', encoding='utf-8') as f:
+                    f.write(pick_host or '')
+            with suppress(OSError):
+                with open(visible_flag, 'w', encoding='utf-8') as f:
+                    f.write(os_wid_str)
+            _start_sp_focus_watcher()
+
+            cmd = [KITTEN_BIN, 'panel']
+            if use_persistent:
+                cmd.extend(['--single-instance', f'--instance-group={panel_group}', '--toggle-visibility'])
+            cmd.extend([
+                f"--edge={placement.get('edge', 'none')}",
+                '--layer=overlay',
+                '--focus-policy=exclusive',
+                f'--lines={SP_PANEL_LINES}',
+                f'--columns={SP_PANEL_COLUMNS}',
+            ])
+            if use_persistent:
+                cmd.append(f'--listen-on=unix:{rc_sock}')
+            if os.path.exists(popup_conf):
+                cmd.extend(['-c', popup_conf])
+            if placement.get('edge') == 'none':
+                cmd.extend([
+                    f"--margin-left={int(placement.get('margin_left', 0))}",
+                    f"--margin-top={int(placement.get('margin_top', 0))}",
+                    '--margin-right=0',
+                    '--margin-bottom=0',
+                ])
+                if placement.get('output_name'):
+                    cmd.append(f"--output-name={placement['output_name']}")
+            cmd.extend([
+                PYTHON_BIN,
+                KMUX_SCRIPT,
+                '--os-window',
+                '--kitty-to',
+                kitty_sock,
+                '--parent-kitty-pid',
+                str(kpid),
+                '--pid-file',
+                pid_file,
+                '--visible-flag',
+                visible_flag,
+                '--rc-sock',
+                rc_sock if use_persistent else '',
+                '--host-file',
+                host_file,
+            ])
+            if pick_host:
+                cmd.append(pick_host)
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+            except Exception as err:
+                log_error(f'kitty_mux kmux popup failed: {err}')
+
+        launch_args = [
+            '--type=overlay',
+            '--title=Workspaces',
+            '--allow-remote-control',
+            PYTHON_BIN,
+            KMUX_SCRIPT,
+            '--os-window',
+        ]
+        if pick_host:
+            launch_args.append(pick_host)
+        boss.launch(*launch_args)
+        return
+
+    if action == 'attach_workspace':
+        if len(args) < 4:
+            return
+        ws_host, ws_id = args[2], args[3]
+        existing_wid = shpool_state.find_os_window_for_workspace(ws_host, ws_id)
+        if existing_wid is not None and existing_wid in boss.os_window_map:
+            existing_meta = shpool_state.get_os_window_workspace(existing_wid)
+            if existing_meta and existing_meta.get('detached'):
+                done = threading.Event()
+                res_box: dict[str, Any] = {}
+                cid, ohost = shpool_mux.get_client_identity()
+
+                def _w_re() -> None:
+                    try:
+                        ws_d, err = shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost)
+                        res_box['ws_data'] = ws_d
+                        res_box['err'] = err
+                    finally:
+                        done.set()
+                        with suppress(Exception):
+                            wakeup_main_loop()
+
+                def _p_re(tid: int | None) -> None:
+                    if not done.is_set():
+                        return
+                    if tid is not None:
+                        with suppress(Exception):
+                            remove_timer(tid)
+                    if res_box.get('ws_data') is not None:
+                        shpool_mux.rebuild_workspace_in_os_window(
+                            boss, existing_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                        )
+                    elif res_box.get('err'):
+                        _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(res_box['err']))
+
+                add_timer(_p_re, 0.05, True)
+                threading.Thread(target=_w_re, name=f'kitty-mux-attach-{ws_id}', daemon=True).start()
+            else:
+                with suppress(Exception):
+                    focus_os_window(existing_wid)
+            return
+
+        done = threading.Event()
+        res_box = {}
+        cid, ohost = shpool_mux.get_client_identity()
+
+        def _w_att() -> None:
+            try:
+                ws_d, err = shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost)
+                res_box['ws_data'] = ws_d
+                res_box['err'] = err
+            finally:
+                done.set()
+                with suppress(Exception):
+                    wakeup_main_loop()
+
+        def _p_att(tid: int | None) -> None:
+            if not done.is_set():
+                return
+            if tid is not None:
+                with suppress(Exception):
+                    remove_timer(tid)
+            if res_box.get('ws_data') is not None:
+                shpool_mux.open_workspace_in_new_os_window(
+                    boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                )
+            elif res_box.get('err'):
+                _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(res_box['err']))
+
+        add_timer(_p_att, 0.05, True)
+        threading.Thread(target=_w_att, name=f'kitty-mux-attach-{ws_id}', daemon=True).start()
+        return
+
+    if action == 'new_workspace':
+        if len(args) < 3:
+            return
+        ws_host = args[2]
+        ws_name = args[3] if len(args) > 3 and args[3].strip() else 'main'
+        init_cwd = args[4] if len(args) > 4 else ''
+        done = threading.Event()
+        res_box = {}
+        cid, ohost = shpool_mux.get_client_identity()
+
+        def _w_new() -> None:
+            try:
+                ws_d, err = shpool_mux.create_workspace(
+                    ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd
+                )
+                res_box['ws_data'] = ws_d
+                res_box['err'] = err
+            finally:
+                done.set()
+                with suppress(Exception):
+                    wakeup_main_loop()
+
+        def _p_new(tid: int | None) -> None:
+            if not done.is_set():
+                return
+            if tid is not None:
+                with suppress(Exception):
+                    remove_timer(tid)
+            if res_box.get('ws_data') is not None:
+                shpool_mux.open_workspace_in_new_os_window(
+                    boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                )
+            elif res_box.get('err'):
+                _notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(res_box['err']))
+
+        add_timer(_p_new, 0.05, True)
+        threading.Thread(target=_w_new, name=f'kitty-mux-new-{ws_host}', daemon=True).start()
+        return
+
+    if action == 'open_workspace_payload':
+        if len(args) < 6:
+            return
+        ws_host, cid, ohost, b64_payload = args[2], args[3], args[4], args[5]
+        try:
+            ws_data = json.loads(base64.urlsafe_b64decode(b64_payload.encode('ascii')).decode('utf-8'))
+        except Exception as err:
+            log_error(f'kitty_mux open_workspace_payload decode failed: {err}')
+            return
+        if not isinstance(ws_data, dict) or not ws_data.get('id'):
+            return
+        ws_id = str(ws_data['id'])
+        existing_wid = shpool_state.find_os_window_for_workspace(ws_host, ws_id)
+        if existing_wid is not None and existing_wid in boss.os_window_map:
+            existing_meta = shpool_state.get_os_window_workspace(existing_wid)
+            if existing_meta and existing_meta.get('detached'):
+                shpool_mux.rebuild_workspace_in_os_window(
+                    boss, existing_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+                )
+            else:
+                with suppress(Exception):
+                    focus_os_window(existing_wid)
+            return
+        shpool_mux.open_workspace_in_new_os_window(
+            boss, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+        )
+        return
+
+    if action == 'new_local_tab':
+        ctx = shpool_state.detect_remote_context(window)
+        if ctx['host']:
+            boss.launch('--type=tab', '--cwd', os.path.expanduser('~'))
+        else:
+            boss.launch('--type=tab', '--cwd=current')
+        return
+
+    if action == 'detach_workspace':
+        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur) if os_wid_cur is not None else None
+        if ws_meta and os_wid_cur is not None:
+            shpool_state.set_os_window_detaching(os_wid_cur, True)
+            boss.mark_os_window_for_close(os_wid_cur)
+        else:
+            boss.close_os_window()
+        return
+
+    if action == 'close_pane':
+        if window is None:
+            return
+        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        uv = getattr(window, 'user_vars', None) or {}
+        if uv.get('shpool_reattach_placeholder') == '1' or (ws_meta and ws_meta.get('detached')):
+            boss.close_window_no_confirm(window)
+            return
+        if not ws_meta:
+            boss.close_window_with_confirmation()
+            return
+
+        w_ctx = shpool_state.detect_remote_context(window)
+        p_host = (ws_meta.get('host') or w_ctx.get('host') or '').strip()
+        p_sess = (w_ctx.get('session') or uv.get('shpool_session') or '').strip()
+        if not p_host or not p_sess:
+            boss.close_window_with_confirmation()
+            return
+
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        total_panes = 0
+        if tm_cur is not None:
+            for t in getattr(tm_cur, 'tabs', ()):
+                for w in getattr(t, 'windows', ()):
+                    if not getattr(w, 'destroyed', False):
+                        total_panes += 1
+
+        ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
+        if total_panes <= 1:
+            msg = f"Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
+        else:
+            msg = f"Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
+
+        win_id = window.id
+
+        def _on_confirm_pane(confirmed: bool) -> None:
+            if not confirmed:
+                return
+            done = threading.Event()
+            err_box: list[str] = []
+
+            def _worker() -> None:
+                try:
+                    ok, err = shpool_state.kill_remote_sessions(p_host, [p_sess])
+                    if not ok and err:
+                        err_box.append(err)
+                except Exception as exc:
+                    err_box.append(str(exc))
+                finally:
+                    done.set()
+                    with suppress(Exception):
+                        wakeup_main_loop()
+
+            def _poll_done(tid: int | None) -> None:
+                if not done.is_set():
+                    return
+                if tid is not None:
+                    with suppress(Exception):
+                        remove_timer(tid)
+                w_target = boss.window_id_map.get(win_id)
+                if w_target is not None:
+                    with suppress(Exception):
+                        boss.close_window_no_confirm(w_target)
+                if err_box:
+                    _notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_box[0])
+
+            add_timer(_poll_done, 0.05, True)
+            threading.Thread(target=_worker, name=f'kitty-mux-kill-pane-{p_host}', daemon=True).start()
+
+        boss.confirm(msg, _on_confirm_pane, window=window, title='Close Workspace Pane')
+        return
+
+    # Smart local/remote tab & split actions
+    if action in ('new_tab', 'vsplit', 'hsplit', 'split', 'split_full'):
+        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        if ws_meta and ws_meta.get('detached'):
+            return
+
+        ctx = shpool_state.detect_remote_context(window)
+        host = (ws_meta['host'] if ws_meta else None) or ctx['host']
+        cwd = ctx['cwd']
+
+        if action == 'new_tab':
+            if ws_meta and os_wid_cur is not None:
+                seq = shpool_state.allocate_next_pane_seq(os_wid_cur)
+                sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+                _launch_remote_shpool(
+                    boss,
+                    ws_meta['host'],
+                    sess,
+                    cwd,
+                    'tab',
+                    ws_id=ws_meta['ws_id'],
+                    ws_name=ws_meta.get('ws_name'),
+                    client_id=ws_meta.get('client_id'),
+                )
+            elif host:
+                open_sessions = _collect_open_sessions_for_host(boss, host)
+                sess = shpool_state.next_unique_session_name(host, open_sessions)
+                _launch_remote_shpool(boss, host, sess, cwd, 'tab')
+            else:
+                boss.launch('--type=tab', '--cwd=current')
+            return
+
+        direction = (args[2] if len(args) > 2 else '').lower()
+        if action in ('split', 'split_full'):
+            axis = 'vsplit' if direction in ('left', 'right') else 'hsplit'
+        else:
+            axis = action
+
+        if tab is not None:
+            with suppress(Exception):
+                tab.goto_layout('splits')
+
+        if not host:
+            boss.launch(f'--location={axis}', '--cwd=current')
+        elif ws_meta and os_wid_cur is not None:
+            seq = shpool_state.allocate_next_pane_seq(os_wid_cur)
+            sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+            _launch_remote_shpool(
+                boss,
+                ws_meta['host'],
+                sess,
+                cwd,
+                'window',
+                location=axis,
+                ws_id=ws_meta['ws_id'],
+                ws_name=ws_meta.get('ws_name'),
+                client_id=ws_meta.get('client_id'),
+            )
+        else:
+            open_sessions = _collect_open_sessions_for_host(boss, host)
+            sess = shpool_state.next_unique_session_name(host, open_sessions)
+            _launch_remote_shpool(boss, host, sess, cwd, 'window', location=axis)
+
+        if tab is not None:
+            if action == 'split' and direction in ('left', 'up'):
+                with suppress(Exception):
+                    tab.layout_action('rotate', ('180',))
+            elif action == 'split_full' and direction in ('left', 'right', 'up', 'down'):
+                edge = {'up': 'top', 'down': 'bottom'}.get(direction, direction)
+                with suppress(Exception):
+                    tab.layout_action('move_to_screen_edge', (edge,))
+        return
+
+    # Delegate unknown actions to external plugins in ~/.config/kitty/kitty_mux.d/*.py
+    if mux_plugins.dispatch_action(action, args, target_window_id, boss):
+        return
+
+    log_error(f'kitty_mux: unknown action {action!r}')

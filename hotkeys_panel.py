@@ -1,0 +1,922 @@
+#!/usr/bin/env python3
+"""Catppuccin Mocha interactive Kitty hotkeys cheatsheet floating panel.
+
+Dynamically parses ~/.config/kitty/kitty.conf so newly added `map` bindings
+appear automatically, renders a responsive 1- or 2-column rounded-card TUI,
+and supports instant `/` live filtering, scrolling, and Esc dismissal.
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import ctypes
+import json
+import os
+import re
+import select
+import signal
+import socket
+import sys
+import termios
+import threading
+import tty
+from typing import Any
+
+# Truecolor Catppuccin Mocha palette (matches kitty-mux statusbar & popups)
+def _fg(r: int, g: int, b: int) -> str:
+    return f'\033[38;2;{r};{g};{b}m'
+
+
+def _bg(r: int, g: int, b: int) -> str:
+    return f'\033[48;2;{r};{g};{b}m'
+
+
+RST = '\033[0m'
+BOLD = '\033[1m'
+NOBOLD = '\033[22m'
+DIM = '\033[2m'
+
+FG_CRUST = _fg(0x11, 0x11, 0x1B)
+FG_SURFACE0 = _fg(0x31, 0x32, 0x44)
+FG_SURFACE1 = _fg(0x45, 0x47, 0x5A)
+FG_OVERLAY0 = _fg(0x6C, 0x70, 0x86)
+FG_SUBTEXT0 = _fg(0xA6, 0xAD, 0xC8)
+FG_TEXT = _fg(0xCD, 0xD6, 0xF4)
+FG_BLUE = _fg(0x89, 0xB4, 0xFA)
+FG_LAVENDER = _fg(0xB4, 0xBE, 0xFE)
+FG_MAUVE = _fg(0xCB, 0xA6, 0xF7)
+FG_GREEN = _fg(0xA6, 0xE3, 0xA1)
+FG_TEAL = _fg(0x94, 0xE2, 0xD5)
+FG_PEACH = _fg(0xFA, 0xB3, 0x87)
+FG_YELLOW = _fg(0xF9, 0xE2, 0xAF)
+
+BG_NONE = '\033[49m'
+BG_SURFACE0 = _bg(0x31, 0x32, 0x44)
+BG_SURFACE1 = _bg(0x45, 0x47, 0x5A)
+BG_BLUE = _bg(0x89, 0xB4, 0xFA)
+BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
+BG_TEAL = _bg(0x94, 0xE2, 0xD5)
+BG_PEACH = _bg(0xFA, 0xB3, 0x87)
+BG_GREEN = _bg(0xA6, 0xE3, 0xA1)
+BG_LAVENDER = _bg(0xB4, 0xBE, 0xFE)
+BG_YELLOW = _bg(0xF9, 0xE2, 0xAF)
+
+CAP_L = '\ue0b6'           # 
+CAP_R = '\ue0b4'           # 
+ICON_KEYS = '\U000f030c'   # 󰌌 (nf-md-keyboard)
+ICON_SEARCH = '\uf002'     # 
+
+KITTY_CONF = os.path.expanduser('~/.config/kitty/kitty.conf')
+
+# Action -> (category_id, human_description, sort_order)
+KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
+    # Splits & Panes
+    'kitten kitty_mux/kitten.py vsplit': ('splits', 'Split pane right (same host/cwd)', 10),
+    'kitten kitty_mux/kitten.py hsplit': ('splits', 'Split pane down (same host/cwd)', 11),
+    'kitten kitty_mux/kitten.py split left': ('splits', 'Split pane (same host/cwd)', 12),
+    'kitten kitty_mux/kitten.py split down': ('splits', 'Split pane (same host/cwd)', 12),
+    'kitten kitty_mux/kitten.py split up': ('splits', 'Split pane (same host/cwd)', 12),
+    'kitten kitty_mux/kitten.py split right': ('splits', 'Split pane (same host/cwd)', 12),
+    'kitten kitty_mux/kitten.py split_full left': ('splits', 'Full-edge split (same host/cwd)', 14),
+    'kitten kitty_mux/kitten.py split_full down': ('splits', 'Full-edge split (same host/cwd)', 14),
+    'kitten kitty_mux/kitten.py split_full up': ('splits', 'Full-edge split (same host/cwd)', 14),
+    'kitten kitty_mux/kitten.py split_full right': ('splits', 'Full-edge split (same host/cwd)', 14),
+    'kitten kitty_mux/kitten.py nav left': ('splits', 'Focus pane (auto-unzooms)', 20),
+    'kitten kitty_mux/kitten.py nav down': ('splits', 'Focus pane (auto-unzooms)', 20),
+    'kitten kitty_mux/kitten.py nav up': ('splits', 'Focus pane (auto-unzooms)', 20),
+    'kitten kitty_mux/kitten.py nav right': ('splits', 'Focus pane (auto-unzooms)', 20),
+    'previous_window': ('splits', 'Focus previous / next pane', 25),
+    'next_window': ('splits', 'Focus previous / next pane', 25),
+    'move_window left': ('splits', 'Move / swap split pane', 30),
+    'move_window down': ('splits', 'Move / swap split pane', 30),
+    'move_window up': ('splits', 'Move / swap split pane', 30),
+    'move_window right': ('splits', 'Move / swap split pane', 30),
+    'toggle_layout stack': ('splits', 'Toggle pane zoom (stack)', 40),
+    'start_resizing_window': ('splits', 'Interactive pane resize mode', 50),
+    'resize_window narrower 3': ('splits', 'Nudge pane size (←/→/↑/↓)', 55),
+    'resize_window wider 3': ('splits', 'Nudge pane size (←/→/↑/↓)', 55),
+    'resize_window taller 3': ('splits', 'Nudge pane size (←/→/↑/↓)', 55),
+    'resize_window shorter 3': ('splits', 'Nudge pane size (←/→/↑/↓)', 55),
+    'close_window_with_confirmation': ('splits', 'Close pane (with confirm)', 60),
+    'kitten kitty_mux/kitten.py close_pane': ('splits', 'Close pane (kills remote PTY in ws)', 60),
+    'kitten kitty_mux/kitten.py detach_workspace': ('tools', 'Detach workspace / close OS window', 15),
+    # Tabs
+    'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
+    'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),
+    'previous_tab': ('tabs', 'Previous / next tab', 20),
+    'next_tab': ('tabs', 'Previous / next tab', 20),
+    'goto_tab -1': ('tabs', 'Jump to last active tab', 25),
+    'move_tab_backward': ('tabs', 'Move tab left / right', 30),
+    'move_tab_forward': ('tabs', 'Move tab left / right', 30),
+    'set_tab_title': ('tabs', 'Rename current tab', 40),
+    'select_tab': ('tabs', 'Visual tab switcher modal', 45),
+    'toggle_fullscreen': ('ui', 'Toggle fullscreen', 25),
+    # Scroll, View & Config
+    'combine : scroll_line_up : scroll_line_up : scroll_line_up : scroll_line_up : scroll_line_up': (
+        'ui', 'Scroll up / down 5 lines', 5
+    ),
+    'combine : scroll_line_down : scroll_line_down : scroll_line_down : scroll_line_down : scroll_line_down': (
+        'ui', 'Scroll up / down 5 lines', 5
+    ),
+    'scroll_line_up smooth': ('ui', 'Smooth scroll up / down 1 line', 6),
+    'scroll_line_down smooth': ('ui', 'Smooth scroll up / down 1 line', 6),
+    'scroll_page_up': ('ui', 'Scroll page up / down', 7),
+    'scroll_page_down': ('ui', 'Scroll page up / down', 7),
+    'scroll_home': ('ui', 'Jump to top / bottom of scrollback', 8),
+    'scroll_end': ('ui', 'Jump to top / bottom of scrollback', 8),
+    'show_scrollback': ('ui', 'Open full scrollback in pager', 9),
+    # Workspaces & Remote
+    'kitten kitty_mux/kitten.py pick': ('tools', 'Workspace manager (kmux)', 10),
+    'kitten kitty_mux/kitten.py popup_shell': ('tools', 'Overlay shell (same host/cwd)', 28),
+    'kitten kitty_mux/kitten.py next_alert': ('tools', 'Jump to next alerted tab / agent', 30),
+    'kitten kitty_mux/kitten.py reset_ssh': ('tools', 'Reset SSH ControlMaster sockets', 40),
+    'kitten kitty_mux/kitten.py save_session': ('tools', 'Save local tabs & open workspaces', 50),
+    # Links, Bar & Config
+    'kitten hints --type hyperlink': ('ui', 'Open OSC 8 hyperlink hints', 15),
+    'open_url_with_hints': ('ui', 'Open plain-text URL hints', 18),
+    'kitten kitty_mux/kitten.py toggle_bar': ('ui', 'Toggle bottom status/tab bar', 30),
+    'kitten kitty_mux/kitten.py reload_config': ('ui', 'Reload kitty.conf, tab_bar & plugins', 35),
+    'load_config_file': ('ui', 'Reload kitty.conf', 35),
+    'kitten unicode_input': ('ui', 'Unicode / Nerd Font character picker', 40),
+    'kitten kitty_mux/kitten.py hotkeys': ('ui', 'Show this Kitty hotkeys popup', 50),
+}
+
+
+def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
+    actions = dict(KNOWN_ACTIONS)
+    with suppress(Exception):
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kitty_mux import plugins as mux_plugins
+        actions.update(mux_plugins.collect_hotkey_descriptions())
+    return actions
+
+CATEGORIES: list[tuple[str, str, str, str]] = [
+    ('tools', 'Workspaces & Remote', FG_PEACH, BG_PEACH),
+    ('splits', 'Splits & Panes', FG_BLUE, BG_BLUE),
+    ('tabs', 'Tabs', FG_MAUVE, BG_MAUVE),
+    ('ui', 'Scroll, View & Config', FG_GREEN, BG_GREEN),
+    ('other', 'Other Configured Maps', FG_YELLOW, BG_YELLOW),
+]
+
+IS_MACOS = sys.platform == 'darwin'
+
+_KEY_PRETTY = {
+    'cmd': '⌘' if IS_MACOS else 'Super',
+    'super': '⌘' if IS_MACOS else 'Super',
+    'alt': '⌥' if IS_MACOS else 'Alt',
+    'opt': '⌥' if IS_MACOS else 'Alt',
+    'option': '⌥' if IS_MACOS else 'Alt',
+    'shift': '⇧',
+    'ctrl': '⌃' if IS_MACOS else 'Ctrl',
+    'control': '⌃' if IS_MACOS else 'Ctrl',
+    'left': '←',
+    'right': '→',
+    'up': '↑',
+    'down': '↓',
+    'enter': '⏎',
+    'return': '⏎',
+    'space': 'Space',
+    'tab': 'Tab',
+    'home': 'Home',
+    'end': 'End',
+    'escape': 'Esc',
+    'esc': 'Esc',
+    'backspace': '⌫',
+    'delete': '⌦',
+}
+
+_MOD_NAMES = frozenset(('ctrl', 'control', 'alt', 'opt', 'option', 'shift', 'cmd', 'super'))
+
+
+def _expand_kitty_mod(raw: str, kitty_mod: str) -> str:
+    if 'kitty_mod' not in raw.lower():
+        return raw
+    return re.sub(r'\bkitty_mod\b', kitty_mod, raw, flags=re.IGNORECASE)
+
+
+def _format_single_chord(raw: str, is_prefix_suffix: bool = False) -> str:
+    parts = [p for p in raw.strip().split('+') if p]
+    if is_prefix_suffix:
+        # Format tmux-style suffix keys cleanly: `r` -> `r`, `shift+r` -> `R`, `enter` -> `⏎`
+        if len(parts) == 1:
+            low = parts[0].lower()
+            return _KEY_PRETTY.get(low, low if len(low) == 1 else parts[0])
+        if len(parts) == 2 and parts[0].lower() == 'shift' and len(parts[1]) == 1:
+            return parts[1].upper()
+    mods: list[str] = []
+    key = ''
+    for idx, p in enumerate(parts):
+        low = p.lower()
+        if idx < len(parts) - 1 and low in _MOD_NAMES:
+            sym = _KEY_PRETTY[low]
+            if sym not in mods:
+                mods.append(sym)
+        else:
+            key = _KEY_PRETTY.get(low, p.upper() if len(p) == 1 else p)
+    if IS_MACOS:
+        # Canonical macOS modifier order: ⌃ ⌥ ⇧ ⌘
+        order = {'⌃': 0, '⌥': 1, '⇧': 2, '⌘': 3}
+        mods.sort(key=lambda m: order.get(m, 9))
+        return ''.join(mods) + key
+    # Clean Linux modifier order: Super+Ctrl+Alt+⇧+<Key>
+    order = {'Super': 0, 'Ctrl': 1, 'Alt': 2, '⇧': 3}
+    mods.sort(key=lambda m: order.get(m, 9))
+    return '+'.join([*mods, key]) if mods else key
+
+
+def _format_chord(raw: str, kitty_mod: str = 'cmd+alt') -> str:
+    expanded = _expand_kitty_mod(raw, kitty_mod)
+    if '>' in expanded:
+        steps = [s for s in expanded.split('>') if s.strip()]
+        out = [_format_single_chord(steps[0], is_prefix_suffix=False)]
+        for s in steps[1:]:
+            out.append(_format_single_chord(s, is_prefix_suffix=True))
+        return ' '.join(out)
+    return _format_single_chord(expanded)
+
+
+def _split_chord_prefix_key(chord: str) -> tuple[str, str]:
+    """Split a formatted chord into (prefix, tail_key) for generic grouping."""
+    if ' ' in chord:
+        head, tail = chord.rsplit(' ', 1)
+        return (head + ' ', tail)
+    if '+' in chord:
+        head, tail = chord.rsplit('+', 1)
+        return (head + '+', tail)
+    # macOS compact glyphs: e.g. '⌥⌘H' -> ('⌥⌘', 'H'), '⌘Home' -> ('⌘', 'Home')
+    idx = 0
+    while idx < len(chord) and chord[idx] in ('⌃', '⌥', '⇧', '⌘'):
+        idx += 1
+    if 0 < idx < len(chord):
+        return (chord[:idx], chord[idx:])
+    return ('', chord)
+
+
+def _merge_chords(chords: list[str]) -> str:
+    """Compact related key sets cleanly on both macOS (⌘/⌥) and Linux (Super/Alt/Ctrl)."""
+    if not chords:
+        return ''
+    if len(chords) == 1:
+        return chords[0]
+
+    # Group chords sharing an identical modifier/prefix (e.g. Super+Alt+H/J/K/L, ⌘B h/j/k/l)
+    by_prefix: dict[str, list[str]] = {}
+    for ch in chords:
+        pref, tail = _split_chord_prefix_key(ch)
+        by_prefix.setdefault(pref, []).append(tail)
+
+    merged_groups: list[str] = []
+    for pref, tails in by_prefix.items():
+        tset = set(tails)
+        if tset == {'h', 'j', 'k', 'l'}:
+            merged_groups.append(f'{pref}h/j/k/l')
+        elif tset == {'H', 'J', 'K', 'L'}:
+            merged_groups.append(f'{pref}H/J/K/L')
+        elif tset == {'←', '→', '↑', '↓'}:
+            merged_groups.append(f'{pref}←/→/↑/↓')
+        elif tset == {'?', '/'}:
+            merged_groups.append(f'{pref}?')
+        elif len(tails) == 2 and tset in ({'K', 'J'}, {',', '.'}, {'[', ']'}, {'↑', '↓'}, {'C', 'V'}, {'Home', 'End'}):
+            ordered = [t for t in ('K', 'J', ',', '.', '[', ']', '↑', '↓', 'C', 'V', 'Home', 'End') if t in tset]
+            merged_groups.append(f'{pref}{ordered[0]} / {ordered[1]}')
+        elif len(tails) == 1:
+            merged_groups.append(f'{pref}{tails[0]}')
+        else:
+            merged_groups.append(' · '.join(f'{pref}{t}' for t in tails[:2]))
+
+    # Keep duplicate direct+kitty_mod pairs concise (e.g. Super+Alt+, · Super+,)
+    return ' · '.join(merged_groups[:2]) if len(merged_groups) <= 2 else ' / '.join(merged_groups[:4])
+
+
+def _strip_map_options(rest: str) -> tuple[str, str]:
+    """Parse `map [--opt ...] <chord> <action>`, returning (chord_raw, action) or ('', '')."""
+    toks = rest.split()
+    i = 0
+    val_opts = {'--mode', '--new-mode', '--on-unknown', '--on-action', '--when-focus-on', '--allow-fallback'}
+    while i < len(toks) and toks[i].startswith('--'):
+        opt = toks[i]
+        if '=' in opt:
+            i += 1
+        elif opt in val_opts:
+            i += 2
+        else:
+            i += 1
+    if i + 1 >= len(toks):
+        return ('', '')
+    return (toks[i], ' '.join(toks[i + 1 :]))
+
+
+def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str, str]]]:
+    """Parse ~/.config/kitty/kitty.conf into categorized [(chord, description), ...]."""
+    raw_maps: list[tuple[str, str]] = []
+    resize_mode_chord = ''
+    kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
+    try:
+        with open(conf_path, encoding='utf-8') as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                if s.startswith('kitty_mod '):
+                    km = s[10:].strip()
+                    if km:
+                        kitty_mod = km
+                    continue
+                if s.startswith('map '):
+                    rest = s[4:].strip()
+                    if rest.startswith('--mode '):
+                        # Inner modal sub-bindings (summarized on the --new-mode entry)
+                        continue
+                    if rest.startswith('--new-mode '):
+                        toks = rest.split()
+                        # e.g. --new-mode resize --on-unknown end cmd+b>r
+                        if len(toks) >= 3 and toks[1] == 'resize':
+                            resize_mode_chord = _format_chord(toks[-1], kitty_mod)
+                        continue
+                    chord_raw, action = _strip_map_options(rest)
+                    if chord_raw and action and action != 'no_op':
+                        raw_maps.append((chord_raw, action))
+    except OSError:
+        pass
+
+    # Group known actions by (category, sort_order, description)
+    known_actions = _load_effective_known_actions()
+    grouped: dict[tuple[str, int, str], list[str]] = {}
+    goto_tabs: list[tuple[str, int]] = []
+    tmux_ctrl_alt_nums: list[str] = []
+    mod_enters: list[str] = []
+    word_nav: list[str] = []
+    extra_other: list[tuple[str, str]] = []
+
+    for chord_raw, action in raw_maps:
+        # Canonicalize chord display
+        chord = _format_chord(chord_raw, kitty_mod)
+
+        # Compact goto_tab 1..9
+        m_gt = re.fullmatch(r'goto_tab (\d+)', action)
+        if m_gt:
+            pref, _ = _split_chord_prefix_key(chord)
+            goto_tabs.append((pref, int(m_gt.group(1))))
+            continue
+
+        # Skip universal OS clipboard shortcuts and transparent send_text passthroughs
+        if action in ('copy_to_clipboard', 'paste_from_clipboard'):
+            continue
+        if action.startswith('send_text '):
+            if re.fullmatch(r'ctrl\+alt\+\d', chord_raw.lower()):
+                continue
+            if chord_raw.lower() in ('shift+enter', 'ctrl+enter', 'alt+left', 'alt+right'):
+                continue
+            extra_other.append((chord, action))
+            continue
+
+        meta = known_actions.get(action)
+        if meta is not None:
+            cat, desc, order = meta
+            key = (cat, order, desc)
+            lst = grouped.setdefault(key, [])
+            if chord not in lst:
+                lst.append(chord)
+        else:
+            extra_other.append((chord, action))
+
+    # Build ordered category lists
+    by_cat: dict[str, list[tuple[int, str, str]]] = {c[0]: [] for c in CATEGORIES}
+    if resize_mode_chord:
+        by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
+    for (cat, order, desc), chords in grouped.items():
+        by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
+
+    if goto_tabs:
+        pref = goto_tabs[0][0]
+        nums = [n for _, n in goto_tabs]
+        lo, hi = min(nums), max(nums)
+        by_cat['tabs'].append((15, f'{pref}{lo}…{hi}', f'Jump directly to tab {lo}–{hi}'))
+
+    if IS_MACOS:
+        by_cat['tools'].append((20, '⌘Q', 'Quit Kitty (detach & save all ws)'))
+
+    for idx, (ch, act) in enumerate(extra_other):
+        by_cat['other'].append((idx, ch, act))
+
+    result: dict[str, list[tuple[str, str]]] = {}
+    for cat_id, _, _, _ in CATEGORIES:
+        items = sorted(by_cat.get(cat_id, []), key=lambda t: (t[0], t[1]))
+        if items:
+            result[cat_id] = [(k, d) for _, k, d in items]
+    return result
+
+
+def _pill(text: str, fg: str, bg: str, bg_as_fg: str, bold: bool = False) -> tuple[str, int]:
+    b = BOLD if bold else ''
+    return (f'{bg_as_fg}{BG_NONE}{CAP_L}{fg}{bg}{b}{text}{NOBOLD}{bg_as_fg}{BG_NONE}{CAP_R}{RST}', len(text) + 2)
+
+
+def _keycap(key: str, fg: str = FG_TEXT) -> tuple[str, int]:
+    return _pill(key, fg, BG_SURFACE1, FG_SURFACE1, bold=True)
+
+
+def _clip(text: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ''
+    if len(text) <= max_w:
+        return text
+    if max_w == 1:
+        return '…'
+    return text[: max_w - 1] + '…'
+
+
+def _render_section_lines(
+    title: str,
+    accent_fg: str,
+    accent_bg: str,
+    entries: list[tuple[str, str]],
+    col_w: int,
+) -> list[tuple[str, int]]:
+    """Render one category block as [(ansi_str, visible_width), ...] within col_w."""
+    lines: list[tuple[str, int]] = []
+    hdr_pill, hdr_w = _pill(f' {title} ', FG_CRUST, accent_bg, accent_fg, bold=True)
+    rule_w = max(0, col_w - hdr_w - 1)
+    lines.append((f'{hdr_pill} {FG_SURFACE1}{"─" * rule_w}{RST}', hdr_w + 1 + rule_w))
+
+    key_col_w = min(15 if IS_MACOS else 23, max(11, max((len(k) + 2 for k, _ in entries), default=11)))
+    for chord, desc in entries:
+        kc, kw = _keycap(chord)
+        pad_k = max(1, key_col_w - kw + 1)
+        desc_budget = max(10, col_w - kw - pad_k)
+        d_txt = _clip(desc, desc_budget)
+        row_s = f'{kc}{" " * pad_k}{FG_TEXT}{d_txt}{RST}'
+        row_w = kw + pad_k + len(d_txt)
+        if row_w < col_w:
+            row_s += ' ' * (col_w - row_w)
+            row_w = col_w
+        lines.append((row_s, row_w))
+    lines.append((' ' * col_w, col_w))
+    return lines
+
+
+def _build_body_rows(
+    data: dict[str, list[tuple[str, str]]],
+    inner_w: int,
+    query: str,
+) -> list[str]:
+    q = query.strip().lower()
+    filtered: list[tuple[str, str, str, list[tuple[str, str]]]] = []
+    for cat_id, title, fg, bg in CATEGORIES:
+        items = data.get(cat_id) or []
+        if q:
+            items = [
+                (k, d)
+                for k, d in items
+                if q in k.lower() or q in d.lower() or q in title.lower()
+            ]
+        if items:
+            filtered.append((title, fg, bg, items))
+
+    if not filtered:
+        msg = f'No hotkeys matching "{query}"'
+        pad = max(0, (inner_w - len(msg)) // 2)
+        return ['', f'{" " * pad}{FG_OVERLAY0}{msg}{RST}', '']
+
+    # Two-column layout on wide panes (>= 96 inner cols), single-column otherwise
+    if inner_w >= 94 and len(filtered) >= 2:
+        gap = 4
+        col_w = (inner_w - gap) // 2
+        blocks = [
+            _render_section_lines(title, fg, bg, items, col_w)
+            for title, fg, bg, items in filtered
+        ]
+        # Greedy balance left/right column heights while preserving readable order
+        left_lines: list[tuple[str, int]] = []
+        right_lines: list[tuple[str, int]] = []
+        for blk in blocks:
+            if len(left_lines) <= len(right_lines):
+                left_lines.extend(blk)
+            else:
+                right_lines.extend(blk)
+        # Drop trailing blank lines
+        while left_lines and not left_lines[-1][0].strip():
+            left_lines.pop()
+        while right_lines and not right_lines[-1][0].strip():
+            right_lines.pop()
+
+        total_h = max(len(left_lines), len(right_lines))
+        blank_col = ' ' * col_w
+        spacer = ' ' * gap
+        out: list[str] = []
+        for i in range(total_h):
+            ls = left_lines[i][0] if i < len(left_lines) else blank_col
+            rs = right_lines[i][0] if i < len(right_lines) else blank_col
+            used = col_w * 2 + gap
+            trail = ' ' * max(0, inner_w - used)
+            out.append(f'{ls}{spacer}{rs}{trail}')
+        return out
+
+    # Single-column layout
+    out = []
+    for title, fg, bg, items in filtered:
+        for s, _ in _render_section_lines(title, fg, bg, items, inner_w):
+            out.append(s)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _render_screen(
+    data: dict[str, list[tuple[str, str]]],
+    cols: int,
+    lines: int,
+    scroll: int,
+    query: str,
+    searching: bool,
+) -> tuple[str, int]:
+    card_w = min(116, max(54, cols - 2))
+    inner_w = card_w - 4  # '│ ' + inner + ' │'
+
+    title_pill, title_w = _pill(f'{ICON_KEYS}  Kitty Hotkeys', FG_CRUST, BG_BLUE, FG_BLUE, bold=True)
+    if searching or query:
+        cursor_ch = '▌' if searching else ''
+        q_disp = _clip(query, max(8, inner_w - title_w - 12))
+        srch_pill, srch_w = _pill(f'{ICON_SEARCH} {q_disp}{cursor_ch}', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
+        hdr_right, hdr_rw = srch_pill, srch_w
+    else:
+        hint_pill, hint_w = _pill('~/.config/kitty/kitty.conf', FG_SUBTEXT0, BG_SURFACE0, FG_SURFACE0, bold=False)
+        hdr_right, hdr_rw = hint_pill, hint_w
+
+    body_rows = _build_body_rows(data, inner_w, query)
+    # Chrome rows: top(1) + header(1) + sep(1) + pad(1) + [body] + pad(1) + sep(1) + footer(1) + bot(1) = 8
+    max_body_h = max(3, lines - 10)
+    max_scroll = max(0, len(body_rows) - max_body_h)
+    scroll = max(0, min(scroll, max_scroll))
+    visible_body = body_rows[scroll : scroll + max_body_h]
+
+    # Footer
+    if searching:
+        k_ent, kw_ent = _keycap('⏎')
+        k_esc, kw_esc = _keycap('Esc')
+        f_left = f'{k_ent} {FG_SUBTEXT0}done{RST}  {k_esc} {FG_SUBTEXT0}clear{RST}'
+        f_lw = kw_ent + 5 + 2 + kw_esc + 6
+    else:
+        k_s, kw_s = _keycap('/')
+        k_mv, kw_mv = _keycap('j / k')
+        f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}  {k_mv} {FG_SUBTEXT0}scroll{RST}'
+        f_lw = kw_s + 7 + 2 + kw_mv + 7
+
+    k_q, kw_q = _keycap('Esc')
+    if max_scroll > 0:
+        pos_txt = f'{scroll + 1}-{min(len(body_rows), scroll + max_body_h)}/{len(body_rows)}'
+        f_right = f'{FG_OVERLAY0}{pos_txt}{RST}  {k_q} {FG_SUBTEXT0}close{RST}'
+        f_rw = len(pos_txt) + 2 + kw_q + 6
+    else:
+        f_right = f'{k_q} {FG_SUBTEXT0}close{RST}'
+        f_rw = kw_q + 6
+
+    def pad_row(ls: str, lw: int, rs: str, rw: int) -> str:
+        g = max(1, inner_w - lw - rw)
+        return f'{FG_SURFACE1}│{RST} {ls}{" " * g}{rs} {FG_SURFACE1}│{RST}'
+
+    top_border = f'{FG_SURFACE1}╭{"─" * (card_w - 2)}╮{RST}'
+    mid_border = f'{FG_SURFACE1}├{"─" * (card_w - 2)}┤{RST}'
+    bot_border = f'{FG_SURFACE1}╰{"─" * (card_w - 2)}╯{RST}'
+    blank_row = f'{FG_SURFACE1}│{" " * (card_w - 2)}│{RST}'
+
+    rows = [
+        top_border,
+        pad_row(title_pill, title_w, hdr_right, hdr_rw),
+        mid_border,
+        blank_row,
+    ]
+    for br in visible_body:
+        rows.append(f'{FG_SURFACE1}│{RST} {br} {FG_SURFACE1}│{RST}')
+    rows.extend([
+        blank_row,
+        mid_border,
+        pad_row(f_left, f_lw, f_right, f_rw),
+        bot_border,
+    ])
+
+    left_pad = ' ' * max(0, (cols - card_w) // 2)
+    top_pad = max(0, (lines - len(rows)) // 2)
+    buf = ['\033[?2026h\033[H\033[J']
+    if top_pad > 0:
+        buf.append('\n' * top_pad)
+    buf.append('\n'.join(f'{left_pad}{r}' for r in rows))
+    buf.append('\033[?2026l')
+    return (''.join(buf), max_scroll)
+
+
+def _write_pid_file(pid_file: str) -> None:
+    if not pid_file:
+        return
+    with suppress(OSError):
+        os.makedirs(os.path.dirname(pid_file), mode=0o700, exist_ok=True)
+        with open(pid_file, 'w', encoding='utf-8') as f:
+            f.write(str(os.getpid()))
+
+
+def _remove_pid_file(pid_file: str) -> None:
+    if not pid_file:
+        return
+    with suppress(OSError):
+        if os.path.exists(pid_file):
+            with open(pid_file, encoding='utf-8') as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.unlink(pid_file)
+
+
+_MAC_ACTIVATE_FUNCS: tuple[Any, Any, Any, Any, Any] | None = None
+
+
+def _init_macos_activator() -> tuple[Any, Any, Any, Any, Any] | None:
+    global _MAC_ACTIVATE_FUNCS
+    if sys.platform != 'darwin':
+        return None
+    if _MAC_ACTIVATE_FUNCS is not None:
+        return _MAC_ACTIVATE_FUNCS
+    try:
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        with suppress(OSError):
+            ctypes.CDLL('/System/Library/Frameworks/AppKit.framework/AppKit')
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(('objc_msgSend', objc))
+        msg_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc))
+        cls = objc.objc_getClass(b'NSRunningApplication')
+        sel_pid = objc.sel_registerName(b'runningApplicationWithProcessIdentifier:')
+        sel_act = objc.sel_registerName(b'activateWithOptions:')
+        if cls:
+            _MAC_ACTIVATE_FUNCS = (cls, sel_pid, sel_act, msg_pid, msg_act)
+            return _MAC_ACTIVATE_FUNCS
+    except Exception:
+        pass
+    return None
+
+
+def _activate_macos_pid(pid: int) -> bool:
+    """Explicitly return macOS focus to parent Kitty after hiding the popup."""
+    if sys.platform != 'darwin' or pid <= 1:
+        return False
+    funcs = _init_macos_activator()
+    if funcs is None:
+        return False
+    cls, sel_pid, sel_act, msg_pid, msg_act = funcs
+    try:
+        app = msg_pid(cls, sel_pid, int(pid))
+        if not app:
+            return False
+        return bool(msg_act(app, sel_act, 2))
+    except Exception:
+        return False
+
+
+def _infer_parent_pid(explicit_pid: int, pid_file: str, rc_sock: str) -> int:
+    if explicit_pid > 1:
+        return explicit_pid
+    for path in (pid_file, rc_sock):
+        m = re.search(r'-(\d+)\.(?:pid|sock)$', path or '')
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                pass
+    return 0
+
+
+def _hide_panel_fast(rc_sock: str, parent_pid: int = 0) -> bool:
+    if not rc_sock or not os.path.exists(rc_sock):
+        return False
+    pkt = (
+        b'\x1bP@kitty-cmd'
+        + json.dumps({
+            'cmd': 'resize-os-window',
+            'version': [0, 40, 0],
+            'payload': {'action': 'hide'},
+            'no_response': False,
+        }).encode('ascii')
+        + b'\x1b\\'
+    )
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(rc_sock)
+            s.sendall(pkt)
+            buf = bytearray()
+            while b'\x1b\\' not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        _activate_macos_pid(parent_pid)
+        return True
+    except Exception:
+        return False
+
+
+def _parent_alive(parent_pid: int) -> bool:
+    if parent_pid <= 1:
+        return True
+    try:
+        os.kill(parent_pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def run_panel(
+    conf_path: str = KITTY_CONF,
+    pid_file: str = '',
+    rc_sock: str = '',
+    visible_flag: str = '',
+    parent_pid: int = 0,
+) -> int:
+    persistent = bool(rc_sock)
+    parent_pid = _infer_parent_pid(parent_pid, pid_file, rc_sock)
+    _write_pid_file(pid_file)
+    if sys.platform == 'darwin' and parent_pid > 1:
+        threading.Thread(target=_init_macos_activator, name='hotkeys-appkit-init', daemon=True).start()
+    data = parse_kitty_hotkeys(conf_path)
+    fd = sys.stdin.fileno()
+    orig = termios.tcgetattr(fd)
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    needs_reload = False
+
+    def _on_winch(_sig: int, _frame: Any) -> None:
+        with suppress(OSError):
+            os.write(wake_w, b'r')
+
+    def _on_usr1(_sig: int, _frame: Any) -> None:
+        nonlocal needs_reload
+        needs_reload = True
+        with suppress(OSError):
+            os.write(wake_w, b'u')
+
+    def _on_term(_sig: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGWINCH, _on_winch)
+    signal.signal(signal.SIGTERM, _on_term)
+    with suppress(Exception):
+        signal.signal(signal.SIGUSR1, _on_usr1)
+
+    os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
+    tty.setcbreak(fd)
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+    scroll = 0
+    query = ''
+    searching = False
+    max_scroll = 0
+    need_render = True
+    try:
+        while True:
+            if persistent and not _parent_alive(parent_pid):
+                return 0
+            if needs_reload:
+                needs_reload = False
+                data = parse_kitty_hotkeys(conf_path)
+                scroll = 0
+                query = ''
+                searching = False
+                need_render = True
+
+            if need_render:
+                try:
+                    sz = os.get_terminal_size()
+                    cols, lines = sz.columns, sz.lines
+                except OSError:
+                    cols, lines = 118, 36
+
+                frame, max_scroll = _render_screen(data, cols, lines, scroll, query, searching)
+                scroll = max(0, min(scroll, max_scroll))
+                with suppress(OSError):
+                    os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+                need_render = False
+
+            try:
+                timeout = 2.0 if persistent else None
+                r, _, _ = select.select([fd, wake_r], [], [], timeout)
+            except InterruptedError:
+                continue
+            if not r:
+                continue
+            if wake_r in r:
+                with suppress(OSError):
+                    while os.read(wake_r, 1024):
+                        pass
+                need_render = True
+            if fd not in r:
+                continue
+
+            raw = os.read(fd, 64)
+            if not raw:
+                return 0
+
+            if searching:
+                if raw == b'\x1b':
+                    searching = False
+                    query = ''
+                    scroll = 0
+                    need_render = True
+                elif raw in (b'\r', b'\n'):
+                    searching = False
+                    need_render = True
+                elif raw in (b'\x7f', b'\x08'):
+                    query = query[:-1]
+                    scroll = 0
+                    need_render = True
+                elif raw == b'\x15':  # Ctrl+U clear search
+                    query = ''
+                    scroll = 0
+                    need_render = True
+                elif raw in (b'\x03', b'\x1d'):
+                    if persistent:
+                        searching = False
+                        query = ''
+                        scroll = 0
+                        _hide_panel_fast(rc_sock, parent_pid=parent_pid)
+                        if visible_flag:
+                            with suppress(OSError):
+                                if os.path.exists(visible_flag):
+                                    os.unlink(visible_flag)
+                        continue
+                    return 0
+                elif not raw.startswith(b'\x1b'):
+                    txt = raw.decode('utf-8', errors='ignore')
+                    printable = ''.join(ch for ch in txt if ch.isprintable())
+                    if printable:
+                        query += printable
+                        scroll = 0
+                        need_render = True
+                continue
+
+            # Normal mode: Esc (or Cmd+Opt+/ toggle \x1d) closes; q is disabled
+            if raw in (b'\x1b', b'\x1d'):
+                if raw == b'\x1b' and query:
+                    query = ''
+                    scroll = 0
+                    need_render = True
+                    continue
+                if persistent:
+                    query = ''
+                    scroll = 0
+                    if _hide_panel_fast(rc_sock, parent_pid=parent_pid):
+                        if visible_flag:
+                            with suppress(OSError):
+                                if os.path.exists(visible_flag):
+                                    os.unlink(visible_flag)
+                        continue
+                return 0
+            if raw == b'/':
+                searching = True
+                scroll = 0
+                need_render = True
+            elif raw in (b'j', b'\x1b[B'):
+                scroll = min(max_scroll, scroll + 1)
+                need_render = True
+            elif raw in (b'k', b'\x1b[A'):
+                scroll = max(0, scroll - 1)
+                need_render = True
+            elif raw in (b'd', b'\x04', b'\x1b[6~', b' '):
+                scroll = min(max_scroll, scroll + 8)
+                need_render = True
+            elif raw in (b'u', b'\x15', b'\x1b[5~'):
+                scroll = max(0, scroll - 8)
+                need_render = True
+            elif raw in (b'g', b'\x1b[H', b'\x1bOH'):
+                scroll = 0
+                need_render = True
+            elif raw in (b'G', b'\x1b[F', b'\x1bOF'):
+                scroll = max_scroll
+                need_render = True
+    finally:
+        with suppress(Exception):
+            termios.tcsetattr(fd, termios.TCSANOW, orig)
+        with suppress(OSError):
+            os.write(sys.stdout.fileno(), b'\033[?25h\033[?1049l')
+        for pfd in (wake_r, wake_w):
+            with suppress(OSError):
+                os.close(pfd)
+        if visible_flag:
+            with suppress(OSError):
+                if os.path.exists(visible_flag):
+                    os.unlink(visible_flag)
+        _remove_pid_file(pid_file)
+
+
+if __name__ == '__main__':
+    conf = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else KITTY_CONF
+    pid_f = sys.argv[2] if len(sys.argv) > 2 else ''
+    rc_s = sys.argv[3] if len(sys.argv) > 3 else ''
+    vis_f = sys.argv[4] if len(sys.argv) > 4 else ''
+    ppid = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else 0
+    raise SystemExit(run_panel(conf, pid_file=pid_f, rc_sock=rc_s, visible_flag=vis_f, parent_pid=ppid))

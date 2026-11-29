@@ -1,0 +1,1436 @@
+#!/usr/bin/env python3
+"""kmux — Catppuccin Mocha Workspace Manager CLI & TUI for Kitty + shpool."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from contextlib import suppress
+import ctypes
+from dataclasses import dataclass
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import threading
+import tty
+import unicodedata
+from typing import Any
+
+_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+_PKG_PARENT = os.path.dirname(_PKG_DIR)
+if _PKG_PARENT not in sys.path:
+    sys.path.insert(0, _PKG_PARENT)
+from kitty_mux import mux as shpool_mux
+
+
+def _find_kitten() -> str:
+    found = shutil.which('kitten')
+    if found:
+        return found
+    for cand in (
+        '/opt/homebrew/bin/kitten',
+        '/usr/local/bin/kitten',
+        '/Applications/kitty.app/Contents/MacOS/kitten',
+        '/usr/bin/kitten',
+    ):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return 'kitten'
+
+
+SSH_BIN = (
+    '/usr/local/bin/ssh'
+    if (sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh'))
+    else (shutil.which('ssh') or 'ssh')
+)
+KITTEN_BIN = _find_kitten()
+
+RESERVED_SUBCOMMANDS = frozenset({
+    'ls', 'list', 'attach', 'a', 'new', 'rename', 'mv', 'kill', 'rm', 'status', 'reset',
+})
+
+
+# --- Catppuccin Mocha palette ---
+
+def _fg(r: int, g: int, b: int) -> str:
+    return f'\033[38;2;{r};{g};{b}m'
+
+
+def _bg(r: int, g: int, b: int) -> str:
+    return f'\033[48;2;{r};{g};{b}m'
+
+
+RST = '\033[0m'
+BOLD = '\033[1m'
+DIM = '\033[2m'
+
+FG_CRUST = _fg(0x11, 0x11, 0x1B)
+FG_SURFACE0 = _fg(0x31, 0x32, 0x44)
+FG_SURFACE1 = _fg(0x45, 0x47, 0x5A)
+FG_OVERLAY0 = _fg(0x6C, 0x70, 0x86)
+FG_SUBTEXT0 = _fg(0xA6, 0xAD, 0xC8)
+FG_TEXT = _fg(0xCD, 0xD6, 0xF4)
+FG_BLUE = _fg(0x89, 0xB4, 0xFA)
+FG_LAVENDER = _fg(0xB4, 0xBE, 0xFE)
+FG_MAUVE = _fg(0xCB, 0xA6, 0xF7)
+FG_GREEN = _fg(0xA6, 0xE3, 0xA1)
+FG_TEAL = _fg(0x94, 0xE2, 0xD5)
+FG_PEACH = _fg(0xFA, 0xB3, 0x87)
+FG_YELLOW = _fg(0xF9, 0xE2, 0xAF)
+FG_RED = _fg(0xF3, 0x8B, 0xA8)
+
+BG_SURFACE0 = _bg(0x31, 0x32, 0x44)
+BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
+
+_ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
+
+
+def _char_width(ch: str) -> int:
+    if not ch or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def _vis_len(s: str) -> int:
+    return sum(_char_width(ch) for ch in _ANSI_RE.sub('', s))
+
+
+def _truncate_plain(s: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ''
+    if _vis_len(s) <= max_w:
+        return s
+    if max_w == 1:
+        return '…'
+    out: list[str] = []
+    w = 0
+    limit = max_w - 1
+    for ch in s:
+        cw = _char_width(ch)
+        if w + cw > limit:
+            break
+        out.append(ch)
+        w += cw
+    return ''.join(out) + '…'
+
+
+def _wrap_plain(text: str, width: int) -> list[str]:
+    if width <= 4:
+        return [_truncate_plain(text, max(1, width))]
+    lines: list[str] = []
+    for raw_line in text.splitlines() or ['']:
+        words = raw_line.split()
+        if not words:
+            lines.append('')
+            continue
+        cur = ''
+        for word in words:
+            if not cur:
+                cur = word if _vis_len(word) <= width else _truncate_plain(word, width)
+            elif _vis_len(cur) + 1 + _vis_len(word) <= width:
+                cur = f'{cur} {word}'
+            else:
+                lines.append(cur)
+                cur = word if _vis_len(word) <= width else _truncate_plain(word, width)
+        if cur:
+            lines.append(cur)
+    return lines
+
+
+def _pad_box_line(content: str, inner_w: int, bg: str = '') -> str:
+    pad = max(0, inner_w - _vis_len(content))
+    if bg:
+        return f'{bg}{content}{bg}{" " * pad}{RST}'
+    return f'{content}{" " * pad}{RST}'
+
+
+# --- SSH host discovery ---
+
+@dataclass
+class HostEntry:
+    alias: str
+    hostname: str = ''
+    user: str = ''
+    port: str = ''
+
+    @property
+    def subtitle(self) -> str:
+        target = self.hostname if (self.hostname and self.hostname != self.alias) else ''
+        if self.user and target:
+            base = f'{self.user}@{target}'
+        elif self.user:
+            base = f'{self.user}@{self.alias}'
+        else:
+            base = target
+        if self.port and self.port != '22':
+            return f'{base}:{self.port}' if base else f':{self.port}'
+        return base
+
+
+def _split_ssh_directive(line: str) -> tuple[str, str]:
+    s = line.strip()
+    if not s or s.startswith('#'):
+        return ('', '')
+    m = re.match(r'^([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s+)\s*(.+)$', s)
+    if not m:
+        return ('', '')
+    return (m.group(1).lower(), m.group(2).strip())
+
+
+def _parse_ssh_config_file(
+    path: str,
+    entries: dict[str, HostEntry],
+    order: list[str],
+    visited: set[str],
+) -> None:
+    real = os.path.realpath(path)
+    if real in visited:
+        return
+    visited.add(real)
+    ssh_dir = os.path.expanduser('~/.ssh')
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    current_aliases: list[str] = []
+    for line in lines:
+        key, val = _split_ssh_directive(line)
+        if not key:
+            continue
+        if key == 'include':
+            for raw_pat in val.split():
+                pat = os.path.expanduser(raw_pat.strip('"').strip("'"))
+                if not os.path.isabs(pat):
+                    pat = os.path.join(ssh_dir, pat)
+                for matched in sorted(glob.glob(pat)):
+                    if os.path.isfile(matched):
+                        _parse_ssh_config_file(matched, entries, order, visited)
+        elif key == 'host':
+            current_aliases = []
+            for tok in val.split():
+                tok = tok.strip('"').strip("'")
+                if not tok or any(ch in tok for ch in '*?!'):
+                    continue
+                if tok not in entries:
+                    entries[tok] = HostEntry(alias=tok)
+                    order.append(tok)
+                current_aliases.append(tok)
+        elif key == 'match':
+            current_aliases = []
+        elif current_aliases:
+            clean_val = val.strip('"').strip("'")
+            if key == 'hostname':
+                for a in current_aliases:
+                    if not entries[a].hostname:
+                        entries[a].hostname = clean_val
+            elif key == 'user':
+                for a in current_aliases:
+                    if not entries[a].user:
+                        entries[a].user = clean_val
+            elif key == 'port':
+                for a in current_aliases:
+                    if not entries[a].port:
+                        entries[a].port = clean_val
+
+
+def discover_ssh_hosts() -> list[HostEntry]:
+    entries: dict[str, HostEntry] = {}
+    order: list[str] = []
+    if shpool_mux.find_local_shpool():
+        local_name = socket.gethostname().split('.', 1)[0] or 'this machine'
+        entries[shpool_mux.LOCAL_HOST_ALIAS] = HostEntry(
+            alias=shpool_mux.LOCAL_HOST_ALIAS,
+            hostname=f'{local_name} (this machine)',
+            user=os.environ.get('USER') or '',
+        )
+        order.append(shpool_mux.LOCAL_HOST_ALIAS)
+    _parse_ssh_config_file(os.path.expanduser('~/.ssh/config'), entries, order, set())
+    return [entries[a] for a in order]
+
+
+def _known_ssh_hosts() -> set[str]:
+    return {e.alias for e in discover_ssh_hosts()}
+
+
+def reset_control_master(host: str) -> str:
+    if shpool_mux.is_local_host(host):
+        return 'local: direct local shpool (no SSH ControlMaster)'
+    parts: list[str] = []
+    res = subprocess.run([SSH_BIN, '-O', 'exit', host], capture_output=True, text=True, check=False)
+    msg = (res.stderr or res.stdout).strip()
+    if res.returncode == 0:
+        parts.append(f'Closed ControlMaster for {host}' + (f' ({msg})' if msg else ''))
+    else:
+        parts.append(f'No active ControlMaster for {host}' + (f' ({msg})' if msg else ''))
+
+    ssh_dir = os.path.expanduser('~/.ssh')
+    removed: list[str] = []
+    if os.path.isdir(ssh_dir):
+        for name in os.listdir(ssh_dir):
+            if name.startswith('cm-'):
+                full = os.path.join(ssh_dir, name)
+                alive = False
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.3)
+                        s.connect(full)
+                        alive = True
+                except OSError:
+                    alive = False
+                if not alive:
+                    with suppress(OSError):
+                        os.unlink(full)
+                        removed.append(name)
+    if removed:
+        parts.append(f'Removed {len(removed)} stale socket(s)')
+    return '; '.join(parts)
+
+
+# --- Kitty workspace dispatch helpers ---
+
+_KITTY_TO: str = ''
+
+
+def _activate_macos_pid(pid: int) -> bool:
+    """Explicitly return macOS focus to parent Kitty after closing the floating popup."""
+    if sys.platform != 'darwin' or pid <= 1:
+        return False
+    try:
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        with suppress(OSError):
+            ctypes.CDLL('/System/Library/Frameworks/AppKit.framework/AppKit')
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(('objc_msgSend', objc))
+        msg_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc))
+        cls = objc.objc_getClass(b'NSRunningApplication')
+        sel_pid = objc.sel_registerName(b'runningApplicationWithProcessIdentifier:')
+        sel_act = objc.sel_registerName(b'activateWithOptions:')
+        if cls:
+            app = msg_pid(cls, sel_pid, int(pid))
+            if app:
+                return bool(msg_act(app, sel_act, 2))
+    except Exception:
+        pass
+    return False
+
+
+def _send_panel_rc(rc_sock: str, cmd: str, payload: dict[str, Any] | None = None, no_response: bool = False) -> bool:
+    if not rc_sock or not os.path.exists(rc_sock):
+        return False
+    req: dict[str, Any] = {'cmd': cmd, 'version': [0, 40, 0]}
+    if payload:
+        req['payload'] = payload
+    if no_response:
+        req['no_response'] = True
+    frame = b'\x1bP@kitty-cmd' + json.dumps(req, separators=(',', ':')).encode('utf-8') + b'\x1b\\'
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.8)
+            s.connect(rc_sock)
+            s.sendall(frame)
+            if not no_response:
+                with suppress(OSError):
+                    s.recv(4096)
+        return True
+    except OSError:
+        return False
+
+
+def _kitty_action(action_args: list[str]) -> tuple[bool, str]:
+    target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
+    if not target_to and not os.environ.get('KITTY_WINDOW_ID'):
+        return (False, 'Not running inside Kitty')
+    cmd = [KITTEN_BIN, '@']
+    if target_to:
+        cmd.extend(['--to', target_to])
+    cmd.extend(['action', 'kitten', 'kitty_mux/kitten.py', *action_args])
+    pass_fds: tuple[int, ...] = ()
+    listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
+    if listen_on.startswith('fd:'):
+        with suppress(ValueError):
+            pass_fds = (int(listen_on.split(':', 1)[1]),)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, pass_fds=pass_fds)
+    if res.returncode == 0:
+        return (True, '')
+    err = (res.stderr or res.stdout or '').strip() or f'kitten @ exited {res.returncode}'
+    if 'remote control' in err.lower() and not listen_on:
+        return (False, 'Kitty remote control not active (restart Kitty once to enable listen_on)')
+    return (False, err.splitlines()[0])
+
+
+def _dispatch_workspace_payload(host: str, ws_data: dict[str, Any], cid: str, ohost: str) -> tuple[bool, str]:
+    payload = base64.urlsafe_b64encode(
+        json.dumps(ws_data, separators=(',', ':')).encode('utf-8')
+    ).decode('ascii')
+    return _kitty_action(['open_workspace_payload', host, cid, ohost, payload])
+
+
+def open_workspace_in_kitty(host: str, ws_id: str) -> tuple[bool, str]:
+    cid, ohost = shpool_mux.get_client_identity()
+    ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
+    if ws_data is None:
+        return (False, err or 'failed to claim workspace')
+    return _dispatch_workspace_payload(host, ws_data, cid, ohost)
+
+
+def create_workspace_in_kitty(host: str, name: str, remote_dir: str = '') -> tuple[bool, str]:
+    cid, ohost = shpool_mux.get_client_identity()
+    ws_data, err = shpool_mux.create_workspace(
+        host, name or 'main', client_id=cid, owner_host=ohost, initial_cwd=remote_dir
+    )
+    if ws_data is None:
+        return (False, err or 'failed to create workspace')
+    return _dispatch_workspace_payload(host, ws_data, cid, ohost)
+
+
+def _find_workspace(workspaces: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    q = query.strip()
+    for ws in workspaces:
+        if ws.get('id') == q or ws.get('name') == q:
+            return ws
+    low = q.lower()
+    for ws in workspaces:
+        if (ws.get('name') or '').lower() == low:
+            return ws
+    return None
+
+
+# --- CLI subcommands ---
+
+def cmd_ls(host: str) -> None:
+    rows, err = shpool_mux.list_workspaces(host)
+    if err is not None:
+        print(f'Error listing workspaces on {host}: {err}', file=sys.stderr)
+        sys.exit(1)
+    if not rows:
+        print(f'No workspaces on {host}.')
+        return
+    nw = max(len(r.get('name') or r['id']) for r in rows)
+    print(f'Workspaces on {host}:')
+    for r in rows:
+        name = r.get('name') or r['id']
+        tc = r.get('tabs_count', 0)
+        pc = r.get('panes_count', 0)
+        att = r.get('attached_panes', 0)
+        owner = r.get('owner_host') or ''
+        st = f'attached ({owner})' if att > 0 else 'detached'
+        print(f'  {name:<{nw}}  [{r["id"]}]  {tc}t·{pc}p  {st}')
+
+
+def cmd_kill(host: str, targets: list[str], kill_all: bool = False) -> None:
+    rows, err = shpool_mux.list_workspaces(host)
+    if err is not None:
+        print(f'Error listing workspaces on {host}: {err}', file=sys.stderr)
+        sys.exit(1)
+    ws_ids: list[str] = []
+    if kill_all:
+        ws_ids = [r['id'] for r in rows]
+    else:
+        for t in targets:
+            found = _find_workspace(rows, t)
+            if not found:
+                print(f"Workspace '{t}' not found on {host}.", file=sys.stderr)
+                sys.exit(1)
+            ws_ids.append(found['id'])
+    if not ws_ids:
+        print(f'No workspaces to kill on {host}.')
+        return
+    for wid in ws_ids:
+        ok, msg = shpool_mux.kill_workspace(host, wid)
+        if not ok:
+            print(f'Failed to kill {wid}: {msg}', file=sys.stderr)
+            sys.exit(1)
+        print(f'{host}: {msg}')
+
+
+def cmd_rename(host: str, old_ref: str, new_name: str) -> None:
+    rows, err = shpool_mux.list_workspaces(host)
+    if err is not None:
+        print(f'Error listing workspaces on {host}: {err}', file=sys.stderr)
+        sys.exit(1)
+    found = _find_workspace(rows, old_ref)
+    if not found:
+        print(f"Workspace '{old_ref}' not found on {host}.", file=sys.stderr)
+        sys.exit(1)
+    ok, rerr = shpool_mux.rename_workspace(host, found['id'], new_name)
+    if not ok:
+        print(f'Rename failed: {rerr}', file=sys.stderr)
+        sys.exit(1)
+    print(f"Renamed workspace on {host}: '{found.get('name') or found['id']}' -> '{new_name}'")
+
+
+def cmd_status(host: str) -> None:
+    if shpool_mux.is_local_host(host):
+        shpool_bin = shpool_mux.find_local_shpool()
+        print(f'Local shpool: {shpool_bin or "not found"}')
+        cmd_ls(host)
+        return
+    cm = subprocess.run([SSH_BIN, '-O', 'check', host], capture_output=True, text=True, check=False)
+    cm_msg = (cm.stderr or cm.stdout).strip() or ('running' if cm.returncode == 0 else 'not running')
+    print(f'SSH ControlMaster ({host}): {cm_msg}')
+    cmd_ls(host)
+
+
+# --- Interactive Catppuccin Mocha TUI ---
+
+class _TuiState:
+    def __init__(self, hosts: list[HostEntry], initial_host: str | None) -> None:
+        self.hosts: list[HostEntry] = hosts
+        self.view: str = 'workspaces' if initial_host else 'hosts'
+        self.host: str = initial_host or ''
+        self.host_idx: int = 0
+        self.host_scroll: int = 0
+        self.host_filter: str = ''
+
+        self.workspaces: list[dict[str, Any]] = []
+        self.ws_loading: bool = False
+        self.ws_error: str | None = None
+        self.ws_idx: int = 0
+        self.ws_scroll: int = 0
+        self.ws_filter: str = ''
+
+        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill'
+        self.mode: str = 'normal'
+        self.input_buf: str = ''
+        self.target_ws_id: str = ''
+        self.target_ws_name: str = ''
+
+        self.busy_msg: str = ''
+        self.toast: str = ''
+        self.toast_kind: str = 'info'
+
+        self.fetch_gen: int = 0
+        self.should_exit: bool = False
+        self.lock = threading.Lock()
+
+        if initial_host:
+            for idx, entry in enumerate(self.hosts):
+                if entry.alias == initial_host:
+                    self.host_idx = idx
+                    break
+
+    def filtered_hosts(self) -> list[HostEntry | None]:
+        q = self.host_filter.strip().lower()
+        matched: list[HostEntry | None] = [
+            e for e in self.hosts if not q or q in e.alias.lower() or q in e.subtitle.lower()
+        ]
+        matched.append(None)
+        return matched
+
+    def filtered_workspaces(self) -> list[dict[str, Any]]:
+        q = self.ws_filter.strip().lower()
+        if not q:
+            return list(self.workspaces)
+        return [
+            w for w in self.workspaces
+            if q in (w.get('name') or '').lower()
+            or q in (w.get('id') or '').lower()
+            or q in (w.get('owner_host') or '').lower()
+        ]
+
+    def set_toast(self, msg: str, kind: str = 'info') -> None:
+        self.toast = msg
+        self.toast_kind = kind
+
+
+def _fit_footer(hints: list[tuple[str, str]], max_w: int) -> str:
+    sep = f' {FG_SURFACE1}·{RST} '
+    sep_w = 3
+    parts: list[str] = []
+    used = 0
+    for key, desc in hints:
+        piece_w = _vis_len(key) + 1 + _vis_len(desc)
+        needed = piece_w if not parts else sep_w + piece_w
+        if used + needed > max_w:
+            if not parts:
+                parts.append(f'{FG_OVERLAY0}{_truncate_plain(f"{key} {desc}", max_w)}{RST}')
+            break
+        parts.append(f'{FG_LAVENDER}{BOLD}{key}{RST} {FG_OVERLAY0}{desc}{RST}')
+        used += needed
+    return sep.join(parts)
+
+
+def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
+    cols = max(24, cols)
+    lines = max(10, lines)
+    box_w = min(76, max(24, cols - 2))
+    inner_w = box_w - 2
+    left_pad = ' ' * max(0, (cols - box_w) // 2)
+
+    out: list[str] = ['\033[H\033[2J']
+
+    pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
+    if st.view == 'hosts':
+        right_label = f'{len(st.hosts)} host{"s" if len(st.hosts) != 1 else ""}'
+        right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
+        max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
+        title = f'{FG_TEXT}{BOLD}{_truncate_plain("Select Host", max_title)}{RST}'
+    else:
+        if st.ws_loading:
+            right_styled = f'{FG_YELLOW}loading…{RST}'
+        elif st.ws_error is not None:
+            right_styled = f'{FG_RED}error{RST}'
+        else:
+            cnt = len(st.workspaces)
+            right_styled = f'{FG_OVERLAY0}{cnt} workspace{"s" if cnt != 1 else ""}{RST}'
+        max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
+        title = f'{FG_MAUVE}{BOLD}{_truncate_plain(st.host, max_title)}{RST}'
+
+    hdr_left = f'{pill} {title}'
+    gap = max(1, box_w - _vis_len(hdr_left) - _vis_len(right_styled))
+    header_line = f'{left_pad}{hdr_left}{" " * gap}{right_styled}'
+
+    active_filter = st.host_filter if st.view == 'hosts' else st.ws_filter
+    show_filter = (st.mode == 'filter') or bool(active_filter)
+    overhead = 6 + (1 if show_filter else 0)
+    body_h = max(3, min(18, lines - overhead))
+
+    card_rows: list[str] = []
+    scroll_info = ''
+
+    if st.view == 'hosts':
+        items = st.filtered_hosts()
+        st.host_idx = max(0, min(st.host_idx, len(items) - 1))
+        if st.host_idx < st.host_scroll:
+            st.host_scroll = st.host_idx
+        elif st.host_idx >= st.host_scroll + body_h:
+            st.host_scroll = st.host_idx - body_h + 1
+        st.host_scroll = max(0, min(st.host_scroll, max(0, len(items) - body_h)))
+        visible = items[st.host_scroll : st.host_scroll + body_h]
+        if len(items) > body_h:
+            scroll_info = f'{st.host_scroll + 1}-{st.host_scroll + len(visible)}/{len(items)}'
+
+        for offset, item in enumerate(visible):
+            selected = (st.host_scroll + offset) == st.host_idx
+            bg = BG_SURFACE0 if selected else ''
+            pointer = f'{FG_MAUVE}{BOLD}▸{RST}' if selected else ' '
+            if item is None:
+                label = _truncate_plain('+ Custom host…', inner_w - 4)
+                fg_c = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
+                card_rows.append(_pad_box_line(f' {pointer} {bg}{fg_c}{label}{RST}', inner_w, bg=bg))
+            else:
+                sub = item.subtitle
+                avail = inner_w - 4
+                if sub and avail >= 22:
+                    sub_t = _truncate_plain(sub, max(8, avail // 2))
+                    alias_t = _truncate_plain(item.alias, max(6, avail - _vis_len(sub_t) - 2))
+                    mid_gap = max(2, avail - _vis_len(alias_t) - _vis_len(sub_t))
+                    afg = f'{FG_TEXT}{BOLD}' if selected else FG_TEXT
+                    row = f' {pointer} {bg}{afg}{alias_t}{bg}{" " * mid_gap}{FG_OVERLAY0}{sub_t}{RST}'
+                else:
+                    afg = f'{FG_TEXT}{BOLD}' if selected else FG_TEXT
+                    row = f' {pointer} {bg}{afg}{_truncate_plain(item.alias, avail)}{RST}'
+                card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+    else:
+        if st.ws_loading and not st.workspaces:
+            msg = _truncate_plain(f'Connecting to {st.host}…', inner_w - 2)
+            card_rows.append(_pad_box_line(f' {FG_YELLOW}○ {msg}{RST}', inner_w))
+        elif st.ws_error is not None:
+            head = _truncate_plain(f'Failed to list workspaces on {st.host}:', inner_w - 2)
+            card_rows.append(_pad_box_line(f' {FG_RED}{BOLD}{head}{RST}', inner_w))
+            for wline in _wrap_plain(st.ws_error, max(10, inner_w - 4))[: max(1, body_h - 3)]:
+                card_rows.append(_pad_box_line(f'   {FG_SUBTEXT0}{wline}{RST}', inner_w))
+            card_rows.append(_pad_box_line('', inner_w))
+            hint = _truncate_plain('Press r to retry · R to reset SSH · Esc for hosts', inner_w - 2)
+            card_rows.append(_pad_box_line(f' {FG_OVERLAY0}{hint}{RST}', inner_w))
+        else:
+            rows = st.filtered_workspaces()
+            if not rows:
+                msg = (
+                    f'No workspaces match "{st.ws_filter}" (Esc to clear)'
+                    if st.ws_filter
+                    else 'No workspaces yet. Press n (or Enter) to create one.'
+                )
+                card_rows.append(_pad_box_line(f' {FG_OVERLAY0}{_truncate_plain(msg, inner_w - 2)}{RST}', inner_w))
+            else:
+                st.ws_idx = max(0, min(st.ws_idx, len(rows) - 1))
+                if st.ws_idx < st.ws_scroll:
+                    st.ws_scroll = st.ws_idx
+                elif st.ws_idx >= st.ws_scroll + body_h:
+                    st.ws_scroll = st.ws_idx - body_h + 1
+                st.ws_scroll = max(0, min(st.ws_scroll, max(0, len(rows) - body_h)))
+                visible = rows[st.ws_scroll : st.ws_scroll + body_h]
+                if len(rows) > body_h:
+                    scroll_info = f'{st.ws_scroll + 1}-{st.ws_scroll + len(visible)}/{len(rows)}'
+
+                for offset, ws in enumerate(visible):
+                    selected = (st.ws_scroll + offset) == st.ws_idx
+                    bg = BG_SURFACE0 if selected else ''
+                    pointer = f'{FG_MAUVE}{BOLD}▸{RST}' if selected else ' '
+                    wname = ws.get('name') or ws['id']
+                    tc = int(ws.get('tabs_count') or 0)
+                    pc = int(ws.get('panes_count') or 0)
+                    att = int(ws.get('attached_panes') or 0)
+                    owner = (ws.get('owner_host') or '').strip()
+                    if att > 0:
+                        dot = f'{FG_GREEN}●'
+                        st_fg = FG_GREEN
+                        status_disp = f'{tc}t·{pc}p · {owner}' if owner else f'{tc}t·{pc}p · attached'
+                    else:
+                        dot = f'{FG_YELLOW}○'
+                        st_fg = FG_YELLOW
+                        status_disp = f'{tc}t·{pc}p · detached'
+
+                    avail = inner_w - 4
+                    if avail >= 26:
+                        st_t = _truncate_plain(status_disp, min(28, max(10, avail // 2)))
+                        name_t = _truncate_plain(wname, max(6, avail - _vis_len(st_t) - 4))
+                        mid_gap = max(2, avail - _vis_len(name_t) - _vis_len(st_t) - 2)
+                        nfg = f'{FG_TEXT}{BOLD}' if selected else FG_TEXT
+                        row = f' {pointer} {bg}{nfg}{name_t}{bg}{" " * mid_gap}{dot} {bg}{st_fg}{st_t}{RST}'
+                    else:
+                        nfg = f'{FG_TEXT}{BOLD}' if selected else FG_TEXT
+                        row = f' {pointer} {bg}{dot} {bg}{nfg}{_truncate_plain(wname, max(4, avail - 2))}{RST}'
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+
+    actual_body = max(3, min(body_h, max(len(card_rows), 5)))
+    while len(card_rows) < actual_body:
+        card_rows.append(_pad_box_line('', inner_w))
+    card_rows = card_rows[:actual_body]
+
+    if scroll_info:
+        top_title = f' {scroll_info} '
+        dashes_left = max(1, inner_w - _vis_len(top_title) - 1)
+        top_border = f'{left_pad}{FG_SURFACE1}╭{"─" * dashes_left}{FG_OVERLAY0}{top_title}{FG_SURFACE1}─╮{RST}'
+    else:
+        top_border = f'{left_pad}{FG_SURFACE1}╭{"─" * inner_w}╮{RST}'
+    bot_border = f'{left_pad}{FG_SURFACE1}╰{"─" * inner_w}╯{RST}'
+
+    filter_line = ''
+    if show_filter:
+        q_disp = _truncate_plain(active_filter, max(4, box_w - 6))
+        if st.mode == 'filter':
+            filter_line = f'{left_pad}{FG_BLUE}{BOLD}/{RST} {FG_TEXT}{q_disp}{FG_MAUVE}▏{RST}'
+        else:
+            filter_line = f'{left_pad}{FG_OVERLAY0}/ {FG_SUBTEXT0}{q_disp}{RST}'
+
+    if st.mode == 'prompt_host':
+        label = 'Host (alias or user@host): ' if box_w >= 42 else 'Host: '
+        val = st.input_buf[-max(1, box_w - _vis_len(label) - 1):]
+        status_line = f'{left_pad}{FG_TEAL}{BOLD}{label}{RST}{FG_TEXT}{val}{FG_MAUVE}▏{RST}'
+    elif st.mode == 'prompt_new':
+        label = 'New workspace name (blank=main): ' if box_w >= 46 else 'Workspace: '
+        val = st.input_buf[-max(1, box_w - _vis_len(label) - 1):]
+        status_line = f'{left_pad}{FG_GREEN}{BOLD}{label}{RST}{FG_TEXT}{val}{FG_MAUVE}▏{RST}'
+    elif st.mode == 'prompt_rename':
+        label = 'Rename workspace: '
+        val = st.input_buf[-max(1, box_w - _vis_len(label) - 1):]
+        status_line = f'{left_pad}{FG_BLUE}{BOLD}{label}{RST}{FG_TEXT}{val}{FG_MAUVE}▏{RST}'
+    elif st.mode == 'confirm_kill':
+        msg = _truncate_plain(f"Kill workspace '{st.target_ws_name}' & all its shells? [y/N]", box_w)
+        status_line = f'{left_pad}{FG_RED}{BOLD}{msg}{RST}'
+    elif st.busy_msg:
+        status_line = f'{left_pad}{FG_YELLOW}{_truncate_plain(st.busy_msg, box_w)}{RST}'
+    elif st.toast:
+        c = FG_GREEN if st.toast_kind == 'ok' else (FG_RED if st.toast_kind == 'err' else FG_SUBTEXT0)
+        status_line = f'{left_pad}{c}{_truncate_plain(st.toast, box_w)}{RST}'
+    else:
+        status_line = ''
+
+    if st.mode == 'filter':
+        hints = [('Enter', 'apply'), ('Esc', 'clear'), ('^U', 'erase')]
+    elif st.mode in ('prompt_host', 'prompt_new', 'prompt_rename'):
+        hints = [('Enter', 'confirm'), ('Esc', 'cancel'), ('^U', 'clear')]
+    elif st.mode == 'confirm_kill':
+        hints = [('y', 'kill'), ('n/Esc', 'cancel')]
+    elif st.view == 'hosts':
+        hints = [('Enter', 'select'), ('c', 'custom'), ('/', 'filter'), ('R', 'reset SSH'), ('q', 'quit')]
+    else:
+        hints = [
+            ('Enter', 'open window'),
+            ('n', 'new'),
+            ('e', 'rename'),
+            ('x', 'kill'),
+            ('r', 'refresh'),
+            ('R', 'reset'),
+            ('/', 'filter'),
+            ('Esc', 'hosts'),
+            ('q', 'quit'),
+        ]
+    footer_line = f'{left_pad}{_fit_footer(hints, box_w)}'
+
+    total_h = 1 + (1 if show_filter else 0) + 1 + len(card_rows) + 1 + 1 + 1
+    top_blank = max(1, (lines - total_h) // 3)
+    out.extend(['\r\n'] * top_blank)
+    out.append(header_line + '\r\n')
+    if show_filter:
+        out.append(filter_line + '\r\n')
+    out.append(top_border + '\r\n')
+    for row in card_rows:
+        out.append(f'{left_pad}{FG_SURFACE1}│{RST}{row}{FG_SURFACE1}│{RST}\r\n')
+    out.append(bot_border + '\r\n')
+    out.append(status_line + '\r\n')
+    out.append(footer_line)
+    return ''.join(out)
+
+
+def _read_key_events(raw: bytes) -> list[str]:
+    events: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i : i + 1]
+        if b == b'\x1b':
+            if i + 2 < n and raw[i + 1 : i + 2] == b'[':
+                j = i + 2
+                while j < n and 0x20 <= raw[j] <= 0x3F:
+                    j += 1
+                if j < n:
+                    seq = raw[i : j + 1]
+                    i = j + 1
+                    events.append({
+                        b'\x1b[A': 'UP', b'\x1b[B': 'DOWN', b'\x1b[C': 'RIGHT', b'\x1b[D': 'LEFT',
+                        b'\x1b[H': 'HOME', b'\x1b[F': 'END', b'\x1b[1~': 'HOME', b'\x1b[4~': 'END',
+                        b'\x1b[3~': 'DELETE',
+                    }.get(seq, ''))
+                    continue
+            elif i + 2 < n and raw[i + 1 : i + 2] == b'O':
+                seq = raw[i : i + 3]
+                i += 3
+                events.append({
+                    b'\x1bOA': 'UP', b'\x1bOB': 'DOWN', b'\x1bOC': 'RIGHT',
+                    b'\x1bOD': 'LEFT', b'\x1bOH': 'HOME', b'\x1bOF': 'END',
+                }.get(seq, ''))
+                continue
+            events.append('ESC')
+            i += 1
+        elif b in (b'\r', b'\n'):
+            events.append('ENTER')
+            i += 1
+        elif b in (b'\x7f', b'\x08'):
+            events.append('BACKSPACE')
+            i += 1
+        elif b == b'\x03':
+            events.append('CTRL_C')
+            i += 1
+        elif b == b'\x15':
+            events.append('CTRL_U')
+            i += 1
+        elif b == b'\x17':
+            events.append('CTRL_W')
+            i += 1
+        else:
+            first = raw[i]
+            clen = 1 if first < 0x80 else (2 if (first & 0xE0) == 0xC0 else (3 if (first & 0xF0) == 0xE0 else (4 if (first & 0xF8) == 0xF0 else 1)))
+            ch = raw[i : i + clen].decode('utf-8', errors='ignore')
+            i += clen
+            if ch and ch.isprintable():
+                events.append(f'CHAR:{ch}')
+    return [e for e in events if e]
+
+
+def run_tui(
+    initial_host: str | None = None,
+    remote_dir: str = '',
+    parent_kitty_pid: int = 0,
+    pid_file: str = '',
+    visible_flag: str = '',
+    rc_sock: str = '',
+    host_file: str = '',
+) -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print('kmux: interactive TUI requires a terminal (TTY).', file=sys.stderr)
+        sys.exit(2)
+
+    if pid_file:
+        with suppress(OSError):
+            with open(pid_file, 'w', encoding='utf-8') as f:
+                f.write(str(os.getpid()))
+
+    persistent = bool(rc_sock)
+    st = _TuiState(discover_ssh_hosts(), initial_host)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    wake_reload = [False]
+
+    def notify() -> None:
+        with suppress(OSError):
+            os.write(wake_w, b'1')
+
+    def start_fetch(host: str) -> None:
+        with st.lock:
+            st.fetch_gen += 1
+            gen = st.fetch_gen
+            st.ws_loading = True
+            st.ws_error = None
+        notify()
+
+        def worker() -> None:
+            rows, err = shpool_mux.list_workspaces(host)
+            with st.lock:
+                if gen != st.fetch_gen or st.view != 'workspaces' or st.host != host:
+                    return
+                st.ws_loading = False
+                st.ws_error = err
+                st.workspaces = rows if err is None else []
+            notify()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_action(
+        busy_label: str,
+        fn: Any,
+        refresh_after: bool = False,
+        host_snapshot: str = '',
+        exit_on_ok: bool = False,
+    ) -> None:
+        with st.lock:
+            st.busy_msg = busy_label
+            st.toast = ''
+        notify()
+
+        def worker() -> None:
+            ok, msg = fn()
+            with st.lock:
+                st.busy_msg = ''
+                if ok and exit_on_ok:
+                    st.should_exit = True
+                else:
+                    st.set_toast(msg, 'ok' if ok else 'err')
+            notify()
+            if not (ok and exit_on_ok) and refresh_after and host_snapshot:
+                with st.lock:
+                    same = (st.view == 'workspaces' and st.host == host_snapshot)
+                if same:
+                    start_fetch(host_snapshot)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def enter_host(host: str) -> None:
+        with st.lock:
+            st.host = host
+            st.view = 'workspaces'
+            st.workspaces = []
+            st.ws_error = None
+            st.ws_idx = 0
+            st.ws_scroll = 0
+            st.ws_filter = ''
+            st.mode = 'normal'
+            st.toast = ''
+        start_fetch(host)
+
+    fd = sys.stdin.fileno()
+    orig_termios = termios.tcgetattr(fd)
+    prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+    prev_sigusr1 = signal.getsignal(signal.SIGUSR1)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def on_winch(_sig: int, _frame: Any) -> None:
+        notify()
+
+    def on_usr1(_sig: int, _frame: Any) -> None:
+        wake_reload[0] = True
+        notify()
+
+    def on_term(_sig: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    def dismiss_popup(opened: bool = False) -> bool:
+        """Hide persistent popup and return True if staying resident, False to exit."""
+        if not persistent:
+            return False
+        if visible_flag:
+            if opened:
+                with suppress(OSError):
+                    with open(visible_flag, 'w', encoding='utf-8') as f:
+                        f.write('opened')
+            else:
+                with suppress(OSError):
+                    if os.path.exists(visible_flag):
+                        os.unlink(visible_flag)
+        ok_hide = _send_panel_rc(rc_sock, 'resize-os-window', {'action': 'hide'}, no_response=False)
+        if parent_kitty_pid > 1:
+            _activate_macos_pid(parent_kitty_pid)
+        return ok_hide
+
+    def reload_for_wake() -> None:
+        new_host = ''
+        if host_file and os.path.exists(host_file):
+            with suppress(OSError):
+                with open(host_file, encoding='utf-8') as f:
+                    new_host = f.read().strip()
+        hosts_fresh = discover_ssh_hosts()
+        with st.lock:
+            st.hosts = hosts_fresh
+            st.host_filter = ''
+            st.ws_filter = ''
+            st.mode = 'normal'
+            st.input_buf = ''
+            st.busy_msg = ''
+            st.toast = ''
+            st.should_exit = False
+            st.fetch_gen += 1
+            if new_host:
+                st.host = new_host
+                st.view = 'workspaces'
+                st.workspaces = []
+                st.ws_error = None
+                st.ws_idx = 0
+                st.ws_scroll = 0
+                for idx, entry in enumerate(hosts_fresh):
+                    if entry.alias == new_host:
+                        st.host_idx = idx
+                        break
+            else:
+                st.view = 'hosts'
+                st.ws_loading = False
+                st.ws_error = None
+                st.host_idx = min(st.host_idx, max(0, len(hosts_fresh)))
+        if new_host:
+            start_fetch(new_host)
+
+    try:
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGUSR1, on_usr1)
+        signal.signal(signal.SIGTERM, on_term)
+        tty.setraw(fd)
+        os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
+        if initial_host:
+            start_fetch(initial_host)
+
+        need_render = True
+        running = True
+        while running:
+            if need_render:
+                try:
+                    sz = os.get_terminal_size()
+                    cols, lines = sz.columns, sz.lines
+                except OSError:
+                    cols, lines = 80, 24
+                with st.lock:
+                    frame = _render_tui(st, cols, lines)
+                with suppress(OSError):
+                    os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+                need_render = False
+
+            try:
+                rlist, _, _ = select.select([fd, wake_r], [], [], 5.0 if persistent else None)
+            except InterruptedError:
+                continue
+            if not rlist:
+                if persistent and parent_kitty_pid > 1:
+                    try:
+                        os.kill(parent_kitty_pid, 0)
+                    except OSError:
+                        break
+                continue
+            if wake_r in rlist:
+                with suppress(OSError):
+                    while os.read(wake_r, 1024):
+                        pass
+                if wake_reload[0]:
+                    wake_reload[0] = False
+                    reload_for_wake()
+                with st.lock:
+                    should_close = st.should_exit
+                    if should_close:
+                        st.should_exit = False
+                if should_close:
+                    if not dismiss_popup(opened=True):
+                        st.should_exit = True
+                        running = False
+                        break
+                need_render = True
+            if fd not in rlist:
+                continue
+            try:
+                raw = os.read(fd, 64)
+            except OSError:
+                break
+            if not raw:
+                break
+
+            for ev in _read_key_events(raw):
+                if ev == 'CTRL_C':
+                    if not dismiss_popup(opened=False):
+                        running = False
+                    break
+
+                if st.mode == 'filter':
+                    if ev == 'ESC':
+                        st.mode = 'normal'
+                        if st.view == 'hosts':
+                            st.host_filter = ''
+                            st.host_idx = 0
+                        else:
+                            st.ws_filter = ''
+                            st.ws_idx = 0
+                    elif ev == 'ENTER':
+                        st.mode = 'normal'
+                    elif ev == 'BACKSPACE':
+                        if st.view == 'hosts':
+                            st.host_filter = st.host_filter[:-1]
+                            st.host_idx = 0
+                        else:
+                            st.ws_filter = st.ws_filter[:-1]
+                            st.ws_idx = 0
+                    elif ev == 'CTRL_U':
+                        if st.view == 'hosts':
+                            st.host_filter = ''
+                            st.host_idx = 0
+                        else:
+                            st.ws_filter = ''
+                            st.ws_idx = 0
+                    elif ev == 'UP':
+                        if st.view == 'hosts':
+                            st.host_idx = max(0, st.host_idx - 1)
+                        else:
+                            st.ws_idx = max(0, st.ws_idx - 1)
+                    elif ev == 'DOWN':
+                        if st.view == 'hosts':
+                            st.host_idx = min(max(0, len(st.filtered_hosts()) - 1), st.host_idx + 1)
+                        else:
+                            st.ws_idx = min(max(0, len(st.filtered_workspaces()) - 1), st.ws_idx + 1)
+                    elif ev.startswith('CHAR:'):
+                        ch = ev[5:]
+                        if st.view == 'hosts':
+                            st.host_filter += ch
+                            st.host_idx = 0
+                        else:
+                            st.ws_filter += ch
+                            st.ws_idx = 0
+                    need_render = True
+                    continue
+
+                if st.mode in ('prompt_host', 'prompt_new', 'prompt_rename'):
+                    if ev == 'ESC':
+                        st.mode = 'normal'
+                        st.input_buf = ''
+                    elif ev == 'BACKSPACE':
+                        st.input_buf = st.input_buf[:-1]
+                    elif ev == 'CTRL_U':
+                        st.input_buf = ''
+                    elif ev == 'CTRL_W':
+                        st.input_buf = re.sub(r'\S+\s*$', '', st.input_buf)
+                    elif ev == 'ENTER':
+                        val = st.input_buf.strip()
+                        mode = st.mode
+                        st.mode = 'normal'
+                        st.input_buf = ''
+                        if mode == 'prompt_host':
+                            if val:
+                                enter_host(val)
+                        elif mode == 'prompt_new':
+                            host = st.host
+                            wname = val or 'main'
+                            start_action(
+                                f"Creating workspace '{wname}' on {host}…",
+                                lambda h=host, n=wname, d=remote_dir: create_workspace_in_kitty(h, n, remote_dir=d),
+                                exit_on_ok=True,
+                            )
+                        elif mode == 'prompt_rename':
+                            if val and st.target_ws_id:
+                                host = st.host
+                                wid = st.target_ws_id
+                                start_action(
+                                    f"Renaming to '{val}'…",
+                                    lambda h=host, w=wid, n=val: (lambda r: (r[0], f"Renamed to '{n}'" if r[0] else r[1]))(shpool_mux.rename_workspace(h, w, n)),
+                                    refresh_after=True,
+                                    host_snapshot=host,
+                                )
+                    elif ev.startswith('CHAR:'):
+                        st.input_buf += ev[5:]
+                    need_render = True
+                    continue
+
+                if st.mode == 'confirm_kill':
+                    if ev in ('CHAR:y', 'CHAR:Y'):
+                        host = st.host
+                        wid = st.target_ws_id
+                        wname = st.target_ws_name
+                        st.mode = 'normal'
+                        start_action(
+                            f"Killing workspace '{wname}'…",
+                            lambda h=host, w=wid: shpool_mux.kill_workspace(h, w),
+                            refresh_after=True,
+                            host_snapshot=host,
+                        )
+                    elif ev in ('CHAR:n', 'CHAR:N', 'ESC', 'ENTER'):
+                        st.mode = 'normal'
+                    need_render = True
+                    continue
+
+                if st.toast:
+                    st.toast = ''
+                if ev == 'CHAR:q':
+                    if not dismiss_popup(opened=False):
+                        running = False
+                    break
+                if ev == 'CHAR:/':
+                    st.mode = 'filter'
+                    need_render = True
+                    continue
+
+                if st.view == 'hosts':
+                    items = st.filtered_hosts()
+                    if ev == 'ESC':
+                        if st.host_filter:
+                            st.host_filter = ''
+                            st.host_idx = 0
+                        else:
+                            if not dismiss_popup(opened=False):
+                                running = False
+                            break
+                    elif ev in ('UP', 'CHAR:k'):
+                        st.host_idx = max(0, st.host_idx - 1)
+                    elif ev in ('DOWN', 'CHAR:j'):
+                        st.host_idx = min(max(0, len(items) - 1), st.host_idx + 1)
+                    elif ev in ('HOME', 'CHAR:g'):
+                        st.host_idx = 0
+                    elif ev in ('END', 'CHAR:G'):
+                        st.host_idx = max(0, len(items) - 1)
+                    elif ev == 'CHAR:c':
+                        st.mode = 'prompt_host'
+                        st.input_buf = ''
+                    elif ev == 'CHAR:R':
+                        if items and st.host_idx < len(items) and items[st.host_idx] is not None:
+                            th = items[st.host_idx].alias
+                            start_action(f'Resetting SSH ControlMaster for {th}…', lambda h=th: (True, reset_control_master(h)))
+                    elif ev == 'ENTER':
+                        if items and st.host_idx < len(items):
+                            chosen = items[st.host_idx]
+                            if chosen is None:
+                                st.mode = 'prompt_host'
+                                st.input_buf = ''
+                            else:
+                                enter_host(chosen.alias)
+                    need_render = True
+                else:
+                    rows = st.filtered_workspaces()
+                    if ev in ('ESC', 'BACKSPACE'):
+                        if st.ws_filter:
+                            st.ws_filter = ''
+                            st.ws_idx = 0
+                        else:
+                            with st.lock:
+                                st.fetch_gen += 1
+                                st.view = 'hosts'
+                                st.ws_loading = False
+                                st.ws_error = None
+                                st.toast = ''
+                    elif ev in ('UP', 'CHAR:k'):
+                        st.ws_idx = max(0, st.ws_idx - 1)
+                    elif ev in ('DOWN', 'CHAR:j'):
+                        st.ws_idx = min(max(0, len(rows) - 1), st.ws_idx + 1)
+                    elif ev in ('HOME', 'CHAR:g'):
+                        st.ws_idx = 0
+                    elif ev in ('END', 'CHAR:G'):
+                        st.ws_idx = max(0, len(rows) - 1)
+                    elif ev == 'CHAR:r':
+                        start_fetch(st.host)
+                    elif ev == 'CHAR:R':
+                        host = st.host
+                        start_action(
+                            f'Resetting SSH ControlMaster for {host}…',
+                            lambda h=host: (True, reset_control_master(h)),
+                            refresh_after=True,
+                            host_snapshot=host,
+                        )
+                    elif ev == 'CHAR:n':
+                        st.mode = 'prompt_new'
+                        st.input_buf = ''
+                    elif ev == 'CHAR:e':
+                        if rows and st.ws_idx < len(rows):
+                            ws = rows[st.ws_idx]
+                            st.target_ws_id = ws['id']
+                            st.target_ws_name = ws.get('name') or ws['id']
+                            st.input_buf = st.target_ws_name
+                            st.mode = 'prompt_rename'
+                    elif ev in ('CHAR:x', 'DELETE'):
+                        if rows and st.ws_idx < len(rows):
+                            ws = rows[st.ws_idx]
+                            st.target_ws_id = ws['id']
+                            st.target_ws_name = ws.get('name') or ws['id']
+                            st.mode = 'confirm_kill'
+                    elif ev == 'ENTER':
+                        if rows and st.ws_idx < len(rows):
+                            ws = rows[st.ws_idx]
+                            host = st.host
+                            wid = ws['id']
+                            wname = ws.get('name') or wid
+                            start_action(
+                                f"Opening workspace '{wname}' on {host}…",
+                                lambda h=host, w=wid: open_workspace_in_kitty(h, w),
+                                exit_on_ok=True,
+                            )
+                        elif not st.ws_loading and st.ws_error is None and not st.workspaces:
+                            st.mode = 'prompt_new'
+                            st.input_buf = ''
+                    need_render = True
+    finally:
+        with suppress(Exception):
+            signal.signal(signal.SIGWINCH, prev_sigwinch)
+        with suppress(Exception):
+            signal.signal(signal.SIGUSR1, prev_sigusr1)
+        with suppress(Exception):
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        with suppress(Exception):
+            termios.tcsetattr(fd, termios.TCSANOW, orig_termios)
+        with suppress(OSError):
+            os.write(sys.stdout.fileno(), b'\033[?25h\033[?1049l')
+        for pfd in (wake_r, wake_w):
+            with suppress(OSError):
+                os.close(pfd)
+        if pid_file:
+            with suppress(OSError):
+                if os.path.exists(pid_file):
+                    with open(pid_file, encoding='utf-8') as f:
+                        if f.read().strip() == str(os.getpid()):
+                            os.unlink(pid_file)
+        if visible_flag:
+            if st.should_exit:
+                with suppress(OSError):
+                    with open(visible_flag, 'w', encoding='utf-8') as f:
+                        f.write('opened')
+            else:
+                with suppress(OSError):
+                    if os.path.exists(visible_flag):
+                        os.unlink(visible_flag)
+        if parent_kitty_pid > 1:
+            _activate_macos_pid(parent_kitty_pid)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog='kmux',
+        description='Window-level local & remote workspace manager for Kitty + shpool.',
+        epilog=(
+            'Examples:\n'
+            '  kmux                              Open interactive Workspace TUI\n'
+            '  kmux local                        Open Workspace TUI for this machine (local shpool)\n'
+            '  kmux local ls                     List local workspaces on this machine\n'
+            '  kmux devbox                       Open Workspace TUI for devbox\n'
+            '  kmux devbox ls                    List workspaces on devbox\n'
+            '  kmux devbox new work              Create & open workspace "work" in new Kitty window\n'
+            '  kmux devbox work                  Attach (or create) workspace "work" in new Kitty window\n'
+            '  kmux devbox rename work prod      Rename workspace "work" -> "prod"\n'
+            '  kmux devbox kill work|--all       Kill workspace(s) and all their remote shells\n'
+            '  kmux devbox reset                 Reset SSH ControlMaster & stale sockets'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument('-d', '--dir', dest='remote_dir', default='', help='Initial remote directory when creating a workspace')
+    parser.add_argument('--os-window', '--tab', dest='os_window', action='store_true', help='Open workspaces in dedicated Kitty OS windows (default)')
+    parser.add_argument('--kitty-to', dest='kitty_to', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--parent-kitty-pid', dest='parent_kitty_pid', type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument('--pid-file', dest='pid_file', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--visible-flag', dest='visible_flag', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--rc-sock', dest='rc_sock', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--host-file', dest='host_file', default='', help=argparse.SUPPRESS)
+    parser.add_argument('args', nargs='*', help='[host] [workspace | ls | new [name] | attach <name> | rename <old> <new> | kill <name...|--all> | status | reset]')
+    ns, unknown = parser.parse_known_args()
+
+    global _KITTY_TO
+    if ns.kitty_to:
+        _KITTY_TO = ns.kitty_to
+
+    args = list(ns.args)
+    kill_flags: list[str] = []
+    if unknown:
+        is_kill = len(args) >= 2 and args[1] in ('kill', 'rm')
+        bad = [u for u in unknown if not (is_kill and u in ('--all', '-a'))]
+        if bad:
+            parser.error(f'unrecognized arguments: {" ".join(bad)}')
+        kill_flags = list(unknown)
+
+    if not args:
+        run_tui(
+            initial_host=None,
+            remote_dir=ns.remote_dir,
+            parent_kitty_pid=ns.parent_kitty_pid,
+            pid_file=ns.pid_file,
+            visible_flag=ns.visible_flag,
+            rc_sock=ns.rc_sock,
+            host_file=ns.host_file,
+        )
+        return
+
+    first = args[0]
+    if first in RESERVED_SUBCOMMANDS and first not in _known_ssh_hosts():
+        print(f"kmux: host is required before '{first}' (usage: kmux <host> {first} ...)", file=sys.stderr)
+        sys.exit(2)
+
+    host = first
+    rest = args[1:]
+    if not rest:
+        run_tui(
+            initial_host=host,
+            remote_dir=ns.remote_dir,
+            parent_kitty_pid=ns.parent_kitty_pid,
+            pid_file=ns.pid_file,
+            visible_flag=ns.visible_flag,
+            rc_sock=ns.rc_sock,
+            host_file=ns.host_file,
+        )
+        return
+
+    sub = rest[0]
+    sub_args = rest[1:] + kill_flags
+
+    if sub in ('ls', 'list'):
+        cmd_ls(host)
+    elif sub == 'new':
+        name = sub_args[0] if sub_args else 'main'
+        ok, err = create_workspace_in_kitty(host, name, remote_dir=ns.remote_dir)
+        if not ok:
+            print(f'kmux: {err}', file=sys.stderr)
+            sys.exit(1)
+    elif sub in ('attach', 'a'):
+        if not sub_args:
+            print(f"kmux: '{sub}' requires a workspace name or id", file=sys.stderr)
+            sys.exit(2)
+        rows, err = shpool_mux.list_workspaces(host)
+        if err is not None:
+            print(f'kmux: {err}', file=sys.stderr)
+            sys.exit(1)
+        found = _find_workspace(rows, sub_args[0])
+        if not found:
+            print(f"kmux: workspace '{sub_args[0]}' not found on {host}", file=sys.stderr)
+            sys.exit(1)
+        ok, oerr = open_workspace_in_kitty(host, found['id'])
+        if not ok:
+            print(f'kmux: {oerr}', file=sys.stderr)
+            sys.exit(1)
+    elif sub in ('rename', 'mv'):
+        if len(sub_args) < 2:
+            print(f'kmux: usage: kmux {host} rename <old> <new>', file=sys.stderr)
+            sys.exit(2)
+        cmd_rename(host, sub_args[0], sub_args[1])
+    elif sub in ('kill', 'rm'):
+        kill_all = '--all' in sub_args or '-a' in sub_args
+        targets = [t for t in sub_args if t not in ('--all', '-a')]
+        cmd_kill(host, targets, kill_all=kill_all)
+    elif sub == 'status':
+        cmd_status(host)
+    elif sub == 'reset':
+        print(reset_control_master(host))
+    else:
+        rows, err = shpool_mux.list_workspaces(host)
+        if err is not None:
+            print(f'kmux: {err}', file=sys.stderr)
+            sys.exit(1)
+        found = _find_workspace(rows, sub)
+        if found:
+            ok, oerr = open_workspace_in_kitty(host, found['id'])
+        else:
+            ok, oerr = create_workspace_in_kitty(host, sub, remote_dir=ns.remote_dir)
+        if not ok:
+            print(f'kmux: {oerr}', file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
