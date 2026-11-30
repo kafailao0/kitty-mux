@@ -792,6 +792,49 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         _notify(boss, target_window_id, 'Kitty', 'No active alerts, pending items, or running agents')
         return
 
+    if action == 'toggle_notify_mode':
+        cur_tab = (window.tabref() if (window is not None and hasattr(window, 'tabref')) else None) or tab
+        if cur_tab is None:
+            return
+        live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        if not live_ws:
+            return
+        # Detect current mode across tab windows: regular -> muted -> always-alert -> regular
+        is_muted = any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws)
+        is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() == 'high' for w in live_ws)
+        if not is_muted and not is_always:
+            next_mode = 'muted'
+        elif is_muted:
+            next_mode = 'always'
+        else:
+            next_mode = 'regular'
+
+        for w in live_ws:
+            uv = getattr(w, 'user_vars', None)
+            if not isinstance(uv, dict):
+                continue
+            if next_mode == 'muted':
+                uv['notify_suppress'] = '1'
+                uv.pop('notify_priority', None)
+            elif next_mode == 'always':
+                uv.pop('notify_suppress', None)
+                uv['notify_priority'] = 'high'
+            else:
+                uv.pop('notify_suppress', None)
+                uv.pop('notify_priority', None)
+
+        tm_cur = boss.active_tab_manager
+        if tm_cur is not None:
+            with suppress(Exception):
+                tm_cur.mark_tab_bar_dirty()
+        label_map = {
+            'muted': 'Muted (suppressed)',
+            'always': 'Always alert (high priority)',
+            'regular': 'Regular',
+        }
+        _notify(boss, target_window_id, 'Tab Notifications', label_map[next_mode])
+        return
+
     if action == 'link_picker':
         win = window or boss.active_window
         ctx = shpool_state.detect_remote_context(win)
