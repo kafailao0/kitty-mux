@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ast
 from contextlib import suppress
+import fnmatch
 import os
 import re
+import shlex
 import threading
 from typing import Any
 
@@ -68,6 +70,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'hotkeys': {
         'descriptions': {},
+    },
+    'link_picker': {
+        'fallback': 'hints',
+        'hosts': {},
+    },
+    'open_url': {
+        'default': '',
+        'hosts': {},
+        'url_patterns': {},
     },
 }
 
@@ -330,3 +341,89 @@ def resolve_prefill_command(comm: str, cmdline: str = '') -> str:
     if first_tok.startswith(('/tmp/', '/var/tmp/')):
         return ''
     return raw_cmd
+
+
+def display_host_alias(host: str) -> str:
+    h = (host or '').strip()
+    if not h:
+        return ''
+    aliases = (load_config().get('statusbar') or {}).get('host_aliases') or {}
+    if isinstance(aliases, dict) and h in aliases:
+        return str(aliases[h]).strip()
+    return h
+
+
+def _match_host_table(table: Any, host: str, alias: str = '') -> str:
+    if not isinstance(table, dict):
+        return ''
+    cands = [c for c in ((host or '').strip(), (alias or '').strip()) if c]
+    if not cands:
+        cands = ['local']
+    for cand in cands:
+        if cand in table:
+            val = str(table[cand] or '').strip()
+            if val:
+                return val
+    for pat, raw_val in table.items():
+        p = str(pat or '').strip()
+        val = str(raw_val or '').strip()
+        if not p or not val:
+            continue
+        for cand in cands:
+            if fnmatch.fnmatch(cand, p):
+                return val
+    return ''
+
+
+def resolve_link_picker_command(host: str, alias: str = '') -> str:
+    """Resolve per-host link picker command template from `[link_picker.hosts]`."""
+    cfg = load_config()
+    lcfg = cfg.get('link_picker') or {}
+    eff_alias = alias or display_host_alias(host)
+    return _match_host_table(lcfg.get('hosts'), host, eff_alias)
+
+
+def get_link_picker_fallback() -> str:
+    """Return link picker fallback for unmatched hosts (`hints` or `none`)."""
+    cfg = load_config()
+    lcfg = cfg.get('link_picker') or {}
+    val = str(lcfg.get('fallback', 'hints') or 'none').strip().lower()
+    return val if val in ('hints', 'none') else 'hints'
+
+
+def resolve_open_url_program(url: str, host: str = '', alias: str = '') -> list[str] | None:
+    """Resolve opener program argv for `(url, host)` from `[open_url]` config."""
+    cfg = load_config()
+    ocfg = cfg.get('open_url') or {}
+    chosen = ''
+
+    url_pats = ocfg.get('url_patterns') or {}
+    if url and isinstance(url_pats, dict):
+        for pat, raw_val in url_pats.items():
+            p = str(pat or '').strip()
+            val = str(raw_val or '').strip()
+            if not p or not val:
+                continue
+            with suppress(re.error):
+                if re.search(p, url, re.IGNORECASE):
+                    chosen = val
+                    break
+
+    if not chosen:
+        eff_alias = alias or display_host_alias(host)
+        chosen = _match_host_table(ocfg.get('hosts'), host or 'local', eff_alias)
+
+    if not chosen:
+        chosen = str(ocfg.get('default') or '').strip()
+
+    if not chosen:
+        return None
+    try:
+        argv = shlex.split(chosen)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    if argv[0].startswith('~'):
+        argv[0] = os.path.expanduser(argv[0])
+    return argv

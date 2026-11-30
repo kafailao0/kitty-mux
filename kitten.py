@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -553,6 +554,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 _ks._sync_legacy_os_window_map_locked()
             for _mod_name in (
                 'kitty_mux.config',
+                'kitty_mux.open_url',
                 'kitty_mux.plugins',
                 'kitty_mux.mux',
                 'kitty_mux.tab_bar_helper',
@@ -560,6 +562,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             ):
                 if _mod_name in sys.modules:
                     importlib.reload(sys.modules[_mod_name])
+        with suppress(Exception):
+            from kitty_mux import open_url as mux_open_url
+            mux_open_url.install_open_url_hook(boss)
         with suppress(Exception):
             mux_plugins.reload_plugins(boss)
         with suppress(Exception):
@@ -729,6 +734,81 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 return
 
         _notify(boss, target_window_id, 'Kitty', 'No active alerts or running agents')
+        return
+
+    if action == 'link_picker':
+        win = window or boss.active_window
+        ctx = shpool_state.detect_remote_context(win)
+        ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
+        host = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or 'local'
+        sess = (ctx.get('session') or '').strip()
+        cwd = (ctx.get('cwd') or '').strip()
+        if not cwd and sess and host and host != 'local':
+            with suppress(Exception):
+                tbmod = sys.modules.get('kitty_mux.tab_bar')
+                if tbmod is not None and hasattr(tbmod, 'get_cached_session_cwds'):
+                    cwd = (tbmod.get_cached_session_cwds(host).get(sess) or '').strip()
+            if not cwd:
+                with suppress(Exception):
+                    tmet = telemetry.get_host_telemetry(host)
+                    if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
+                        cwd = (tmet['session_cwds'].get(sess) or '').strip()
+
+        cmd_tmpl = mux_config.resolve_link_picker_command(host)
+        if not cmd_tmpl:
+            if mux_config.get_link_picker_fallback() == 'hints':
+                with suppress(Exception):
+                    boss.kitten('hints')
+            return
+
+        # Expand leading `~/` on the command template to `$HOME/` so remote shells resolve it cleanly
+        eff_cmd = re.sub(r'(^|\s)~/', r'\1$HOME/', cmd_tmpl)
+        eff_cmd = (
+            eff_cmd
+            .replace('{session}', shlex.quote(sess))
+            .replace('{cwd}', shlex.quote(cwd or '.'))
+            .replace('{host}', shlex.quote(host))
+        )
+
+        if shpool_state.is_local_host(host):
+            local_script = (
+                'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+                f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
+                f'{eff_cmd}'
+            )
+            with suppress(Exception):
+                subprocess.Popen(
+                    ['sh', '-c', local_script],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            return
+
+        remote_script = (
+            'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
+            'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+            'export KMUX_CTL_SOCK="${KMUX_CTL_SOCK:-$XDG_RUNTIME_DIR/kmux-ctl.sock}"; '
+            f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
+            f'{eff_cmd}'
+        )
+        with suppress(Exception):
+            subprocess.Popen(
+                [
+                    shpool_state.SSH_BIN,
+                    '-n',
+                    '-T',
+                    '-o', 'ConnectTimeout=4',
+                    '-o', 'BatchMode=yes',
+                    host,
+                    remote_script,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         return
 
     if action == 'popup_shell':

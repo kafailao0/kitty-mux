@@ -589,6 +589,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
     global _TIMER_STARTED
     _hook_notification_manager(boss)
     with suppress(Exception):
+        mux_open_url.install_open_url_hook(boss)
+    with suppress(Exception):
         ctl_server.sync_servers_for_boss(boss)
     mux_plugins.load_plugins(force=False)
     mux_plugins.dispatch_lifecycle('on_load', boss, data)

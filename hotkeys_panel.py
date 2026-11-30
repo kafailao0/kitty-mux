@@ -140,7 +140,8 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py reset_ssh': ('tools', 'Reset SSH ControlMaster sockets', 40),
     'kitten kitty_mux/kitten.py save_session': ('tools', 'Save local tabs & open workspaces', 50),
     # Links, Bar & Config
-    'kitten hints --type hyperlink': ('ui', 'Open OSC 8 hyperlink hints', 15),
+    'kitten kitty_mux/kitten.py link_picker': ('ui', 'Link picker (per-host or URL hints)', 15),
+    'kitten hints --type hyperlink': ('ui', 'Open OSC 8 hyperlink hints', 16),
     'open_url_with_hints': ('ui', 'Open plain-text URL hints', 18),
     'kitten kitty_mux/kitten.py toggle_bar': ('ui', 'Toggle bottom status/tab bar', 30),
     'kitten kitty_mux/kitten.py reload_config': ('ui', 'Reload kitty.conf, tab_bar & plugins', 35),
