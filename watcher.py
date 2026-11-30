@@ -394,8 +394,54 @@ def _fallback_poll_host_owners(host: str) -> None:
     threading.Thread(target=_worker, name=f'kitty-mux-ws-owners-{host}', daemon=True).start()
 
 
+def _recover_unregistered_workspaces(boss: Boss) -> bool:
+    """Re-register workspace OS windows restored by Kitty crash/logout recovery from pane user_vars."""
+    recovered = False
+    cid, ohost = shpool_mux.get_client_identity()
+    for os_wid, tm in list((getattr(boss, 'os_window_map', None) or {}).items()):
+        if shpool_state.get_os_window_workspace(os_wid) is not None:
+            continue
+        found_host = ''
+        found_ws_id = ''
+        found_ws_name = ''
+        max_seq = 0
+        is_placeholder = False
+        for t in getattr(tm, 'tabs', ()):
+            for w in getattr(t, 'windows', ()):
+                if getattr(w, 'destroyed', False):
+                    continue
+                uv = getattr(w, 'user_vars', None) or {}
+                h = (uv.get('shpool_host') or '').strip()
+                wid = (uv.get('shpool_ws_id') or '').strip()
+                wname = (uv.get('shpool_ws_name') or '').strip()
+                if h and wid:
+                    found_host = found_host or h
+                    found_ws_id = found_ws_id or wid
+                    found_ws_name = found_ws_name or wname or wid
+                if uv.get('shpool_reattach_placeholder') == '1':
+                    is_placeholder = True
+                sess = (uv.get('shpool_session') or '').strip()
+                if sess.startswith(f'ws_{found_ws_id}_p'):
+                    with suppress(ValueError):
+                        max_seq = max(max_seq, int(sess.rsplit('_p', 1)[1]))
+        if found_host and found_ws_id:
+            shpool_state.register_os_window_workspace(
+                os_wid,
+                host=found_host,
+                ws_id=found_ws_id,
+                ws_name=found_ws_name or found_ws_id,
+                client_id=cid,
+                owner_host=ohost,
+                generation=1,
+                next_pane_seq=max(2, max_seq + 1),
+                detached=is_placeholder,
+            )
+            recovered = True
+    return recovered
+
+
 def _sync_workspace_owners(boss: Boss) -> bool:
-    changed = False
+    changed = _recover_unregistered_workspaces(boss)
     now = time.monotonic()
     for os_wid, meta in shpool_state.all_os_window_workspaces().items():
         if os_wid not in boss.os_window_map:

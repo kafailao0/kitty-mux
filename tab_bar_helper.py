@@ -53,6 +53,21 @@ def get_workspace_chip_info(
     ctx = active_ctx if active_ctx is not None else state.detect_remote_context(active_win)
     host = ctx.get('host') if ctx else None
     sess = ctx.get('session') if ctx else None
+    uv = getattr(active_win, 'user_vars', None) or {}
+    uv_ws_id = (uv.get('shpool_ws_id') or '').strip()
+    uv_ws_name = (uv.get('shpool_ws_name') or '').strip()
+    if host and (uv_ws_id or uv_ws_name):
+        ws_label = uv_ws_name or uv_ws_id
+        detached = uv.get('shpool_reattach_placeholder') == '1'
+        return {
+            'is_workspace': True,
+            'host': host,
+            'ws_id': uv_ws_id or None,
+            'ws_name': ws_label,
+            'detached': detached,
+            'taken_over_by': '',
+            'label': f'{host}:{ws_label} (detached)' if detached else f'{host}:{ws_label}',
+        }
     if host:
         label = f'{host}:{sess}' if (sess and not is_workspace_session_name(sess)) else host
         return {
