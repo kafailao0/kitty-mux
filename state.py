@@ -25,11 +25,49 @@ SSH_BIN = (
 LOCAL_HOST_ALIAS = 'local'
 
 _LOCK = threading.Lock()
+_WORKSPACES: dict[tuple[int, str], dict[str, Any]] = globals().get('_WORKSPACES', {})
+# Legacy alias kept in sync for any external module reading _OS_WINDOW_WORKSPACES
 _OS_WINDOW_WORKSPACES: dict[int, dict[str, Any]] = globals().get('_OS_WINDOW_WORKSPACES', {})
 _WS_OWNERS_CACHE: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
 _WS_OWNERS_VERSION: int = 0
 
 OPEN_WORKSPACES_FILE = os.path.expanduser('~/.local/state/kitty/open-workspaces.json')
+
+
+def make_kitty_session_name(host: str, ws_id: str) -> str:
+    """Deterministic native Kitty session name for a workspace."""
+    return f'{(host or "").strip()}:{(ws_id or "").strip()}'
+
+
+def window_session_name(window: Any) -> str:
+    """Return the Kitty native session name (or user_var-derived fallback) for a window."""
+    if window is None:
+        return ''
+    sname = (getattr(window, 'created_in_session_name', None) or '').strip()
+    if sname:
+        return sname
+    uv = getattr(window, 'user_vars', None) or {}
+    h = (uv.get('shpool_host') or '').strip()
+    wid = (uv.get('shpool_ws_id') or '').strip()
+    if h and wid:
+        return make_kitty_session_name(h, wid)
+    return ''
+
+
+def tab_session_name(tab: Any) -> str:
+    """Return the Kitty native session name (or user_var-derived fallback) for a tab."""
+    if tab is None:
+        return ''
+    sname = (getattr(tab, 'active_session_name', None) or '').strip()
+    if sname:
+        return sname
+    for w in getattr(tab, 'windows', ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        ws = window_session_name(w)
+        if ws:
+            return ws
+    return ''
 
 
 def is_local_host(host: str | None) -> bool:
@@ -64,7 +102,25 @@ _SSH_VALUE_OPTS = frozenset(
 )
 
 
-# --- OS-window <-> workspace registry ---
+# --- OS-window / session <-> workspace registry ---
+
+def _sync_legacy_os_window_map_locked() -> None:
+    _OS_WINDOW_WORKSPACES.clear()
+    for (owid, _sname), meta in _WORKSPACES.items():
+        _OS_WINDOW_WORKSPACES[owid] = meta
+
+
+def _resolve_key_locked(os_wid: int | None, session_name: str | None = None) -> tuple[int, str] | None:
+    if os_wid is None:
+        return None
+    if session_name:
+        key = (os_wid, session_name)
+        return key if key in _WORKSPACES else None
+    matches = [k for k in _WORKSPACES if k[0] == os_wid]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
 
 def register_os_window_workspace(
     os_wid: int,
@@ -79,10 +135,13 @@ def register_os_window_workspace(
     detached: bool = False,
     detaching: bool = False,
     taken_over_by: str = '',
-) -> None:
+    session_name: str | None = None,
+) -> str:
+    sname = (session_name or '').strip() or make_kitty_session_name(host, ws_id)
     with _LOCK:
-        _OS_WINDOW_WORKSPACES[os_wid] = {
+        entry = {
             'os_wid': os_wid,
+            'session_name': sname,
             'host': host,
             'ws_id': ws_id,
             'ws_name': ws_name or ws_id,
@@ -94,6 +153,8 @@ def register_os_window_workspace(
             'detaching': bool(detaching),
             'taken_over_by': taken_over_by,
         }
+        _WORKSPACES[(os_wid, sname)] = entry
+        _sync_legacy_os_window_map_locked()
         if not detached and host and ws_id:
             prev_entry = _WS_OWNERS_CACHE.get(host)
             prev_map = dict(prev_entry[0]) if prev_entry else {}
@@ -107,44 +168,146 @@ def register_os_window_workspace(
                     'generation': int(generation),
                 }
                 _WS_OWNERS_CACHE[host] = (prev_map, time.monotonic())
+    return sname
 
 
-def get_os_window_workspace(os_wid: int | None) -> dict[str, Any] | None:
+register_workspace = register_os_window_workspace
+
+
+def get_os_window_workspace(
+    os_wid: int | None,
+    session_name: str | None = None,
+) -> dict[str, Any] | None:
     if os_wid is None:
         return None
     with _LOCK:
-        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        key = _resolve_key_locked(os_wid, session_name)
+        if key is None:
+            return None
+        meta = _WORKSPACES.get(key)
         return dict(meta) if meta else None
+
+
+get_workspace = get_os_window_workspace
+
+
+def os_window_id_for_window(window: Any) -> int | None:
+    """Resolve the OS window ID for a Kitty Window (via direct attr or tabref -> tab_manager)."""
+    if window is None:
+        return None
+    os_wid = getattr(window, 'os_window_id', None)
+    if os_wid is not None:
+        return os_wid
+    tabref = getattr(window, 'tabref', None)
+    if callable(tabref):
+        with suppress(Exception):
+            tab = tabref()
+            if tab is not None:
+                t_owid = getattr(tab, 'os_window_id', None)
+                if t_owid is not None:
+                    return t_owid
+                tm_ref = getattr(tab, 'tab_manager_ref', None)
+                tm = tm_ref() if callable(tm_ref) else None
+                if tm is not None:
+                    return getattr(tm, 'os_window_id', None)
+    return None
+
+
+def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
+    """Resolve the workspace entry for a specific Kitty window (session-aware)."""
+    if window is None:
+        return None
+    os_wid = os_window_id_for_window(window)
+    if os_wid is None:
+        return None
+    sname = window_session_name(window)
+    with _LOCK:
+        if sname:
+            meta = _WORKSPACES.get((os_wid, sname))
+            if meta is not None:
+                return dict(meta)
+        # Fallback: single workspace in OS window when window isn't explicitly tagged yet
+        matches = [m for (ow, _), m in _WORKSPACES.items() if ow == os_wid]
+        if len(matches) == 1:
+            return dict(matches[0])
+    return None
+
+
+def get_active_workspace_for_os_window(boss: Any, os_wid: int | None) -> dict[str, Any] | None:
+    """Resolve the currently active workspace session in an OS window."""
+    if os_wid is None:
+        return None
+    tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid) if boss is not None else None
+    if tm is not None:
+        active_tab = getattr(tm, 'active_tab', None)
+        if active_tab is not None:
+            sname = tab_session_name(active_tab)
+            if sname:
+                found = get_os_window_workspace(os_wid, sname)
+                if found is not None:
+                    return found
+            active_win = getattr(active_tab, 'active_window', None)
+            if active_win is not None:
+                found = get_workspace_for_window(active_win)
+                if found is not None:
+                    return found
+    return get_os_window_workspace(os_wid)
+
+
+def get_workspaces_in_os_window(os_wid: int | None) -> list[dict[str, Any]]:
+    """Return all workspaces currently loaded in `os_wid` (in registration order)."""
+    if os_wid is None:
+        return []
+    with _LOCK:
+        return [dict(m) for (ow, _), m in _WORKSPACES.items() if ow == os_wid]
+
+
+def all_workspaces() -> dict[tuple[int, str], dict[str, Any]]:
+    """Return all registered workspaces keyed by `(os_wid, session_name)`."""
+    with _LOCK:
+        return {k: dict(v) for k, v in _WORKSPACES.items()}
 
 
 def all_os_window_workspaces() -> dict[int, dict[str, Any]]:
     with _LOCK:
-        return {k: dict(v) for k, v in _OS_WINDOW_WORKSPACES.items()}
+        return {ow: dict(m) for (ow, _), m in _WORKSPACES.items()}
 
 
-def find_os_window_for_workspace(host: str, ws_id: str) -> int | None:
+def find_workspace(host: str, ws_id: str) -> tuple[int, str] | None:
+    """Return `(os_wid, session_name)` if workspace `(host, ws_id)` is loaded."""
     with _LOCK:
-        for os_wid, meta in _OS_WINDOW_WORKSPACES.items():
+        for (os_wid, sname), meta in _WORKSPACES.items():
             if meta.get('host') == host and meta.get('ws_id') == ws_id:
-                return os_wid
+                return (os_wid, sname)
     return None
 
 
-def update_os_window_workspace_name(os_wid: int, new_name: str) -> bool:
+def find_os_window_for_workspace(host: str, ws_id: str) -> int | None:
+    found = find_workspace(host, ws_id)
+    return found[0] if found is not None else None
+
+
+def update_os_window_workspace_name(
+    os_wid: int,
+    new_name: str,
+    session_name: str | None = None,
+) -> bool:
     clean = (new_name or '').strip()
     if not clean:
         return False
     with _LOCK:
-        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        key = _resolve_key_locked(os_wid, session_name)
+        meta = _WORKSPACES.get(key) if key is not None else None
         if meta and meta.get('ws_name') != clean:
             meta['ws_name'] = clean
             return True
     return False
 
 
-def allocate_next_pane_seq(os_wid: int) -> int:
+def allocate_next_pane_seq(os_wid: int, session_name: str | None = None) -> int:
     with _LOCK:
-        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        key = _resolve_key_locked(os_wid, session_name)
+        meta = _WORKSPACES.get(key) if key is not None else None
         if not meta:
             return 1
         seq = max(1, int(meta.get('next_pane_seq') or 1))
@@ -152,31 +315,50 @@ def allocate_next_pane_seq(os_wid: int) -> int:
         return seq
 
 
-def mark_os_window_detached(os_wid: int, new_owner_host: str = '') -> None:
+def mark_os_window_detached(
+    os_wid: int,
+    new_owner_host: str = '',
+    session_name: str | None = None,
+) -> None:
     with _LOCK:
-        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        key = _resolve_key_locked(os_wid, session_name)
+        meta = _WORKSPACES.get(key) if key is not None else None
         if meta:
             meta['detached'] = True
             meta['detaching'] = False
             meta['taken_over_by'] = new_owner_host
 
 
-def set_os_window_detaching(os_wid: int, detaching: bool) -> None:
+def set_os_window_detaching(
+    os_wid: int,
+    detaching: bool,
+    session_name: str | None = None,
+) -> None:
     with _LOCK:
-        meta = _OS_WINDOW_WORKSPACES.get(os_wid)
+        if session_name is None:
+            for (ow, _), meta in _WORKSPACES.items():
+                if ow == os_wid:
+                    meta['detaching'] = bool(detaching)
+            return
+        meta = _WORKSPACES.get((os_wid, session_name))
         if meta:
             meta['detaching'] = bool(detaching)
 
 
 def mark_all_workspaces_detaching() -> None:
     with _LOCK:
-        for meta in _OS_WINDOW_WORKSPACES.values():
+        for meta in _WORKSPACES.values():
             meta['detaching'] = True
 
 
-def unregister_os_window_workspace(os_wid: int) -> None:
+def unregister_os_window_workspace(os_wid: int, session_name: str | None = None) -> None:
     with _LOCK:
-        _OS_WINDOW_WORKSPACES.pop(os_wid, None)
+        if session_name is not None:
+            _WORKSPACES.pop((os_wid, session_name), None)
+        else:
+            for k in [k for k in _WORKSPACES if k[0] == os_wid]:
+                _WORKSPACES.pop(k, None)
+        _sync_legacy_os_window_map_locked()
 
 
 # --- External telemetry piggyback hook for WS_OWNERS ---
@@ -226,13 +408,13 @@ def clear_ws_owners_cache() -> None:
 # --- Open-workspaces snapshot across Kitty Cmd+Q restarts ---
 
 def save_open_workspaces_snapshot(boss: Any) -> list[dict[str, Any]]:
-    """Persist currently attached remote workspace OS windows for auto-reattach on next launch."""
+    """Persist currently attached remote workspaces (preserving OS window grouping) for auto-reattach."""
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     os_map = getattr(boss, 'os_window_map', {}) or {}
     with _LOCK:
-        snap = dict(_OS_WINDOW_WORKSPACES)
-    for os_wid, meta in snap.items():
+        snap = list(_WORKSPACES.items())
+    for (os_wid, _sname), meta in snap:
         if os_wid not in os_map:
             continue
         if meta.get('detached'):
@@ -246,6 +428,7 @@ def save_open_workspaces_snapshot(boss: Any) -> list[dict[str, Any]]:
             'host': host,
             'ws_id': ws_id,
             'ws_name': meta.get('ws_name') or ws_id,
+            'os_window_group': os_wid,
         })
     try:
         os.makedirs(os.path.dirname(OPEN_WORKSPACES_FILE), mode=0o700, exist_ok=True)
@@ -389,11 +572,9 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
 
     # Keep local workspace panes normalized to host='local' even if a shell
     # originally started over SSH emits its prior KITTY_SSH_HOST on prompt.
-    os_wid = getattr(window, 'os_window_id', None)
-    if os_wid is not None:
-        ws_meta = get_os_window_workspace(os_wid)
-        if ws_meta and is_local_host(ws_meta.get('host')):
-            host = LOCAL_HOST_ALIAS
+    ws_meta = get_workspace_for_window(window)
+    if ws_meta and is_local_host(ws_meta.get('host')):
+        host = LOCAL_HOST_ALIAS
 
     return {'host': host, 'session': session, 'cwd': cwd}
 

@@ -34,7 +34,20 @@ def get_workspace_chip_info(
       - taken_over_by: str
       - label: str  (e.g. 'devbox:main', 'devbox:main (detached)', 'local')
     """
-    ws_meta = state.get_os_window_workspace(os_window_id)
+    ws_meta = (
+        state.get_workspace_for_window(active_win)
+        if active_win is not None
+        else None
+    ) or state.get_os_window_workspace(os_window_id)
+    in_win = state.get_workspaces_in_os_window(os_window_id)
+    session_count = len(in_win)
+    session_index = 1
+    if ws_meta and in_win:
+        cur_sname = ws_meta.get('session_name') or state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        for idx, item in enumerate(in_win, start=1):
+            if item.get('session_name') == cur_sname:
+                session_index = idx
+                break
     if ws_meta:
         host = ws_meta['host']
         ws_name = ws_meta.get('ws_name') or ws_meta['ws_id']
@@ -45,6 +58,9 @@ def get_workspace_chip_info(
             'host': host,
             'ws_id': ws_meta['ws_id'],
             'ws_name': ws_name,
+            'session_name': ws_meta.get('session_name') or state.make_kitty_session_name(host, ws_meta['ws_id']),
+            'session_index': session_index,
+            'session_count': session_count,
             'detached': detached,
             'taken_over_by': ws_meta.get('taken_over_by') or '',
             'label': label,

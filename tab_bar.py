@@ -586,6 +586,28 @@ def _remote_host_icon(win: Any, host: str) -> str:
     return ICON_REMOTE
 
 
+def _has_background_session_alert(os_window_id: int, active_sname: str) -> bool:
+    """Return True if a hidden workspace session in `os_window_id` has an unread alert/bell."""
+    boss = get_boss()
+    tm = boss.os_window_map.get(os_window_id) if boss is not None else None
+    if tm is None or not active_sname:
+        return False
+    notifs = telemetry.get_all_notifications()
+    for t in getattr(tm, 'tabs', ()):
+        for w in getattr(t, 'windows', ()):
+            if getattr(w, 'destroyed', False):
+                continue
+            w_sname = telemetry.window_session_name(w)
+            if not w_sname or w_sname == active_sname:
+                continue
+            if w.id in notifs or getattr(w, 'needs_attention', False):
+                return True
+            uv = getattr(w, 'user_vars', None) or {}
+            if (uv.get('agent_status') or '').strip() in ('done', 'needs_input', 'error'):
+                return True
+    return False
+
+
 def _build_left_workspace_pill(
     os_window_id: int,
     win: Any,
@@ -597,10 +619,30 @@ def _build_left_workspace_pill(
         short_host = _display_host(host)
         icon = _remote_host_icon(win, host)
         ws_name = (chip['ws_name'] or chip['ws_id'] or '').strip()
+        scount = int(chip.get('session_count') or 1)
+        sidx = int(chip.get('session_index') or 1)
+        if scount > 1:
+            if scount <= 4:
+                dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
+                count_suffix = f' {dots}'
+            else:
+                count_suffix = f' ·{scount}'
+        else:
+            count_suffix = ''
+        if scount > 1 and _has_background_session_alert(os_window_id, chip.get('session_name') or ''):
+            count_suffix += f' {ICON_BELL}'
         if chip['detached']:
-            chip_text = f'{icon} {short_host}:{ws_name} (detached)' if ws_name else f'{icon} {short_host} (detached)'
+            chip_text = (
+                f'{icon} {short_host}:{ws_name} (detached){count_suffix}'
+                if ws_name
+                else f'{icon} {short_host} (detached){count_suffix}'
+            )
             return ([(chip_text, C_CRUST, True)], C_YELLOW)
-        chip_text = f'{icon} {short_host}:{ws_name}' if ws_name else f'{icon} {short_host}'
+        chip_text = (
+            f'{icon} {short_host}:{ws_name}{count_suffix}'
+            if ws_name
+            else f'{icon} {short_host}{count_suffix}'
+        )
         return ([(chip_text, C_CRUST, True)], _host_accent(host))
 
     host = chip['host']
@@ -894,7 +936,11 @@ def draw_tab(
 
     active_win = _active_window_for_os_window(draw_data.os_window_id)
     active_ctx = telemetry.detect_remote_context(active_win)
-    ws_meta = telemetry.get_os_window_workspace(draw_data.os_window_id)
+    ws_meta = (
+        telemetry.get_workspace_for_window(active_win)
+        if active_win is not None
+        else None
+    ) or telemetry.get_os_window_workspace(draw_data.os_window_id)
     chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
     chip_accent = C_YELLOW if (ws_meta and ws_meta.get('detached')) else _host_accent(chip_host)
 

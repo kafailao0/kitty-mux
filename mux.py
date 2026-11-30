@@ -713,20 +713,54 @@ def get_workspace_owner(host: str, ws_id: str) -> tuple[bool, dict[str, Any], st
 
 # --- Kitty TabManager <-> Workspace JSON serialization ---
 
+def _tab_belongs_to_session(
+    tab: Any,
+    session_name: str,
+    host: str,
+    ws_id: str,
+    shpool_state_mod: Any,
+) -> bool:
+    """Return True if `tab` belongs to the workspace `(host, ws_id)` / `session_name`."""
+    t_sname = shpool_state_mod.tab_session_name(tab)
+    if t_sname:
+        return t_sname == session_name
+    for w in getattr(tab, 'windows', ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        uv = getattr(w, 'user_vars', None) or {}
+        if (uv.get('shpool_host') or '').strip() == host and (uv.get('shpool_ws_id') or '').strip() == ws_id:
+            return True
+    return False
+
+
+def _tag_session_windows(tabs: list[Any], session_name: str) -> None:
+    """Ensure every live window in `tabs` has `created_in_session_name = session_name`."""
+    for t in tabs:
+        for w in getattr(t, 'windows', ()):
+            if getattr(w, 'destroyed', False):
+                continue
+            if (getattr(w, 'created_in_session_name', None) or '') != session_name:
+                with suppress(Exception):
+                    w.created_in_session_name = session_name
+
+
 def serialize_tab_manager_to_workspace(
     tm: Any,
     ws_meta: dict[str, Any],
     shpool_state_mod: Any,
 ) -> dict[str, Any] | None:
-    """Serialize a live Kitty OS window (TabManager) into a server-ready workspace JSON."""
+    """Serialize a live workspace session inside `tm` into a server-ready workspace JSON."""
     host = ws_meta['host']
     ws_id = ws_meta['ws_id']
+    sname = (ws_meta.get('session_name') or '').strip() or shpool_state_mod.make_kitty_session_name(host, ws_id)
     tabs_out: list[dict[str, Any]] = []
     max_seq = int(ws_meta.get('next_pane_seq') or 1)
     active_tab = getattr(tm, 'active_tab', None)
     active_tab_idx = 0
 
     for tab in getattr(tm, 'tabs', ()):
+        if not _tab_belongs_to_session(tab, sname, host, ws_id, shpool_state_mod):
+            continue
         win_list = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
         panes: list[dict[str, Any]] = []
         id_map: dict[int, int] = {}
@@ -896,30 +930,184 @@ def open_workspace_in_new_os_window(
     client_id: str | None = None,
     owner_host: str | None = None,
 ) -> int | None:
-    """Open a claimed remote workspace in a new dedicated Kitty OS window."""
+    """Open a claimed remote workspace in a new dedicated Kitty OS window (tagged as a native session)."""
     from kitty.fast_data_types import focus_os_window, get_options
-    from kitty.session import parse_session
+    from kitty.session import append_to_session_history, parse_session
 
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
+    ws_id = ws_data['id']
+    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
     raw = build_kitty_session_text(host, ws_data, client_id=eff_cid)
     sessions = list(parse_session(raw, get_options()))
     if not sessions:
         return None
+    with suppress(Exception):
+        sessions[0].session_name = sname
     os_wid = boss.add_os_window(startup_session=sessions[0])
+    tm = boss.os_window_map.get(os_wid)
+    if tm is not None:
+        _tag_session_windows(list(getattr(tm, 'tabs', ())), sname)
     shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
-        ws_id=ws_data['id'],
-        ws_name=ws_data.get('name') or ws_data['id'],
+        ws_id=ws_id,
+        ws_name=ws_data.get('name') or ws_id,
         client_id=eff_cid,
         owner_host=owner_host or ohost,
         generation=int(ws_data.get('generation') or 1),
         next_pane_seq=int(ws_data.get('next_pane_seq') or 2),
+        session_name=sname,
     )
     with suppress(Exception):
+        append_to_session_history(sname)
+    with suppress(Exception):
         focus_os_window(os_wid)
+    if tm is not None:
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
     return os_wid
+
+
+def switch_to_workspace_session(
+    boss: Any,
+    os_wid: int,
+    session_name: str,
+) -> bool:
+    """Instantly switch to an already-loaded Kitty native workspace session (0ms, no reconnect)."""
+    from kitty.fast_data_types import focus_os_window
+    from kitty.session import switch_to_session
+
+    switched = False
+    with suppress(Exception):
+        switched = bool(switch_to_session(boss, session_name))
+    tm = boss.os_window_map.get(os_wid)
+    if not switched and tm is not None:
+        # Fallback: focus the first tab in `tm` matching `session_name`
+        for t in getattr(tm, 'tabs', ()):
+            if getattr(t, 'active_session_name', '') == session_name:
+                with suppress(Exception):
+                    tm.set_active_tab(t)
+                    switched = True
+                break
+    if switched:
+        with suppress(Exception):
+            focus_os_window(os_wid)
+        if tm is not None:
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+    return switched
+
+
+def open_workspace_in_os_window(
+    boss: Any,
+    os_wid: int,
+    host: str,
+    ws_data: dict[str, Any],
+    shpool_state_mod: Any,
+    client_id: str | None = None,
+    owner_host: str | None = None,
+) -> bool:
+    """Load a claimed workspace as a native Kitty session inside an existing OS window.
+
+    Existing tabs/sessions in `os_wid` remain alive in memory; with `tab_bar_filter`,
+    Kitty displays only the newly focused session's tabs for instant switching.
+    """
+    from kitty.fast_data_types import focus_os_window, get_options
+    from kitty.session import append_to_session_history, parse_session
+
+    tm = boss.os_window_map.get(os_wid)
+    if tm is None:
+        return open_workspace_in_new_os_window(
+            boss, host, ws_data, shpool_state_mod, client_id=client_id, owner_host=owner_host
+        ) is not None
+
+    cid, ohost = get_client_identity()
+    eff_cid = client_id or cid
+    ws_id = ws_data['id']
+    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+
+    raw = build_kitty_session_text(host, ws_data, client_id=eff_cid)
+    sessions = list(parse_session(raw, get_options()))
+    if not sessions:
+        return False
+    with suppress(Exception):
+        sessions[0].session_name = sname
+
+    prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
+    # Ensure any pre-existing workspace tabs in this OS window have their session_name tagged
+    for prev_t in getattr(tm, 'tabs', ()):
+        for prev_w in getattr(prev_t, 'windows', ()):
+            if getattr(prev_w, 'destroyed', False):
+                continue
+            if not (getattr(prev_w, 'created_in_session_name', None) or '').strip():
+                p_sname = shpool_state_mod.window_session_name(prev_w)
+                if p_sname:
+                    with suppress(Exception):
+                        prev_w.created_in_session_name = p_sname
+    shpool_state_mod.register_os_window_workspace(
+        os_wid,
+        host=host,
+        ws_id=ws_id,
+        ws_name=ws_data.get('name') or ws_id,
+        client_id=eff_cid,
+        owner_host=owner_host or ohost,
+        generation=int(ws_data.get('generation') or 1),
+        next_pane_seq=int(ws_data.get('next_pane_seq') or 2),
+        detached=False,
+        detaching=True,
+        session_name=sname,
+    )
+    tm.add_tabs_from_session(sessions[0], session_name=sname)
+    new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
+    _tag_session_windows(new_tabs, sname)
+    if new_tabs:
+        active_idx = int(ws_data.get('active_tab_idx') or 0)
+        active_idx = max(0, min(active_idx, len(new_tabs) - 1))
+        with suppress(Exception):
+            tm.set_active_tab(new_tabs[active_idx])
+    shpool_state_mod.set_os_window_detaching(os_wid, False, session_name=sname)
+    with suppress(Exception):
+        append_to_session_history(sname)
+    with suppress(Exception):
+        focus_os_window(os_wid)
+    with suppress(Exception):
+        tm.mark_tab_bar_dirty()
+    return True
+
+
+def detach_workspace_session(
+    boss: Any,
+    os_wid: int,
+    session_name: str,
+    shpool_state_mod: Any,
+) -> bool:
+    """Detach a single workspace session from `os_wid` without closing sibling sessions."""
+    tm = boss.os_window_map.get(os_wid)
+    meta = shpool_state_mod.get_os_window_workspace(os_wid, session_name)
+    if tm is None or meta is None:
+        return False
+    host = meta['host']
+    ws_id = meta['ws_id']
+    session_tabs = [
+        t for t in getattr(tm, 'tabs', ())
+        if _tab_belongs_to_session(t, session_name, host, ws_id, shpool_state_mod)
+    ]
+    other_tabs = [t for t in getattr(tm, 'tabs', ()) if t not in session_tabs]
+
+    shpool_state_mod.set_os_window_detaching(os_wid, True, session_name=session_name)
+    if other_tabs:
+        # Focus a sibling tab first so closing this session's tabs leaves a clean active tab.
+        with suppress(Exception):
+            tm.set_active_tab(other_tabs[-1])
+    for t in session_tabs:
+        with suppress(Exception):
+            boss.close_tab_no_confirm(t)
+    shpool_state_mod.unregister_os_window_workspace(os_wid, session_name)
+    if other_tabs:
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
+    return True
 
 
 def rebuild_workspace_in_os_window(
@@ -931,9 +1119,9 @@ def rebuild_workspace_in_os_window(
     client_id: str | None = None,
     owner_host: str | None = None,
 ) -> bool:
-    """Rebuild tabs & splits from latest server workspace JSON inside an existing Kitty OS window."""
+    """Rebuild tabs & splits for a single workspace session inside an existing Kitty OS window."""
     from kitty.fast_data_types import focus_os_window, get_options
-    from kitty.session import parse_session
+    from kitty.session import append_to_session_history, parse_session
 
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
@@ -943,30 +1131,49 @@ def rebuild_workspace_in_os_window(
 
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
-    old_tabs = list(getattr(tm, 'tabs', ()))
+    ws_id = ws_data['id']
+    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+
+    old_tabs = [
+        t for t in getattr(tm, 'tabs', ())
+        if _tab_belongs_to_session(t, sname, host, ws_id, shpool_state_mod)
+    ]
     raw = build_kitty_session_text(host, ws_data, client_id=eff_cid)
     sessions = list(parse_session(raw, get_options()))
     if not sessions:
         return False
+    with suppress(Exception):
+        sessions[0].session_name = sname
 
+    prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
     # Mark reattaching so closing placeholder/old tabs never triggers destructive saves
     shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
-        ws_id=ws_data['id'],
-        ws_name=ws_data.get('name') or ws_data['id'],
-        client_id=client_id or cid,
+        ws_id=ws_id,
+        ws_name=ws_data.get('name') or ws_id,
+        client_id=eff_cid,
         owner_host=owner_host or ohost,
         generation=int(ws_data.get('generation') or 1),
         next_pane_seq=int(ws_data.get('next_pane_seq') or 2),
         detached=False,
         detaching=True,
+        session_name=sname,
     )
-    tm.add_tabs_from_session(sessions[0])
+    tm.add_tabs_from_session(sessions[0], session_name=sname)
+    new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
+    _tag_session_windows(new_tabs, sname)
     for old_t in old_tabs:
         with suppress(Exception):
             boss.close_tab_no_confirm(old_t)
-    shpool_state_mod.set_os_window_detaching(os_wid, False)
+    if new_tabs:
+        active_idx = int(ws_data.get('active_tab_idx') or 0)
+        active_idx = max(0, min(active_idx, len(new_tabs) - 1))
+        with suppress(Exception):
+            tm.set_active_tab(new_tabs[active_idx])
+    shpool_state_mod.set_os_window_detaching(os_wid, False, session_name=sname)
+    with suppress(Exception):
+        append_to_session_history(sname)
     with suppress(Exception):
         focus_os_window(os_wid)
     with suppress(Exception):
@@ -983,19 +1190,24 @@ def transition_os_window_to_taken_over(
     new_owner_host: str,
     shpool_state_mod: Any,
 ) -> bool:
-    """Replace an evicted OS window's tabs with the Catppuccin 'Taken over' reconnect screen."""
+    """Replace an evicted workspace session's tabs with the Catppuccin 'Taken over' reconnect screen."""
     from kitty.fast_data_types import get_options
     from kitty.session import parse_session
 
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
         return False
-    meta = shpool_state_mod.get_os_window_workspace(os_wid)
+    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+    meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
     if meta and meta.get('detached'):
         return True
 
-    shpool_state_mod.mark_os_window_detached(os_wid, new_owner_host=new_owner_host)
-    old_tabs = list(getattr(tm, 'tabs', ()))
+    shpool_state_mod.mark_os_window_detached(os_wid, new_owner_host=new_owner_host, session_name=sname)
+    old_tabs = [
+        t for t in getattr(tm, 'tabs', ())
+        if _tab_belongs_to_session(t, sname, host, ws_id, shpool_state_mod)
+    ]
+    prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
     launch_line = ' '.join([
         'launch',
         '--var=shpool_reattach_placeholder=1',
@@ -1014,7 +1226,11 @@ def transition_os_window_to_taken_over(
     sessions = list(parse_session(raw, get_options()))
     if not sessions:
         return False
-    tm.add_tabs_from_session(sessions[0])
+    with suppress(Exception):
+        sessions[0].session_name = sname
+    tm.add_tabs_from_session(sessions[0], session_name=sname)
+    new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
+    _tag_session_windows(new_tabs, sname)
     for old_t in old_tabs:
         with suppress(Exception):
             boss.close_tab_no_confirm(old_t)

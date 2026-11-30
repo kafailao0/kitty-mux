@@ -54,7 +54,12 @@ LOCAL_HOST_ALIAS = _ws_state.LOCAL_HOST_ALIAS
 is_local_host = _ws_state.is_local_host
 register_os_window_workspace = _ws_state.register_os_window_workspace
 get_os_window_workspace = _ws_state.get_os_window_workspace
+get_workspace_for_window = _ws_state.get_workspace_for_window
+get_workspaces_in_os_window = _ws_state.get_workspaces_in_os_window
+window_session_name = _ws_state.window_session_name
+all_workspaces = _ws_state.all_workspaces
 all_os_window_workspaces = _ws_state.all_os_window_workspaces
+find_workspace = _ws_state.find_workspace
 find_os_window_for_workspace = _ws_state.find_os_window_for_workspace
 update_os_window_workspace_name = _ws_state.update_os_window_workspace_name
 allocate_next_pane_seq = _ws_state.allocate_next_pane_seq
@@ -841,11 +846,9 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
         if isinstance(reported, str) and reported.startswith('/'):
             cwd = reported
 
-    os_wid = getattr(window, 'os_window_id', None)
-    if os_wid is not None:
-        ws_meta = get_os_window_workspace(os_wid)
-        if ws_meta and is_local_host(ws_meta.get('host')):
-            host = LOCAL_HOST_ALIAS
+    ws_meta = get_workspace_for_window(window)
+    if ws_meta and is_local_host(ws_meta.get('host')):
+        host = LOCAL_HOST_ALIAS
 
     return {'host': host, 'session': session, 'cwd': cwd}
 

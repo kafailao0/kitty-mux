@@ -370,29 +370,44 @@ def _kitty_action(action_args: list[str]) -> tuple[bool, str]:
     return (False, err.splitlines()[0])
 
 
-def _dispatch_workspace_payload(host: str, ws_data: dict[str, Any], cid: str, ohost: str) -> tuple[bool, str]:
+def _dispatch_workspace_payload(
+    host: str,
+    ws_data: dict[str, Any],
+    cid: str,
+    ohost: str,
+    target_os_wid: str = 'current',
+) -> tuple[bool, str]:
     payload = base64.urlsafe_b64encode(
         json.dumps(ws_data, separators=(',', ':')).encode('utf-8')
     ).decode('ascii')
-    return _kitty_action(['open_workspace_payload', host, cid, ohost, payload])
+    return _kitty_action(['open_workspace_payload', host, cid, ohost, payload, target_os_wid or 'current'])
 
 
-def open_workspace_in_kitty(host: str, ws_id: str) -> tuple[bool, str]:
+def open_workspace_in_kitty(
+    host: str,
+    ws_id: str,
+    target_os_wid: str = 'current',
+) -> tuple[bool, str]:
     cid, ohost = shpool_mux.get_client_identity()
     ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
     if ws_data is None:
         return (False, err or 'failed to claim workspace')
-    return _dispatch_workspace_payload(host, ws_data, cid, ohost)
+    return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
 
 
-def create_workspace_in_kitty(host: str, name: str, remote_dir: str = '') -> tuple[bool, str]:
+def create_workspace_in_kitty(
+    host: str,
+    name: str,
+    remote_dir: str = '',
+    target_os_wid: str = 'current',
+) -> tuple[bool, str]:
     cid, ohost = shpool_mux.get_client_identity()
     ws_data, err = shpool_mux.create_workspace(
         host, name or 'main', client_id=cid, owner_host=ohost, initial_cwd=remote_dir
     )
     if ws_data is None:
         return (False, err or 'failed to create workspace')
-    return _dispatch_workspace_payload(host, ws_data, cid, ohost)
+    return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
 
 
 def _find_workspace(workspaces: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
@@ -749,7 +764,8 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('Enter', 'select'), ('c', 'custom'), ('/', 'filter'), ('R', 'reset SSH'), ('q', 'quit')]
     else:
         hints = [
-            ('Enter', 'open window'),
+            ('Enter', 'switch'),
+            ('o', 'new win'),
             ('n', 'new'),
             ('e', 'rename'),
             ('x', 'kill'),
@@ -1126,9 +1142,18 @@ def run_tui(
                         elif mode == 'prompt_new':
                             host = st.host
                             wname = val or 'main'
+                            target_wid = 'current'
+                            if visible_flag and os.path.exists(visible_flag):
+                                with suppress(OSError):
+                                    with open(visible_flag, encoding='utf-8') as f:
+                                        raw_wid = f.read().strip()
+                                    if raw_wid.isdigit():
+                                        target_wid = raw_wid
                             start_action(
                                 f"Creating workspace '{wname}' on {host}…",
-                                lambda h=host, n=wname, d=remote_dir: create_workspace_in_kitty(h, n, remote_dir=d),
+                                lambda h=host, n=wname, d=remote_dir, tw=target_wid: create_workspace_in_kitty(
+                                    h, n, remote_dir=d, target_os_wid=tw
+                                ),
                                 exit_on_ok=True,
                             )
                         elif mode == 'prompt_rename':
@@ -1255,15 +1280,33 @@ def run_tui(
                             st.target_ws_id = ws['id']
                             st.target_ws_name = ws.get('name') or ws['id']
                             st.mode = 'confirm_kill'
-                    elif ev == 'ENTER':
+                    elif ev == 'CHAR:o':
                         if rows and st.ws_idx < len(rows):
                             ws = rows[st.ws_idx]
                             host = st.host
                             wid = ws['id']
                             wname = ws.get('name') or wid
                             start_action(
-                                f"Opening workspace '{wname}' on {host}…",
-                                lambda h=host, w=wid: open_workspace_in_kitty(h, w),
+                                f"Opening workspace '{wname}' on {host} in new window…",
+                                lambda h=host, w=wid: open_workspace_in_kitty(h, w, target_os_wid='new'),
+                                exit_on_ok=True,
+                            )
+                    elif ev == 'ENTER':
+                        if rows and st.ws_idx < len(rows):
+                            ws = rows[st.ws_idx]
+                            host = st.host
+                            wid = ws['id']
+                            wname = ws.get('name') or wid
+                            target_wid = 'current'
+                            if visible_flag and os.path.exists(visible_flag):
+                                with suppress(OSError):
+                                    with open(visible_flag, encoding='utf-8') as f:
+                                        raw_wid = f.read().strip()
+                                    if raw_wid.isdigit():
+                                        target_wid = raw_wid
+                            start_action(
+                                f"Switching to workspace '{wname}' on {host}…",
+                                lambda h=host, w=wid, tw=target_wid: open_workspace_in_kitty(h, w, target_os_wid=tw),
                                 exit_on_ok=True,
                             )
                         elif not st.ws_loading and st.ws_error is None and not st.workspaces:

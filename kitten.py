@@ -333,6 +333,8 @@ def _launch_remote_shpool(
         f'--var=shpool_session={session}',
     ]
     if ws_id:
+        sname = shpool_state.make_kitty_session_name(host, ws_id)
+        launch_args.append(f'--add-to-session={sname}')
         launch_args.append(f'--var=shpool_ws_id={ws_id}')
     if ws_name:
         launch_args.append(f'--var=shpool_ws_name={ws_name}')
@@ -348,7 +350,12 @@ def _launch_remote_shpool(
     if cwd:
         launch_args.extend(['--dir', cwd])
     launch_args.append(host)
-    boss.launch(*launch_args)
+    new_win = boss.launch(*launch_args)
+    if ws_id and new_win is not None:
+        sname = shpool_state.make_kitty_session_name(host, ws_id)
+        if (getattr(new_win, 'created_in_session_name', None) or '') != sname:
+            with suppress(Exception):
+                new_win.created_in_session_name = sname
 
 
 def _notify(boss: Boss, target_window_id: int, title: str, body: str) -> None:
@@ -527,13 +534,25 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         with suppress(Exception):
             if 'kitty_mux.state' in sys.modules:
                 _ks = sys.modules['kitty_mux.state']
-                _saved = dict(getattr(_ks, '_OS_WINDOW_WORKSPACES', {}))
+                _saved_ws = dict(getattr(_ks, '_WORKSPACES', {}))
+                _saved_legacy = dict(getattr(_ks, '_OS_WINDOW_WORKSPACES', {}))
                 _ks = importlib.reload(_ks)
-                if _saved:
-                    _ks._OS_WINDOW_WORKSPACES.update(_saved)
+                if _saved_ws:
+                    _ks._WORKSPACES.update(_saved_ws)
+                elif _saved_legacy:
+                    for _ow, _meta in _saved_legacy.items():
+                        _h = _meta.get('host', '')
+                        _wid = _meta.get('ws_id', '')
+                        if _h and _wid:
+                            _sn = _meta.get('session_name') or _ks.make_kitty_session_name(_h, _wid)
+                            _entry = dict(_meta)
+                            _entry['session_name'] = _sn
+                            _ks._WORKSPACES[(_ow, _sn)] = _entry
+                _ks._sync_legacy_os_window_map_locked()
             for _mod_name in (
                 'kitty_mux.config',
                 'kitty_mux.plugins',
+                'kitty_mux.telemetry',
                 'kitty_mux.mux',
                 'kitty_mux.tab_bar_helper',
                 'kitty_mux.tab_bar',
@@ -547,6 +566,15 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             clear_tab_bar_caches()
         boss.load_config_file()
         for tm in boss.all_tab_managers:
+            for t in getattr(tm, 'tabs', ()):
+                for w in getattr(t, 'windows', ()):
+                    if getattr(w, 'destroyed', False):
+                        continue
+                    if not (getattr(w, 'created_in_session_name', None) or '').strip():
+                        p_sname = shpool_state.window_session_name(w)
+                        if p_sname:
+                            with suppress(Exception):
+                                w.created_in_session_name = p_sname
             with suppress(Exception):
                 tm.mark_tab_bar_dirty()
         return
@@ -654,7 +682,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
 
     if action == 'pick':
         os_wid_cur = getattr(boss.active_tab_manager, 'os_window_id', None)
-        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        ws_meta = shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
         ctx = shpool_state.detect_remote_context(window)
         pick_host = (ws_meta.get('host') if ws_meta else None) or ctx['host']
         popup_conf = _resolve_popup_conf()
@@ -896,13 +924,63 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         boss.launch(*launch_args)
         return
 
+    def _resolve_target_os_wid(raw_target: str | None) -> int | None:
+        tok = (raw_target or '').strip().lower()
+        if tok == 'new':
+            return None
+        if tok.isdigit():
+            wid = int(tok)
+            if wid in boss.os_window_map:
+                return wid
+        cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        if cur is not None and cur in boss.os_window_map:
+            return cur
+        return None
+
+    if action in ('cycle_workspace', 'prev_workspace'):
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        if action == 'prev_workspace':
+            from kitty.session import goto_previous_session
+            with suppress(Exception):
+                goto_previous_session(boss, -1)
+            tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+            if tm_cur is not None:
+                with suppress(Exception):
+                    tm_cur.mark_tab_bar_dirty()
+            return
+
+        direction = -1 if (len(args) > 2 and args[2].strip().lower() in ('prev', 'back', '-1')) else 1
+        in_win = shpool_state.get_workspaces_in_os_window(os_wid_cur)
+        if len(in_win) > 1:
+            candidates = [(os_wid_cur, m['session_name']) for m in in_win if m.get('session_name')]
+        else:
+            candidates = [
+                (ow, sname)
+                for (ow, sname) in shpool_state.all_workspaces().keys()
+                if ow in boss.os_window_map
+            ]
+        if len(candidates) <= 1:
+            return
+        active_meta = shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
+        cur_pair = (os_wid_cur, active_meta['session_name']) if active_meta and active_meta.get('session_name') else None
+        try:
+            idx = candidates.index(cur_pair) if cur_pair is not None else 0
+            nxt_ow, nxt_sname = candidates[(idx + direction) % len(candidates)]
+        except ValueError:
+            nxt_ow, nxt_sname = candidates[0]
+        if nxt_ow is not None:
+            shpool_mux.switch_to_workspace_session(boss, nxt_ow, nxt_sname)
+        return
+
     if action == 'attach_workspace':
         if len(args) < 4:
             return
         ws_host, ws_id = args[2], args[3]
-        existing_wid = shpool_state.find_os_window_for_workspace(ws_host, ws_id)
-        if existing_wid is not None and existing_wid in boss.os_window_map:
-            existing_meta = shpool_state.get_os_window_workspace(existing_wid)
+        target_wid = _resolve_target_os_wid(args[4] if len(args) > 4 else 'current')
+        found = shpool_state.find_workspace(ws_host, ws_id)
+        if found is not None and found[0] in boss.os_window_map:
+            existing_wid, existing_sname = found
+            existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
             if existing_meta and existing_meta.get('detached'):
                 done = threading.Event()
                 res_box: dict[str, Any] = {}
@@ -934,8 +1012,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 add_timer(_p_re, 0.05, True)
                 threading.Thread(target=_w_re, name=f'kitty-mux-attach-{ws_id}', daemon=True).start()
             else:
-                with suppress(Exception):
-                    focus_os_window(existing_wid)
+                shpool_mux.switch_to_workspace_session(boss, existing_wid, existing_sname)
             return
 
         done = threading.Event()
@@ -959,9 +1036,14 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 with suppress(Exception):
                     remove_timer(tid)
             if res_box.get('ws_data') is not None:
-                shpool_mux.open_workspace_in_new_os_window(
-                    boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
-                )
+                if target_wid is not None and target_wid in boss.os_window_map:
+                    shpool_mux.open_workspace_in_os_window(
+                        boss, target_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                    )
+                else:
+                    shpool_mux.open_workspace_in_new_os_window(
+                        boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                    )
             elif res_box.get('err'):
                 _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(res_box['err']))
 
@@ -975,6 +1057,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         ws_host = args[2]
         ws_name = args[3] if len(args) > 3 and args[3].strip() else 'main'
         init_cwd = args[4] if len(args) > 4 else ''
+        target_wid = _resolve_target_os_wid(args[5] if len(args) > 5 else 'current')
         done = threading.Event()
         res_box = {}
         cid, ohost = shpool_mux.get_client_identity()
@@ -998,9 +1081,14 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 with suppress(Exception):
                     remove_timer(tid)
             if res_box.get('ws_data') is not None:
-                shpool_mux.open_workspace_in_new_os_window(
-                    boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
-                )
+                if target_wid is not None and target_wid in boss.os_window_map:
+                    shpool_mux.open_workspace_in_os_window(
+                        boss, target_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                    )
+                else:
+                    shpool_mux.open_workspace_in_new_os_window(
+                        boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                    )
             elif res_box.get('err'):
                 _notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(res_box['err']))
 
@@ -1012,6 +1100,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if len(args) < 6:
             return
         ws_host, cid, ohost, b64_payload = args[2], args[3], args[4], args[5]
+        target_wid = _resolve_target_os_wid(args[6] if len(args) > 6 else 'current')
         try:
             ws_data = json.loads(base64.urlsafe_b64decode(b64_payload.encode('ascii')).decode('utf-8'))
         except Exception as err:
@@ -1020,20 +1109,25 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if not isinstance(ws_data, dict) or not ws_data.get('id'):
             return
         ws_id = str(ws_data['id'])
-        existing_wid = shpool_state.find_os_window_for_workspace(ws_host, ws_id)
-        if existing_wid is not None and existing_wid in boss.os_window_map:
-            existing_meta = shpool_state.get_os_window_workspace(existing_wid)
+        found = shpool_state.find_workspace(ws_host, ws_id)
+        if found is not None and found[0] in boss.os_window_map:
+            existing_wid, existing_sname = found
+            existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
             if existing_meta and existing_meta.get('detached'):
                 shpool_mux.rebuild_workspace_in_os_window(
                     boss, existing_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
                 )
             else:
-                with suppress(Exception):
-                    focus_os_window(existing_wid)
+                shpool_mux.switch_to_workspace_session(boss, existing_wid, existing_sname)
             return
-        shpool_mux.open_workspace_in_new_os_window(
-            boss, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
-        )
+        if target_wid is not None and target_wid in boss.os_window_map:
+            shpool_mux.open_workspace_in_os_window(
+                boss, target_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+            )
+        else:
+            shpool_mux.open_workspace_in_new_os_window(
+                boss, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+            )
         return
 
     if action == 'new_local_tab':
@@ -1045,11 +1139,14 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         return
 
     if action == 'detach_workspace':
-        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
-        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur) if os_wid_cur is not None else None
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = (
+            shpool_state.get_workspace_for_window(window)
+            or shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
+        )
         if ws_meta and os_wid_cur is not None:
-            shpool_state.set_os_window_detaching(os_wid_cur, True)
-            boss.mark_os_window_for_close(os_wid_cur)
+            sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+            shpool_mux.detach_workspace_session(boss, os_wid_cur, sname, shpool_state)
         else:
             boss.close_os_window()
         return
@@ -1057,8 +1154,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
     if action == 'close_pane':
         if window is None:
             return
-        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
-        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_workspace_for_window(window)
         uv = getattr(window, 'user_vars', None) or {}
         if uv.get('shpool_reattach_placeholder') == '1' or (ws_meta and ws_meta.get('detached')):
             boss.close_window_no_confirm(window)
@@ -1067,6 +1164,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             boss.close_window_with_confirmation()
             return
 
+        sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
         w_ctx = shpool_state.detect_remote_context(window)
         p_host = (ws_meta.get('host') or w_ctx.get('host') or '').strip()
         p_sess = (w_ctx.get('session') or uv.get('shpool_session') or '').strip()
@@ -1079,8 +1177,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if tm_cur is not None:
             for t in getattr(tm_cur, 'tabs', ()):
                 for w in getattr(t, 'windows', ()):
-                    if not getattr(w, 'destroyed', False):
-                        total_panes += 1
+                    if getattr(w, 'destroyed', False):
+                        continue
+                    if shpool_state.window_session_name(w) != sname:
+                        continue
+                    total_panes += 1
 
         ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
         if total_panes <= 1:
@@ -1129,10 +1230,15 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
 
     # Smart local/remote tab & split actions
     if action in ('new_tab', 'vsplit', 'hsplit', 'split', 'split_full'):
-        os_wid_cur = getattr(window, 'os_window_id', None) or getattr(boss.active_tab_manager, 'os_window_id', None)
-        ws_meta = shpool_state.get_os_window_workspace(os_wid_cur)
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_workspace_for_window(window)
         if ws_meta and ws_meta.get('detached'):
             return
+        ws_sname = (
+            ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+            if ws_meta
+            else None
+        )
 
         ctx = shpool_state.detect_remote_context(window)
         host = (ws_meta['host'] if ws_meta else None) or ctx['host']
@@ -1140,7 +1246,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
 
         if action == 'new_tab':
             if ws_meta and os_wid_cur is not None:
-                seq = shpool_state.allocate_next_pane_seq(os_wid_cur)
+                seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
                 sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
                 _launch_remote_shpool(
                     boss,
@@ -1173,7 +1279,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if not host:
             boss.launch(f'--location={axis}', '--cwd=current')
         elif ws_meta and os_wid_cur is not None:
-            seq = shpool_state.allocate_next_pane_seq(os_wid_cur)
+            seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
             sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
             _launch_remote_shpool(
                 boss,

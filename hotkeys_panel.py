@@ -99,7 +99,9 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'resize_window shorter 3': ('splits', 'Nudge pane size (←/→/↑/↓)', 55),
     'close_window_with_confirmation': ('splits', 'Close pane (with confirm)', 60),
     'kitten kitty_mux/kitten.py close_pane': ('splits', 'Close pane (kills remote PTY in ws)', 60),
-    'kitten kitty_mux/kitten.py detach_workspace': ('tools', 'Detach workspace / close OS window', 15),
+    'kitten kitty_mux/kitten.py detach_workspace': ('tools', 'Detach active workspace session', 15),
+    'kitten kitty_mux/kitten.py cycle_workspace': ('tools', 'Cycle workspace sessions in window', 16),
+    'kitten kitty_mux/kitten.py prev_workspace': ('tools', 'Switch to previous workspace session', 17),
     # Tabs
     'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
     'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),
