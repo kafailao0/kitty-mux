@@ -401,11 +401,15 @@ def _dispatch_workspace_payload(
     cid: str,
     ohost: str,
     target_os_wid: str = 'current',
+    force_move: bool = False,
 ) -> tuple[bool, str]:
     payload = base64.urlsafe_b64encode(
         json.dumps(ws_data, separators=(',', ':')).encode('utf-8')
     ).decode('ascii')
-    return _kitty_action(['open_workspace_payload', host, cid, ohost, payload, target_os_wid or 'current'])
+    args = ['open_workspace_payload', host, cid, ohost, payload, target_os_wid or 'current']
+    if force_move:
+        args.append('move')
+    return _kitty_action(args)
 
 
 def open_workspace_in_kitty(
@@ -413,6 +417,7 @@ def open_workspace_in_kitty(
     ws_id: str,
     target_os_wid: str = 'current',
     focus_tab_idx: int | None = None,
+    force_move: bool = False,
 ) -> tuple[bool, str]:
     cid, ohost = shpool_mux.get_client_identity()
     ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
@@ -420,7 +425,9 @@ def open_workspace_in_kitty(
         return (False, err or 'failed to claim workspace')
     if focus_tab_idx is not None:
         ws_data['active_tab_idx'] = int(focus_tab_idx)
-    return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
+    return _dispatch_workspace_payload(
+        host, ws_data, cid, ohost, target_os_wid=target_os_wid, force_move=force_move
+    )
 
 
 def create_workspace_in_kitty(
@@ -1053,13 +1060,15 @@ class _TuiState:
         self.ws_scroll: int = 0
         self.ws_filter: str = ''
 
-        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color'
+        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color' | 'move_win'
         self.mode: str = 'normal'
         self.input_buf: str = ''
         self.target_host: str = ''
         self.target_ws_id: str = ''
         self.target_ws_name: str = ''
         self.target_session_name: str = ''
+        self.target_tab_idx: int | None = None
+        self.move_targets: list[dict[str, Any]] = []
         self.color_idx: int = 0
 
         self.busy_msg: str = ''
@@ -1142,6 +1151,27 @@ class _TuiState:
             or q in (w.get('id') or '').lower()
             or q in (w.get('owner_host') or '').lower()
         ]
+
+    def os_window_choices(self) -> list[dict[str, Any]]:
+        wins_by_num: dict[int, dict[str, Any]] = {}
+        for grp in self.host_groups:
+            for sess in grp.get('sessions') or []:
+                if not sess.get('attached_here'):
+                    continue
+                wn = int(sess.get('win_num') or 0)
+                ow = sess.get('os_wid')
+                if not wn or not isinstance(ow, int):
+                    continue
+                lbl = f"{sess['host']}:{sess['ws_name']}" if sess.get('is_shpool') else 'local'
+                cur_entry = wins_by_num.get(wn)
+                if cur_entry is None or sess.get('is_active'):
+                    wins_by_num[wn] = {
+                        'win_num': wn,
+                        'os_wid': ow,
+                        'label': lbl,
+                        'is_current': bool(sess.get('in_current_win')),
+                    }
+        return [wins_by_num[k] for k in sorted(wins_by_num.keys())]
 
     def set_toast(self, msg: str, kind: str = 'info') -> None:
         self.toast = msg
@@ -1475,7 +1505,10 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         val = st.input_buf[-max(1, box_w - _vis_len(label) - 1):]
         status_line = f'{left_pad}{FG_TEAL}{BOLD}{label}{RST}{FG_TEXT}{val}{FG_MAUVE}▏{RST}'
     elif st.mode == 'prompt_new':
-        label = 'New workspace name (blank=main): ' if box_w >= 46 else 'Workspace: '
+        if st.attach_target == 'new':
+            label = 'New workspace in new window (blank=main): ' if box_w >= 54 else 'New (new win): '
+        else:
+            label = 'New workspace name (blank=main): ' if box_w >= 46 else 'Workspace: '
         val = st.input_buf[-max(1, box_w - _vis_len(label) - 1):]
         status_line = f'{left_pad}{FG_GREEN}{BOLD}{label}{RST}{FG_TEXT}{val}{FG_MAUVE}▏{RST}'
     elif st.mode == 'prompt_rename':
@@ -1485,6 +1518,15 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     elif st.mode == 'confirm_kill':
         msg = _truncate_plain(f"Kill workspace '{st.target_ws_name}' & all its shells? [y/N]", box_w)
         status_line = f'{left_pad}{FG_RED}{BOLD}{msg}{RST}'
+    elif st.mode == 'move_win':
+        parts: list[str] = []
+        for winfo in st.move_targets[:9]:
+            wn = winfo['win_num']
+            lbl = _truncate_plain(winfo['label'], 14)
+            cur_tag = '*' if winfo.get('is_current') else ''
+            parts.append(f'{FG_LAVENDER}{BOLD}[{wn}]{RST} {FG_TEXT if cur_tag else FG_SUBTEXT0}{lbl}{cur_tag}{RST}')
+        parts.append(f'{FG_TEAL}{BOLD}[n]{RST} {FG_TEAL}new{RST}')
+        status_line = f'{left_pad}{FG_SUBTEXT0}Move to: {RST}' + '  '.join(parts)
     elif st.mode == 'pick_color':
         pool = shpool_state.SESSION_COLOR_POOL
         swatches: list[str] = []
@@ -1510,14 +1552,16 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('Enter', 'confirm'), ('Esc', 'cancel'), ('^U', 'clear')]
     elif st.mode == 'confirm_kill':
         hints = [('y', 'kill'), ('n/Esc', 'cancel')]
+    elif st.mode == 'move_win':
+        hints = [('1-9', 'window'), ('n', 'new win'), ('Esc', 'cancel')]
     elif st.mode == 'pick_color':
         hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
         hints = [
             ('Enter', 'jump'),
             ('Space/l', 'expand'),
-            ('o', 'new win'),
-            ('n', 'new'),
+            ('n/N', 'new'),
+            ('w', 'move'),
             ('c', 'color'),
             ('d', 'detach'),
             ('x', 'kill'),
@@ -2099,6 +2143,46 @@ def run_tui(
                     need_render = True
                     continue
 
+                if st.mode == 'move_win':
+                    if ev == 'ESC':
+                        st.mode = 'normal'
+                    elif ev in ('CHAR:n', 'CHAR:N'):
+                        host = st.target_host
+                        wid = st.target_ws_id
+                        wname = st.target_ws_name
+                        f_idx = st.target_tab_idx
+                        st.mode = 'normal'
+                        if host and wid:
+                            start_action(
+                                f'Moving {host}:{wname} to new window…',
+                                lambda h=host, w=wid, fi=f_idx: open_workspace_in_kitty(
+                                    h, w, target_os_wid='new', focus_tab_idx=fi, force_move=True
+                                ),
+                                exit_on_ok=True,
+                            )
+                    elif ev.startswith('CHAR:') and ev[5:] in '123456789':
+                        want_num = int(ev[5:])
+                        match_w = next((w for w in st.move_targets if w['win_num'] == want_num), None)
+                        st.mode = 'normal'
+                        if match_w is None:
+                            st.set_toast(f'Window {want_num} not found', 'info')
+                        else:
+                            host = st.target_host
+                            wid = st.target_ws_id
+                            wname = st.target_ws_name
+                            f_idx = st.target_tab_idx
+                            dest_wid = str(match_w['os_wid'])
+                            if host and wid:
+                                start_action(
+                                    f'Moving {host}:{wname} to Window {want_num}…',
+                                    lambda h=host, w=wid, tw=dest_wid, fi=f_idx: open_workspace_in_kitty(
+                                        h, w, target_os_wid=tw, focus_tab_idx=fi, force_move=True
+                                    ),
+                                    exit_on_ok=True,
+                                )
+                    need_render = True
+                    continue
+
                 if st.mode == 'confirm_kill':
                     if ev in ('CHAR:y', 'CHAR:Y'):
                         host = st.target_host or st.host
@@ -2198,26 +2282,27 @@ def run_tui(
                             st.mode = 'prompt_new'
                         else:
                             enter_hosts_picker(cur_wid_str, 'Current Window')
-                    elif ev == 'CHAR:o':
-                        if (
-                            cur_item
-                            and cur_item.get('kind') in ('session', 'tab')
-                            and cur_item.get('is_shpool')
-                            and cur_item.get('ws_id')
-                        ):
-                            host = cur_item['host']
-                            wid = cur_item['ws_id']
-                            wname = cur_item.get('ws_name') or wid
-                            f_idx = cur_item.get('tab_idx') if cur_item.get('kind') == 'tab' else None
-                            start_action(
-                                f"Opening {host}:{wname} in new window…",
-                                lambda h=host, w=wid, fi=f_idx: open_workspace_in_kitty(
-                                    h, w, target_os_wid='new', focus_tab_idx=fi
-                                ),
-                                exit_on_ok=True,
-                            )
+                    elif ev == 'CHAR:N':
+                        if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab'):
+                            st.host = cur_item['host']
+                            st.attach_target = 'new'
+                            st.input_buf = ''
+                            st.mode = 'prompt_new'
                         else:
                             enter_hosts_picker('new', 'New Window')
+                    elif ev == 'CHAR:w':
+                        if cur_item and cur_item.get('kind') in ('session', 'tab'):
+                            if not cur_item.get('is_shpool') or not cur_item.get('ws_id'):
+                                st.set_toast('Local unmanaged tabs cannot be moved here', 'info')
+                            else:
+                                st.target_host = cur_item['host']
+                                st.target_ws_id = cur_item['ws_id']
+                                st.target_ws_name = cur_item.get('ws_name') or cur_item['ws_id']
+                                st.target_tab_idx = cur_item.get('tab_idx') if cur_item.get('kind') == 'tab' else None
+                                st.move_targets = st.os_window_choices()
+                                st.mode = 'move_win'
+                        else:
+                            st.set_toast('Select a session to move', 'info')
                     elif ev == 'CHAR:c':
                         if cur_item and cur_item.get('kind') == 'session':
                             if not cur_item.get('is_shpool'):

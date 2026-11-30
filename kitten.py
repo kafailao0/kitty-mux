@@ -1327,10 +1327,27 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if not isinstance(ws_data, dict) or not ws_data.get('id'):
             return
         ws_id = str(ws_data['id'])
+        force_move = len(args) > 7 and args[7] == 'move'
         found = shpool_state.find_workspace(ws_host, ws_id)
         if found is not None and found[0] in boss.os_window_map:
             existing_wid, existing_sname = found
             existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
+            if force_move and (target_wid is None or target_wid != existing_wid):
+                if target_wid is not None and target_wid in boss.os_window_map:
+                    shpool_mux.open_workspace_in_os_window(
+                        boss, target_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+                    )
+                    dest_wid = target_wid
+                else:
+                    dest_wid = shpool_mux.open_workspace_in_new_os_window(
+                        boss, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
+                    )
+                shpool_mux.detach_workspace_session(boss, existing_wid, existing_sname, shpool_state)
+                if dest_wid is not None:
+                    with suppress(Exception):
+                        from kitty.fast_data_types import focus_os_window
+                        focus_os_window(dest_wid)
+                return
             if existing_meta and existing_meta.get('detached'):
                 shpool_mux.rebuild_workspace_in_os_window(
                     boss, existing_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
