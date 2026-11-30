@@ -668,12 +668,36 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if not tabs:
             return
         cur_idx = getattr(tm, 'active_tab_idx', 0)
+        cur_tab = getattr(tm, 'active_tab', None)
+        ow_id = getattr(tm, 'os_window_id', None)
         n = len(tabs)
+
+        def _jump_to(cand_tab: Any, cand_win: Any) -> None:
+            if cur_tab is not None and cur_tab is not cand_tab and ow_id is not None:
+                cur_sn = shpool_state.tab_session_name(cur_tab)
+                cand_sn = shpool_state.tab_session_name(cand_tab)
+                if cur_sn != cand_sn:
+                    shpool_state.record_session_active_tab(
+                        ow_id, cur_sn or '__local__', getattr(cur_tab, 'id', None)
+                    )
+            tm.set_active_tab(cand_tab)
+            with suppress(Exception):
+                cand_tab.set_active_window(cand_win)
+            with suppress(Exception):
+                shpool_state.sync_tab_bar_filter(boss)
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+
+        # Pass 1: active alerts / notifications / done / needs_input / error
         for offset in range(1, n + 1):
             cand = tabs[(cur_idx + offset) % n]
             alert_win = None
             for w in getattr(cand, 'windows', ()):
+                if getattr(w, 'destroyed', False):
+                    continue
                 uv = getattr(w, 'user_vars', None) or {}
+                if (uv.get('notify_suppress') or '').strip() == '1':
+                    continue
                 st = (uv.get('agent_status') or '').strip()
                 in_grace = telemetry.is_window_in_shpool_attach_grace(w)
                 if st == 'running' or in_grace:
@@ -686,11 +710,25 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     alert_win = w
                     break
             if alert_win is not None:
-                tm.set_active_tab(cand)
-                with suppress(Exception):
-                    cand.set_active_window(alert_win)
+                _jump_to(cand, alert_win)
                 return
-        _notify(boss, target_window_id, 'Kitty', 'No active notifications or alerts')
+
+        # Pass 2: fallback to next running agent (matching tmux Alt+W)
+        for offset in range(1, n + 1):
+            cand = tabs[(cur_idx + offset) % n]
+            running_win = None
+            for w in getattr(cand, 'windows', ()):
+                if getattr(w, 'destroyed', False):
+                    continue
+                uv = getattr(w, 'user_vars', None) or {}
+                if (uv.get('agent_status') or '').strip() == 'running':
+                    running_win = w
+                    break
+            if running_win is not None:
+                _jump_to(cand, running_win)
+                return
+
+        _notify(boss, target_window_id, 'Kitty', 'No active alerts or running agents')
         return
 
     if action == 'popup_shell':
