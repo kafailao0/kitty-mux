@@ -393,6 +393,20 @@ if op == 'list':
             panes = [pn for t in tabs for pn in (t.get('panes') or [])]
             live_cnt = sum(1 for pn in panes if pn.get('shpool_session') in live)
             att_cnt = sum(1 for pn in panes if 'attached' in live.get(pn.get('shpool_session', ''), '').lower())
+            tabs_summary = []
+            for t_idx, t in enumerate(tabs):
+                t_panes = t.get('panes') or []
+                t_cwd = ''
+                for pn in t_panes:
+                    if pn.get('cwd'):
+                        t_cwd = str(pn['cwd'])
+                        break
+                tabs_summary.append({
+                    'idx': t_idx,
+                    'title': (t.get('title') or '').strip(),
+                    'cwd': t_cwd,
+                    'panes_count': len(t_panes),
+                })
             items.append({
                 'id': d.get('id', os.path.splitext(os.path.basename(p))[0]),
                 'name': d.get('name', ''),
@@ -404,6 +418,7 @@ if op == 'list':
                 'owner_host': d.get('owner_host', ''),
                 'generation': int(d.get('generation') or 0),
                 'updated_at': float(d.get('updated_at') or 0.0),
+                'tabs': tabs_summary,
             })
         except Exception:
             continue

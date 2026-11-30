@@ -947,8 +947,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         tm_t = boss.os_window_map.get(os_wid_t)
         if tm_t is None:
             return
+        tab_id_t = int(args[4]) if (len(args) > 4 and args[4].isdigit()) else None
         if sname == '__local__':
-            tab_id_t = int(args[4]) if (len(args) > 4 and args[4].isdigit()) else None
             chosen_tab = None
             if tab_id_t is not None:
                 for t in getattr(tm_t, 'tabs', ()):
@@ -969,6 +969,13 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 tm_t.mark_tab_bar_dirty()
             return
         shpool_mux.switch_to_workspace_session(boss, os_wid_t, sname)
+        if tab_id_t is not None:
+            for t in getattr(tm_t, 'tabs', ()):
+                if t.id == tab_id_t:
+                    with suppress(Exception):
+                        tm_t.set_active_tab(t)
+                        tm_t.mark_tab_bar_dirty()
+                    break
         return
 
     if action == 'detach_session':

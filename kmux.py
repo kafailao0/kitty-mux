@@ -411,11 +411,14 @@ def open_workspace_in_kitty(
     host: str,
     ws_id: str,
     target_os_wid: str = 'current',
+    focus_tab_idx: int | None = None,
 ) -> tuple[bool, str]:
     cid, ohost = shpool_mux.get_client_identity()
     ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
     if ws_data is None:
         return (False, err or 'failed to claim workspace')
+    if focus_tab_idx is not None:
+        ws_data['active_tab_idx'] = int(focus_tab_idx)
     return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
 
 
@@ -469,9 +472,67 @@ def _short_cwd(path: str) -> str:
     return '/'.join(parts[-2:]) if len(parts) > 1 else parts[0]
 
 
-def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, Any]], str | None]:
-    """Query live Kitty OS windows and group their tabs into shpool & local sessions."""
-    target_to = _KITTY_TO or _discover_kitty_socket()
+REMOTE_WS_CACHE_FILE = os.path.expanduser('~/.local/state/kitty/remote-ws-cache.json')
+REMOTE_WS_CACHE_TTL = 60.0
+
+
+def _load_remote_ws_cache() -> dict[str, list[dict[str, Any]]]:
+    try:
+        with open(REMOTE_WS_CACHE_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for host, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            ts = float(entry.get('ts') or 0.0)
+            rows = entry.get('workspaces')
+            if isinstance(rows, list) and (now - ts) <= REMOTE_WS_CACHE_TTL:
+                out[str(host)] = rows
+        return out
+    except Exception:
+        return {}
+
+
+def _save_remote_ws_cache(by_host: dict[str, list[dict[str, Any]]]) -> None:
+    try:
+        parent = os.path.dirname(REMOTE_WS_CACHE_FILE)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        now = time.time()
+        payload = {h: {'ts': now, 'workspaces': rows} for h, rows in by_host.items()}
+        with open(REMOTE_WS_CACHE_FILE, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, separators=(',', ':'))
+    except OSError:
+        pass
+
+
+def _list_remote_workspaces_passive(host: str) -> list[dict[str, Any]] | None:
+    """List remote workspaces ONLY if ControlMaster is already alive (never wakes sleeping hosts)."""
+    if not host or shpool_state.is_local_host(host):
+        return None
+    if not shpool_state.is_control_master_alive(host):
+        return None
+    ok, data, _err = shpool_mux._run_remote_mux(
+        host,
+        ['list'],
+        timeout=2.5,
+        batch_mode=True,
+        allow_wake=False,
+    )
+    if not ok:
+        return None
+    rows = data.get('workspaces')
+    return rows if isinstance(rows, list) else None
+
+
+def query_host_tree(
+    current_os_wid: int | None = None,
+    remote_ws_by_host: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Build Group-by-Host tree combining live Kitty windows, local zmx workspaces, and cached/remote workspaces."""
+    target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
     cmd = [KITTEN_BIN, '@']
     if target_to:
         cmd.extend(['--to', target_to])
@@ -493,8 +554,12 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
     except Exception as exc:
         return ([], f'parse ls failed: {exc}')
 
-    items: list[dict[str, Any]] = []
+    # host -> list of session dicts
+    by_host: dict[str, list[dict[str, Any]]] = {}
+    open_ws_keys: set[tuple[str, str]] = set()
+    focused_hosts: set[str] = set()
     win_num = 0
+
     for ow in os_windows:
         if not isinstance(ow, dict):
             continue
@@ -509,7 +574,6 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
             current_os_wid is None and bool(ow.get('is_focused'))
         )
 
-        # Group tabs into shpool sessions (preserving first-seen order) + unmanaged local bucket
         shpool_groups: dict[tuple[str, str], dict[str, Any]] = {}
         local_group: dict[str, Any] | None = None
 
@@ -541,13 +605,16 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
 
             if found_host and found_ws_id:
                 key = (found_host, found_ws_id)
+                open_ws_keys.add(key)
                 grp = shpool_groups.get(key)
                 if grp is None:
                     sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
                     grp = {
                         'kind': 'session',
+                        'session_key': f'open:{ow_id}:{sname}',
                         'os_wid': ow_id,
                         'win_num': win_num,
+                        'attached_here': True,
                         'is_shpool': True,
                         'host': found_host,
                         'ws_id': found_ws_id,
@@ -560,9 +627,29 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
                         'is_active': False,
                         'is_focused': False,
                         'detached': is_placeholder,
+                        'owner_host': '',
                         'summary': '',
+                        'tabs': [],
                     }
                     shpool_groups[key] = grp
+                tab_idx_in_sess = len(grp['tabs'])
+                grp['tabs'].append({
+                    'kind': 'tab',
+                    'parent_key': grp['session_key'],
+                    'attached_here': True,
+                    'is_shpool': True,
+                    'os_wid': ow_id,
+                    'host': found_host,
+                    'ws_id': found_ws_id,
+                    'ws_name': grp['ws_name'],
+                    'session_name': grp['session_name'],
+                    'tab_id': t_id,
+                    'tab_idx': tab_idx_in_sess,
+                    'title': t_title or _short_cwd(found_cwd) or f'tab {tab_idx_in_sess + 1}',
+                    'cwd': _short_cwd(found_cwd),
+                    'panes_count': p_count,
+                    'is_active': t_active,
+                })
                 grp['tabs_count'] += 1
                 grp['panes_count'] += p_count
                 if is_placeholder:
@@ -571,6 +658,8 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
                     grp['is_active'] = True
                     grp['is_focused'] = is_current
                     grp['tab_id'] = t_id
+                    if is_current:
+                        focused_hosts.add(found_host)
                 if found_cwd and (t_active or not grp['summary']):
                     grp['summary'] = _short_cwd(found_cwd)
                 elif t_title and not grp['summary']:
@@ -579,48 +668,162 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
                 if local_group is None:
                     local_group = {
                         'kind': 'session',
+                        'session_key': f'open:{ow_id}:__local__',
                         'os_wid': ow_id,
                         'win_num': win_num,
+                        'attached_here': True,
                         'is_shpool': False,
-                        'host': '',
+                        'host': 'local',
                         'ws_id': '',
-                        'ws_name': 'local',
+                        'ws_name': 'unmanaged',
                         'session_name': '__local__',
+                        'color': 'teal',
                         'tab_id': t_id,
                         'tabs_count': 0,
                         'panes_count': 0,
                         'is_active': False,
                         'is_focused': False,
                         'detached': False,
+                        'owner_host': '',
                         'titles': [],
                         'summary': '',
+                        'tabs': [],
                     }
+                tab_idx_in_sess = len(local_group['tabs'])
+                local_group['tabs'].append({
+                    'kind': 'tab',
+                    'parent_key': local_group['session_key'],
+                    'attached_here': True,
+                    'is_shpool': False,
+                    'os_wid': ow_id,
+                    'host': 'local',
+                    'ws_id': '',
+                    'ws_name': 'unmanaged',
+                    'session_name': '__local__',
+                    'tab_id': t_id,
+                    'tab_idx': tab_idx_in_sess,
+                    'title': t_title or f'tab {tab_idx_in_sess + 1}',
+                    'cwd': '',
+                    'panes_count': p_count,
+                    'is_active': t_active,
+                })
                 local_group['tabs_count'] += 1
                 local_group['panes_count'] += p_count
                 if t_active:
                     local_group['is_active'] = True
                     local_group['is_focused'] = is_current
                     local_group['tab_id'] = t_id
+                    if is_current:
+                        focused_hosts.add('local')
                 if t_title and t_title not in local_group['titles']:
                     local_group['titles'].append(t_title)
 
-        sessions_in_win: list[dict[str, Any]] = list(shpool_groups.values())
+        for grp in shpool_groups.values():
+            by_host.setdefault(grp['host'], []).append(grp)
         if local_group is not None:
             local_group['summary'] = ', '.join(local_group['titles'][:2])
-            sessions_in_win.append(local_group)
+            by_host.setdefault('local', []).append(local_group)
 
-        items.append({
-            'kind': 'window_header',
-            'os_wid': ow_id,
-            'win_num': win_num,
-            'is_current': is_current,
-            'session_count': len(sessions_in_win),
-            'has_only_local': len(sessions_in_win) == 1 and not sessions_in_win[0]['is_shpool'],
+    def _add_unattached_ws(host: str, ws: dict[str, Any]) -> None:
+        wid = str(ws.get('id') or '').strip()
+        if not wid or (host, wid) in open_ws_keys:
+            return
+        wname = (ws.get('name') or wid).strip()
+        sname = shpool_state.make_kitty_session_name(host, wid)
+        att_panes = int(ws.get('attached_panes') or 0)
+        owner_host = (ws.get('owner_host') or '').strip() if att_panes > 0 else ''
+        raw_tabs = ws.get('tabs') or []
+        skey = f'avail:{host}:{wid}'
+        tab_rows: list[dict[str, Any]] = []
+        first_cwd = ''
+        for idx, rt in enumerate(raw_tabs):
+            rcwd = (rt.get('cwd') or '').strip()
+            scwd = _short_cwd(rcwd)
+            if scwd and not first_cwd:
+                first_cwd = scwd
+            rtitle = (rt.get('title') or '').strip() or scwd or f'tab {idx + 1}'
+            tab_rows.append({
+                'kind': 'tab',
+                'parent_key': skey,
+                'attached_here': False,
+                'is_shpool': True,
+                'os_wid': None,
+                'host': host,
+                'ws_id': wid,
+                'ws_name': wname,
+                'session_name': sname,
+                'tab_id': None,
+                'tab_idx': int(rt.get('idx', idx)),
+                'title': rtitle,
+                'cwd': scwd,
+                'panes_count': int(rt.get('panes_count') or 1),
+                'is_active': False,
+            })
+        by_host.setdefault(host, []).append({
+            'kind': 'session',
+            'session_key': skey,
+            'os_wid': None,
+            'win_num': 0,
+            'attached_here': False,
+            'is_shpool': True,
+            'host': host,
+            'ws_id': wid,
+            'ws_name': wname,
+            'session_name': sname,
+            'color': shpool_state.get_or_assign_session_color(sname),
+            'tab_id': None,
+            'tabs_count': int(ws.get('tabs_count') or len(tab_rows)),
+            'panes_count': int(ws.get('panes_count') or 0),
+            'is_active': False,
+            'is_focused': False,
+            'detached': not bool(owner_host),
+            'owner_host': owner_host,
+            'summary': first_cwd,
+            'tabs': tab_rows,
         })
-        items.extend(sessions_in_win)
 
-    items.append({'kind': 'new_window'})
-    return (items, None)
+    # Local zmx workspaces (fast ~5ms local read, zero network)
+    local_rows, local_err = shpool_mux.list_workspaces('local')
+    if local_err is None:
+        for ws in local_rows:
+            _add_unattached_ws('local', ws)
+
+    # Cached / passively discovered remote workspaces
+    if remote_ws_by_host:
+        for rhost, rrows in remote_ws_by_host.items():
+            for ws in rrows:
+                _add_unattached_ws(rhost, ws)
+
+    # Order hosts: local -> focused remote hosts -> other open remote hosts -> other hosts
+    def _host_sort_key(h: str) -> tuple[int, str]:
+        if h == 'local':
+            return (0, h)
+        sess_list = by_host[h]
+        has_open = any(s.get('attached_here') for s in sess_list)
+        if h in focused_hosts:
+            return (1, h)
+        if has_open:
+            return (2, h)
+        return (3, h)
+
+    groups: list[dict[str, Any]] = []
+    for h in sorted(by_host.keys(), key=_host_sort_key):
+        # Order sessions within a host: open/focused first, then open, then available, then unmanaged
+        s_list = sorted(
+            by_host[h],
+            key=lambda s: (
+                0 if (s.get('attached_here') and s.get('is_shpool') and s.get('is_focused')) else
+                1 if (s.get('attached_here') and s.get('is_shpool')) else
+                2 if (not s.get('attached_here') and s.get('is_shpool')) else
+                3,
+                (s.get('ws_name') or '').lower(),
+            ),
+        )
+        groups.append({'host': h, 'sessions': s_list})
+    return (groups, None)
+
+
+query_live_tree = query_host_tree
 
 
 def _find_workspace(workspaces: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
@@ -727,7 +930,10 @@ class _TuiState:
         self.host_scroll: int = 0
         self.host_filter: str = ''
 
-        self.tree_items: list[dict[str, Any]] = []
+        self.host_groups: list[dict[str, Any]] = []
+        self.expanded_sessions: set[str] = set()
+        self.remote_ws_cache: dict[str, list[dict[str, Any]]] = _load_remote_ws_cache()
+        self.remote_syncing: bool = False
         self.tree_error: str | None = None
         self.tree_idx: int = 0
         self.tree_scroll: int = 0
@@ -770,32 +976,49 @@ class _TuiState:
 
     def filtered_tree(self) -> list[dict[str, Any]]:
         q = self.tree_filter.strip().lower()
-        if not q:
-            return list(self.tree_items)
-        matched_sessions_by_win: dict[int, list[dict[str, Any]]] = {}
-        headers_by_win: dict[int, dict[str, Any]] = {}
         out: list[dict[str, Any]] = []
-        for item in self.tree_items:
-            kind = item.get('kind')
-            if kind == 'window_header':
-                headers_by_win[item['os_wid']] = item
-            elif kind == 'session':
-                hay = ' '.join([
-                    item.get('host') or '',
-                    item.get('ws_name') or '',
-                    item.get('ws_id') or '',
-                    item.get('summary') or '',
-                    'local unmanaged' if not item.get('is_shpool') else '',
+        for grp in self.host_groups:
+            host = grp['host']
+            host_match = bool(q) and (q in host.lower())
+            matched_rows: list[dict[str, Any]] = []
+            for sess in grp.get('sessions') or []:
+                skey = sess.get('session_key') or ''
+                tabs = sess.get('tabs') or []
+                sess_hay = ' '.join([
+                    host,
+                    sess.get('ws_name') or '',
+                    sess.get('ws_id') or '',
+                    sess.get('summary') or '',
+                    sess.get('owner_host') or '',
+                    'detached' if sess.get('detached') else '',
+                    'unmanaged local' if not sess.get('is_shpool') else '',
                 ]).lower()
-                if q in hay:
-                    matched_sessions_by_win.setdefault(item['os_wid'], []).append(item)
-        for ow_id, hdr in headers_by_win.items():
-            sess_list = matched_sessions_by_win.get(ow_id)
-            if sess_list:
-                out.append(hdr)
-                out.extend(sess_list)
-        if 'new' in q or not out:
-            out.append({'kind': 'new_window'})
+                sess_match = (not q) or host_match or (q in sess_hay)
+                matching_tabs = [
+                    t for t in tabs
+                    if not q or host_match or q in (
+                        f"{t.get('title', '')} {t.get('cwd', '')}".lower()
+                    )
+                ]
+                if not sess_match and not matching_tabs:
+                    continue
+                is_expanded = (skey in self.expanded_sessions) or (bool(q) and bool(matching_tabs) and not sess_match)
+                row_s = dict(sess)
+                row_s['_expanded'] = is_expanded
+                row_s['_expandable'] = bool(tabs)
+                matched_rows.append(row_s)
+                if is_expanded:
+                    tabs_to_show = matching_tabs if (q and not sess_match) else tabs
+                    matched_rows.extend(tabs_to_show)
+            if matched_rows:
+                out.append({
+                    'kind': 'host_header',
+                    'host': host,
+                    'session_count': len(grp.get('sessions') or []),
+                })
+                out.extend(matched_rows)
+        if not q or 'other' in q or 'host' in q or not out:
+            out.append({'kind': 'other_host'})
         return out
 
     def filtered_hosts(self) -> list[HostEntry | None]:
@@ -851,10 +1074,11 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
     target_badge = f' → {st.attach_target_label}' if st.attach_target_label else ''
     if st.view == 'tree':
-        sess_cnt = sum(1 for it in st.tree_items if it.get('kind') == 'session')
-        win_cnt = sum(1 for it in st.tree_items if it.get('kind') == 'window_header')
-        right_label = f'{win_cnt} win · {sess_cnt} sess'
-        right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
+        host_cnt = len(st.host_groups)
+        sess_cnt = sum(len(g.get('sessions') or []) for g in st.host_groups)
+        sync_tag = ' · syncing…' if st.remote_syncing else ''
+        right_label = f'{host_cnt} host{"s" if host_cnt != 1 else ""} · {sess_cnt} sess{sync_tag}'
+        right_styled = f'{FG_YELLOW if st.remote_syncing else FG_OVERLAY0}{right_label}{RST}'
         max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
         title = f'{FG_TEXT}{BOLD}{_truncate_plain("Sessions", max_title)}{RST}'
     elif st.view == 'hosts':
@@ -914,11 +1138,10 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                 kind = item.get('kind')
                 avail = inner_w - 4
 
-                if kind == 'window_header':
-                    wn = item.get('win_num', 1)
-                    cur_tag = ' (current)' if item.get('is_current') else ''
-                    left_t = f'▾ Window {wn}{cur_tag}'
-                    right_t = '[a] attach/new…'
+                if kind == 'host_header':
+                    h_name = item.get('host', '')
+                    left_t = f'▾ {h_name}'
+                    right_t = '[n] new'
                     if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
                         mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
                         lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
@@ -928,9 +1151,9 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                         lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
                         row = f' {pointer} {bg}{lfg}{_truncate_plain(left_t, avail)}{RST}'
                     card_rows.append(_pad_box_line(row, inner_w, bg=bg))
-                elif kind == 'new_window':
-                    left_t = '+ New Window…'
-                    right_t = '[o] attach/new'
+                elif kind == 'other_host':
+                    left_t = '+ Other host…'
+                    right_t = '[H] connect'
                     if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
                         mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
                         lfg = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
@@ -939,49 +1162,93 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                         lfg = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
                         row = f' {pointer} {bg}{lfg}{_truncate_plain(left_t, avail)}{RST}'
                     card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+                elif kind == 'tab':
+                    t_num = int(item.get('tab_idx') or 0) + 1
+                    t_title = (item.get('title') or '').strip()
+                    t_cwd = (item.get('cwd') or '').strip()
+                    t_pc = int(item.get('panes_count') or 1)
+                    t_act = bool(item.get('is_active'))
+                    indent = '      '
+                    inner_avail = max(10, avail - len(indent))
+                    right_bits: list[str] = []
+                    if t_cwd and t_cwd != t_title and inner_avail >= 30:
+                        right_bits.append(_truncate_plain(t_cwd, min(20, max(8, inner_avail // 3))))
+                    if t_pc > 1:
+                        right_bits.append(f'{t_pc}p')
+                    right_plain = '  '.join(right_bits)
+                    act_mark = f' {FG_GREEN}●' if t_act else ''
+                    act_w = 2 if t_act else 0
+                    num_str = f'{t_num} '
+                    title_max = max(6, inner_avail - len(num_str) - _vis_len(right_plain) - act_w - 2)
+                    title_t = _truncate_plain(t_title, title_max)
+                    mid_gap = max(2, inner_avail - len(num_str) - _vis_len(title_t) - _vis_len(right_plain) - act_w)
+                    tfg = f'{FG_TEXT}{BOLD}' if (selected or t_act) else FG_SUBTEXT0
+                    row = (
+                        f' {pointer} {bg}{indent}{FG_OVERLAY0}{num_str}{bg}{tfg}{title_t}{bg}'
+                        f'{" " * mid_gap}{FG_OVERLAY0}{right_plain}{bg}{act_mark}{RST}'
+                    )
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
                 else:
                     # kind == 'session'
                     is_shpool = bool(item.get('is_shpool'))
+                    attached_here = bool(item.get('attached_here'))
                     is_active = bool(item.get('is_active'))
                     is_focused = bool(item.get('is_focused'))
                     detached = bool(item.get('detached'))
+                    owner_host = (item.get('owner_host') or '').strip()
+                    win_num = int(item.get('win_num') or 0)
                     tc = int(item.get('tabs_count') or 0)
                     pc = int(item.get('panes_count') or 0)
                     meta_cnt = f'{tc}t·{pc}p'
                     summary = (item.get('summary') or '').strip()
+                    exp_glyph = (
+                        ('▾' if item.get('_expanded') else '▸')
+                        if item.get('_expandable')
+                        else ' '
+                    )
 
                     if is_shpool:
-                        s_label = f"{item['host']}:{item['ws_name']}"
+                        s_label = item.get('ws_name') or item.get('ws_id') or 'main'
                         cname = item.get('color') or 'blue'
                         scolor = _COLOR_FG.get(cname, FG_BLUE)
-                        if detached:
-                            dot = f'{FG_YELLOW}○'
-                            badge = 'detached'
+                        if not attached_here:
+                            dot = f'{scolor}●'
+                            if owner_host:
+                                badge = f'on {owner_host}'
+                                badge_fg = FG_YELLOW
+                            else:
+                                badge = 'detached'
+                                badge_fg = FG_OVERLAY0
+                            nfg = f'{scolor}{BOLD}' if selected else scolor
+                        elif detached:
+                            dot = f'{FG_YELLOW}●'
+                            badge = f'Win {win_num} detached' if win_num else 'detached'
                             badge_fg = FG_YELLOW
                             nfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
                         elif is_active:
                             dot = f'{scolor}●'
-                            badge = 'active' if is_focused else ''
-                            badge_fg = scolor
+                            badge = f'Win {win_num} ★' if is_focused else f'Win {win_num}'
+                            badge_fg = scolor if is_focused else FG_SUBTEXT0
                             nfg = f'{scolor}{BOLD}'
                         else:
-                            dot = f'{scolor}○'
-                            badge = ''
+                            dot = f'{scolor}●'
+                            badge = f'Win {win_num}' if win_num else ''
                             badge_fg = FG_OVERLAY0
                             nfg = f'{scolor}{BOLD}' if selected else scolor
                     else:
-                        s_label = 'local'
-                        dot = f'{FG_TEAL}●' if is_active else f'{FG_TEAL}○'
-                        badge = 'unmanaged'
-                        badge_fg = FG_OVERLAY0
+                        s_label = 'unmanaged'
+                        dot = f'{FG_TEAL}●'
+                        badge = f'Win {win_num} ★' if is_focused else f'Win {win_num}'
+                        badge_fg = FG_TEAL if is_focused else FG_OVERLAY0
                         nfg = f'{FG_TEAL}{BOLD}' if (selected or is_active) else FG_TEAL
 
-                    # Indented: "  ● label   summary  2t·2p  badge"
+                    # Indented: "  ▸ ● label   summary  2t·2p  badge"
                     indent = '  '
-                    inner_avail = max(10, avail - len(indent) - 2)
+                    prefix_w = len(indent) + 4  # "  ▸ ● "
+                    inner_avail = max(10, avail - prefix_w)
                     right_parts: list[str] = []
                     if summary and inner_avail >= 32:
-                        right_parts.append(_truncate_plain(summary, min(20, max(8, inner_avail // 3))))
+                        right_parts.append(_truncate_plain(summary, min(18, max(8, inner_avail // 3))))
                     right_parts.append(meta_cnt)
                     right_plain = '  '.join(right_parts)
                     badge_str = f'  {badge}' if badge else ''
@@ -990,7 +1257,7 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                     label_t = _truncate_plain(s_label, label_max)
                     mid_gap = max(2, inner_avail - _vis_len(label_t) - right_total_w)
                     row = (
-                        f' {pointer} {bg}{indent}{dot} {bg}{nfg}{label_t}{bg}'
+                        f' {pointer} {bg}{indent}{FG_OVERLAY0}{exp_glyph} {bg}{dot} {bg}{nfg}{label_t}{bg}'
                         f'{" " * mid_gap}{FG_OVERLAY0}{right_plain}{bg}{badge_fg}{badge_str}{RST}'
                     )
                     card_rows.append(_pad_box_line(row, inner_w, bg=bg))
@@ -1154,14 +1421,14 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
         hints = [
-            ('Enter', 'switch'),
-            ('a', 'attach'),
+            ('Enter', 'jump'),
+            ('Space/l', 'expand'),
             ('o', 'new win'),
+            ('n', 'new'),
             ('c', 'color'),
             ('d', 'detach'),
-            ('e', 'rename'),
             ('x', 'kill'),
-            ('q', 'quit'),
+            ('H', 'hosts'),
         ]
     elif st.view == 'hosts':
         hints = [
@@ -1231,6 +1498,9 @@ def _read_key_events(raw: bytes) -> list[str]:
         elif b in (b'\r', b'\n'):
             events.append('ENTER')
             i += 1
+        elif b == b'\t':
+            events.append('TAB')
+            i += 1
         elif b in (b'\x7f', b'\x08'):
             events.append('BACKSPACE')
             i += 1
@@ -1292,27 +1562,87 @@ def run_tui(
                     return int(raw_wid)
         return None
 
+    sync_gen = [0]
+
     def refresh_tree(select_active: bool = False) -> None:
         cur_wid = _read_current_os_wid()
-        items, err = query_live_tree(current_os_wid=cur_wid)
         with st.lock:
-            st.tree_items = items
+            cache_snap = {h: list(rows) for h, rows in st.remote_ws_cache.items()}
+        groups, err = query_host_tree(current_os_wid=cur_wid, remote_ws_by_host=cache_snap)
+        with st.lock:
+            st.host_groups = groups
             st.tree_error = err
-            if select_active and items:
+            flat = st.filtered_tree()
+            if select_active and flat:
                 chosen_idx = 0
-                for idx, it in enumerate(items):
+                for idx, it in enumerate(flat):
                     if it.get('kind') == 'session' and it.get('is_focused'):
                         chosen_idx = idx
                         break
                 else:
-                    for idx, it in enumerate(items):
+                    for idx, it in enumerate(flat):
                         if it.get('kind') == 'session':
                             chosen_idx = idx
                             break
                 st.tree_idx = chosen_idx
                 st.tree_scroll = 0
             else:
-                st.tree_idx = max(0, min(st.tree_idx, max(0, len(items) - 1)))
+                st.tree_idx = max(0, min(st.tree_idx, max(0, len(flat) - 1)))
+
+    def start_remote_tree_sync() -> None:
+        with st.lock:
+            sync_gen[0] += 1
+            gen = sync_gen[0]
+            seen_h: set[str] = set()
+            candidates: list[str] = []
+            for grp in st.host_groups:
+                h = grp.get('host') or ''
+                if h and not shpool_mux.is_local_host(h) and h not in seen_h:
+                    seen_h.add(h)
+                    candidates.append(h)
+            for entry in st.hosts:
+                h = entry.alias
+                if h and not shpool_mux.is_local_host(h) and h not in seen_h:
+                    seen_h.add(h)
+                    candidates.append(h)
+            if not candidates:
+                st.remote_syncing = False
+                return
+            st.remote_syncing = True
+        notify()
+
+        def coordinator() -> None:
+            results: dict[str, list[dict[str, Any]] | None] = {}
+            res_lock = threading.Lock()
+
+            def probe(host: str) -> None:
+                rows = _list_remote_workspaces_passive(host)
+                with res_lock:
+                    results[host] = rows
+
+            threads = [threading.Thread(target=probe, args=(h,), daemon=True) for h in candidates]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            with st.lock:
+                if gen != sync_gen[0]:
+                    return
+                updated = False
+                for h, rows in results.items():
+                    if rows is not None:
+                        if st.remote_ws_cache.get(h) != rows:
+                            st.remote_ws_cache[h] = rows
+                            updated = True
+                cache_to_save = {h: list(r) for h, r in st.remote_ws_cache.items()}
+                st.remote_syncing = False
+            if updated:
+                _save_remote_ws_cache(cache_to_save)
+                refresh_tree(select_active=False)
+            notify()
+
+        threading.Thread(target=coordinator, daemon=True).start()
 
     def enter_hosts_picker(target_wid: str, target_label: str) -> None:
         with st.lock:
@@ -1367,6 +1697,7 @@ def run_tui(
             if not (ok and exit_on_ok) and refresh_tree_after:
                 time.sleep(0.15)
                 refresh_tree(select_active=False)
+                start_remote_tree_sync()
             notify()
             if not (ok and exit_on_ok) and refresh_after and host_snapshot:
                 with st.lock:
@@ -1433,6 +1764,7 @@ def run_tui(
         with st.lock:
             st.hosts = hosts_fresh
             st.tree_filter = ''
+            st.expanded_sessions.clear()
             st.host_filter = ''
             st.ws_filter = ''
             st.mode = 'normal'
@@ -1453,6 +1785,7 @@ def run_tui(
                         st.host_idx = idx
                         break
         refresh_tree(select_active=True)
+        start_remote_tree_sync()
 
     try:
         signal.signal(signal.SIGWINCH, on_winch)
@@ -1462,6 +1795,7 @@ def run_tui(
         os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
         if start_in_tree:
             refresh_tree(select_active=True)
+            start_remote_tree_sync()
         elif initial_host:
             start_fetch(initial_host)
 
@@ -1646,9 +1980,10 @@ def run_tui(
                         sname = st.target_session_name
                         st.mode = 'normal'
                         if sname:
-                            for it in st.tree_items:
-                                if it.get('kind') == 'session' and it.get('session_name') == sname:
-                                    it['color'] = chosen
+                            for grp in st.host_groups:
+                                for sess in grp.get('sessions') or []:
+                                    if sess.get('session_name') == sname:
+                                        sess['color'] = chosen
                             start_action(
                                 f'Setting color to {chosen}…',
                                 lambda sn=sname, col=chosen: (
@@ -1695,6 +2030,8 @@ def run_tui(
                 if st.view == 'tree':
                     t_items = st.filtered_tree()
                     cur_item = t_items[st.tree_idx] if (t_items and 0 <= st.tree_idx < len(t_items)) else None
+                    cur_w = _read_current_os_wid()
+                    cur_wid_str = str(cur_w) if cur_w is not None else 'current'
                     if ev == 'ESC':
                         if st.tree_filter:
                             st.tree_filter = ''
@@ -1711,16 +2048,72 @@ def run_tui(
                         st.tree_idx = 0
                     elif ev in ('END', 'CHAR:G'):
                         st.tree_idx = max(0, len(t_items) - 1)
+                    elif ev in ('CHAR: ', 'RIGHT', 'CHAR:l'):
+                        if cur_item and cur_item.get('kind') == 'session' and cur_item.get('_expandable'):
+                            skey = cur_item.get('session_key') or ''
+                            if ev == 'CHAR: ':
+                                if skey in st.expanded_sessions:
+                                    st.expanded_sessions.discard(skey)
+                                else:
+                                    st.expanded_sessions.add(skey)
+                            else:
+                                if skey not in st.expanded_sessions:
+                                    st.expanded_sessions.add(skey)
+                                elif st.tree_idx + 1 < len(t_items) and t_items[st.tree_idx + 1].get('kind') == 'tab':
+                                    st.tree_idx += 1
+                    elif ev in ('LEFT', 'CHAR:h'):
+                        if cur_item:
+                            if cur_item.get('kind') == 'tab':
+                                pkey = cur_item.get('parent_key') or ''
+                                st.expanded_sessions.discard(pkey)
+                                new_items = st.filtered_tree()
+                                for idx, it in enumerate(new_items):
+                                    if it.get('kind') == 'session' and it.get('session_key') == pkey:
+                                        st.tree_idx = idx
+                                        break
+                            elif cur_item.get('kind') == 'session':
+                                skey = cur_item.get('session_key') or ''
+                                st.expanded_sessions.discard(skey)
+                    elif ev == 'TAB':
+                        if st.expanded_sessions:
+                            st.expanded_sessions.clear()
+                        else:
+                            for grp in st.host_groups:
+                                for sess in grp.get('sessions') or []:
+                                    if sess.get('tabs') and sess.get('session_key'):
+                                        st.expanded_sessions.add(sess['session_key'])
                     elif ev == 'CHAR:r':
                         refresh_tree(select_active=False)
+                        start_remote_tree_sync()
                         st.set_toast('Refreshed', 'ok')
+                    elif ev in ('CHAR:H', 'CHAR:a'):
+                        enter_hosts_picker(cur_wid_str, 'Current Window')
+                    elif ev == 'CHAR:n':
+                        if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab'):
+                            st.host = cur_item['host']
+                            st.attach_target = cur_wid_str
+                            st.input_buf = ''
+                            st.mode = 'prompt_new'
+                        else:
+                            enter_hosts_picker(cur_wid_str, 'Current Window')
                     elif ev == 'CHAR:o':
-                        enter_hosts_picker('new', 'New Window')
-                    elif ev == 'CHAR:a':
-                        if cur_item and cur_item.get('kind') in ('window_header', 'session'):
-                            ow_id = cur_item['os_wid']
-                            wn = cur_item.get('win_num', 1)
-                            enter_hosts_picker(str(ow_id), f'Window {wn}')
+                        if (
+                            cur_item
+                            and cur_item.get('kind') in ('session', 'tab')
+                            and cur_item.get('is_shpool')
+                            and cur_item.get('ws_id')
+                        ):
+                            host = cur_item['host']
+                            wid = cur_item['ws_id']
+                            wname = cur_item.get('ws_name') or wid
+                            f_idx = cur_item.get('tab_idx') if cur_item.get('kind') == 'tab' else None
+                            start_action(
+                                f"Opening {host}:{wname} in new window…",
+                                lambda h=host, w=wid, fi=f_idx: open_workspace_in_kitty(
+                                    h, w, target_os_wid='new', focus_tab_idx=fi
+                                ),
+                                exit_on_ok=True,
+                            )
                         else:
                             enter_hosts_picker('new', 'New Window')
                     elif ev == 'CHAR:c':
@@ -1733,10 +2126,14 @@ def run_tui(
                                 st.target_session_name = cur_item['session_name']
                                 st.color_idx = pool.index(cur_col) if cur_col in pool else 0
                                 st.mode = 'pick_color'
+                        elif cur_item and cur_item.get('kind') == 'tab':
+                            st.set_toast('Select the session row to change color', 'info')
                     elif ev == 'CHAR:d':
                         if cur_item and cur_item.get('kind') == 'session':
                             if not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be detached', 'info')
+                            elif not cur_item.get('attached_here'):
+                                st.set_toast('Session is not attached in Kitty', 'info')
                             else:
                                 ow_id = cur_item['os_wid']
                                 sname = cur_item['session_name']
@@ -1750,6 +2147,8 @@ def run_tui(
                                     ),
                                     refresh_tree_after=True,
                                 )
+                        elif cur_item and cur_item.get('kind') == 'tab':
+                            st.set_toast('Select the session row to detach', 'info')
                     elif ev == 'CHAR:e':
                         if cur_item and cur_item.get('kind') == 'session':
                             if not cur_item.get('is_shpool'):
@@ -1760,6 +2159,8 @@ def run_tui(
                                 st.target_ws_name = cur_item['ws_name']
                                 st.input_buf = st.target_ws_name
                                 st.mode = 'prompt_rename'
+                        elif cur_item and cur_item.get('kind') == 'tab':
+                            st.set_toast('Select the session row to rename', 'info')
                     elif ev in ('CHAR:x', 'DELETE'):
                         if cur_item and cur_item.get('kind') == 'session':
                             if not cur_item.get('is_shpool'):
@@ -1769,27 +2170,66 @@ def run_tui(
                                 st.target_ws_id = cur_item['ws_id']
                                 st.target_ws_name = cur_item['ws_name']
                                 st.mode = 'confirm_kill'
+                        elif cur_item and cur_item.get('kind') == 'tab':
+                            st.set_toast('Select the session row to kill', 'info')
                     elif ev == 'ENTER':
                         if cur_item is not None:
                             kind = cur_item.get('kind')
-                            if kind == 'window_header':
-                                enter_hosts_picker(str(cur_item['os_wid']), f"Window {cur_item.get('win_num', 1)}")
-                            elif kind == 'new_window':
-                                enter_hosts_picker('new', 'New Window')
+                            if kind == 'host_header':
+                                st.attach_target = cur_wid_str
+                                st.attach_target_label = ''
+                                enter_host(cur_item['host'])
+                            elif kind == 'other_host':
+                                enter_hosts_picker(cur_wid_str, 'Current Window')
                             elif kind == 'session':
-                                ow_id = cur_item['os_wid']
-                                sname = cur_item['session_name']
-                                tid = cur_item.get('tab_id') if not cur_item.get('is_shpool') else None
-                                label = (
-                                    f"{cur_item['host']}:{cur_item['ws_name']}"
-                                    if cur_item.get('is_shpool')
-                                    else 'local'
-                                )
-                                start_action(
-                                    f'Switching to {label}…',
-                                    lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
-                                    exit_on_ok=True,
-                                )
+                                if cur_item.get('attached_here'):
+                                    ow_id = cur_item['os_wid']
+                                    sname = cur_item['session_name']
+                                    tid = cur_item.get('tab_id') if not cur_item.get('is_shpool') else None
+                                    label = (
+                                        f"{cur_item['host']}:{cur_item['ws_name']}"
+                                        if cur_item.get('is_shpool')
+                                        else 'local'
+                                    )
+                                    start_action(
+                                        f'Switching to {label}…',
+                                        lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                        exit_on_ok=True,
+                                    )
+                                else:
+                                    host = cur_item['host']
+                                    wid = cur_item['ws_id']
+                                    wname = cur_item.get('ws_name') or wid
+                                    start_action(
+                                        f'Attaching {host}:{wname}…',
+                                        lambda h=host, w=wid, tw=cur_wid_str: open_workspace_in_kitty(
+                                            h, w, target_os_wid=tw
+                                        ),
+                                        exit_on_ok=True,
+                                    )
+                            elif kind == 'tab':
+                                if cur_item.get('attached_here'):
+                                    ow_id = cur_item['os_wid']
+                                    sname = cur_item['session_name']
+                                    tid = cur_item.get('tab_id')
+                                    label = cur_item.get('title') or cur_item.get('ws_name') or 'tab'
+                                    start_action(
+                                        f'Jumping to {label}…',
+                                        lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                        exit_on_ok=True,
+                                    )
+                                else:
+                                    host = cur_item['host']
+                                    wid = cur_item['ws_id']
+                                    wname = cur_item.get('ws_name') or wid
+                                    f_idx = cur_item.get('tab_idx')
+                                    start_action(
+                                        f'Attaching {host}:{wname}…',
+                                        lambda h=host, w=wid, tw=cur_wid_str, fi=f_idx: open_workspace_in_kitty(
+                                            h, w, target_os_wid=tw, focus_tab_idx=fi
+                                        ),
+                                        exit_on_ok=True,
+                                    )
                     need_render = True
                 elif st.view == 'hosts':
                     items = st.filtered_hosts()
