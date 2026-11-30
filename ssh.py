@@ -313,6 +313,7 @@ def _build_ssh_cmd(
     remote_dir: str | None,
     connect_timeout: int,
     ws_id: str | None = None,
+    resurrect_cmd: str | None = None,
 ) -> list[str]:
     cmd = [ssh_bin, '-t']
     if connect_timeout > 0:
@@ -361,6 +362,8 @@ def _build_ssh_cmd(
         env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
     if remote_dir:
         env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
+    if resurrect_cmd:
+        env_parts.append(f'KMUX_RESURRECT_CMD={shlex.quote(resurrect_cmd)}')
 
     ctl_setup = ''
     if ctl_remote_sock:
@@ -377,7 +380,16 @@ def _build_ssh_cmd(
         f'{ctl_setup}'
         '[ -n "${KMUX_TARGET_DIR:-}" ] && cd "$KMUX_TARGET_DIR" 2>/dev/null || true; '
         'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
-        '[ -x "$b" ] && exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '
+        'if [ -x "$b" ]; then '
+        'if [ -n "${KMUX_RESURRECT_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
+        'sh_bin="${SHELL:-/bin/bash}"; '
+        'case "${sh_bin##*/}" in '
+        'fish) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval $argv[1]; exec fish -l\' -- "$KMUX_RESURRECT_CMD" ;; '
+        '*) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval "$1"; exec "${SHELL:-/bin/bash}" -l\' _ "$KMUX_RESURRECT_CMD" ;; '
+        'esac; '
+        'fi; '
+        'exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '
+        'fi; '
         'done; echo "zmx not found" >&2; exit 127'
     )
     cmd.append('env ' + ' '.join(env_parts) + ' sh -c ' + shlex.quote(remote_script))
@@ -725,6 +737,7 @@ def _run_local_loop(
     remote_dir: str | None = None,
     ws_id: str | None = None,
     client_id: str | None = None,
+    resurrect_cmd: str | None = None,
 ) -> int:
     zmx_bin = _find_local_zmx()
     if not zmx_bin:
@@ -762,6 +775,28 @@ def _run_local_loop(
     _tag_kitty_remote('local', eff_session)
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
+    if resurrect_cmd:
+        already_live = False
+        try:
+            lr = subprocess.run(
+                [zmx_bin, 'list', '--short'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                env=_local_zmx_env(),
+                check=False,
+            )
+            if lr.returncode == 0:
+                already_live = eff_session in _parse_zmx_list_names(lr.stdout)
+        except Exception:
+            already_live = False
+        if not already_live:
+            sh_bin = os.environ.get('SHELL') or '/bin/bash'
+            if os.path.basename(sh_bin) == 'fish':
+                cmd.extend([sh_bin, '-i', '-c', 'eval $argv[1]; exec fish -l', '--', resurrect_cmd])
+            else:
+                cmd.extend([sh_bin, '-i', '-c', 'eval "$1"; exec "${SHELL:-/bin/bash}" -l', '_', resurrect_cmd])
 
     prev_int = signal.signal(signal.SIGINT, _ignore_sigint_in_parent)
     rc = 0
@@ -830,6 +865,7 @@ def run_loop(
     connect_timeout: int = 10,
     ws_id: str | None = None,
     client_id: str | None = None,
+    resurrect_cmd: str | None = None,
 ) -> int:
     if _is_local_host(host):
         return _run_local_loop(
@@ -838,6 +874,7 @@ def run_loop(
             remote_dir=remote_dir,
             ws_id=ws_id,
             client_id=client_id,
+            resurrect_cmd=resurrect_cmd,
         )
     kitten_bin = _find_kitten()
     ssh_bin = _find_ssh()
@@ -888,7 +925,11 @@ def run_loop(
         while not terminated[0]:
             attempt += 1
             _tag_kitty_remote(host, session)
-            cmd = _build_ssh_cmd(ssh_bin, host, session, auto, remote_dir, connect_timeout, ws_id=ws_id)
+            eff_resurrect = resurrect_cmd if attempt == 1 else None
+            cmd = _build_ssh_cmd(
+                ssh_bin, host, session, auto, remote_dir, connect_timeout,
+                ws_id=ws_id, resurrect_cmd=eff_resurrect,
+            )
 
             if attempt > 1 and sys.stdout.isatty():
                 sys.stdout.write(
@@ -1033,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--connect-timeout', type=int, default=10, help='SSH ConnectTimeout in seconds (default: 10)')
     parser.add_argument('--ws-id', dest='ws_id', default=None, help='Workspace ID for takeover detection')
     parser.add_argument('--client-id', dest='client_id', default=None, help='Client lease ID for takeover detection')
+    parser.add_argument('--resurrect-cmd', dest='resurrect_cmd', default=None, help='Command to relaunch if zmx session does not exist')
     parser.add_argument('host', help='SSH host alias (e.g. devbox)')
     ns = parser.parse_args(argv)
 
@@ -1049,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
         connect_timeout=ns.connect_timeout,
         ws_id=ns.ws_id,
         client_id=ns.client_id,
+        resurrect_cmd=ns.resurrect_cmd,
     )
 
 

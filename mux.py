@@ -238,9 +238,10 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
         for p in (t.get('panes') or [])
     )
     if not any_live:
-        # Either freshly created (no PTYs started yet) or remote rebooted: keep existing
-        # first tab's pane if brand-new (gen == 1), otherwise ensure at least 1 valid tab.
+        # Either freshly created (no PTYs started yet) or remote rebooted: keep all
+        # saved tabs/panes and flag `_resurrecting` so allowlisted commands relaunch.
         if tabs_in and (tabs_in[0].get('panes') or []):
+            ws['_resurrecting'] = True
             return ws
         seq = max(1, int(ws.get('next_pane_seq') or 1))
         ws['next_pane_seq'] = seq + 1
@@ -309,6 +310,7 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
 
     ws['tabs'] = new_tabs
     ws['active_tab_idx'] = max(0, min(new_active_tab, len(new_tabs) - 1))
+    ws['_resurrecting'] = False
     return ws
 
 
@@ -826,6 +828,28 @@ def serialize_tab_manager_to_workspace(
     active_tab = getattr(tm, 'active_tab', None)
     active_tab_idx = 0
 
+    # Non-blocking lookup of cached per-session CWDs and foreground commands
+    cached_cwds: dict[str, str] = {}
+    cached_cmds: dict[str, tuple[str, str]] = {}
+    with suppress(Exception):
+        from . import config as mux_config
+    with suppress(Exception):
+        tmod = sys.modules.get('kitty_mux.telemetry')
+        if tmod is not None and hasattr(tmod, 'get_host_telemetry'):
+            tm_metrics = tmod.get_host_telemetry(host)
+            if isinstance(tm_metrics, dict):
+                if isinstance(tm_metrics.get('session_cwds'), dict):
+                    cached_cwds.update(tm_metrics['session_cwds'])
+                if isinstance(tm_metrics.get('session_cmds'), dict):
+                    cached_cmds.update(tm_metrics['session_cmds'])
+    with suppress(Exception):
+        tbmod = sys.modules.get('kitty_mux.tab_bar')
+        if tbmod is not None:
+            if hasattr(tbmod, 'get_cached_session_cwds'):
+                cached_cwds.update(tbmod.get_cached_session_cwds(host))
+            if hasattr(tbmod, 'get_cached_session_cmds'):
+                cached_cmds.update(tbmod.get_cached_session_cmds(host))
+
     for tab in getattr(tm, 'tabs', ()):
         if not _tab_belongs_to_session(tab, sname, host, ws_id, shpool_state_mod):
             continue
@@ -850,14 +874,20 @@ def serialize_tab_manager_to_workspace(
             id_map[w.id] = norm_id
             if active_win is not None and w.id == active_win.id:
                 active_pid = norm_id
+            pane_cwd = (ctx.get('cwd') or cached_cwds.get(sess) or '').strip()
             pane_obj: dict[str, Any] = {
                 'id': norm_id,
                 'shpool_session': sess,
-                'cwd': (ctx.get('cwd') or '').strip(),
+                'cwd': pane_cwd,
             }
             pin_icon = (uv.get('pin_icon') or '').strip()
             if pin_icon:
                 pane_obj['pin_icon'] = pin_icon
+            cmd_info = cached_cmds.get(sess)
+            if cmd_info and 'mux_config' in locals():
+                res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1])
+                if res_cmd:
+                    pane_obj['cmd'] = res_cmd
             panes.append(pane_obj)
 
         if not panes:
@@ -985,6 +1015,9 @@ def build_kitty_session_text(host: str, ws_data: dict[str, Any], client_id: str 
                 parts.extend(['--client-id', shlex.quote(eff_client_id)])
             if cwd:
                 parts.extend(['--dir', shlex.quote(cwd)])
+            resurrect_cmd = (pane.get('cmd') or '').strip()
+            if ws_data.get('_resurrecting') and resurrect_cmd:
+                parts.extend(['--resurrect-cmd', shlex.quote(resurrect_cmd)])
             parts.append(shlex.quote(host))
             lines.append(' '.join(parts))
             if pid == active_pid:

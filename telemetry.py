@@ -413,6 +413,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; esac; '
         '    done; '
         '    [ -n "$s" ] && [ -n "$p" ] && d=$(readlink "/proc/$p/cwd" 2>/dev/null || true) && [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
+        '    [ -n "$s" ] && [ -n "$p" ] && c=$(ps -o comm=,args= --ppid "$p" 2>/dev/null | head -n 1) && [ -n "$c" ] && printf "SESS_CMD %s %s\\n" "$s" "$c"; '
         '  done; '
         'else '
         '  for p in /proc/[0-9]*; do '
@@ -457,6 +458,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         disk_pct: int | None = None
         os_id: str | None = None
         sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
+        session_cmds: dict[str, tuple[str, str]] = {}
         ws_owners: dict[str, dict[str, Any]] = {}
 
         for raw_line in res.stdout.splitlines():
@@ -496,6 +498,14 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
                             prev_sc = sess_cwd_by_pid.get(sc_sess)
                             if prev_sc is None or sc_pid < prev_sc[0]:
                                 sess_cwd_by_pid[sc_sess] = (sc_pid, sc_dir)
+            elif tag == 'SESS_CMD':
+                cm_parts = rest.split(None, 2)
+                if len(cm_parts) >= 2:
+                    cm_sess = cm_parts[0].strip()
+                    cm_comm = cm_parts[1].strip()
+                    cm_args = cm_parts[2].strip() if len(cm_parts) > 2 else cm_comm
+                    if cm_sess and cm_comm:
+                        session_cmds[cm_sess] = (cm_comm, cm_args)
             elif tag == 'WS_OWNERS':
                 with suppress(Exception):
                     parsed_ws = json.loads(rest.strip())
@@ -529,6 +539,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
             'load1': load1,
             'os_id': os_id,
             'session_cwds': session_cwds,
+            'session_cmds': session_cmds,
             'ws_owners': ws_owners,
             'updated_at': time.monotonic(),
             'ok': True,

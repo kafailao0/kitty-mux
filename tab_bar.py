@@ -126,9 +126,21 @@ _REMOTE_OS_CACHE: dict[str, str] = {}
 _REMOTE_OS_INFLIGHT: set[str] = set()
 _REMOTE_OS_LOCK = threading.Lock()
 _REMOTE_SESS_CWD_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_REMOTE_SESS_CMD_CACHE: dict[str, dict[str, tuple[str, str]]] = {}
 _REMOTE_SESS_CWD_INFLIGHT: set[str] = set()
 _REMOTE_SESS_CWD_LOCK = threading.Lock()
 _REMOTE_SESS_CWD_TTL = 10.0
+
+
+def get_cached_session_cwds(host: str) -> dict[str, str]:
+    with _REMOTE_SESS_CWD_LOCK:
+        entry = _REMOTE_SESS_CWD_CACHE.get(host)
+        return dict(entry[1]) if entry is not None else {}
+
+
+def get_cached_session_cmds(host: str) -> dict[str, tuple[str, str]]:
+    with _REMOTE_SESS_CWD_LOCK:
+        return dict(_REMOTE_SESS_CMD_CACHE.get(host) or {})
 
 ICON_ZOOM = '\U000f004c'     # 󰁌
 ICON_BELL = '\U000f009a'     # 󰂚
@@ -552,6 +564,7 @@ def _probe_remote_session_cwds_async(host: str) -> None:
 
     def _worker() -> None:
         by_pid: dict[str, tuple[int, str]] = {}
+        cmds: dict[str, tuple[str, str]] = {}
         probe_cmd = (
             'sh -c \''
             'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
@@ -562,7 +575,8 @@ def _probe_remote_session_cwds_async(host: str) -> None:
             '    for tok in $line; do '
             '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; esac; '
             '    done; '
-            '    [ -n "$s" ] && [ -n "$p" ] && d=$(readlink "/proc/$p/cwd" 2>/dev/null || true) && [ -n "$d" ] && printf "%s %s %s\\n" "$p" "$s" "$d"; '
+            '    [ -n "$s" ] && [ -n "$p" ] && d=$(readlink "/proc/$p/cwd" 2>/dev/null || true) && [ -n "$d" ] && printf "CWD %s %s %s\\n" "$p" "$s" "$d"; '
+            '    [ -n "$s" ] && [ -n "$p" ] && c=$(ps -o comm=,args= --ppid "$p" 2>/dev/null | head -n 1) && [ -n "$c" ] && printf "CMD %s %s\\n" "$s" "$c"; '
             '  done; '
             'else '
             '  for p in /proc/[0-9]*; do '
@@ -570,7 +584,7 @@ def _probe_remote_session_cwds_async(host: str) -> None:
             '    s=$({ tr "\\0" "\\n" < "$p/environ"; } 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
             '    [ -n "$s" ] || continue; '
             '    d=$(readlink "$p/cwd" 2>/dev/null || true); '
-            '    [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
+            '    [ -n "$d" ] && printf "CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
             '  done; '
             'fi'
             '\''
@@ -595,16 +609,26 @@ def _probe_remote_session_cwds_async(host: str) -> None:
             )
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
-                    parts = line.strip().split(None, 2)
-                    if len(parts) == 3:
-                        with suppress(ValueError):
-                            pid = int(parts[0])
-                            sess = parts[1].strip()
-                            cwd = parts[2].strip()
-                            if sess and cwd.startswith('/'):
-                                prev = by_pid.get(sess)
-                                if prev is None or pid < prev[0]:
-                                    by_pid[sess] = (pid, cwd)
+                    s_line = line.strip()
+                    if s_line.startswith('CWD '):
+                        parts = s_line[4:].split(None, 2)
+                        if len(parts) == 3:
+                            with suppress(ValueError):
+                                pid = int(parts[0])
+                                sess = parts[1].strip()
+                                cwd = parts[2].strip()
+                                if sess and cwd.startswith('/'):
+                                    prev = by_pid.get(sess)
+                                    if prev is None or pid < prev[0]:
+                                        by_pid[sess] = (pid, cwd)
+                    elif s_line.startswith('CMD '):
+                        cparts = s_line[4:].split(None, 2)
+                        if len(cparts) >= 2:
+                            csess = cparts[0].strip()
+                            ccomm = cparts[1].strip()
+                            cargs = cparts[2].strip() if len(cparts) > 2 else ccomm
+                            if csess and ccomm:
+                                cmds[csess] = (ccomm, cargs)
         except Exception:
             pass
         cwds = {s: d for s, (_, d) in by_pid.items()}
@@ -618,6 +642,7 @@ def _probe_remote_session_cwds_async(host: str) -> None:
                 merged.update(cwds)
                 changed = merged != prev_cwds
                 _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), merged)
+                _REMOTE_SESS_CMD_CACHE[host] = cmds
             elif prev_entry is not None:
                 # Keep previous known CWDs on transient SSH hiccup; retry after TTL
                 _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), prev_cwds)

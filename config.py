@@ -43,6 +43,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
             'agy': 'agy -c',
         },
     },
+    'resurrect': {
+        'enabled': True,
+        'commands': [
+            'nvim',
+            'vim',
+            'vi',
+            'htop',
+            'btop',
+            'lazygit',
+            'yazi',
+            'ranger',
+            'claude',
+            'codex',
+            'opencode',
+            'gemini',
+            'aider',
+        ],
+        'overrides': {
+            'claude': 'claude --continue',
+            'codex': 'codex resume --last',
+        },
+    },
     'hotkeys': {
         'descriptions': {},
     },
@@ -132,6 +154,27 @@ def _parse_toml_value(raw: str) -> Any:
     return s.strip('"\'')
 
 
+def _split_toml_kv(line: str) -> tuple[str, str] | None:
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == '\\':
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == '=':
+            return (line[:idx], line[idx + 1 :])
+    return None
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
     """Minimal TOML subset parser for Python < 3.11 (tables, strings, bools, ints, lists)."""
     root: dict[str, Any] = {}
@@ -151,8 +194,9 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
                     cur[part] = nxt
                 cur = nxt
             continue
-        if '=' in line:
-            key, val = line.split('=', 1)
+        kv = _split_toml_kv(line)
+        if kv is not None:
+            key, val = kv
             k = key.strip().strip('"\'')
             cur[k] = _parse_toml_value(val)
     return root
@@ -214,3 +258,49 @@ def feature_enabled(name: str, default: bool = True) -> bool:
     feats = cfg.get('features') or {}
     val = feats.get(name, default)
     return bool(val)
+
+
+def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
+    """Match a pane's foreground `(comm, cmdline)` against `[resurrect]` allowlist/overrides."""
+    cfg = load_config()
+    rcfg = cfg.get('resurrect') or {}
+    if not bool(rcfg.get('enabled', True)):
+        return ''
+    overrides = rcfg.get('overrides') or {}
+    allowlist = {str(c).strip() for c in (rcfg.get('commands') or ()) if str(c).strip()}
+
+    comm_base = os.path.basename((comm or '').strip().lstrip('-'))
+    raw_cmd = (cmdline or '').strip()
+    argv0_raw = ''
+    argv0_base = ''
+    if raw_cmd:
+        first_tok = raw_cmd.split(None, 1)[0]
+        argv0_raw = first_tok
+        argv0_base = os.path.basename(first_tok.lstrip('-'))
+
+    if isinstance(overrides, dict):
+        for cand in (comm_base, argv0_base):
+            if cand and cand in overrides:
+                val = str(overrides[cand] or '').strip()
+                if val:
+                    return val
+        if raw_cmd:
+            for k, v in overrides.items():
+                ks = str(k or '')
+                if ks.startswith('re:') and len(ks) > 3:
+                    val = str(v or '').strip()
+                    if not val:
+                        continue
+                    with suppress(re.error):
+                        if re.search(ks[3:], raw_cmd):
+                            return val
+
+    if argv0_base and argv0_base in allowlist:
+        if raw_cmd and '\n' not in raw_cmd and '\r' not in raw_cmd and len(raw_cmd) <= 512 and not argv0_raw.startswith('/tmp/'):
+            return raw_cmd
+        return argv0_base
+
+    if comm_base and comm_base in allowlist:
+        return comm_base
+
+    return ''
