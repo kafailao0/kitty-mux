@@ -335,26 +335,27 @@ def _run_autosave(boss: Boss) -> None:
         log_error(f'kitty_mux session_prefill: autosave failed: {err}')
 
 
+_AUTOSAVE_DEBOUNCE_GEN: int = 0
+
+
 def _cancel_autosave_debounce() -> None:
-    global _AUTOSAVE_DEBOUNCE_TIMER_ID
-    if _AUTOSAVE_DEBOUNCE_TIMER_ID is not None:
-        with suppress(Exception):
-            remove_timer(_AUTOSAVE_DEBOUNCE_TIMER_ID)
-        _AUTOSAVE_DEBOUNCE_TIMER_ID = None
+    global _AUTOSAVE_DEBOUNCE_GEN
+    _AUTOSAVE_DEBOUNCE_GEN += 1
 
 
 def _schedule_autosave(boss: Boss) -> None:
-    global _AUTOSAVE_DEBOUNCE_TIMER_ID
+    global _AUTOSAVE_DEBOUNCE_GEN
     if is_logout_in_progress() or _launched_with_explicit_session_or_cmd(boss):
         return
-    _cancel_autosave_debounce()
+    _AUTOSAVE_DEBOUNCE_GEN += 1
+    gen = _AUTOSAVE_DEBOUNCE_GEN
 
     def _fire(_timer_id: int | None) -> None:
-        global _AUTOSAVE_DEBOUNCE_TIMER_ID
-        _AUTOSAVE_DEBOUNCE_TIMER_ID = None
+        if _AUTOSAVE_DEBOUNCE_GEN != gen:
+            return
         _run_autosave(boss)
 
-    _AUTOSAVE_DEBOUNCE_TIMER_ID = add_timer(_fire, AUTOSAVE_DEBOUNCE_SECONDS, False)
+    add_timer(_fire, AUTOSAVE_DEBOUNCE_SECONDS, False)
 
 
 def _cleanup_logout_prefill(_timer_id: int | None = None) -> None:

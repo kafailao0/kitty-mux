@@ -48,7 +48,7 @@ _FALLBACK_OWNER_POLL_STALE_SECONDS = 10.0
 _TIMER_STARTED = False
 _LAST_SEEN_TELEMETRY_VERSION = -1
 _LAST_SEEN_PLUGIN_DIRTY_VERSION = -1
-_WS_SAVE_TIMERS: dict[int, int] = {}
+_WS_SAVE_GEN: dict[int, int] = {}
 _WS_LAST_SAVED_SIG: dict[int, str] = {}
 _AUTO_REATTACH_DONE = False
 _FALLBACK_POLL_INFLIGHT: set[str] = set()
@@ -178,10 +178,9 @@ def _sync_local_agent_states(boss: Boss) -> bool:
 # --- Workspace persistence & takeover ---
 
 def _cancel_ws_save_timer(os_wid: int) -> None:
-    tid = _WS_SAVE_TIMERS.pop(os_wid, None)
-    if tid is not None:
-        with suppress(Exception):
-            remove_timer(tid)
+    # Invalidate pending one-shot debounce callbacks via generation counter
+    # (avoids calling glfwRemoveTimer on Cocoa one-shot NSTimers, which can SIGSEGV).
+    _WS_SAVE_GEN[os_wid] = _WS_SAVE_GEN.get(os_wid, 0) + 1
 
 
 def schedule_workspace_save(boss: Boss, os_wid: int | None) -> None:
@@ -190,14 +189,15 @@ def schedule_workspace_save(boss: Boss, os_wid: int | None) -> None:
     meta = shpool_state.get_os_window_workspace(os_wid)
     if not meta or meta.get('detached') or meta.get('detaching'):
         return
-    _cancel_ws_save_timer(os_wid)
+    gen = _WS_SAVE_GEN.get(os_wid, 0) + 1
+    _WS_SAVE_GEN[os_wid] = gen
 
-    def _fire(tid: int) -> None:
-        if _WS_SAVE_TIMERS.get(os_wid) == tid:
-            _WS_SAVE_TIMERS.pop(os_wid, None)
+    def _fire(_tid: int | None) -> None:
+        if _WS_SAVE_GEN.get(os_wid) != gen:
+            return
         _flush_workspace_save(boss, os_wid)
 
-    _WS_SAVE_TIMERS[os_wid] = add_timer(_fire, _WORKSPACE_SAVE_DEBOUNCE_SECONDS, False)
+    add_timer(_fire, _WORKSPACE_SAVE_DEBOUNCE_SECONDS, False)
 
 
 def _flush_workspace_save(boss: Boss, os_wid: int) -> None:
@@ -536,7 +536,7 @@ def on_quit(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         with suppress(Exception):
             shpool_state.save_open_workspaces_snapshot(boss)
         shpool_state.mark_all_workspaces_detaching()
-        for os_wid in list(_WS_SAVE_TIMERS):
+        for os_wid in list(_WS_SAVE_GEN):
             _cancel_ws_save_timer(os_wid)
 
 
