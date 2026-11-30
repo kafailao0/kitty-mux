@@ -20,6 +20,7 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 import tty
 import unicodedata
 from typing import Any
@@ -472,48 +473,135 @@ def _short_cwd(path: str) -> str:
     return '/'.join(parts[-2:]) if len(parts) > 1 else parts[0]
 
 
+ICON_TABS = '\U000f04e9'      # 󰓩
+ICON_PANES = '\uebc8'         # 
+ICON_WIN = '\uf2d0'           # 
+ICON_SYNC = '\U000f0450'      # 󰑐
+ICON_DETACHED = '\U000f0338'  # 󰌸
+ICON_OWNER = '\U000f0004'     # 󰀄
+ICON_REMOTE = '\U000f08c0'    # 󰣀
+ICON_LOCAL_FALLBACK = '\U000f0322'  # 󰌢
+
+REMOTE_OS_ICONS = {
+    'ubuntu': '\uf31b',
+    'debian': '\uf306',
+    'arch': '\uf303',
+    'cachyos': '\uf303',
+    'endeavouros': '\uf322',
+    'manjaro': '\uf312',
+    'fedora': '\uf30a',
+    'nixos': '\uf313',
+    'alpine': '\uf300',
+    'darwin': '\uf179',
+    'macos': '\uf179',
+    'linux': '\uf17c',
+}
+
+
+def _detect_local_os_icon() -> str:
+    if sys.platform == 'darwin':
+        return REMOTE_OS_ICONS['darwin']
+    try:
+        if os.path.exists('/etc/os-release'):
+            os_id = ''
+            id_like: list[str] = []
+            with open('/etc/os-release', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('ID='):
+                        os_id = re.sub(r'[^a-zA-Z0-9._-]', '', line.split('=', 1)[1]).lower()
+                    elif line.startswith('ID_LIKE='):
+                        raw = line.split('=', 1)[1].strip().strip('"').strip("'")
+                        id_like = [tok.lower() for tok in raw.split() if tok]
+            if os_id in REMOTE_OS_ICONS:
+                return REMOTE_OS_ICONS[os_id]
+            for like in id_like:
+                if like in REMOTE_OS_ICONS:
+                    return REMOTE_OS_ICONS[like]
+    except OSError:
+        pass
+    if sys.platform.startswith('linux'):
+        return REMOTE_OS_ICONS['linux']
+    return ICON_LOCAL_FALLBACK
+
+
+ICON_LOCAL = _detect_local_os_icon()
+
+
+def _os_icon_for_host(host: str, os_id: str = '') -> str:
+    if host == 'local' or shpool_state.is_local_host(host):
+        return ICON_LOCAL
+    oid = (os_id or '').strip().lower()
+    if oid:
+        if oid in REMOTE_OS_ICONS:
+            return REMOTE_OS_ICONS[oid]
+        for key, icon in REMOTE_OS_ICONS.items():
+            if key in oid:
+                return icon
+    hlow = (host or '').strip().lower()
+    for key, icon in REMOTE_OS_ICONS.items():
+        if key in hlow:
+            return icon
+    return ICON_REMOTE
+
+
 REMOTE_WS_CACHE_FILE = os.path.expanduser('~/.local/state/kitty/remote-ws-cache.json')
 REMOTE_WS_CACHE_TTL = 60.0
 
 
-def _load_remote_ws_cache() -> dict[str, list[dict[str, Any]]]:
+def _load_remote_ws_cache() -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     try:
         with open(REMOTE_WS_CACHE_FILE, encoding='utf-8') as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return {}
+            return ({}, {})
         now = time.time()
-        out: dict[str, list[dict[str, Any]]] = {}
+        ws_out: dict[str, list[dict[str, Any]]] = {}
+        os_out: dict[str, str] = {}
         for host, entry in data.items():
             if not isinstance(entry, dict):
                 continue
             ts = float(entry.get('ts') or 0.0)
             rows = entry.get('workspaces')
+            oid = (entry.get('os_id') or '').strip().lower()
+            if oid:
+                os_out[str(host)] = oid
             if isinstance(rows, list) and (now - ts) <= REMOTE_WS_CACHE_TTL:
-                out[str(host)] = rows
-        return out
+                ws_out[str(host)] = rows
+        return (ws_out, os_out)
     except Exception:
-        return {}
+        return ({}, {})
 
 
-def _save_remote_ws_cache(by_host: dict[str, list[dict[str, Any]]]) -> None:
+def _save_remote_ws_cache(
+    by_host: dict[str, list[dict[str, Any]]],
+    os_by_host: dict[str, str] | None = None,
+) -> None:
     try:
         parent = os.path.dirname(REMOTE_WS_CACHE_FILE)
         os.makedirs(parent, mode=0o700, exist_ok=True)
         now = time.time()
-        payload = {h: {'ts': now, 'workspaces': rows} for h, rows in by_host.items()}
+        os_map = os_by_host or {}
+        all_hosts = set(by_host.keys()) | set(os_map.keys())
+        payload = {
+            h: {
+                'ts': now,
+                'workspaces': by_host.get(h, []),
+                'os_id': os_map.get(h, ''),
+            }
+            for h in all_hosts
+        }
         with open(REMOTE_WS_CACHE_FILE, 'w', encoding='utf-8') as f:
             json.dump(payload, f, separators=(',', ':'))
     except OSError:
         pass
 
 
-def _list_remote_workspaces_passive(host: str) -> list[dict[str, Any]] | None:
+def _list_remote_workspaces_passive(host: str) -> tuple[list[dict[str, Any]] | None, str]:
     """List remote workspaces ONLY if ControlMaster is already alive (never wakes sleeping hosts)."""
     if not host or shpool_state.is_local_host(host):
-        return None
+        return (None, '')
     if not shpool_state.is_control_master_alive(host):
-        return None
+        return (None, '')
     ok, data, _err = shpool_mux._run_remote_mux(
         host,
         ['list'],
@@ -522,14 +610,16 @@ def _list_remote_workspaces_passive(host: str) -> list[dict[str, Any]] | None:
         allow_wake=False,
     )
     if not ok:
-        return None
+        return (None, '')
     rows = data.get('workspaces')
-    return rows if isinstance(rows, list) else None
+    os_id = (data.get('os_id') or '').strip().lower()
+    return (rows if isinstance(rows, list) else None, os_id)
 
 
 def query_host_tree(
     current_os_wid: int | None = None,
     remote_ws_by_host: dict[str, list[dict[str, Any]]] | None = None,
+    remote_os_by_host: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Build Group-by-Host tree combining live Kitty windows, local zmx workspaces, and cached/remote workspaces."""
     target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
@@ -556,6 +646,7 @@ def query_host_tree(
 
     # host -> list of session dicts
     by_host: dict[str, list[dict[str, Any]]] = {}
+    host_os: dict[str, str] = dict(remote_os_by_host or {})
     open_ws_keys: set[tuple[str, str]] = set()
     focused_hosts: set[str] = set()
     win_num = 0
@@ -594,6 +685,9 @@ def query_host_tree(
                 wid = (uv.get('shpool_ws_id') or '').strip()
                 wname = (uv.get('shpool_ws_name') or '').strip()
                 rcwd = (uv.get('remote_cwd') or '').strip()
+                ros = (uv.get('remote_os') or '').strip().lower()
+                if h and ros and not host_os.get(h):
+                    host_os[h] = ros
                 if h and wid:
                     found_host = found_host or h
                     found_ws_id = found_ws_id or wid
@@ -614,6 +708,7 @@ def query_host_tree(
                         'session_key': f'open:{ow_id}:{sname}',
                         'os_wid': ow_id,
                         'win_num': win_num,
+                        'in_current_win': is_current,
                         'attached_here': True,
                         'is_shpool': True,
                         'host': found_host,
@@ -671,6 +766,7 @@ def query_host_tree(
                         'session_key': f'open:{ow_id}:__local__',
                         'os_wid': ow_id,
                         'win_num': win_num,
+                        'in_current_win': is_current,
                         'attached_here': True,
                         'is_shpool': False,
                         'host': 'local',
@@ -819,7 +915,11 @@ def query_host_tree(
                 (s.get('ws_name') or '').lower(),
             ),
         )
-        groups.append({'host': h, 'sessions': s_list})
+        groups.append({
+            'host': h,
+            'os_icon': _os_icon_for_host(h, host_os.get(h, '')),
+            'sessions': s_list,
+        })
     return (groups, None)
 
 
@@ -932,7 +1032,9 @@ class _TuiState:
 
         self.host_groups: list[dict[str, Any]] = []
         self.expanded_sessions: set[str] = set()
-        self.remote_ws_cache: dict[str, list[dict[str, Any]]] = _load_remote_ws_cache()
+        ws_cache, os_cache = _load_remote_ws_cache()
+        self.remote_ws_cache: dict[str, list[dict[str, Any]]] = ws_cache
+        self.remote_os_cache: dict[str, str] = os_cache
         self.remote_syncing: bool = False
         self.tree_error: str | None = None
         self.tree_idx: int = 0
@@ -1014,6 +1116,7 @@ class _TuiState:
                 out.append({
                     'kind': 'host_header',
                     'host': host,
+                    'os_icon': grp.get('os_icon') or _os_icon_for_host(host),
                     'session_count': len(grp.get('sessions') or []),
                 })
                 out.extend(matched_rows)
@@ -1074,11 +1177,7 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
     target_badge = f' → {st.attach_target_label}' if st.attach_target_label else ''
     if st.view == 'tree':
-        host_cnt = len(st.host_groups)
-        sess_cnt = sum(len(g.get('sessions') or []) for g in st.host_groups)
-        sync_tag = ' · syncing…' if st.remote_syncing else ''
-        right_label = f'{host_cnt} host{"s" if host_cnt != 1 else ""} · {sess_cnt} sess{sync_tag}'
-        right_styled = f'{FG_YELLOW if st.remote_syncing else FG_OVERLAY0}{right_label}{RST}'
+        right_styled = f'{FG_YELLOW}{ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
         max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
         title = f'{FG_TEXT}{BOLD}{_truncate_plain("Sessions", max_title)}{RST}'
     elif st.view == 'hosts':
@@ -1140,7 +1239,8 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
 
                 if kind == 'host_header':
                     h_name = item.get('host', '')
-                    left_t = f'▾ {h_name}'
+                    os_ic = item.get('os_icon') or _os_icon_for_host(h_name)
+                    left_t = f'▾ {os_ic} {h_name}' if os_ic else f'▾ {h_name}'
                     right_t = '[n] new'
                     if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
                         mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
@@ -1174,7 +1274,7 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                     if t_cwd and t_cwd != t_title and inner_avail >= 30:
                         right_bits.append(_truncate_plain(t_cwd, min(20, max(8, inner_avail // 3))))
                     if t_pc > 1:
-                        right_bits.append(f'{t_pc}p')
+                        right_bits.append(f'{ICON_PANES} {t_pc}')
                     right_plain = '  '.join(right_bits)
                     act_mark = f' {FG_GREEN}●' if t_act else ''
                     act_w = 2 if t_act else 0
@@ -1196,11 +1296,9 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                     is_focused = bool(item.get('is_focused'))
                     detached = bool(item.get('detached'))
                     owner_host = (item.get('owner_host') or '').strip()
-                    win_num = int(item.get('win_num') or 0)
                     tc = int(item.get('tabs_count') or 0)
                     pc = int(item.get('panes_count') or 0)
-                    meta_cnt = f'{tc}t·{pc}p'
-                    summary = (item.get('summary') or '').strip()
+                    meta_cnt = f'{ICON_TABS} {tc} {ICON_PANES} {pc}'
                     exp_glyph = (
                         ('▾' if item.get('_expanded') else '▸')
                         if item.get('_expandable')
@@ -1214,51 +1312,46 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                         if not attached_here:
                             dot = f'{scolor}●'
                             if owner_host:
-                                badge = f'on {owner_host}'
+                                badge = f'{ICON_OWNER} {owner_host}'
                                 badge_fg = FG_YELLOW
                             else:
-                                badge = 'detached'
+                                badge = f'{ICON_DETACHED} detached'
                                 badge_fg = FG_OVERLAY0
                             nfg = f'{scolor}{BOLD}' if selected else scolor
                         elif detached:
                             dot = f'{FG_YELLOW}●'
-                            badge = f'Win {win_num} detached' if win_num else 'detached'
+                            badge = f'{ICON_DETACHED} detached'
                             badge_fg = FG_YELLOW
                             nfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
                         elif is_active:
                             dot = f'{scolor}●'
-                            badge = f'Win {win_num} ★' if is_focused else f'Win {win_num}'
-                            badge_fg = scolor if is_focused else FG_SUBTEXT0
+                            badge = ''
+                            badge_fg = FG_OVERLAY0
                             nfg = f'{scolor}{BOLD}'
                         else:
                             dot = f'{scolor}●'
-                            badge = f'Win {win_num}' if win_num else ''
+                            badge = ''
                             badge_fg = FG_OVERLAY0
                             nfg = f'{scolor}{BOLD}' if selected else scolor
                     else:
                         s_label = 'unmanaged'
                         dot = f'{FG_TEAL}●'
-                        badge = f'Win {win_num} ★' if is_focused else f'Win {win_num}'
-                        badge_fg = FG_TEAL if is_focused else FG_OVERLAY0
+                        badge = ''
+                        badge_fg = FG_OVERLAY0
                         nfg = f'{FG_TEAL}{BOLD}' if (selected or is_active) else FG_TEAL
 
-                    # Indented: "  ▸ ● label   summary  2t·2p  badge"
+                    # Indented: "  ▸ ● label        󰓩 2  3   2"
                     indent = '  '
                     prefix_w = len(indent) + 4  # "  ▸ ● "
                     inner_avail = max(10, avail - prefix_w)
-                    right_parts: list[str] = []
-                    if summary and inner_avail >= 32:
-                        right_parts.append(_truncate_plain(summary, min(18, max(8, inner_avail // 3))))
-                    right_parts.append(meta_cnt)
-                    right_plain = '  '.join(right_parts)
-                    badge_str = f'  {badge}' if badge else ''
-                    right_total_w = _vis_len(right_plain) + _vis_len(badge_str)
+                    badge_str = f' {badge}' if badge else ''
+                    right_total_w = _vis_len(meta_cnt) + _vis_len(badge_str)
                     label_max = max(8, inner_avail - right_total_w - 2)
                     label_t = _truncate_plain(s_label, label_max)
                     mid_gap = max(2, inner_avail - _vis_len(label_t) - right_total_w)
                     row = (
                         f' {pointer} {bg}{indent}{FG_OVERLAY0}{exp_glyph} {bg}{dot} {bg}{nfg}{label_t}{bg}'
-                        f'{" " * mid_gap}{FG_OVERLAY0}{right_plain}{bg}{badge_fg}{badge_str}{RST}'
+                        f'{" " * mid_gap}{FG_OVERLAY0}{meta_cnt}{bg}{badge_fg}{badge_str}{RST}'
                     )
                     card_rows.append(_pad_box_line(row, inner_w, bg=bg))
     elif st.view == 'hosts':
@@ -1568,7 +1661,12 @@ def run_tui(
         cur_wid = _read_current_os_wid()
         with st.lock:
             cache_snap = {h: list(rows) for h, rows in st.remote_ws_cache.items()}
-        groups, err = query_host_tree(current_os_wid=cur_wid, remote_ws_by_host=cache_snap)
+            os_snap = dict(st.remote_os_cache)
+        groups, err = query_host_tree(
+            current_os_wid=cur_wid,
+            remote_ws_by_host=cache_snap,
+            remote_os_by_host=os_snap,
+        )
         with st.lock:
             st.host_groups = groups
             st.tree_error = err
@@ -1612,13 +1710,13 @@ def run_tui(
         notify()
 
         def coordinator() -> None:
-            results: dict[str, list[dict[str, Any]] | None] = {}
+            results: dict[str, tuple[list[dict[str, Any]] | None, str]] = {}
             res_lock = threading.Lock()
 
             def probe(host: str) -> None:
-                rows = _list_remote_workspaces_passive(host)
+                res = _list_remote_workspaces_passive(host)
                 with res_lock:
-                    results[host] = rows
+                    results[host] = res
 
             threads = [threading.Thread(target=probe, args=(h,), daemon=True) for h in candidates]
             for t in threads:
@@ -1630,15 +1728,19 @@ def run_tui(
                 if gen != sync_gen[0]:
                     return
                 updated = False
-                for h, rows in results.items():
+                for h, (rows, os_id) in results.items():
+                    if os_id and st.remote_os_cache.get(h) != os_id:
+                        st.remote_os_cache[h] = os_id
+                        updated = True
                     if rows is not None:
                         if st.remote_ws_cache.get(h) != rows:
                             st.remote_ws_cache[h] = rows
                             updated = True
                 cache_to_save = {h: list(r) for h, r in st.remote_ws_cache.items()}
+                os_to_save = dict(st.remote_os_cache)
                 st.remote_syncing = False
             if updated:
-                _save_remote_ws_cache(cache_to_save)
+                _save_remote_ws_cache(cache_to_save, os_to_save)
                 refresh_tree(select_active=False)
             notify()
 

@@ -315,7 +315,7 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
 # --- Remote SSH JSON operations (stateless, zero daemon) ---
 
 _REMOTE_PY_HELPER = r'''
-import glob, json, os, subprocess, sys, tempfile, time
+import glob, json, os, re, subprocess, sys, tempfile, time
 
 op = sys.argv[1]
 ws_dir = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
@@ -423,7 +423,19 @@ if op == 'list':
         except Exception:
             continue
     items.sort(key=lambda x: (-x['updated_at'], x['name'].lower()))
-    print(json.dumps({'ok': True, 'workspaces': items, 'live_sessions': sorted(live.keys())}))
+    os_id = ''
+    try:
+        if os.path.exists('/etc/os-release'):
+            with open('/etc/os-release', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('ID='):
+                        os_id = re.sub(r'[^a-zA-Z0-9._-]', '', line.split('=', 1)[1]).lower()
+                        break
+        if not os_id:
+            os_id = os.uname().sysname.lower()
+    except Exception:
+        os_id = ''
+    print(json.dumps({'ok': True, 'os_id': os_id, 'workspaces': items, 'live_sessions': sorted(live.keys())}))
 
 elif op == 'create':
     payload = json.loads(sys.stdin.read())
