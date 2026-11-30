@@ -979,6 +979,17 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         shpool_mux.detach_workspace_session(boss, int(raw_wid), sname, shpool_state)
         return
 
+    if action == 'set_session_color':
+        if len(args) < 4:
+            return
+        sname, color = args[2].strip(), args[3].strip().lower()
+        if sname and color:
+            shpool_state.set_session_color(sname, color)
+            for tm_c in boss.all_tab_managers:
+                with suppress(Exception):
+                    tm_c.mark_tab_bar_dirty()
+        return
+
     if action in ('cycle_workspace', 'prev_workspace'):
         os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
         if action == 'prev_workspace':

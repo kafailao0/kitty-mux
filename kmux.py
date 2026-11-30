@@ -85,11 +85,34 @@ FG_MAUVE = _fg(0xCB, 0xA6, 0xF7)
 FG_GREEN = _fg(0xA6, 0xE3, 0xA1)
 FG_TEAL = _fg(0x94, 0xE2, 0xD5)
 FG_PEACH = _fg(0xFA, 0xB3, 0x87)
+FG_PINK = _fg(0xF5, 0xC2, 0xE7)
+FG_MAROON = _fg(0xEB, 0xA0, 0xAC)
 FG_YELLOW = _fg(0xF9, 0xE2, 0xAF)
 FG_RED = _fg(0xF3, 0x8B, 0xA8)
 
 BG_SURFACE0 = _bg(0x31, 0x32, 0x44)
 BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
+
+_COLOR_FG: dict[str, str] = {
+    'blue': FG_BLUE,
+    'mauve': FG_MAUVE,
+    'green': FG_GREEN,
+    'peach': FG_PEACH,
+    'pink': FG_PINK,
+    'lavender': FG_LAVENDER,
+    'maroon': FG_MAROON,
+    'teal': FG_TEAL,
+}
+_COLOR_BG: dict[str, str] = {
+    'blue': _bg(0x89, 0xB4, 0xFA),
+    'mauve': _bg(0xCB, 0xA6, 0xF7),
+    'green': _bg(0xA6, 0xE3, 0xA1),
+    'peach': _bg(0xFA, 0xB3, 0x87),
+    'pink': _bg(0xF5, 0xC2, 0xE7),
+    'lavender': _bg(0xB4, 0xBE, 0xFE),
+    'maroon': _bg(0xEB, 0xA0, 0xAC),
+    'teal': _bg(0x94, 0xE2, 0xD5),
+}
 
 _ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
 
@@ -426,6 +449,11 @@ def detach_session_in_kitty(os_wid: int, session_name: str) -> tuple[bool, str]:
     return _kitty_action(['detach_session', str(os_wid), session_name])
 
 
+def set_session_color_in_kitty(session_name: str, color: str) -> tuple[bool, str]:
+    shpool_state.set_session_color(session_name, color)
+    return _kitty_action(['set_session_color', session_name, color])
+
+
 def _short_cwd(path: str) -> str:
     p = (path or '').strip()
     if not p:
@@ -515,6 +543,7 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
                 key = (found_host, found_ws_id)
                 grp = shpool_groups.get(key)
                 if grp is None:
+                    sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
                     grp = {
                         'kind': 'session',
                         'os_wid': ow_id,
@@ -523,7 +552,8 @@ def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, A
                         'host': found_host,
                         'ws_id': found_ws_id,
                         'ws_name': found_ws_name or found_ws_id,
-                        'session_name': shpool_state.make_kitty_session_name(found_host, found_ws_id),
+                        'session_name': sname,
+                        'color': shpool_state.get_or_assign_session_color(sname),
                         'tab_id': t_id,
                         'tabs_count': 0,
                         'panes_count': 0,
@@ -715,12 +745,14 @@ class _TuiState:
         self.ws_scroll: int = 0
         self.ws_filter: str = ''
 
-        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill'
+        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color'
         self.mode: str = 'normal'
         self.input_buf: str = ''
         self.target_host: str = ''
         self.target_ws_id: str = ''
         self.target_ws_name: str = ''
+        self.target_session_name: str = ''
+        self.color_idx: int = 0
 
         self.busy_msg: str = ''
         self.toast: str = ''
@@ -920,26 +952,27 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
 
                     if is_shpool:
                         s_label = f"{item['host']}:{item['ws_name']}"
+                        scolor = _COLOR_FG.get(item.get('color') or '', FG_BLUE)
                         if detached:
                             dot = f'{FG_YELLOW}○'
                             badge = 'detached'
                             badge_fg = FG_YELLOW
                         elif is_focused:
-                            dot = f'{FG_GREEN}●'
+                            dot = f'{scolor}●'
                             badge = 'active'
-                            badge_fg = FG_GREEN
+                            badge_fg = scolor
                         elif is_active:
-                            dot = f'{FG_BLUE}●'
+                            dot = f'{scolor}●'
                             badge = ''
                             badge_fg = FG_OVERLAY0
                         else:
-                            dot = f'{FG_OVERLAY0}○'
+                            dot = f'{scolor}○'
                             badge = ''
                             badge_fg = FG_OVERLAY0
                         nfg = f'{FG_TEXT}{BOLD}' if (selected or is_focused) else FG_TEXT
                     else:
                         s_label = 'local'
-                        dot = f'{FG_SUBTEXT0}●' if is_active else f'{FG_OVERLAY0}○'
+                        dot = f'{FG_TEAL}●' if is_active else f'{FG_TEAL}○'
                         badge = 'unmanaged'
                         badge_fg = FG_OVERLAY0
                         nfg = f'{FG_TEXT}{BOLD}' if selected else FG_SUBTEXT0
@@ -1093,6 +1126,17 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     elif st.mode == 'confirm_kill':
         msg = _truncate_plain(f"Kill workspace '{st.target_ws_name}' & all its shells? [y/N]", box_w)
         status_line = f'{left_pad}{FG_RED}{BOLD}{msg}{RST}'
+    elif st.mode == 'pick_color':
+        pool = shpool_state.SESSION_COLOR_POOL
+        swatches: list[str] = []
+        for idx, cname in enumerate(pool):
+            fg_c = _COLOR_FG.get(cname, FG_TEXT)
+            bg_c = _COLOR_BG.get(cname, BG_MAUVE)
+            if idx == st.color_idx:
+                swatches.append(f'{bg_c}{FG_CRUST}{BOLD} {cname} {RST}')
+            else:
+                swatches.append(f'{fg_c}●{RST}{FG_OVERLAY0}{cname}{RST}')
+        status_line = f'{left_pad}{FG_SUBTEXT0}Color: {RST}' + ' '.join(swatches)
     elif st.busy_msg:
         status_line = f'{left_pad}{FG_YELLOW}{_truncate_plain(st.busy_msg, box_w)}{RST}'
     elif st.toast:
@@ -1107,15 +1151,17 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('Enter', 'confirm'), ('Esc', 'cancel'), ('^U', 'clear')]
     elif st.mode == 'confirm_kill':
         hints = [('y', 'kill'), ('n/Esc', 'cancel')]
+    elif st.mode == 'pick_color':
+        hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
         hints = [
             ('Enter', 'switch'),
-            ('a', 'attach here'),
+            ('a', 'attach'),
             ('o', 'new win'),
+            ('c', 'color'),
             ('d', 'detach'),
             ('e', 'rename'),
             ('x', 'kill'),
-            ('/', 'filter'),
             ('q', 'quit'),
         ]
     elif st.view == 'hosts':
@@ -1590,6 +1636,33 @@ def run_tui(
                     need_render = True
                     continue
 
+                if st.mode == 'pick_color':
+                    pool = shpool_state.SESSION_COLOR_POOL
+                    if ev in ('LEFT', 'CHAR:h', 'UP', 'CHAR:k'):
+                        st.color_idx = (st.color_idx - 1) % len(pool)
+                    elif ev in ('RIGHT', 'CHAR:l', 'DOWN', 'CHAR:j', 'CHAR:c'):
+                        st.color_idx = (st.color_idx + 1) % len(pool)
+                    elif ev == 'ENTER':
+                        chosen = pool[st.color_idx % len(pool)]
+                        sname = st.target_session_name
+                        st.mode = 'normal'
+                        if sname:
+                            for it in st.tree_items:
+                                if it.get('kind') == 'session' and it.get('session_name') == sname:
+                                    it['color'] = chosen
+                            start_action(
+                                f'Setting color to {chosen}…',
+                                lambda sn=sname, col=chosen: (
+                                    (lambda r: (r[0], f'Color set to {col}' if r[0] else r[1]))(
+                                        set_session_color_in_kitty(sn, col)
+                                    )
+                                ),
+                            )
+                    elif ev == 'ESC':
+                        st.mode = 'normal'
+                    need_render = True
+                    continue
+
                 if st.mode == 'confirm_kill':
                     if ev in ('CHAR:y', 'CHAR:Y'):
                         host = st.target_host or st.host
@@ -1651,6 +1724,16 @@ def run_tui(
                             enter_hosts_picker(str(ow_id), f'Window {wn}')
                         else:
                             enter_hosts_picker('new', 'New Window')
+                    elif ev == 'CHAR:c':
+                        if cur_item and cur_item.get('kind') == 'session':
+                            if not cur_item.get('is_shpool'):
+                                st.set_toast('Local unmanaged tabs use teal', 'info')
+                            else:
+                                pool = shpool_state.SESSION_COLOR_POOL
+                                cur_col = cur_item.get('color') or ''
+                                st.target_session_name = cur_item['session_name']
+                                st.color_idx = pool.index(cur_col) if cur_col in pool else 0
+                                st.mode = 'pick_color'
                     elif ev == 'CHAR:d':
                         if cur_item and cur_item.get('kind') == 'session':
                             if not cur_item.get('is_shpool'):

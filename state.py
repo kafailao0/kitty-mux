@@ -32,6 +32,124 @@ _WS_OWNERS_CACHE: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
 _WS_OWNERS_VERSION: int = 0
 
 OPEN_WORKSPACES_FILE = os.path.expanduser('~/.local/state/kitty/open-workspaces.json')
+SESSION_COLORS_FILE = os.path.expanduser('~/.local/state/kitty/session-colors.json')
+
+# Distinct Catppuccin Mocha accents for workspace sessions (teal is reserved for local,
+# yellow is reserved for detached/alert states).
+SESSION_COLOR_POOL: tuple[str, ...] = (
+    'blue',
+    'mauve',
+    'green',
+    'peach',
+    'pink',
+    'lavender',
+    'maroon',
+)
+_SESSION_COLORS: dict[str, str] = globals().get('_SESSION_COLORS', {})
+_SESSION_COLORS_MTIME: float = -1.0
+
+
+def _load_session_colors_locked() -> None:
+    global _SESSION_COLORS_MTIME
+    try:
+        st = os.stat(SESSION_COLORS_FILE)
+        mtime = st.st_mtime
+    except OSError:
+        return
+    if mtime == _SESSION_COLORS_MTIME:
+        return
+    try:
+        with open(SESSION_COLORS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cleaned = {
+                str(k).strip(): str(v).strip().lower()
+                for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            }
+            _SESSION_COLORS.clear()
+            _SESSION_COLORS.update(cleaned)
+        _SESSION_COLORS_MTIME = mtime
+    except Exception:
+        pass
+
+
+def _save_session_colors_locked() -> None:
+    global _SESSION_COLORS_MTIME
+    try:
+        parent = os.path.dirname(SESSION_COLORS_FILE)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.sess-colors-', dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(_SESSION_COLORS, f, indent=2, sort_keys=True)
+            os.replace(tmp, SESSION_COLORS_FILE)
+            _SESSION_COLORS_MTIME = os.stat(SESSION_COLORS_FILE).st_mtime
+        except Exception:
+            with suppress(OSError):
+                os.unlink(tmp)
+    except OSError:
+        pass
+
+
+def get_session_color(session_name: str | None) -> str | None:
+    """Return the assigned Catppuccin color name for `session_name`, or None if unassigned."""
+    sname = (session_name or '').strip()
+    if not sname:
+        return None
+    with _LOCK:
+        _load_session_colors_locked()
+        return _SESSION_COLORS.get(sname)
+
+
+def get_or_assign_session_color(session_name: str | None) -> str:
+    """Return `session_name`'s color, auto-assigning the first unused pool color if needed."""
+    sname = (session_name or '').strip()
+    if not sname:
+        return 'teal'
+    with _LOCK:
+        _load_session_colors_locked()
+        existing = _SESSION_COLORS.get(sname)
+        if existing:
+            return existing
+        # Prefer a color not used by any known session first, then not used by any active session
+        active_snames = {sn for (_ow, sn) in _WORKSPACES.keys()}
+        used_active = {_SESSION_COLORS[sn] for sn in active_snames if sn in _SESSION_COLORS}
+        used_all = set(_SESSION_COLORS.values())
+        chosen = ''
+        for cand in SESSION_COLOR_POOL:
+            if cand not in used_all:
+                chosen = cand
+                break
+        if not chosen:
+            for cand in SESSION_COLOR_POOL:
+                if cand not in used_active:
+                    chosen = cand
+                    break
+        if not chosen:
+            chosen = SESSION_COLOR_POOL[len(_SESSION_COLORS) % len(SESSION_COLOR_POOL)]
+        _SESSION_COLORS[sname] = chosen
+        _save_session_colors_locked()
+        return chosen
+
+
+def set_session_color(session_name: str, color: str) -> str:
+    """Explicitly assign `color` to `session_name` and persist to disk."""
+    sname = (session_name or '').strip()
+    cname = (color or '').strip().lower()
+    if not sname or not cname:
+        return ''
+    with _LOCK:
+        _load_session_colors_locked()
+        _SESSION_COLORS[sname] = cname
+        _save_session_colors_locked()
+    return cname
+
+
+def all_session_colors() -> dict[str, str]:
+    with _LOCK:
+        _load_session_colors_locked()
+        return dict(_SESSION_COLORS)
 
 
 def make_kitty_session_name(host: str, ws_id: str) -> str:

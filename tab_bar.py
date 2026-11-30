@@ -23,6 +23,7 @@ from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb
 
 from . import config as mux_config
 from . import plugins as mux_plugins
+from . import state as mux_state
 from . import tab_bar_helper as ws_tab_helper
 from . import telemetry
 
@@ -184,6 +185,16 @@ def _host_accent(host: str | None) -> int:
                     return parsed
     idx = sum(ord(c) for c in host) % len(HOST_ACCENT_PALETTE)
     return HOST_ACCENT_PALETTE[idx]
+
+
+def _session_accent(session_name: str | None, host: str | None) -> int:
+    """Resolve the Catppuccin accent color for a workspace session (from the color pool)."""
+    if session_name:
+        cname = mux_state.get_or_assign_session_color(session_name)
+        parsed = _parse_color(cname)
+        if parsed is not None:
+            return parsed
+    return _host_accent(host)
 
 
 def _bar_bg(draw_data: DrawData) -> int:
@@ -643,7 +654,7 @@ def _build_left_workspace_pill(
             if ws_name
             else f'{icon} {short_host}{count_suffix}'
         )
-        return ([(chip_text, C_CRUST, True)], _host_accent(host))
+        return ([(chip_text, C_CRUST, True)], _session_accent(chip.get('session_name'), host))
 
     host = chip['host']
     accent = _host_accent(host)
@@ -942,7 +953,12 @@ def draw_tab(
         else None
     ) or telemetry.get_os_window_workspace(draw_data.os_window_id)
     chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
-    chip_accent = C_YELLOW if (ws_meta and ws_meta.get('detached')) else _host_accent(chip_host)
+    chip_sname = (
+        (ws_meta.get('session_name') or (f"{ws_meta['host']}:{ws_meta['ws_id']}" if ws_meta.get('ws_id') else ''))
+        if ws_meta
+        else None
+    )
+    chip_accent = C_YELLOW if (ws_meta and ws_meta.get('detached')) else _session_accent(chip_sname, chip_host)
 
     # Far-left OS / workspace chip (+ optional external left chips) before tab 1
     if index == 1:
