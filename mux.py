@@ -874,7 +874,7 @@ def serialize_tab_manager_to_workspace(
             id_map[w.id] = norm_id
             if active_win is not None and w.id == active_win.id:
                 active_pid = norm_id
-            pane_cwd = (ctx.get('cwd') or cached_cwds.get(sess) or '').strip()
+            pane_cwd = (cached_cwds.get(sess) or ctx.get('cwd') or '').strip()
             pane_obj: dict[str, Any] = {
                 'id': norm_id,
                 'shpool_session': sess,
@@ -1054,6 +1054,9 @@ def open_workspace_in_new_os_window(
     eff_cid = client_id or cid
     ws_id = ws_data['id']
     sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+    with suppress(Exception):
+        from . import ctl_server
+        ctl_server.ensure_host_server(boss, host)
     raw = build_kitty_session_text(host, ws_data, client_id=eff_cid)
     sessions = list(parse_session(raw, get_options()))
     if not sessions:
@@ -1168,6 +1171,10 @@ def open_workspace_in_os_window(
     ws_id = ws_data['id']
     sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
 
+    with suppress(Exception):
+        from . import ctl_server
+        ctl_server.ensure_host_server(boss, host)
+
     raw = build_kitty_session_text(host, ws_data, client_id=eff_cid)
     sessions = list(parse_session(raw, get_options()))
     if not sessions:
@@ -1274,6 +1281,10 @@ def rebuild_workspace_in_os_window(
     eff_cid = client_id or cid
     ws_id = ws_data['id']
     sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+
+    with suppress(Exception):
+        from . import ctl_server
+        ctl_server.ensure_host_server(boss, host)
 
     old_tabs = [
         t for t in getattr(tm, 'tabs', ())

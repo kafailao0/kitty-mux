@@ -411,9 +411,9 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
     elif ctx['host']:
         short_host = _display_host(ctx['host'])
         sess = (ctx['session'] or '').strip()
-        remote_cwd = ctx['cwd']
-        if not remote_cwd and sess:
-            remote_cwd = _resolve_remote_session_cwd(ctx['host'], sess)
+        remote_cwd = _resolve_remote_session_cwd(ctx['host'], sess) if sess else None
+        if not remote_cwd:
+            remote_cwd = ctx['cwd']
         ws = _workspace_or_dir(remote_cwd)
         uv_active = (getattr(active_win, 'user_vars', None) or {}) if active_win is not None else {}
         is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))

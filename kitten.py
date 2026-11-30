@@ -330,6 +330,10 @@ def _launch_remote_shpool(
     ws_name: str | None = None,
     client_id: str | None = None,
 ) -> None:
+    if host:
+        with suppress(Exception):
+            from kitty_mux import ctl_server
+            ctl_server.ensure_host_server(boss, host)
     launch_args: list[str] = [
         f'--type={launch_type}',
         f'--var=shpool_host={host}',
@@ -601,6 +605,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             from kitty_mux import ctl_server
             ctl_server.stop_all_servers()
             ctl_server = importlib.reload(ctl_server)
+            if 'kitty_mux.watcher' in sys.modules:
+                sys.modules['kitty_mux.watcher'].ctl_server = ctl_server
             ctl_server.sync_servers_for_boss(boss)
         return
 
@@ -641,6 +647,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             from kitty_mux import ctl_server
             ctl_server.stop_all_servers()
             ctl_server = importlib.reload(ctl_server)
+            if 'kitty_mux.watcher' in sys.modules:
+                sys.modules['kitty_mux.watcher'].ctl_server = ctl_server
             ctl_server.sync_servers_for_boss(boss)
         return
 
@@ -706,47 +714,78 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             with suppress(Exception):
                 tm.mark_tab_bar_dirty()
 
-        # Pass 1: active alerts / notifications / done / needs_input / error
-        for offset in range(1, n + 1):
-            cand = tabs[(cur_idx + offset) % n]
-            alert_win = None
-            for w in getattr(cand, 'windows', ()):
+        # Classify each tab into high-priority vs low-priority (matching tmux-notify cycle tiers):
+        #   High: bells, unread notifications, done/needs_input/error agents,
+        #         pin_badge in ('0m', 'now'), or notify_priority == 'high'
+        #   Low:  running agents, numeric pin_badge (pending items), non-empty tab_badge,
+        #         or notify_priority == 'low'
+        #   Suppressed: notify_suppress == '1' or notify_priority == 'none'
+        _badge_num_re = re.compile(r'^[1-9][0-9]*$')
+        _title_badge_re = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
+
+        def _classify_tab(cand_tab: Any) -> tuple[Any, Any]:
+            high_w = None
+            low_w = None
+            t_title = (getattr(cand_tab, 'name', '') or getattr(cand_tab, 'title', '') or '').strip()
+            for w in getattr(cand_tab, 'windows', ()):
                 if getattr(w, 'destroyed', False):
                     continue
                 uv = getattr(w, 'user_vars', None) or {}
-                if (uv.get('notify_suppress') or '').strip() == '1':
+                nprio = (uv.get('notify_priority') or '').strip().lower()
+                if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':
                     continue
                 st = (uv.get('agent_status') or '').strip()
                 in_grace = telemetry.is_window_in_shpool_attach_grace(w)
-                if st == 'running' or in_grace:
-                    continue
-                if (
-                    getattr(w, 'needs_attention', False)
-                    or telemetry.get_notification(w.id) is not None
-                    or st in ('done', 'needs_input', 'error')
-                ):
-                    alert_win = w
-                    break
-            if alert_win is not None:
-                _jump_to(cand, alert_win)
-                return
+                pbadge = (uv.get('pin_badge') or '').strip()
+                if not pbadge:
+                    w_title = (getattr(w, 'title', '') or '').strip() or t_title
+                    m_tb = _title_badge_re.search(w_title)
+                    if m_tb:
+                        pbadge = m_tb.group(1)
+                tbadge = (uv.get('tab_badge') or '').strip()
 
-        # Pass 2: fallback to next running agent (matching tmux Alt+W)
+                is_high = False
+                is_low = False
+                if not in_grace and st != 'running':
+                    if (
+                        getattr(w, 'needs_attention', False)
+                        or telemetry.get_notification(w.id) is not None
+                        or st in ('done', 'needs_input', 'error')
+                    ):
+                        is_high = True
+                if pbadge in ('0m', 'now') or nprio == 'high':
+                    is_high = True
+                if (
+                    st == 'running'
+                    or bool(_badge_num_re.match(pbadge))
+                    or bool(tbadge)
+                    or nprio == 'low'
+                ):
+                    is_low = True
+
+                if is_high and high_w is None:
+                    high_w = w
+                if is_low and low_w is None:
+                    low_w = w
+            return (high_w, low_w)
+
+        # Pass 1: high-priority alerts
         for offset in range(1, n + 1):
             cand = tabs[(cur_idx + offset) % n]
-            running_win = None
-            for w in getattr(cand, 'windows', ()):
-                if getattr(w, 'destroyed', False):
-                    continue
-                uv = getattr(w, 'user_vars', None) or {}
-                if (uv.get('agent_status') or '').strip() == 'running':
-                    running_win = w
-                    break
-            if running_win is not None:
-                _jump_to(cand, running_win)
+            hw, _lw = _classify_tab(cand)
+            if hw is not None:
+                _jump_to(cand, hw)
                 return
 
-        _notify(boss, target_window_id, 'Kitty', 'No active alerts or running agents')
+        # Pass 2: low-priority (pending item badges, countdowns, running agents)
+        for offset in range(1, n + 1):
+            cand = tabs[(cur_idx + offset) % n]
+            _hw, lw = _classify_tab(cand)
+            if lw is not None:
+                _jump_to(cand, lw)
+                return
+
+        _notify(boss, target_window_id, 'Kitty', 'No active alerts, pending items, or running agents')
         return
 
     if action == 'link_picker':
@@ -1161,6 +1200,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             from kitty_mux import ctl_server
             ctl_server.stop_all_servers()
             ctl_server = importlib.reload(ctl_server)
+            if 'kitty_mux.watcher' in sys.modules:
+                sys.modules['kitty_mux.watcher'].ctl_server = ctl_server
             ctl_server.sync_servers_for_boss(boss)
         return
 
