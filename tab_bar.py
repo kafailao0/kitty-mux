@@ -947,10 +947,10 @@ def draw_tab(
     active_win = _active_window_for_os_window(draw_data.os_window_id)
     active_ctx = telemetry.detect_remote_context(active_win)
     ws_meta = (
-        telemetry.get_workspace_for_window(active_win)
+        mux_state.get_workspace_for_window(active_win)
         if active_win is not None
-        else None
-    ) or telemetry.get_os_window_workspace(draw_data.os_window_id)
+        else mux_state.get_os_window_workspace(draw_data.os_window_id)
+    )
     chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
     chip_sname = (
         (ws_meta.get('session_name') or (f"{ws_meta['host']}:{ws_meta['ws_id']}" if ws_meta.get('ws_id') else ''))

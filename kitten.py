@@ -1158,35 +1158,30 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         direction = -1 if (len(args) > 2 and args[2].strip().lower() in ('prev', 'back', '-1')) else 1
         in_win = shpool_state.get_workspaces_in_os_window(os_wid_cur)
         tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
-        local_tab = None
+        ws_snames = {m['session_name'] for m in in_win if m.get('session_name')}
+        local_tabs: list[Any] = []
         if tm_cur is not None:
             for t in getattr(tm_cur, 'tabs', ()):
-                if not shpool_state.tab_session_name(t):
-                    local_tab = t
-                    break
-        if len(in_win) > 1 or (len(in_win) >= 1 and local_tab is not None):
-            candidates: list[tuple[int, str]] = [
-                (os_wid_cur, m['session_name']) for m in in_win if m.get('session_name')
-            ]
-            if local_tab is not None and os_wid_cur is not None:
-                candidates.append((os_wid_cur, '__local__'))
-        else:
-            candidates = [
-                (ow, sname)
-                for (ow, sname) in shpool_state.all_workspaces().keys()
-                if ow in boss.os_window_map
-            ]
+                t_sn = shpool_state.tab_session_name(t)
+                if t_sn not in ws_snames:
+                    local_tabs.append(t)
+        candidates: list[tuple[int, str]] = [
+            (os_wid_cur, m['session_name']) for m in in_win if m.get('session_name') and os_wid_cur is not None
+        ]
+        if local_tabs and os_wid_cur is not None:
+            candidates.append((os_wid_cur, '__local__'))
         if len(candidates) <= 1:
             return
-        active_meta = shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
         cur_tab = getattr(tm_cur, 'active_tab', None) if tm_cur is not None else None
         cur_t_sname = shpool_state.tab_session_name(cur_tab) if cur_tab is not None else ''
-        if cur_t_sname:
-            cur_pair = (os_wid_cur, cur_t_sname)
-        elif local_tab is not None and os_wid_cur is not None:
+        if cur_t_sname in ws_snames and os_wid_cur is not None:
+            cur_pair: tuple[int, str] | None = (os_wid_cur, cur_t_sname)
+            if cur_tab is not None:
+                shpool_state.record_session_active_tab(os_wid_cur, cur_t_sname, getattr(cur_tab, 'id', None))
+        elif local_tabs and os_wid_cur is not None:
             cur_pair = (os_wid_cur, '__local__')
-        elif active_meta and active_meta.get('session_name'):
-            cur_pair = (os_wid_cur, active_meta['session_name'])
+            if cur_tab is not None:
+                shpool_state.record_session_active_tab(os_wid_cur, '__local__', getattr(cur_tab, 'id', None))
         else:
             cur_pair = None
         try:
@@ -1195,15 +1190,32 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         except ValueError:
             nxt_ow, nxt_sname = candidates[0]
         if nxt_ow is not None:
-            if nxt_sname == '__local__' and local_tab is not None and tm_cur is not None:
+            if nxt_sname == '__local__' and local_tabs and tm_cur is not None:
+                target_local = None
+                rem_tid = shpool_state.get_session_active_tab(nxt_ow, '__local__')
+                if rem_tid is not None:
+                    target_local = next((t for t in local_tabs if getattr(t, 'id', None) == rem_tid), None)
+                if target_local is None:
+                    hist = list(getattr(tm_cur, 'active_tab_history', ()) or ())
+                    local_by_id = {getattr(t, 'id', None): t for t in local_tabs}
+                    for h_tid in reversed(hist):
+                        if h_tid in local_by_id:
+                            target_local = local_by_id[h_tid]
+                            break
+                if target_local is None:
+                    target_local = local_tabs[0]
                 with suppress(Exception):
-                    tm_cur.set_active_tab(local_tab)
+                    tm_cur.set_active_tab(target_local)
                 with suppress(Exception):
                     focus_os_window(nxt_ow)
+                with suppress(Exception):
+                    shpool_state.sync_tab_bar_filter(boss)
                 with suppress(Exception):
                     tm_cur.mark_tab_bar_dirty()
             else:
                 shpool_mux.switch_to_workspace_session(boss, nxt_ow, nxt_sname)
+                with suppress(Exception):
+                    shpool_state.sync_tab_bar_filter(boss)
         return
 
     if action == 'attach_workspace':

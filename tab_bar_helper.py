@@ -37,8 +37,8 @@ def get_workspace_chip_info(
     ws_meta = (
         state.get_workspace_for_window(active_win)
         if active_win is not None
-        else None
-    ) or state.get_os_window_workspace(os_window_id)
+        else state.get_os_window_workspace(os_window_id)
+    )
     in_win = state.get_workspaces_in_os_window(os_window_id)
     session_count = len(in_win)
     session_index = 1

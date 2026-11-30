@@ -1045,19 +1045,44 @@ def switch_to_workspace_session(
     """Instantly switch to an already-loaded Kitty native workspace session (0ms, no reconnect)."""
     from kitty.fast_data_types import focus_os_window
     from kitty.session import switch_to_session
+    from . import state as shpool_state
+
+    tm = boss.os_window_map.get(os_wid)
+    # Remember the outgoing session's active tab before switching away
+    if tm is not None:
+        cur_tab = getattr(tm, 'active_tab', None)
+        if cur_tab is not None:
+            cur_sn = shpool_state.tab_session_name(cur_tab)
+            if cur_sn and cur_sn != session_name:
+                shpool_state.record_session_active_tab(os_wid, cur_sn, getattr(cur_tab, 'id', None))
 
     switched = False
+    target_tab = None
+    if tm is not None:
+        sess_tabs = [
+            t for t in getattr(tm, 'tabs', ())
+            if shpool_state.tab_session_name(t) == session_name
+        ]
+        if sess_tabs:
+            rem_tid = shpool_state.get_session_active_tab(os_wid, session_name)
+            if rem_tid is not None:
+                target_tab = next((t for t in sess_tabs if getattr(t, 'id', None) == rem_tid), None)
+            if target_tab is None:
+                hist = list(getattr(tm, 'active_tab_history', ()) or ())
+                by_id = {getattr(t, 'id', None): t for t in sess_tabs}
+                for h_tid in reversed(hist):
+                    if h_tid in by_id:
+                        target_tab = by_id[h_tid]
+                        break
+            if target_tab is None:
+                target_tab = sess_tabs[0]
+
     with suppress(Exception):
         switched = bool(switch_to_session(boss, session_name))
-    tm = boss.os_window_map.get(os_wid)
-    if not switched and tm is not None:
-        # Fallback: focus the first tab in `tm` matching `session_name`
-        for t in getattr(tm, 'tabs', ()):
-            if getattr(t, 'active_session_name', '') == session_name:
-                with suppress(Exception):
-                    tm.set_active_tab(t)
-                    switched = True
-                break
+    if target_tab is not None and tm is not None:
+        with suppress(Exception):
+            tm.set_active_tab(target_tab)
+            switched = True
     if switched:
         with suppress(Exception):
             focus_os_window(os_wid)

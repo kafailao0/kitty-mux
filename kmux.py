@@ -29,8 +29,19 @@ _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _PKG_PARENT = os.path.dirname(_PKG_DIR)
 if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
+from kitty_mux import config as mux_config
 from kitty_mux import mux as shpool_mux
 from kitty_mux import state as shpool_state
+
+
+def _display_host(host: str) -> str:
+    h = (host or '').strip()
+    if not h:
+        return ''
+    aliases = ((mux_config.load_config().get('statusbar') or {}).get('host_aliases') or {})
+    if isinstance(aliases, dict) and h in aliases and aliases[h]:
+        return str(aliases[h]).strip()
+    return h
 
 
 def _find_kitten() -> str:
@@ -1090,13 +1101,15 @@ class _TuiState:
         out: list[dict[str, Any]] = []
         for grp in self.host_groups:
             host = grp['host']
-            host_match = bool(q) and (q in host.lower())
+            disp_host = _display_host(host)
+            host_match = bool(q) and (q in host.lower() or q in disp_host.lower())
             matched_rows: list[dict[str, Any]] = []
             for sess in grp.get('sessions') or []:
                 skey = sess.get('session_key') or ''
                 tabs = sess.get('tabs') or []
                 sess_hay = ' '.join([
                     host,
+                    disp_host,
                     sess.get('ws_name') or '',
                     sess.get('ws_id') or '',
                     sess.get('summary') or '',
@@ -1162,7 +1175,7 @@ class _TuiState:
                 ow = sess.get('os_wid')
                 if not wn or not isinstance(ow, int):
                     continue
-                lbl = f"{sess['host']}:{sess['ws_name']}" if sess.get('is_shpool') else 'local'
+                lbl = f"{_display_host(sess['host'])}:{sess['ws_name']}" if sess.get('is_shpool') else 'local'
                 cur_entry = wins_by_num.get(wn)
                 if cur_entry is None or sess.get('is_active'):
                     wins_by_num[wn] = {
@@ -1269,8 +1282,9 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
 
                 if kind == 'host_header':
                     h_name = item.get('host', '')
+                    h_disp = _display_host(h_name)
                     os_ic = item.get('os_icon') or _os_icon_for_host(h_name)
-                    left_t = f'▾ {os_ic} {h_name}' if os_ic else f'▾ {h_name}'
+                    left_t = f'▾ {os_ic} {h_disp}' if os_ic else f'▾ {h_disp}'
                     right_t = '[n] new'
                     if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
                         mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))

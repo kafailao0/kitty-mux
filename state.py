@@ -380,6 +380,24 @@ def os_window_id_for_window(window: Any) -> int | None:
     return None
 
 
+# (os_window_id, session_name) -> last active tab_id for preserving tab focus on Cmd+E
+_LAST_ACTIVE_TAB: dict[tuple[int, str], int] = {}
+
+
+def record_session_active_tab(os_wid: int | None, session_name: str, tab_id: int | None) -> None:
+    if os_wid is None or not session_name or tab_id is None:
+        return
+    with _LOCK:
+        _LAST_ACTIVE_TAB[(os_wid, session_name)] = int(tab_id)
+
+
+def get_session_active_tab(os_wid: int | None, session_name: str) -> int | None:
+    if os_wid is None or not session_name:
+        return None
+    with _LOCK:
+        return _LAST_ACTIVE_TAB.get((os_wid, session_name))
+
+
 def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
     """Resolve the workspace entry for a specific Kitty window (session-aware)."""
     if window is None:
@@ -388,15 +406,17 @@ def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
     if os_wid is None:
         return None
     sname = window_session_name(window)
+    uv = getattr(window, 'user_vars', None) or {}
     with _LOCK:
         if sname:
             meta = _WORKSPACES.get((os_wid, sname))
             if meta is not None:
                 return dict(meta)
-        # Fallback: single workspace in OS window when window isn't explicitly tagged yet
-        matches = [m for (ow, _), m in _WORKSPACES.items() if ow == os_wid]
-        if len(matches) == 1:
-            return dict(matches[0])
+        # Fallback: single workspace in OS window only when window is actually a workspace pane
+        if uv.get('shpool_ws_id') or uv.get('shpool_host'):
+            matches = [m for (ow, _), m in _WORKSPACES.items() if ow == os_wid]
+            if len(matches) == 1:
+                return dict(matches[0])
     return None
 
 
