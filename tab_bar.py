@@ -381,7 +381,7 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
             remote_cwd = _resolve_remote_session_cwd(ctx['host'], sess)
         ws = _workspace_or_dir(remote_cwd)
         uv_active = (getattr(active_win, 'user_vars', None) or {}) if active_win is not None else {}
-        is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith('ws_'))
+        is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))
         if is_ws_pane:
             label = ws or short_host
         elif sess and ws:
@@ -528,7 +528,7 @@ def _probe_remote_session_cwds_async(host: str) -> None:
                     '-o', 'BatchMode=yes',
                     '-o', 'ConnectTimeout=2',
                     host,
-                    'sh -c \'for p in /proc/[0-9]*; do [ -O "$p/environ" ] || continue; s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); [ -n "$s" ] || continue; d=$(readlink "$p/cwd" 2>/dev/null || true); [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; done\'',
+                    'sh -c \'for p in /proc/[0-9]*; do [ -O "$p/environ" ] && [ -r "$p/environ" ] || continue; s=$({ tr "\\0" "\\n" < "$p/environ"; } 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); [ -n "$s" ] || continue; d=$(readlink "$p/cwd" 2>/dev/null || true); [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; done\'',
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -561,7 +561,9 @@ def _probe_remote_session_cwds_async(host: str) -> None:
 def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
     metrics = telemetry.get_host_telemetry(host)
     if metrics and isinstance(metrics.get('session_cwds'), dict):
-        return metrics['session_cwds'].get(session)
+        found = metrics['session_cwds'].get(session)
+        if found:
+            return found
     now = time.monotonic()
     with _REMOTE_SESS_CWD_LOCK:
         cached = _REMOTE_SESS_CWD_CACHE.get(host)
