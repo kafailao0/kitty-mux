@@ -46,7 +46,7 @@ from kitty.notifications import OnlyWhen
 from kitty.utils import log_error
 
 _PKG_PARENT = (
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     if '__file__' in globals()
     else config_dir
 )

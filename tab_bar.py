@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any
 
-from kitty.fast_data_types import Screen, add_timer, get_boss, wakeup_main_loop
+from kitty.fast_data_types import Screen, get_boss
 from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb
 
 from . import config as mux_config
@@ -452,19 +452,7 @@ def _draw_twotone_pill(
 
 
 def _schedule_tab_bar_redraw() -> None:
-    def _refresh(_tid: int | None = None) -> None:
-        boss = get_boss()
-        if boss is None:
-            return
-        for tm in getattr(boss, 'all_tab_managers', ()):
-            with suppress(Exception):
-                tm.mark_tab_bar_dirty()
-
-    try:
-        add_timer(_refresh, 0.0, False)
-        wakeup_main_loop()
-    except Exception:
-        pass
+    mux_plugins.mark_tab_bars_dirty()
 
 
 def _probe_remote_os_async(host: str) -> None:

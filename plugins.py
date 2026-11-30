@@ -21,6 +21,12 @@ from . import config as mux_config
 _LOCK = threading.Lock()
 _PLUGINS: list[ModuleType] = []
 _LOADED = False
+_DIRTY_VERSION = 0
+
+
+def get_dirty_version() -> int:
+    with _LOCK:
+        return _DIRTY_VERSION
 
 
 def _log_error(msg: str) -> None:
@@ -84,26 +90,28 @@ def get_plugins() -> list[ModuleType]:
 
 
 def mark_tab_bars_dirty(boss: Any = None) -> None:
-    """Thread-safe helper for plugins to schedule a tab bar redraw."""
-    def _refresh(_tid: int | None = None) -> None:
-        b = boss
-        if b is None:
-            with suppress(Exception):
-                from kitty.fast_data_types import get_boss
-                b = get_boss()
-        if b is None:
-            return
-        for tm in getattr(b, 'all_tab_managers', ()):
-            with suppress(Exception):
-                tm.mark_tab_bar_dirty()
+    """Thread-safe helper for plugins to schedule a tab bar redraw.
 
-    try:
-        from kitty.fast_data_types import add_timer, wakeup_main_loop
-        add_timer(_refresh, 0.0, False)
-        wakeup_main_loop()
-    except Exception:
+    Safe to call from background worker threads (never calls Kitty's C `add_timer`
+    off the main thread; increments a dirty counter polled by watcher `_periodic_tick`).
+    """
+    global _DIRTY_VERSION
+    with _LOCK:
+        _DIRTY_VERSION += 1
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    b = boss
+    if b is None:
         with suppress(Exception):
-            _refresh()
+            from kitty.fast_data_types import get_boss
+            b = get_boss()
+    if b is None:
+        return
+    for tm in getattr(b, 'all_tab_managers', ()):
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
 
 
 def notify(boss: Any, title: str, body: str = '', window_id: int | None = None) -> None:

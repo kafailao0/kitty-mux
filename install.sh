@@ -38,6 +38,12 @@ TAB_BAR_SHIM="${KITTY_DIR}/tab_bar.py"
 if [[ ! -e "${TAB_BAR_SHIM}" ]]; then
   cat > "${TAB_BAR_SHIM}" <<'EOF'
 """Kitty custom tab bar entrypoint delegating to kitty_mux."""
+import sys
+from kitty.constants import config_dir
+
+if config_dir not in sys.path:
+    sys.path.insert(0, config_dir)
+
 from kitty_mux.tab_bar import draw_tab  # noqa: F401
 EOF
   echo "Created tab bar shim -> ${TAB_BAR_SHIM}"

@@ -29,7 +29,7 @@ from typing import Any
 WORKSPACE_DIR_REMOTE = '$HOME/.local/state/shpool-mux/workspaces'
 WORKSPACE_DIR_LOCAL = os.path.expanduser('~/.local/state/shpool-mux/workspaces')
 LOCAL_HOST_ALIAS = 'local'
-_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+_PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
 REATTACH_SCRIPT = os.path.join(_PKG_DIR, 'reattach.py')
 PYTHON_BIN = (

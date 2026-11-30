@@ -26,7 +26,7 @@ from kitty.notifications import OnlyWhen
 from kitty.window import Window
 
 _PKG_PARENT = (
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     if '__file__' in globals()
     else config_dir
 )
@@ -47,6 +47,7 @@ _FALLBACK_OWNER_POLL_STALE_SECONDS = 10.0
 
 _TIMER_STARTED = False
 _LAST_SEEN_TELEMETRY_VERSION = -1
+_LAST_SEEN_PLUGIN_DIRTY_VERSION = -1
 _WS_SAVE_TIMERS: dict[int, int] = {}
 _WS_LAST_SAVED_SIG: dict[int, str] = {}
 _AUTO_REATTACH_DONE = False
@@ -465,7 +466,7 @@ def _cleanup_floating_panels() -> None:
 
 
 def _periodic_tick(boss: Boss) -> None:
-    global _LAST_SEEN_TELEMETRY_VERSION
+    global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     with suppress(Exception):
         telemetry.sync_all_tab_bars(boss)
         hosts = _active_remote_hosts(boss)
@@ -485,6 +486,11 @@ def _periodic_tick(boss: Boss) -> None:
                 dirty = True
 
         if mux_plugins.dispatch_lifecycle('on_tick', boss, hosts):
+            dirty = True
+
+        pver = mux_plugins.get_dirty_version()
+        if pver != _LAST_SEEN_PLUGIN_DIRTY_VERSION:
+            _LAST_SEEN_PLUGIN_DIRTY_VERSION = pver
             dirty = True
 
         if dirty:

@@ -731,7 +731,7 @@ def _run_local_loop(
             cfg_dir = os.path.expanduser('~/.config/kitty')
             if cfg_dir not in sys.path:
                 sys.path.insert(0, cfg_dir)
-            _pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
             if _pkg_parent not in sys.path:
                 sys.path.insert(0, _pkg_parent)
             from kitty_mux import mux as shpool_mux
@@ -864,7 +864,7 @@ def run_loop(
                         cfg_dir = os.path.expanduser('~/.config/kitty')
                         if cfg_dir not in sys.path:
                             sys.path.insert(0, cfg_dir)
-                        _pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                        _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
                         if _pkg_parent not in sys.path:
                             sys.path.insert(0, _pkg_parent)
                         from kitty_mux import mux as shpool_mux

@@ -56,6 +56,13 @@ Create a thin `private_dot_config/kitty/tab_bar.py` shim in your chezmoi repo:
 
 ```python
 """Kitty custom tab bar entrypoint delegating to kitty_mux."""
+
+import sys
+from kitty.constants import config_dir
+
+if config_dir not in sys.path:
+    sys.path.insert(0, config_dir)
+
 from kitty_mux.tab_bar import draw_tab  # noqa: F401
 ```
 

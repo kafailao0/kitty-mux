@@ -145,7 +145,7 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
 def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
     actions = dict(KNOWN_ACTIONS)
     with suppress(Exception):
-        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         from kitty_mux import plugins as mux_plugins
