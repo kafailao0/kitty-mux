@@ -35,6 +35,31 @@ agent_commands = ["agy", "antigravity-cli", "claude", "codex"]
 [session_prefill.resume_commands]
 agy = "agy -c"
 
+[resurrect]
+# Auto-relaunch allowlisted commands on post-reboot workspace recovery
+enabled = true
+# Prefill non-allowlisted foreground commands at the new prompt (without executing)
+prefill_unlisted = true
+commands = ["nvim", "vim", "htop", "btop", "lazygit", "yazi", "claude", "codex"]
+[resurrect.overrides]
+claude = "claude --continue"
+codex = "codex resume --last"
+# "re:--my-flag" = "my-tool --resume"
+
+[link_picker]
+# Fallback for hosts not matched in [link_picker.hosts]: "hints" or "none"
+fallback = "hints"
+[link_picker.hosts]
+# "devbox*" = "~/.local/bin/my-link-picker --kmux-session {session} {cwd}"
+
+[open_url]
+# Per-host / per-URL-pattern browser opener (applies to mouse clicks, hints, and OSC 1337 open_url)
+# default = "~/.config/kitty/open-url --profile 'Profile 1'"
+[open_url.hosts]
+# "work-*" = "~/.config/kitty/open-url --profile Default"
+[open_url.url_patterns]
+# "^https?://([^/]+\\.)?internal\\.example\\.com(/|$)" = "~/.config/kitty/open-url --profile Default"
+
 [hotkeys]
 # Optional extra hotkey descriptions for custom bindings or plugins:
 # "kitten kitty_mux/kitten.py my_action" = ["tools", "My custom plugin action", 25]
