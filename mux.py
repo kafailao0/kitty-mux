@@ -677,7 +677,7 @@ def _run_remote_mux(
         return (False, {}, f'invalid json: {err}')
 
 
-def list_workspaces(host: str, timeout: float = 5.0) -> tuple[list[dict[str, Any]], str | None]:
+def list_workspaces(host: str, timeout: float = 12.0) -> tuple[list[dict[str, Any]], str | None]:
     ok, data, err = _run_remote_mux(host, ['list'], timeout=timeout)
     if not ok:
         return ([], err or 'failed to list workspaces')
