@@ -963,24 +963,45 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         tm_t = boss.os_window_map.get(os_wid_t)
         if tm_t is None:
             return
+        in_win_t = shpool_state.get_workspaces_in_os_window(os_wid_t)
+        ws_snames_t = {m['session_name'] for m in in_win_t if m.get('session_name')}
+        # Record outgoing session's active tab before switching
+        cur_tab_t = getattr(tm_t, 'active_tab', None)
+        if cur_tab_t is not None:
+            cur_sn_t = shpool_state.tab_session_name(cur_tab_t)
+            out_key = cur_sn_t if cur_sn_t in ws_snames_t else '__local__'
+            if out_key != sname:
+                shpool_state.record_session_active_tab(os_wid_t, out_key, getattr(cur_tab_t, 'id', None))
+
         tab_id_t = int(args[4]) if (len(args) > 4 and args[4].isdigit()) else None
         if sname == '__local__':
+            local_tabs_t = [
+                t for t in getattr(tm_t, 'tabs', ())
+                if shpool_state.tab_session_name(t) not in ws_snames_t
+            ]
             chosen_tab = None
             if tab_id_t is not None:
-                for t in getattr(tm_t, 'tabs', ()):
-                    if t.id == tab_id_t:
-                        chosen_tab = t
+                chosen_tab = next((t for t in getattr(tm_t, 'tabs', ()) if t.id == tab_id_t), None)
+            if chosen_tab is None and local_tabs_t:
+                rem_tid = shpool_state.get_session_active_tab(os_wid_t, '__local__')
+                if rem_tid is not None:
+                    chosen_tab = next((t for t in local_tabs_t if t.id == rem_tid), None)
+            if chosen_tab is None and local_tabs_t:
+                hist = list(getattr(tm_t, 'active_tab_history', ()) or ())
+                by_id = {t.id: t for t in local_tabs_t}
+                for h_tid in reversed(hist):
+                    if h_tid in by_id:
+                        chosen_tab = by_id[h_tid]
                         break
-            if chosen_tab is None:
-                for t in getattr(tm_t, 'tabs', ()):
-                    if not shpool_state.tab_session_name(t):
-                        chosen_tab = t
-                        break
+            if chosen_tab is None and local_tabs_t:
+                chosen_tab = local_tabs_t[0]
             if chosen_tab is not None:
                 with suppress(Exception):
                     tm_t.set_active_tab(chosen_tab)
             with suppress(Exception):
                 focus_os_window(os_wid_t)
+            with suppress(Exception):
+                shpool_state.sync_tab_bar_filter(boss)
             with suppress(Exception):
                 tm_t.mark_tab_bar_dirty()
             return
@@ -992,6 +1013,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                         tm_t.set_active_tab(t)
                         tm_t.mark_tab_bar_dirty()
                     break
+        with suppress(Exception):
+            shpool_state.sync_tab_bar_filter(boss)
         return
 
     if action == 'detach_session':

@@ -2386,15 +2386,14 @@ def run_tui(
                                 if cur_item.get('attached_here'):
                                     ow_id = cur_item['os_wid']
                                     sname = cur_item['session_name']
-                                    tid = cur_item.get('tab_id') if not cur_item.get('is_shpool') else None
                                     label = (
-                                        f"{cur_item['host']}:{cur_item['ws_name']}"
+                                        f"{_display_host(cur_item['host'])}:{cur_item['ws_name']}"
                                         if cur_item.get('is_shpool')
                                         else 'local'
                                     )
                                     start_action(
                                         f'Switching to {label}…',
-                                        lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                        lambda ow=ow_id, sn=sname: switch_session_in_kitty(ow, sn),
                                         exit_on_ok=True,
                                     )
                                 else:
