@@ -318,13 +318,14 @@ def _strip_map_options(rest: str) -> tuple[str, str]:
 def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str, str]]]:
     """Parse ~/.config/kitty/kitty.conf (following `include` directives) into categorized bindings."""
     raw_maps: list[tuple[str, str]] = []
+    prefix_mode_raw = ''
     resize_mode_chord = ''
     move_pane_mode_chord = ''
     kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
     visited: set[str] = set()
 
     def _parse_file(path: str) -> None:
-        nonlocal resize_mode_chord, move_pane_mode_chord, kitty_mod
+        nonlocal prefix_mode_raw, resize_mode_chord, move_pane_mode_chord, kitty_mod
         real = os.path.realpath(path)
         if real in visited or not os.path.isfile(real):
             return
@@ -349,14 +350,24 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                         continue
                     if s.startswith('map '):
                         rest = s[4:].strip()
-                        if rest.startswith('--mode '):
+                        toks = rest.split()
+                        if '--new-mode' in toks:
+                            nm_idx = toks.index('--new-mode')
+                            mname = toks[nm_idx + 1] if nm_idx + 1 < len(toks) else ''
+                            key_raw = toks[-1] if toks else ''
+                            if mname == 'prefix' and key_raw:
+                                prefix_mode_raw = key_raw
+                            elif mname == 'resize' and key_raw:
+                                full_raw = f'{prefix_mode_raw}>{key_raw}' if ('--mode' in toks and prefix_mode_raw) else key_raw
+                                resize_mode_chord = _format_chord(full_raw, kitty_mod)
+                            elif mname == 'move_pane' and key_raw:
+                                move_pane_mode_chord = _format_chord(key_raw, kitty_mod)
                             continue
-                        if rest.startswith('--new-mode '):
-                            toks = rest.split()
-                            if len(toks) >= 3 and toks[1] == 'resize':
-                                resize_mode_chord = _format_chord(toks[-1], kitty_mod)
-                            elif len(toks) >= 3 and toks[1] == 'move_pane':
-                                move_pane_mode_chord = _format_chord(toks[-1], kitty_mod)
+                        if rest.startswith('--mode '):
+                            if len(toks) >= 4 and toks[1] == 'prefix' and prefix_mode_raw:
+                                chord_raw, action = _strip_map_options(rest)
+                                if chord_raw and action and action not in ('no_op', 'pop_keyboard_mode'):
+                                    raw_maps.append((f'{prefix_mode_raw}>{chord_raw}', action))
                             continue
                         chord_raw, action = _strip_map_options(rest)
                         if chord_raw and action and action != 'no_op':

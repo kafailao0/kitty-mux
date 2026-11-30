@@ -132,6 +132,7 @@ _REMOTE_SESS_CWD_TTL = 10.0
 
 ICON_ZOOM = '\U000f004c'     # 󰁌
 ICON_BELL = '\U000f009a'     # 󰂚
+ICON_PREFIX = '\U000f030c'   # 󰌌
 ICON_CPU = '\uf4bc'          # 
 ICON_RAM = '\U000f061a'      # 󰘚
 ICON_DISK = '\U000f02ca'     # 󰋊
@@ -621,10 +622,23 @@ def _has_background_session_alert(os_window_id: int, active_sname: str) -> bool:
     return False
 
 
+def _active_keyboard_mode(os_window_id: int) -> str:
+    """Return active Kitty keyboard mode name (e.g. 'prefix', 'resize', 'move_pane') for the focused OS window."""
+    boss = get_boss()
+    if boss is None:
+        return ''
+    active_tm = getattr(boss, 'active_tab_manager', None)
+    if active_tm is None or getattr(active_tm, 'os_window_id', None) != os_window_id:
+        return ''
+    mappings = getattr(boss, 'mappings', None)
+    return (getattr(mappings, 'current_keyboard_mode_name', '') or '').strip()
+
+
 def _build_left_workspace_pill(
     os_window_id: int,
     win: Any,
     ctx: dict[str, str | None],
+    kb_mode: str = '',
 ) -> tuple[list[tuple[str, int, bool]], int]:
     chip = ws_tab_helper.get_workspace_chip_info(os_window_id, active_win=win, active_ctx=ctx)
     if chip['is_workspace']:
@@ -656,10 +670,11 @@ def _build_left_workspace_pill(
             if ws_name
             else f'{icon} {short_host}{count_suffix}'
         )
-        return ([(chip_text, C_CRUST, True)], _session_accent(chip.get('session_name'), host))
+        bg = C_YELLOW if kb_mode else _session_accent(chip.get('session_name'), host)
+        return ([(chip_text, C_CRUST, True)], bg)
 
     host = chip['host']
-    accent = _host_accent(host)
+    accent = C_YELLOW if kb_mode else _host_accent(host)
     if host:
         short_host = _display_host(host)
         icon = _remote_host_icon(win, host)
@@ -764,6 +779,18 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
     ordered_pills: list[tuple[int, int, list[tuple[str, int, bool]], int]] = []
     seq = 0
     boss = get_boss()
+
+    # 0. Active keyboard mode indicator (order=5, left of notifications — matches tmux prefix badge)
+    kb_mode = _active_keyboard_mode(os_window_id)
+    if kb_mode:
+        if kb_mode == 'prefix':
+            mode_text = f'{ICON_PREFIX}'
+        elif kb_mode == 'move_pane':
+            mode_text = f'{ICON_PREFIX} move'
+        else:
+            mode_text = f'{ICON_PREFIX} {kb_mode}'
+        ordered_pills.append((5, seq, [(mode_text, C_CRUST, True)], C_YELLOW))
+        seq += 1
 
     # 1. Notification / agent summary pill (order=10)
     tm = boss.os_window_map.get(os_window_id) if boss is not None else None
@@ -959,11 +986,16 @@ def draw_tab(
         if ws_meta
         else None
     )
-    chip_accent = C_YELLOW if (ws_meta and ws_meta.get('detached')) else _session_accent(chip_sname, chip_host)
+    kb_mode = _active_keyboard_mode(draw_data.os_window_id)
+    chip_accent = (
+        C_YELLOW
+        if (kb_mode or (ws_meta and ws_meta.get('detached')))
+        else _session_accent(chip_sname, chip_host)
+    )
 
     # Far-left OS / workspace chip (+ optional external left chips) before tab 1
     if index == 1:
-        left_segs, left_bg = _build_left_workspace_pill(draw_data.os_window_id, active_win, active_ctx)
+        left_segs, left_bg = _build_left_workspace_pill(draw_data.os_window_id, active_win, active_ctx, kb_mode=kb_mode)
         _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
         _draw_seg(screen, ' ', C_TEXT, bar_bg)
         metrics = telemetry.get_host_telemetry(active_ctx['host']) if mux_config.feature_enabled('telemetry', True) else None
