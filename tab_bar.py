@@ -675,16 +675,28 @@ def _build_left_workspace_pill(
 
     host = chip['host']
     accent = C_YELLOW if kb_mode else _host_accent(host)
+    scount = int(chip.get('session_count') or 1)
+    sidx = int(chip.get('session_index') or 1)
+    if scount > 1:
+        if scount <= 4:
+            dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
+            count_suffix = f' {dots}'
+        else:
+            count_suffix = f' ·{scount}'
+    else:
+        count_suffix = ''
+    if scount > 1 and _has_background_session_alert(os_window_id, '__local__'):
+        count_suffix += f' {ICON_BELL}'
     if host:
         short_host = _display_host(host)
         icon = _remote_host_icon(win, host)
         sess = (ctx['session'] or '').strip()
         if sess and not ws_tab_helper.is_workspace_session_name(sess):
-            chip_text = f'{icon} {short_host}:{sess}'
+            chip_text = f'{icon} {short_host}:{sess}{count_suffix}'
         else:
-            chip_text = f'{icon} {short_host}'
+            chip_text = f'{icon} {short_host}{count_suffix}'
     else:
-        chip_text = f'{ICON_LOCAL} local'
+        chip_text = f'{ICON_LOCAL} local{count_suffix}'
     return ([(chip_text, C_CRUST, True)], accent)
 
 

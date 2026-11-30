@@ -33,6 +33,7 @@ _WS_OWNERS_VERSION: int = 0
 
 OPEN_WORKSPACES_FILE = os.path.expanduser('~/.local/state/kitty/open-workspaces.json')
 SESSION_COLORS_FILE = os.path.expanduser('~/.local/state/kitty/session-colors.json')
+SESSION_ORDERS_FILE = os.path.expanduser('~/.local/state/kitty/session-orders.json')
 
 # Distinct Catppuccin Mocha accents for workspace sessions (teal is reserved for local,
 # yellow is reserved for detached/alert states).
@@ -439,6 +440,103 @@ def get_active_workspace_for_os_window(boss: Any, os_wid: int | None) -> dict[st
                 if found is not None:
                     return found
     return get_os_window_workspace(os_wid)
+
+
+# os_window_id -> ordered list of session_name (including '__local__')
+_SESSION_ORDERS: dict[int, list[str]] = {}
+_SESSION_ORDERS_LOADED = False
+
+
+def _load_session_orders_locked() -> None:
+    global _SESSION_ORDERS_LOADED
+    if _SESSION_ORDERS_LOADED:
+        return
+    _SESSION_ORDERS_LOADED = True
+    try:
+        with open(SESSION_ORDERS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if str(k).isdigit() and isinstance(v, list):
+                    _SESSION_ORDERS[int(k)] = [str(s) for s in v if s]
+    except Exception:
+        pass
+
+
+def _save_session_orders_locked() -> None:
+    try:
+        os.makedirs(os.path.dirname(SESSION_ORDERS_FILE), mode=0o700, exist_ok=True)
+        payload = {str(k): list(v) for k, v in _SESSION_ORDERS.items() if v}
+        with open(SESSION_ORDERS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, separators=(',', ':'))
+        os.chmod(SESSION_ORDERS_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def load_session_orders_disk() -> dict[int, list[str]]:
+    """Read persisted per-OS-window session orders directly from disk (for external TUI processes)."""
+    out: dict[int, list[str]] = {}
+    try:
+        with open(SESSION_ORDERS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if str(k).isdigit() and isinstance(v, list):
+                    out[int(k)] = [str(s) for s in v if s]
+    except Exception:
+        pass
+    return out
+
+
+def get_ordered_sessions_in_os_window(boss: Any, os_wid: int | None) -> list[str]:
+    """Return all live session names in `os_wid` (including '__local__' if present) in user order."""
+    if os_wid is None:
+        return []
+    in_win = get_workspaces_in_os_window(os_wid)
+    ws_snames = [m['session_name'] for m in in_win if m.get('session_name')]
+    ws_set = set(ws_snames)
+    has_local = False
+    tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid) if boss is not None else None
+    if tm is not None:
+        for t in getattr(tm, 'tabs', ()) or ():
+            if tab_session_name(t) not in ws_set:
+                has_local = True
+                break
+    live_default: list[str] = (['__local__'] if has_local else []) + ws_snames
+    live_set = set(live_default)
+    with _LOCK:
+        _load_session_orders_locked()
+        saved = list(_SESSION_ORDERS.get(os_wid) or [])
+    ordered = [s for s in saved if s in live_set]
+    for s in live_default:
+        if s not in ordered:
+            ordered.append(s)
+    return ordered
+
+
+def reorder_session_in_os_window(
+    boss: Any,
+    os_wid: int | None,
+    session_name: str,
+    delta: int,
+) -> list[str]:
+    """Move `session_name` up (delta=-1) or down (delta=+1) within `os_wid`'s session order."""
+    if os_wid is None or not session_name:
+        return []
+    ordered = get_ordered_sessions_in_os_window(boss, os_wid)
+    if session_name not in ordered or len(ordered) <= 1:
+        return ordered
+    idx = ordered.index(session_name)
+    new_idx = max(0, min(len(ordered) - 1, idx + delta))
+    if new_idx != idx:
+        ordered.pop(idx)
+        ordered.insert(new_idx, session_name)
+    with _LOCK:
+        _load_session_orders_locked()
+        _SESSION_ORDERS[os_wid] = list(ordered)
+        _save_session_orders_locked()
+    return ordered
 
 
 def get_workspaces_in_os_window(os_wid: int | None) -> list[dict[str, Any]]:

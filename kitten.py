@@ -1032,6 +1032,21 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             ctl_server.sync_servers_for_boss(boss)
         return
 
+    if action == 'reorder_session':
+        if len(args) < 5:
+            return
+        raw_wid, sname, raw_dir = args[2], args[3], args[4].strip().lower()
+        if not raw_wid.isdigit():
+            return
+        os_wid_r = int(raw_wid)
+        delta = -1 if raw_dir in ('up', 'prev', '-1') else 1
+        shpool_state.reorder_session_in_os_window(boss, os_wid_r, sname, delta)
+        tm_r = boss.os_window_map.get(os_wid_r)
+        if tm_r is not None:
+            with suppress(Exception):
+                tm_r.mark_tab_bar_dirty()
+        return
+
     if action == 'detach_session':
         if len(args) < 4:
             return
@@ -1203,11 +1218,10 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 t_sn = shpool_state.tab_session_name(t)
                 if t_sn not in ws_snames:
                     local_tabs.append(t)
+        ordered_names = shpool_state.get_ordered_sessions_in_os_window(boss, os_wid_cur)
         candidates: list[tuple[int, str]] = [
-            (os_wid_cur, m['session_name']) for m in in_win if m.get('session_name') and os_wid_cur is not None
+            (os_wid_cur, sn) for sn in ordered_names if os_wid_cur is not None
         ]
-        if local_tabs and os_wid_cur is not None:
-            candidates.append((os_wid_cur, '__local__'))
         if len(candidates) <= 1:
             return
         cur_tab = getattr(tm_cur, 'active_tab', None) if tm_cur is not None else None

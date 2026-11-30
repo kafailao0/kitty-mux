@@ -39,15 +39,25 @@ def get_workspace_chip_info(
         if active_win is not None
         else state.get_os_window_workspace(os_window_id)
     )
-    in_win = state.get_workspaces_in_os_window(os_window_id)
-    session_count = len(in_win)
+    boss = None
+    try:
+        from kitty.fast_data_types import get_boss
+        boss = get_boss()
+    except Exception:
+        boss = None
+    ordered_sessions = (
+        state.get_ordered_sessions_in_os_window(boss, os_window_id)
+        if boss is not None and os_window_id is not None
+        else [m['session_name'] for m in state.get_workspaces_in_os_window(os_window_id) if m.get('session_name')]
+    )
+    session_count = max(1, len(ordered_sessions))
     session_index = 1
-    if ws_meta and in_win:
+    if ws_meta and ordered_sessions:
         cur_sname = ws_meta.get('session_name') or state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
-        for idx, item in enumerate(in_win, start=1):
-            if item.get('session_name') == cur_sname:
-                session_index = idx
-                break
+        if cur_sname in ordered_sessions:
+            session_index = ordered_sessions.index(cur_sname) + 1
+    elif not ws_meta and '__local__' in ordered_sessions:
+        session_index = ordered_sessions.index('__local__') + 1
     if ws_meta:
         host = ws_meta['host']
         ws_name = ws_meta.get('ws_name') or ws_meta['ws_id']
@@ -101,6 +111,9 @@ def get_workspace_chip_info(
         'host': None,
         'ws_id': None,
         'ws_name': None,
+        'session_name': '__local__',
+        'session_index': session_index,
+        'session_count': session_count,
         'detached': False,
         'taken_over_by': '',
         'label': 'local',

@@ -472,6 +472,10 @@ def detach_session_in_kitty(os_wid: int, session_name: str) -> tuple[bool, str]:
     return _kitty_action(['detach_session', str(os_wid), session_name])
 
 
+def reorder_session_in_kitty(os_wid: int, session_name: str, direction: str) -> tuple[bool, str]:
+    return _kitty_action(['reorder_session', str(os_wid), session_name, direction])
+
+
 def set_session_color_in_kitty(session_name: str, color: str) -> tuple[bool, str]:
     shpool_state.set_session_color(session_name, color)
     return _kitty_action(['set_session_color', session_name, color])
@@ -1121,6 +1125,7 @@ class _TuiState:
         self.host_filter: str = ''
 
         self.host_groups: list[dict[str, Any]] = []
+        self.group_by: str = 'host'  # 'host' | 'window'
         self.expanded_sessions: set[str] = set()
         ws_cache, os_cache = _load_remote_ws_cache()
         self.remote_ws_cache: dict[str, list[dict[str, Any]]] = ws_cache
@@ -1171,6 +1176,68 @@ class _TuiState:
     def filtered_tree(self) -> list[dict[str, Any]]:
         q = self.tree_filter.strip().lower()
         out: list[dict[str, Any]] = []
+        if self.group_by == 'window':
+            orders = shpool_state.load_session_orders_disk()
+            by_win: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            win_current: dict[tuple[int, int], bool] = {}
+            for grp in self.host_groups:
+                for sess in grp.get('sessions') or []:
+                    if not sess.get('attached_here'):
+                        continue
+                    wn = int(sess.get('win_num') or 0)
+                    ow = sess.get('os_wid')
+                    if not wn or not isinstance(ow, int):
+                        continue
+                    wk = (wn, ow)
+                    by_win.setdefault(wk, []).append(sess)
+                    if sess.get('in_current_win'):
+                        win_current[wk] = True
+            for wn, ow in sorted(by_win.keys()):
+                saved_ord = orders.get(ow) or []
+                raw_s = by_win[(wn, ow)]
+                def _win_sess_key(s: dict[str, Any]) -> tuple[int, int, str]:
+                    sn = s.get('session_name') or ''
+                    if sn in saved_ord:
+                        return (0, saved_ord.index(sn), '')
+                    return (1, 0 if sn == '__local__' else 1, (s.get('ws_name') or '').lower())
+                ordered_s = sorted(raw_s, key=_win_sess_key)
+                matched_rows: list[dict[str, Any]] = []
+                for sess in ordered_s:
+                    host = sess.get('host') or ''
+                    disp_host = _display_host(host)
+                    skey = sess.get('session_key') or ''
+                    tabs = sess.get('tabs') or []
+                    sess_hay = ' '.join([
+                        host, disp_host, sess.get('ws_name') or '', sess.get('ws_id') or '',
+                        'unmanaged local' if not sess.get('is_shpool') else '',
+                    ]).lower()
+                    sess_match = (not q) or (q in sess_hay)
+                    matching_tabs = [
+                        t for t in tabs
+                        if not q or q in f"{t.get('title', '')} {t.get('cwd', '')}".lower()
+                    ]
+                    if not sess_match and not matching_tabs:
+                        continue
+                    is_expanded = (skey in self.expanded_sessions) or (bool(q) and bool(matching_tabs) and not sess_match)
+                    row_s = dict(sess)
+                    row_s['_expanded'] = is_expanded
+                    row_s['_expandable'] = bool(tabs)
+                    row_s['_show_host'] = True
+                    matched_rows.append(row_s)
+                    if is_expanded:
+                        matched_rows.extend(matching_tabs if (q and not sess_match) else tabs)
+                if matched_rows:
+                    out.append({
+                        'kind': 'window_header',
+                        'os_wid': ow,
+                        'win_num': wn,
+                        'is_current': bool(win_current.get((wn, ow))),
+                    })
+                    out.extend(matched_rows)
+            if not q or 'other' in q or 'host' in q or not out:
+                out.append({'kind': 'other_host'})
+            return out
+
         for grp in self.host_groups:
             host = grp['host']
             disp_host = _display_host(host)
@@ -1294,7 +1361,8 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     if st.view == 'tree':
         right_styled = f'{FG_YELLOW}{ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
         max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
-        title = f'{FG_TEXT}{BOLD}{_truncate_plain("Sessions", max_title)}{RST}'
+        raw_tree_t = 'Sessions · by window' if st.group_by == 'window' else 'Sessions'
+        title = f'{FG_TEXT}{BOLD}{_truncate_plain(raw_tree_t, max_title)}{RST}'
     elif st.view == 'hosts':
         right_label = f'{len(st.hosts)} host{"s" if len(st.hosts) != 1 else ""}'
         right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
@@ -1352,7 +1420,21 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                 kind = item.get('kind')
                 avail = inner_w - 4
 
-                if kind == 'host_header':
+                if kind == 'window_header':
+                    wn = item.get('win_num', 1)
+                    cur_tag = ' (current)' if item.get('is_current') else ''
+                    left_t = f'▾ {ICON_WIN} Window {wn}{cur_tag}'
+                    right_t = '[K/J] reorder'
+                    if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
+                        mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
+                        lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
+                        rfg = f'{FG_TEAL}' if selected else FG_OVERLAY0
+                        row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
+                    else:
+                        lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
+                        row = f' {pointer} {bg}{lfg}{_truncate_plain(left_t, avail)}{RST}'
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+                elif kind == 'host_header':
                     h_name = item.get('host', '')
                     h_disp = _display_host(h_name)
                     os_ic = item.get('os_icon') or _os_icon_for_host(h_name)
@@ -1422,7 +1504,8 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
                     )
 
                     if is_shpool:
-                        s_label = item.get('ws_name') or item.get('ws_id') or 'main'
+                        ws_lbl = item.get('ws_name') or item.get('ws_id') or 'main'
+                        s_label = f"{_display_host(item.get('host', ''))}:{ws_lbl}" if item.get('_show_host') else ws_lbl
                         cname = item.get('color') or 'blue'
                         scolor = _COLOR_FG.get(cname, FG_BLUE)
                         if not attached_here:
@@ -1643,16 +1726,28 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     elif st.mode == 'pick_color':
         hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
-        hints = [
-            ('Enter', 'jump'),
-            ('Space/l', 'expand'),
-            ('n/N', 'new'),
-            ('w', 'move'),
-            ('c', 'color'),
-            ('d', 'detach'),
-            ('x', 'kill'),
-            ('H', 'hosts'),
-        ]
+        if st.group_by == 'window':
+            hints = [
+                ('Enter', 'jump'),
+                ('K/J', 'reorder'),
+                ('Space/l', 'expand'),
+                ('w', 'move'),
+                ('v', 'by host'),
+                ('c', 'color'),
+                ('d', 'detach'),
+            ]
+        else:
+            hints = [
+                ('Enter', 'jump'),
+                ('Space/l', 'expand'),
+                ('n/N', 'new'),
+                ('w', 'move'),
+                ('v', 'by win'),
+                ('c', 'color'),
+                ('d', 'detach'),
+                ('x', 'kill'),
+                ('H', 'hosts'),
+            ]
     elif st.view == 'hosts':
         hints = [
             ('Enter', 'select'),
@@ -2354,6 +2449,39 @@ def run_tui(
                                 for sess in grp.get('sessions') or []:
                                     if sess.get('tabs') and sess.get('session_key'):
                                         st.expanded_sessions.add(sess['session_key'])
+                    elif ev == 'CHAR:v':
+                        cur_skey = cur_item.get('session_key') if cur_item else None
+                        st.group_by = 'window' if st.group_by == 'host' else 'host'
+                        new_items = st.filtered_tree()
+                        if cur_skey:
+                            for idx, it in enumerate(new_items):
+                                if it.get('kind') == 'session' and it.get('session_key') == cur_skey:
+                                    st.tree_idx = idx
+                                    break
+                            else:
+                                st.tree_idx = 0
+                        else:
+                            st.tree_idx = 0
+                        st.tree_scroll = 0
+                    elif ev in ('CHAR:K', 'CHAR:J'):
+                        if st.group_by != 'window':
+                            st.set_toast('Press v to switch to by-window view to reorder', 'info')
+                        elif cur_item and cur_item.get('kind') == 'session' and cur_item.get('attached_here'):
+                            ow_id = cur_item['os_wid']
+                            sname = cur_item['session_name']
+                            skey = cur_item.get('session_key')
+                            direction = 'up' if ev == 'CHAR:K' else 'down'
+                            ok_r, err_r = reorder_session_in_kitty(ow_id, sname, direction)
+                            if not ok_r:
+                                st.set_toast(err_r or 'Reorder failed', 'err')
+                            else:
+                                new_items = st.filtered_tree()
+                                for idx, it in enumerate(new_items):
+                                    if it.get('kind') == 'session' and it.get('session_key') == skey:
+                                        st.tree_idx = idx
+                                        break
+                        else:
+                            st.set_toast('Select an open session to reorder', 'info')
                     elif ev == 'CHAR:r':
                         refresh_tree(select_active=False)
                         start_remote_tree_sync()
@@ -2448,7 +2576,9 @@ def run_tui(
                     elif ev == 'ENTER':
                         if cur_item is not None:
                             kind = cur_item.get('kind')
-                            if kind == 'host_header':
+                            if kind == 'window_header':
+                                enter_hosts_picker(str(cur_item['os_wid']), f"Window {cur_item.get('win_num', 1)}")
+                            elif kind == 'host_header':
                                 st.attach_target = cur_wid_str
                                 st.attach_target_label = ''
                                 enter_host(cur_item['host'])
