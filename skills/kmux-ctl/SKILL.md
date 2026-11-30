@@ -21,11 +21,14 @@ These read workspace JSON + `zmx` + `/proc` locally on the server with zero netw
   ```sh
   kmux-ctl capture <session> --lines 40
   kmux-ctl capture <session> --ansi --lines 60
+  kmux-ctl capture <session> --screen
+  kmux-ctl capture <session> --scrollback 200 --ansi
   ```
-- **Send command / text to a pane (`zmx run`):**
+- **Send raw input / command to a pane (`zmx send`):**
   ```sh
-  kmux-ctl send <session> "pytest -q"
-  printf 'hello\n' | kmux-ctl send <session>
+  kmux-ctl send <session> "pytest -q"               # appends \r
+  kmux-ctl send <session> --no-enter "@path:line "  # raw bytes, no \r
+  printf '\x1b[200~hello\x1b[201~' | kmux-ctl send <session>  # stdin sent verbatim
   ```
 - **Wait for a pane command to complete (`zmx wait`):**
   ```sh

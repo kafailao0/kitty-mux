@@ -30,7 +30,7 @@ import subprocess
 import sys
 from typing import Any
 
-KMUX_CTL_VERSION = '1'
+KMUX_CTL_VERSION = '2'
 WS_DIR = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 
 
@@ -222,6 +222,10 @@ def cmd_ls(args: argparse.Namespace) -> int:
                         continue
                     linfo = live.get(sess) or {}
                     pinfo = proc_info.get(sess) or {}
+                    try:
+                        shell_pid = int(linfo.get('pid') or 0)
+                    except (TypeError, ValueError):
+                        shell_pid = 0
                     rows.append({
                         'ws_id': ws_id,
                         'ws_name': ws_name,
@@ -230,6 +234,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
                         'pane_id': pn.get('id'),
                         'session': sess,
                         'cwd': pinfo.get('cwd') or str(pn.get('cwd') or ''),
+                        'shell_pid': shell_pid,
                         'fg_cmd': pinfo.get('cmd') or str(linfo.get('cmd') or ''),
                         'fg_pid': pinfo.get('pid') or 0,
                         'live': sess in live,
@@ -257,10 +262,13 @@ def cmd_ls(args: argparse.Namespace) -> int:
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
-    zmx_cmd = [_find_zmx(), 'history']
+    zmx_cmd = [_find_zmx(), 'history', args.session]
     if args.ansi:
-        zmx_cmd.append('--ansi')
-    zmx_cmd.append(args.session)
+        zmx_cmd.append('--vt')
+    if args.screen:
+        zmx_cmd.append('--screen')
+    if args.scrollback is not None:
+        zmx_cmd.extend(['--scrollback', str(args.scrollback)])
     res = subprocess.run(zmx_cmd, capture_output=True, text=True, env=_zmx_env(), check=False)
     if res.returncode != 0:
         sys.stderr.write(res.stderr or f'zmx history failed ({res.returncode})\n')
@@ -273,13 +281,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    text = ' '.join(args.text)
-    if not text:
-        text = sys.stdin.read()
-    zmx_cmd = [_find_zmx(), 'run', args.session, text]
-    res = subprocess.run(zmx_cmd, capture_output=True, text=True, env=_zmx_env(), check=False)
+    if args.text:
+        payload = ' '.join(args.text).encode('utf-8')
+        if not args.no_enter:
+            payload += b'\r'
+    else:
+        payload = sys.stdin.buffer.read()
+    zmx_cmd = [_find_zmx(), 'send', args.session]
+    res = subprocess.run(zmx_cmd, input=payload, capture_output=True, env=_zmx_env(), check=False)
     if res.returncode != 0:
-        sys.stderr.write(res.stderr or f'zmx run failed ({res.returncode})\n')
+        err = res.stderr.decode('utf-8', errors='replace') if res.stderr else ''
+        sys.stderr.write(err or f'zmx send failed ({res.returncode})\n')
         return res.returncode
     return 0
 
@@ -395,12 +407,15 @@ def main(argv: list[str] | None = None) -> int:
 
     sp_cap = sub.add_parser('capture', help='Capture pane history via zmx (0-RTT local)')
     sp_cap.add_argument('session')
-    sp_cap.add_argument('--ansi', action='store_true')
+    sp_cap.add_argument('--ansi', action='store_true', help='Include ANSI/VT escape sequences (zmx --vt)')
+    sp_cap.add_argument('--screen', action='store_true', help='Capture only the active screen grid (zmx --screen)')
+    sp_cap.add_argument('--scrollback', type=int, default=None, help='Include up to N scrollback rows (zmx --scrollback N)')
     sp_cap.add_argument('--lines', type=int, default=0)
     sp_cap.set_defaults(func=cmd_capture)
 
-    sp_send = sub.add_parser('send', help='Send text/command to pane via zmx run (0-RTT local)')
+    sp_send = sub.add_parser('send', help='Send raw bytes/input to pane PTY via zmx send (0-RTT local)')
     sp_send.add_argument('session')
+    sp_send.add_argument('--no-enter', action='store_true', help='Do not append \\r after positional text')
     sp_send.add_argument('text', nargs='*')
     sp_send.set_defaults(func=cmd_send)
 
