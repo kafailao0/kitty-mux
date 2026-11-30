@@ -937,6 +937,49 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             return cur
         return None
 
+    if action == 'switch_session':
+        if len(args) < 4:
+            return
+        raw_wid, sname = args[2], args[3]
+        if not raw_wid.isdigit():
+            return
+        os_wid_t = int(raw_wid)
+        tm_t = boss.os_window_map.get(os_wid_t)
+        if tm_t is None:
+            return
+        if sname == '__local__':
+            tab_id_t = int(args[4]) if (len(args) > 4 and args[4].isdigit()) else None
+            chosen_tab = None
+            if tab_id_t is not None:
+                for t in getattr(tm_t, 'tabs', ()):
+                    if t.id == tab_id_t:
+                        chosen_tab = t
+                        break
+            if chosen_tab is None:
+                for t in getattr(tm_t, 'tabs', ()):
+                    if not shpool_state.tab_session_name(t):
+                        chosen_tab = t
+                        break
+            if chosen_tab is not None:
+                with suppress(Exception):
+                    tm_t.set_active_tab(chosen_tab)
+            with suppress(Exception):
+                focus_os_window(os_wid_t)
+            with suppress(Exception):
+                tm_t.mark_tab_bar_dirty()
+            return
+        shpool_mux.switch_to_workspace_session(boss, os_wid_t, sname)
+        return
+
+    if action == 'detach_session':
+        if len(args) < 4:
+            return
+        raw_wid, sname = args[2], args[3]
+        if not raw_wid.isdigit():
+            return
+        shpool_mux.detach_workspace_session(boss, int(raw_wid), sname, shpool_state)
+        return
+
     if action in ('cycle_workspace', 'prev_workspace'):
         os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
         if action == 'prev_workspace':
@@ -951,8 +994,19 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
 
         direction = -1 if (len(args) > 2 and args[2].strip().lower() in ('prev', 'back', '-1')) else 1
         in_win = shpool_state.get_workspaces_in_os_window(os_wid_cur)
-        if len(in_win) > 1:
-            candidates = [(os_wid_cur, m['session_name']) for m in in_win if m.get('session_name')]
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        local_tab = None
+        if tm_cur is not None:
+            for t in getattr(tm_cur, 'tabs', ()):
+                if not shpool_state.tab_session_name(t):
+                    local_tab = t
+                    break
+        if len(in_win) > 1 or (len(in_win) >= 1 and local_tab is not None):
+            candidates: list[tuple[int, str]] = [
+                (os_wid_cur, m['session_name']) for m in in_win if m.get('session_name')
+            ]
+            if local_tab is not None and os_wid_cur is not None:
+                candidates.append((os_wid_cur, '__local__'))
         else:
             candidates = [
                 (ow, sname)
@@ -962,14 +1016,31 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if len(candidates) <= 1:
             return
         active_meta = shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
-        cur_pair = (os_wid_cur, active_meta['session_name']) if active_meta and active_meta.get('session_name') else None
+        cur_tab = getattr(tm_cur, 'active_tab', None) if tm_cur is not None else None
+        cur_t_sname = shpool_state.tab_session_name(cur_tab) if cur_tab is not None else ''
+        if cur_t_sname:
+            cur_pair = (os_wid_cur, cur_t_sname)
+        elif local_tab is not None and os_wid_cur is not None:
+            cur_pair = (os_wid_cur, '__local__')
+        elif active_meta and active_meta.get('session_name'):
+            cur_pair = (os_wid_cur, active_meta['session_name'])
+        else:
+            cur_pair = None
         try:
             idx = candidates.index(cur_pair) if cur_pair is not None else 0
             nxt_ow, nxt_sname = candidates[(idx + direction) % len(candidates)]
         except ValueError:
             nxt_ow, nxt_sname = candidates[0]
         if nxt_ow is not None:
-            shpool_mux.switch_to_workspace_session(boss, nxt_ow, nxt_sname)
+            if nxt_sname == '__local__' and local_tab is not None and tm_cur is not None:
+                with suppress(Exception):
+                    tm_cur.set_active_tab(local_tab)
+                with suppress(Exception):
+                    focus_os_window(nxt_ow)
+                with suppress(Exception):
+                    tm_cur.mark_tab_bar_dirty()
+            else:
+                shpool_mux.switch_to_workspace_session(boss, nxt_ow, nxt_sname)
         return
 
     if action == 'attach_workspace':

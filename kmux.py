@@ -29,6 +29,7 @@ _PKG_PARENT = os.path.dirname(_PKG_DIR)
 if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 from kitty_mux import mux as shpool_mux
+from kitty_mux import state as shpool_state
 
 
 def _find_kitten() -> str:
@@ -410,6 +411,188 @@ def create_workspace_in_kitty(
     return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
 
 
+def switch_session_in_kitty(
+    os_wid: int,
+    session_name: str,
+    tab_id: int | None = None,
+) -> tuple[bool, str]:
+    action_args = ['switch_session', str(os_wid), session_name]
+    if tab_id is not None:
+        action_args.append(str(tab_id))
+    return _kitty_action(action_args)
+
+
+def detach_session_in_kitty(os_wid: int, session_name: str) -> tuple[bool, str]:
+    return _kitty_action(['detach_session', str(os_wid), session_name])
+
+
+def _short_cwd(path: str) -> str:
+    p = (path or '').strip()
+    if not p:
+        return ''
+    parts = [seg for seg in p.split('/') if seg]
+    if not parts:
+        return '/'
+    if len(parts) >= 2 and parts[0] in ('home', 'Users'):
+        rel = parts[2:]
+        if not rel:
+            return '~'
+        return '~/' + '/'.join(rel[-2:])
+    return '/'.join(parts[-2:]) if len(parts) > 1 else parts[0]
+
+
+def query_live_tree(current_os_wid: int | None = None) -> tuple[list[dict[str, Any]], str | None]:
+    """Query live Kitty OS windows and group their tabs into shpool & local sessions."""
+    target_to = _KITTY_TO or _discover_kitty_socket()
+    cmd = [KITTEN_BIN, '@']
+    if target_to:
+        cmd.extend(['--to', target_to])
+    cmd.append('ls')
+    pass_fds: tuple[int, ...] = ()
+    listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
+    if listen_on.startswith('fd:'):
+        with suppress(ValueError):
+            pass_fds = (int(listen_on.split(':', 1)[1]),)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=2.0, pass_fds=pass_fds)
+    except Exception as exc:
+        return ([], str(exc))
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or '').strip() or f'kitten @ ls exited {res.returncode}'
+        return ([], err.splitlines()[0])
+    try:
+        os_windows = json.loads(res.stdout)
+    except Exception as exc:
+        return ([], f'parse ls failed: {exc}')
+
+    items: list[dict[str, Any]] = []
+    win_num = 0
+    for ow in os_windows:
+        if not isinstance(ow, dict):
+            continue
+        ow_id = ow.get('id')
+        if not isinstance(ow_id, int):
+            continue
+        tabs = ow.get('tabs') or []
+        if not tabs:
+            continue
+        win_num += 1
+        is_current = (current_os_wid is not None and ow_id == current_os_wid) or (
+            current_os_wid is None and bool(ow.get('is_focused'))
+        )
+
+        # Group tabs into shpool sessions (preserving first-seen order) + unmanaged local bucket
+        shpool_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        local_group: dict[str, Any] | None = None
+
+        for t in tabs:
+            t_id = t.get('id')
+            t_active = bool(t.get('is_active'))
+            t_title = (t.get('title') or '').strip()
+            t_wins = t.get('windows') or []
+            p_count = len(t_wins)
+            found_host = ''
+            found_ws_id = ''
+            found_ws_name = ''
+            found_cwd = ''
+            is_placeholder = False
+            for w in t_wins:
+                uv = w.get('user_vars') or {}
+                h = (uv.get('shpool_host') or '').strip()
+                wid = (uv.get('shpool_ws_id') or '').strip()
+                wname = (uv.get('shpool_ws_name') or '').strip()
+                rcwd = (uv.get('remote_cwd') or '').strip()
+                if h and wid:
+                    found_host = found_host or h
+                    found_ws_id = found_ws_id or wid
+                    found_ws_name = found_ws_name or wname or wid
+                if rcwd and not found_cwd:
+                    found_cwd = rcwd
+                if uv.get('shpool_reattach_placeholder') == '1':
+                    is_placeholder = True
+
+            if found_host and found_ws_id:
+                key = (found_host, found_ws_id)
+                grp = shpool_groups.get(key)
+                if grp is None:
+                    grp = {
+                        'kind': 'session',
+                        'os_wid': ow_id,
+                        'win_num': win_num,
+                        'is_shpool': True,
+                        'host': found_host,
+                        'ws_id': found_ws_id,
+                        'ws_name': found_ws_name or found_ws_id,
+                        'session_name': shpool_state.make_kitty_session_name(found_host, found_ws_id),
+                        'tab_id': t_id,
+                        'tabs_count': 0,
+                        'panes_count': 0,
+                        'is_active': False,
+                        'is_focused': False,
+                        'detached': is_placeholder,
+                        'summary': '',
+                    }
+                    shpool_groups[key] = grp
+                grp['tabs_count'] += 1
+                grp['panes_count'] += p_count
+                if is_placeholder:
+                    grp['detached'] = True
+                if t_active:
+                    grp['is_active'] = True
+                    grp['is_focused'] = is_current
+                    grp['tab_id'] = t_id
+                if found_cwd and (t_active or not grp['summary']):
+                    grp['summary'] = _short_cwd(found_cwd)
+                elif t_title and not grp['summary']:
+                    grp['summary'] = t_title
+            else:
+                if local_group is None:
+                    local_group = {
+                        'kind': 'session',
+                        'os_wid': ow_id,
+                        'win_num': win_num,
+                        'is_shpool': False,
+                        'host': '',
+                        'ws_id': '',
+                        'ws_name': 'local',
+                        'session_name': '__local__',
+                        'tab_id': t_id,
+                        'tabs_count': 0,
+                        'panes_count': 0,
+                        'is_active': False,
+                        'is_focused': False,
+                        'detached': False,
+                        'titles': [],
+                        'summary': '',
+                    }
+                local_group['tabs_count'] += 1
+                local_group['panes_count'] += p_count
+                if t_active:
+                    local_group['is_active'] = True
+                    local_group['is_focused'] = is_current
+                    local_group['tab_id'] = t_id
+                if t_title and t_title not in local_group['titles']:
+                    local_group['titles'].append(t_title)
+
+        sessions_in_win: list[dict[str, Any]] = list(shpool_groups.values())
+        if local_group is not None:
+            local_group['summary'] = ', '.join(local_group['titles'][:2])
+            sessions_in_win.append(local_group)
+
+        items.append({
+            'kind': 'window_header',
+            'os_wid': ow_id,
+            'win_num': win_num,
+            'is_current': is_current,
+            'session_count': len(sessions_in_win),
+            'has_only_local': len(sessions_in_win) == 1 and not sessions_in_win[0]['is_shpool'],
+        })
+        items.extend(sessions_in_win)
+
+    items.append({'kind': 'new_window'})
+    return (items, None)
+
+
 def _find_workspace(workspaces: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
     q = query.strip()
     for ws in workspaces:
@@ -501,13 +684,29 @@ def cmd_status(host: str) -> None:
 # --- Interactive Catppuccin Mocha TUI ---
 
 class _TuiState:
-    def __init__(self, hosts: list[HostEntry], initial_host: str | None) -> None:
+    def __init__(
+        self,
+        hosts: list[HostEntry],
+        initial_host: str | None,
+        start_in_tree: bool = True,
+    ) -> None:
         self.hosts: list[HostEntry] = hosts
-        self.view: str = 'workspaces' if initial_host else 'hosts'
+        self.view: str = 'tree' if start_in_tree else ('workspaces' if initial_host else 'hosts')
         self.host: str = initial_host or ''
         self.host_idx: int = 0
         self.host_scroll: int = 0
         self.host_filter: str = ''
+
+        self.tree_items: list[dict[str, Any]] = []
+        self.tree_error: str | None = None
+        self.tree_idx: int = 0
+        self.tree_scroll: int = 0
+        self.tree_filter: str = ''
+
+        # Target OS window for attach/create when drilling from tree -> hosts -> workspaces
+        self.attach_target: str = 'current'
+        self.attach_target_label: str = ''
+        self.return_to_tree: bool = start_in_tree
 
         self.workspaces: list[dict[str, Any]] = []
         self.ws_loading: bool = False
@@ -519,6 +718,7 @@ class _TuiState:
         # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill'
         self.mode: str = 'normal'
         self.input_buf: str = ''
+        self.target_host: str = ''
         self.target_ws_id: str = ''
         self.target_ws_name: str = ''
 
@@ -535,6 +735,36 @@ class _TuiState:
                 if entry.alias == initial_host:
                     self.host_idx = idx
                     break
+
+    def filtered_tree(self) -> list[dict[str, Any]]:
+        q = self.tree_filter.strip().lower()
+        if not q:
+            return list(self.tree_items)
+        matched_sessions_by_win: dict[int, list[dict[str, Any]]] = {}
+        headers_by_win: dict[int, dict[str, Any]] = {}
+        out: list[dict[str, Any]] = []
+        for item in self.tree_items:
+            kind = item.get('kind')
+            if kind == 'window_header':
+                headers_by_win[item['os_wid']] = item
+            elif kind == 'session':
+                hay = ' '.join([
+                    item.get('host') or '',
+                    item.get('ws_name') or '',
+                    item.get('ws_id') or '',
+                    item.get('summary') or '',
+                    'local unmanaged' if not item.get('is_shpool') else '',
+                ]).lower()
+                if q in hay:
+                    matched_sessions_by_win.setdefault(item['os_wid'], []).append(item)
+        for ow_id, hdr in headers_by_win.items():
+            sess_list = matched_sessions_by_win.get(ow_id)
+            if sess_list:
+                out.append(hdr)
+                out.extend(sess_list)
+        if 'new' in q or not out:
+            out.append({'kind': 'new_window'})
+        return out
 
     def filtered_hosts(self) -> list[HostEntry | None]:
         q = self.host_filter.strip().lower()
@@ -587,11 +817,20 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     out: list[str] = ['\033[H\033[2J']
 
     pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
-    if st.view == 'hosts':
+    target_badge = f' → {st.attach_target_label}' if st.attach_target_label else ''
+    if st.view == 'tree':
+        sess_cnt = sum(1 for it in st.tree_items if it.get('kind') == 'session')
+        win_cnt = sum(1 for it in st.tree_items if it.get('kind') == 'window_header')
+        right_label = f'{win_cnt} win · {sess_cnt} sess'
+        right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
+        max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
+        title = f'{FG_TEXT}{BOLD}{_truncate_plain("Sessions", max_title)}{RST}'
+    elif st.view == 'hosts':
         right_label = f'{len(st.hosts)} host{"s" if len(st.hosts) != 1 else ""}'
         right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
         max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
-        title = f'{FG_TEXT}{BOLD}{_truncate_plain("Select Host", max_title)}{RST}'
+        raw_t = f'Select Host{target_badge}'
+        title = f'{FG_TEXT}{BOLD}{_truncate_plain(raw_t, max_title)}{RST}'
     else:
         if st.ws_loading:
             right_styled = f'{FG_YELLOW}loading…{RST}'
@@ -601,13 +840,18 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
             cnt = len(st.workspaces)
             right_styled = f'{FG_OVERLAY0}{cnt} workspace{"s" if cnt != 1 else ""}{RST}'
         max_title = max(4, box_w - _vis_len(pill) - _vis_len(right_styled) - 2)
-        title = f'{FG_MAUVE}{BOLD}{_truncate_plain(st.host, max_title)}{RST}'
+        raw_t = f'{st.host}{target_badge}'
+        title = f'{FG_MAUVE}{BOLD}{_truncate_plain(raw_t, max_title)}{RST}'
 
     hdr_left = f'{pill} {title}'
     gap = max(1, box_w - _vis_len(hdr_left) - _vis_len(right_styled))
     header_line = f'{left_pad}{hdr_left}{" " * gap}{right_styled}'
 
-    active_filter = st.host_filter if st.view == 'hosts' else st.ws_filter
+    active_filter = (
+        st.tree_filter
+        if st.view == 'tree'
+        else (st.host_filter if st.view == 'hosts' else st.ws_filter)
+    )
     show_filter = (st.mode == 'filter') or bool(active_filter)
     overhead = 6 + (1 if show_filter else 0)
     body_h = max(3, min(18, lines - overhead))
@@ -615,7 +859,110 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
     card_rows: list[str] = []
     scroll_info = ''
 
-    if st.view == 'hosts':
+    if st.view == 'tree':
+        if st.tree_error:
+            head = _truncate_plain(f'Failed to query Kitty windows: {st.tree_error}', inner_w - 2)
+            card_rows.append(_pad_box_line(f' {FG_RED}{BOLD}{head}{RST}', inner_w))
+        else:
+            t_items = st.filtered_tree()
+            st.tree_idx = max(0, min(st.tree_idx, max(0, len(t_items) - 1)))
+            if st.tree_idx < st.tree_scroll:
+                st.tree_scroll = st.tree_idx
+            elif st.tree_idx >= st.tree_scroll + body_h:
+                st.tree_scroll = st.tree_idx - body_h + 1
+            st.tree_scroll = max(0, min(st.tree_scroll, max(0, len(t_items) - body_h)))
+            visible = t_items[st.tree_scroll : st.tree_scroll + body_h]
+            if len(t_items) > body_h:
+                scroll_info = f'{st.tree_scroll + 1}-{st.tree_scroll + len(visible)}/{len(t_items)}'
+
+            for offset, item in enumerate(visible):
+                selected = (st.tree_scroll + offset) == st.tree_idx
+                bg = BG_SURFACE0 if selected else ''
+                pointer = f'{FG_MAUVE}{BOLD}▸{RST}' if selected else ' '
+                kind = item.get('kind')
+                avail = inner_w - 4
+
+                if kind == 'window_header':
+                    wn = item.get('win_num', 1)
+                    cur_tag = ' (current)' if item.get('is_current') else ''
+                    left_t = f'▾ Window {wn}{cur_tag}'
+                    right_t = '[a] attach/new…'
+                    if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
+                        mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
+                        lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
+                        rfg = f'{FG_TEAL}' if selected else FG_OVERLAY0
+                        row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
+                    else:
+                        lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
+                        row = f' {pointer} {bg}{lfg}{_truncate_plain(left_t, avail)}{RST}'
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+                elif kind == 'new_window':
+                    left_t = '+ New Window…'
+                    right_t = '[o] attach/new'
+                    if avail >= _vis_len(left_t) + _vis_len(right_t) + 2:
+                        mid_gap = max(2, avail - _vis_len(left_t) - _vis_len(right_t))
+                        lfg = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
+                        row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{FG_OVERLAY0}{right_t}{RST}'
+                    else:
+                        lfg = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
+                        row = f' {pointer} {bg}{lfg}{_truncate_plain(left_t, avail)}{RST}'
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+                else:
+                    # kind == 'session'
+                    is_shpool = bool(item.get('is_shpool'))
+                    is_active = bool(item.get('is_active'))
+                    is_focused = bool(item.get('is_focused'))
+                    detached = bool(item.get('detached'))
+                    tc = int(item.get('tabs_count') or 0)
+                    pc = int(item.get('panes_count') or 0)
+                    meta_cnt = f'{tc}t·{pc}p'
+                    summary = (item.get('summary') or '').strip()
+
+                    if is_shpool:
+                        s_label = f"{item['host']}:{item['ws_name']}"
+                        if detached:
+                            dot = f'{FG_YELLOW}○'
+                            badge = 'detached'
+                            badge_fg = FG_YELLOW
+                        elif is_focused:
+                            dot = f'{FG_GREEN}●'
+                            badge = 'active'
+                            badge_fg = FG_GREEN
+                        elif is_active:
+                            dot = f'{FG_BLUE}●'
+                            badge = ''
+                            badge_fg = FG_OVERLAY0
+                        else:
+                            dot = f'{FG_OVERLAY0}○'
+                            badge = ''
+                            badge_fg = FG_OVERLAY0
+                        nfg = f'{FG_TEXT}{BOLD}' if (selected or is_focused) else FG_TEXT
+                    else:
+                        s_label = 'local'
+                        dot = f'{FG_SUBTEXT0}●' if is_active else f'{FG_OVERLAY0}○'
+                        badge = 'unmanaged'
+                        badge_fg = FG_OVERLAY0
+                        nfg = f'{FG_TEXT}{BOLD}' if selected else FG_SUBTEXT0
+
+                    # Indented: "  ●  label   2t·2p  summary   badge"
+                    indent = '  '
+                    inner_avail = max(10, avail - len(indent) - 2)
+                    right_parts: list[str] = []
+                    if summary and inner_avail >= 32:
+                        right_parts.append(_truncate_plain(summary, min(20, max(8, inner_avail // 3))))
+                    right_parts.append(meta_cnt)
+                    right_plain = '  '.join(right_parts)
+                    badge_str = f'  {badge}' if badge else ''
+                    right_total_w = _vis_len(right_plain) + _vis_len(badge_str)
+                    label_max = max(8, inner_avail - right_total_w - 2)
+                    label_t = _truncate_plain(s_label, label_max)
+                    mid_gap = max(2, inner_avail - _vis_len(label_t) - right_total_w)
+                    row = (
+                        f' {pointer} {bg}{indent}{dot} {bg}{nfg}{label_t}{bg}'
+                        f'{" " * mid_gap}{FG_OVERLAY0}{right_plain}{bg}{badge_fg}{badge_str}{RST}'
+                    )
+                    card_rows.append(_pad_box_line(row, inner_w, bg=bg))
+    elif st.view == 'hosts':
         items = st.filtered_hosts()
         st.host_idx = max(0, min(st.host_idx, len(items) - 1))
         if st.host_idx < st.host_scroll:
@@ -760,20 +1107,34 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('Enter', 'confirm'), ('Esc', 'cancel'), ('^U', 'clear')]
     elif st.mode == 'confirm_kill':
         hints = [('y', 'kill'), ('n/Esc', 'cancel')]
-    elif st.view == 'hosts':
-        hints = [('Enter', 'select'), ('c', 'custom'), ('/', 'filter'), ('R', 'reset SSH'), ('q', 'quit')]
-    else:
+    elif st.view == 'tree':
         hints = [
             ('Enter', 'switch'),
+            ('a', 'attach here'),
+            ('o', 'new win'),
+            ('d', 'detach'),
+            ('e', 'rename'),
+            ('x', 'kill'),
+            ('/', 'filter'),
+            ('q', 'quit'),
+        ]
+    elif st.view == 'hosts':
+        hints = [
+            ('Enter', 'select'),
+            ('c', 'custom'),
+            ('/', 'filter'),
+            ('R', 'reset SSH'),
+            ('Esc', 'sessions' if st.return_to_tree else 'quit'),
+        ]
+    else:
+        hints = [
+            ('Enter', 'attach' if st.attach_target != 'new' else 'open'),
             ('o', 'new win'),
             ('n', 'new'),
             ('e', 'rename'),
             ('x', 'kill'),
             ('r', 'refresh'),
-            ('R', 'reset'),
-            ('/', 'filter'),
             ('Esc', 'hosts'),
-            ('q', 'quit'),
         ]
     footer_line = f'{left_pad}{_fit_footer(hints, box_w)}'
 
@@ -866,7 +1227,8 @@ def run_tui(
                 f.write(str(os.getpid()))
 
     persistent = bool(rc_sock)
-    st = _TuiState(discover_ssh_hosts(), initial_host)
+    start_in_tree = persistent or (not initial_host)
+    st = _TuiState(discover_ssh_hosts(), initial_host, start_in_tree=start_in_tree)
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -875,6 +1237,46 @@ def run_tui(
     def notify() -> None:
         with suppress(OSError):
             os.write(wake_w, b'1')
+
+    def _read_current_os_wid() -> int | None:
+        if visible_flag and os.path.exists(visible_flag):
+            with suppress(OSError):
+                with open(visible_flag, encoding='utf-8') as f:
+                    raw_wid = f.read().strip()
+                if raw_wid.isdigit():
+                    return int(raw_wid)
+        return None
+
+    def refresh_tree(select_active: bool = False) -> None:
+        cur_wid = _read_current_os_wid()
+        items, err = query_live_tree(current_os_wid=cur_wid)
+        with st.lock:
+            st.tree_items = items
+            st.tree_error = err
+            if select_active and items:
+                chosen_idx = 0
+                for idx, it in enumerate(items):
+                    if it.get('kind') == 'session' and it.get('is_focused'):
+                        chosen_idx = idx
+                        break
+                else:
+                    for idx, it in enumerate(items):
+                        if it.get('kind') == 'session':
+                            chosen_idx = idx
+                            break
+                st.tree_idx = chosen_idx
+                st.tree_scroll = 0
+            else:
+                st.tree_idx = max(0, min(st.tree_idx, max(0, len(items) - 1)))
+
+    def enter_hosts_picker(target_wid: str, target_label: str) -> None:
+        with st.lock:
+            st.attach_target = target_wid
+            st.attach_target_label = target_label
+            st.view = 'hosts'
+            st.host_filter = ''
+            st.mode = 'normal'
+            st.toast = ''
 
     def start_fetch(host: str) -> None:
         with st.lock:
@@ -902,6 +1304,7 @@ def run_tui(
         refresh_after: bool = False,
         host_snapshot: str = '',
         exit_on_ok: bool = False,
+        refresh_tree_after: bool = False,
     ) -> None:
         with st.lock:
             st.busy_msg = busy_label
@@ -916,6 +1319,9 @@ def run_tui(
                     st.should_exit = True
                 else:
                     st.set_toast(msg, 'ok' if ok else 'err')
+            if not (ok and exit_on_ok) and refresh_tree_after:
+                time.sleep(0.15)
+                refresh_tree(select_active=False)
             notify()
             if not (ok and exit_on_ok) and refresh_after and host_snapshot:
                 with st.lock:
@@ -981,6 +1387,7 @@ def run_tui(
         hosts_fresh = discover_ssh_hosts()
         with st.lock:
             st.hosts = hosts_fresh
+            st.tree_filter = ''
             st.host_filter = ''
             st.ws_filter = ''
             st.mode = 'normal'
@@ -989,24 +1396,18 @@ def run_tui(
             st.toast = ''
             st.should_exit = False
             st.fetch_gen += 1
+            st.view = 'tree'
+            st.ws_loading = False
+            st.ws_error = None
+            st.attach_target = 'current'
+            st.attach_target_label = ''
             if new_host:
                 st.host = new_host
-                st.view = 'workspaces'
-                st.workspaces = []
-                st.ws_error = None
-                st.ws_idx = 0
-                st.ws_scroll = 0
                 for idx, entry in enumerate(hosts_fresh):
                     if entry.alias == new_host:
                         st.host_idx = idx
                         break
-            else:
-                st.view = 'hosts'
-                st.ws_loading = False
-                st.ws_error = None
-                st.host_idx = min(st.host_idx, max(0, len(hosts_fresh)))
-        if new_host:
-            start_fetch(new_host)
+        refresh_tree(select_active=True)
 
     try:
         signal.signal(signal.SIGWINCH, on_winch)
@@ -1014,7 +1415,9 @@ def run_tui(
         signal.signal(signal.SIGTERM, on_term)
         tty.setraw(fd)
         os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
-        if initial_host:
+        if start_in_tree:
+            refresh_tree(select_active=True)
+        elif initial_host:
             start_fetch(initial_host)
 
         need_render = True
@@ -1078,7 +1481,10 @@ def run_tui(
                 if st.mode == 'filter':
                     if ev == 'ESC':
                         st.mode = 'normal'
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_filter = ''
+                            st.tree_idx = 0
+                        elif st.view == 'hosts':
                             st.host_filter = ''
                             st.host_idx = 0
                         else:
@@ -1087,32 +1493,45 @@ def run_tui(
                     elif ev == 'ENTER':
                         st.mode = 'normal'
                     elif ev == 'BACKSPACE':
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_filter = st.tree_filter[:-1]
+                            st.tree_idx = 0
+                        elif st.view == 'hosts':
                             st.host_filter = st.host_filter[:-1]
                             st.host_idx = 0
                         else:
                             st.ws_filter = st.ws_filter[:-1]
                             st.ws_idx = 0
                     elif ev == 'CTRL_U':
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_filter = ''
+                            st.tree_idx = 0
+                        elif st.view == 'hosts':
                             st.host_filter = ''
                             st.host_idx = 0
                         else:
                             st.ws_filter = ''
                             st.ws_idx = 0
                     elif ev == 'UP':
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_idx = max(0, st.tree_idx - 1)
+                        elif st.view == 'hosts':
                             st.host_idx = max(0, st.host_idx - 1)
                         else:
                             st.ws_idx = max(0, st.ws_idx - 1)
                     elif ev == 'DOWN':
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_idx = min(max(0, len(st.filtered_tree()) - 1), st.tree_idx + 1)
+                        elif st.view == 'hosts':
                             st.host_idx = min(max(0, len(st.filtered_hosts()) - 1), st.host_idx + 1)
                         else:
                             st.ws_idx = min(max(0, len(st.filtered_workspaces()) - 1), st.ws_idx + 1)
                     elif ev.startswith('CHAR:'):
                         ch = ev[5:]
-                        if st.view == 'hosts':
+                        if st.view == 'tree':
+                            st.tree_filter += ch
+                            st.tree_idx = 0
+                        elif st.view == 'hosts':
                             st.host_filter += ch
                             st.host_idx = 0
                         else:
@@ -1142,13 +1561,11 @@ def run_tui(
                         elif mode == 'prompt_new':
                             host = st.host
                             wname = val or 'main'
-                            target_wid = 'current'
-                            if visible_flag and os.path.exists(visible_flag):
-                                with suppress(OSError):
-                                    with open(visible_flag, encoding='utf-8') as f:
-                                        raw_wid = f.read().strip()
-                                    if raw_wid.isdigit():
-                                        target_wid = raw_wid
+                            target_wid = st.attach_target or 'current'
+                            if target_wid == 'current':
+                                cur_w = _read_current_os_wid()
+                                if cur_w is not None:
+                                    target_wid = str(cur_w)
                             start_action(
                                 f"Creating workspace '{wname}' on {host}…",
                                 lambda h=host, n=wname, d=remote_dir, tw=target_wid: create_workspace_in_kitty(
@@ -1158,13 +1575,15 @@ def run_tui(
                             )
                         elif mode == 'prompt_rename':
                             if val and st.target_ws_id:
-                                host = st.host
+                                host = st.target_host or st.host
                                 wid = st.target_ws_id
+                                in_tree = st.view == 'tree'
                                 start_action(
                                     f"Renaming to '{val}'…",
                                     lambda h=host, w=wid, n=val: (lambda r: (r[0], f"Renamed to '{n}'" if r[0] else r[1]))(shpool_mux.rename_workspace(h, w, n)),
-                                    refresh_after=True,
+                                    refresh_after=(not in_tree),
                                     host_snapshot=host,
+                                    refresh_tree_after=in_tree,
                                 )
                     elif ev.startswith('CHAR:'):
                         st.input_buf += ev[5:]
@@ -1173,15 +1592,17 @@ def run_tui(
 
                 if st.mode == 'confirm_kill':
                     if ev in ('CHAR:y', 'CHAR:Y'):
-                        host = st.host
+                        host = st.target_host or st.host
                         wid = st.target_ws_id
                         wname = st.target_ws_name
+                        in_tree = st.view == 'tree'
                         st.mode = 'normal'
                         start_action(
                             f"Killing workspace '{wname}'…",
                             lambda h=host, w=wid: shpool_mux.kill_workspace(h, w),
-                            refresh_after=True,
+                            refresh_after=(not in_tree),
                             host_snapshot=host,
+                            refresh_tree_after=in_tree,
                         )
                     elif ev in ('CHAR:n', 'CHAR:N', 'ESC', 'ENTER'):
                         st.mode = 'normal'
@@ -1199,12 +1620,106 @@ def run_tui(
                     need_render = True
                     continue
 
-                if st.view == 'hosts':
+                if st.view == 'tree':
+                    t_items = st.filtered_tree()
+                    cur_item = t_items[st.tree_idx] if (t_items and 0 <= st.tree_idx < len(t_items)) else None
+                    if ev == 'ESC':
+                        if st.tree_filter:
+                            st.tree_filter = ''
+                            st.tree_idx = 0
+                        else:
+                            if not dismiss_popup(opened=False):
+                                running = False
+                            break
+                    elif ev in ('UP', 'CHAR:k'):
+                        st.tree_idx = max(0, st.tree_idx - 1)
+                    elif ev in ('DOWN', 'CHAR:j'):
+                        st.tree_idx = min(max(0, len(t_items) - 1), st.tree_idx + 1)
+                    elif ev in ('HOME', 'CHAR:g'):
+                        st.tree_idx = 0
+                    elif ev in ('END', 'CHAR:G'):
+                        st.tree_idx = max(0, len(t_items) - 1)
+                    elif ev == 'CHAR:r':
+                        refresh_tree(select_active=False)
+                        st.set_toast('Refreshed', 'ok')
+                    elif ev == 'CHAR:o':
+                        enter_hosts_picker('new', 'New Window')
+                    elif ev == 'CHAR:a':
+                        if cur_item and cur_item.get('kind') in ('window_header', 'session'):
+                            ow_id = cur_item['os_wid']
+                            wn = cur_item.get('win_num', 1)
+                            enter_hosts_picker(str(ow_id), f'Window {wn}')
+                        else:
+                            enter_hosts_picker('new', 'New Window')
+                    elif ev == 'CHAR:d':
+                        if cur_item and cur_item.get('kind') == 'session':
+                            if not cur_item.get('is_shpool'):
+                                st.set_toast('Local unmanaged tabs cannot be detached', 'info')
+                            else:
+                                ow_id = cur_item['os_wid']
+                                sname = cur_item['session_name']
+                                label = f"{cur_item['host']}:{cur_item['ws_name']}"
+                                start_action(
+                                    f'Detaching {label}…',
+                                    lambda ow=ow_id, sn=sname, lb=label: (
+                                        (lambda r: (r[0], f'Detached {lb}' if r[0] else r[1]))(
+                                            detach_session_in_kitty(ow, sn)
+                                        )
+                                    ),
+                                    refresh_tree_after=True,
+                                )
+                    elif ev == 'CHAR:e':
+                        if cur_item and cur_item.get('kind') == 'session':
+                            if not cur_item.get('is_shpool'):
+                                st.set_toast('Local unmanaged tabs cannot be renamed', 'info')
+                            else:
+                                st.target_host = cur_item['host']
+                                st.target_ws_id = cur_item['ws_id']
+                                st.target_ws_name = cur_item['ws_name']
+                                st.input_buf = st.target_ws_name
+                                st.mode = 'prompt_rename'
+                    elif ev in ('CHAR:x', 'DELETE'):
+                        if cur_item and cur_item.get('kind') == 'session':
+                            if not cur_item.get('is_shpool'):
+                                st.set_toast('Local unmanaged tabs cannot be killed here', 'info')
+                            else:
+                                st.target_host = cur_item['host']
+                                st.target_ws_id = cur_item['ws_id']
+                                st.target_ws_name = cur_item['ws_name']
+                                st.mode = 'confirm_kill'
+                    elif ev == 'ENTER':
+                        if cur_item is not None:
+                            kind = cur_item.get('kind')
+                            if kind == 'window_header':
+                                enter_hosts_picker(str(cur_item['os_wid']), f"Window {cur_item.get('win_num', 1)}")
+                            elif kind == 'new_window':
+                                enter_hosts_picker('new', 'New Window')
+                            elif kind == 'session':
+                                ow_id = cur_item['os_wid']
+                                sname = cur_item['session_name']
+                                tid = cur_item.get('tab_id') if not cur_item.get('is_shpool') else None
+                                label = (
+                                    f"{cur_item['host']}:{cur_item['ws_name']}"
+                                    if cur_item.get('is_shpool')
+                                    else 'local'
+                                )
+                                start_action(
+                                    f'Switching to {label}…',
+                                    lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                    exit_on_ok=True,
+                                )
+                    need_render = True
+                elif st.view == 'hosts':
                     items = st.filtered_hosts()
                     if ev == 'ESC':
                         if st.host_filter:
                             st.host_filter = ''
                             st.host_idx = 0
+                        elif st.return_to_tree:
+                            st.view = 'tree'
+                            st.attach_target = 'current'
+                            st.attach_target_label = ''
+                            refresh_tree(select_active=False)
                         else:
                             if not dismiss_popup(opened=False):
                                 running = False
@@ -1270,6 +1785,7 @@ def run_tui(
                     elif ev == 'CHAR:e':
                         if rows and st.ws_idx < len(rows):
                             ws = rows[st.ws_idx]
+                            st.target_host = st.host
                             st.target_ws_id = ws['id']
                             st.target_ws_name = ws.get('name') or ws['id']
                             st.input_buf = st.target_ws_name
@@ -1277,6 +1793,7 @@ def run_tui(
                     elif ev in ('CHAR:x', 'DELETE'):
                         if rows and st.ws_idx < len(rows):
                             ws = rows[st.ws_idx]
+                            st.target_host = st.host
                             st.target_ws_id = ws['id']
                             st.target_ws_name = ws.get('name') or ws['id']
                             st.mode = 'confirm_kill'
@@ -1297,13 +1814,11 @@ def run_tui(
                             host = st.host
                             wid = ws['id']
                             wname = ws.get('name') or wid
-                            target_wid = 'current'
-                            if visible_flag and os.path.exists(visible_flag):
-                                with suppress(OSError):
-                                    with open(visible_flag, encoding='utf-8') as f:
-                                        raw_wid = f.read().strip()
-                                    if raw_wid.isdigit():
-                                        target_wid = raw_wid
+                            target_wid = st.attach_target or 'current'
+                            if target_wid == 'current':
+                                cur_w = _read_current_os_wid()
+                                if cur_w is not None:
+                                    target_wid = str(cur_w)
                             start_action(
                                 f"Switching to workspace '{wname}' on {host}…",
                                 lambda h=host, w=wid, tw=target_wid: open_workspace_in_kitty(h, w, target_os_wid=tw),
