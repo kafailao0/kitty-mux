@@ -23,6 +23,7 @@ import os
 import random
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -297,25 +298,38 @@ def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | N
 
 
 def _build_ssh_cmd(
-    kitten_bin: str,
+    ssh_bin: str,
     host: str,
     session: str | None,
     auto: bool,
     remote_dir: str | None,
     connect_timeout: int,
 ) -> list[str]:
-    cmd = [kitten_bin, 'ssh']
-    if session:
-        cmd.extend(['--kitten', f'env=SHPOOL_SESSION={session}'])
-    elif auto:
-        cmd.extend(['--kitten', 'env=SHPOOL_AUTO=1'])
-    if remote_dir:
-        cmd.extend(['--kitten', f'env=SHPOOL_TARGET_DIR={remote_dir}'])
+    cmd = [ssh_bin, '-t']
     if connect_timeout > 0:
-        # Must be a single token (-oConnectTimeout=N); separate `-o <arg>` is
-        # intercepted by `kitten ssh` as a kitten config override.
         cmd.append(f'-oConnectTimeout={connect_timeout}')
     cmd.append(host)
+
+    env_parts = [
+        f'KITTY_SSH_HOST={shlex.quote(host)}',
+        'TERM=xterm-kitty',
+        'COLORTERM=truecolor',
+    ]
+    if session:
+        env_parts.append(f'SHPOOL_SESSION={shlex.quote(session)}')
+    elif auto:
+        env_parts.append('SHPOOL_AUTO=1')
+    if remote_dir:
+        env_parts.append(f'SHPOOL_TARGET_DIR={shlex.quote(remote_dir)}')
+
+    remote_script = (
+        'if [ -x "$HOME/.local/bin/shpool-attach" ]; then exec "$HOME/.local/bin/shpool-attach"; fi; '
+        'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
+        '[ -x "$b" ] && exec "$b" attach -f ${SHPOOL_TARGET_DIR:+--dir "$SHPOOL_TARGET_DIR"} "${SHPOOL_SESSION:-main}"; '
+        'done; echo "shpool not found" >&2; exit 127'
+    )
+    cmd.append('env ' + ' '.join(env_parts) + ' sh -c ' + shlex.quote(remote_script))
     return cmd
 
 
@@ -821,7 +835,7 @@ def run_loop(
         while not terminated[0]:
             attempt += 1
             _tag_kitty_remote(host, session)
-            cmd = _build_ssh_cmd(kitten_bin, host, session, auto, remote_dir, connect_timeout)
+            cmd = _build_ssh_cmd(ssh_bin, host, session, auto, remote_dir, connect_timeout)
 
             if attempt > 1 and sys.stdout.isatty():
                 sys.stdout.write(
