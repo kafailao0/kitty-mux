@@ -447,7 +447,7 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                 if uv.get('shpool_reattach_placeholder') == '1':
                     grp['is_placeholder'] = True
                 sess = (uv.get('shpool_session') or '').strip()
-                if sess.startswith(f'ws_{wid}_p'):
+                if sess.startswith((f'kmux_{wid}_p', f'ws_{wid}_p')):
                     with suppress(ValueError):
                         grp['max_seq'] = max(grp['max_seq'], int(sess.rsplit('_p', 1)[1]))
                 grp['windows'].append(w)

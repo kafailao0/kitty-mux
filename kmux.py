@@ -2055,6 +2055,15 @@ def main() -> None:
         cmd_kill(host, targets, kill_all=kill_all)
     elif sub == 'status':
         cmd_status(host)
+    elif sub == 'prune':
+        ok, pruned, err = shpool_mux.prune_orphan_sessions(host)
+        if not ok:
+            print(f'kmux: {err}', file=sys.stderr)
+            sys.exit(1)
+        if pruned:
+            print(f'Pruned {len(pruned)} orphaned kmux zmx session(s) on {host}: {", ".join(pruned)}')
+        else:
+            print(f'No orphaned kmux zmx sessions on {host}.')
     elif sub == 'reset':
         print(reset_control_master(host))
     else:

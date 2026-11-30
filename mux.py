@@ -26,8 +26,8 @@ import sys
 import time
 from typing import Any
 
-WORKSPACE_DIR_REMOTE = '$HOME/.local/state/shpool-mux/workspaces'
-WORKSPACE_DIR_LOCAL = os.path.expanduser('~/.local/state/shpool-mux/workspaces')
+WORKSPACE_DIR_REMOTE = '$HOME/.local/state/kitty-mux/workspaces'
+WORKSPACE_DIR_LOCAL = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 LOCAL_HOST_ALIAS = 'local'
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
@@ -113,7 +113,7 @@ def make_workspace_id() -> str:
 
 
 def make_pty_name(ws_id: str, seq: int) -> str:
-    return f'ws_{ws_id}_p{seq}'
+    return f'kmux_{ws_id}_p{seq}'
 
 
 def _default_single_pane_layout(pane_id: int = 1) -> dict[str, Any]:
@@ -318,35 +318,46 @@ _REMOTE_PY_HELPER = r'''
 import glob, json, os, subprocess, sys, tempfile, time
 
 op = sys.argv[1]
-ws_dir = os.path.expanduser('~/.local/state/shpool-mux/workspaces')
+ws_dir = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 os.makedirs(ws_dir, mode=0o700, exist_ok=True)
 
-def find_shpool():
+def find_zmx():
     for cand in (
-        os.path.expanduser('~/.local/bin/shpool'),
-        os.path.expanduser('~/.cargo/bin/shpool'),
-        '/usr/local/bin/shpool',
-        '/usr/bin/shpool',
+        os.path.expanduser('~/.local/bin/zmx'),
+        os.path.expanduser('~/.cargo/bin/zmx'),
+        '/opt/homebrew/bin/zmx',
+        '/usr/local/bin/zmx',
+        '/usr/bin/zmx',
     ):
         if os.path.exists(cand) and os.access(cand, os.X_OK):
             return cand
-    return 'shpool'
+    return 'zmx'
 
-def shpool_list_map():
+def zmx_list_map():
     env = dict(os.environ)
     env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     try:
-        res = subprocess.run([find_shpool(), 'list'], capture_output=True, text=True, timeout=3, env=env)
+        res = subprocess.run([find_zmx(), 'list'], capture_output=True, text=True, timeout=3, env=env)
         if res.returncode != 0:
             return {}
         out = {}
-        for idx, line in enumerate(res.stdout.splitlines()):
+        for line in res.stdout.splitlines():
             s = line.strip()
-            if not s or (idx == 0 and s.upper().startswith('NAME')):
+            if not s or s.startswith('no sessions found'):
                 continue
-            parts = s.split()
-            if parts:
-                out[parts[0]] = ' '.join(parts[1:]) if len(parts) > 1 else ''
+            kv = {}
+            for tok in s.split():
+                if '=' in tok:
+                    k, v = tok.split('=', 1)
+                    kv[k] = v
+            name = kv.get('name', '').strip()
+            if not name:
+                continue
+            try:
+                clients = int(kv.get('clients', '0'))
+            except ValueError:
+                clients = 0
+            out[name] = 'attached' if clients > 0 else 'detached'
         return out
     except Exception:
         return {}
@@ -372,7 +383,7 @@ def ws_path(ws_id):
     return os.path.join(ws_dir, f'{safe}.json')
 
 if op == 'list':
-    live = shpool_list_map()
+    live = zmx_list_map()
     items = []
     for p in sorted(glob.glob(os.path.join(ws_dir, '*.json'))):
         try:
@@ -418,7 +429,7 @@ elif op == 'claim':
     d['generation'] = int(d.get('generation') or 0) + 1
     d['updated_at'] = time.time()
     atomic_write(p, d)
-    live = sorted(shpool_list_map().keys())
+    live = sorted(zmx_list_map().keys())
     print(json.dumps({'ok': True, 'workspace': d, 'live_sessions': live}))
 
 elif op == 'save':
@@ -479,8 +490,29 @@ elif op == 'kill':
     if sessions:
         env = dict(os.environ)
         env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
-        subprocess.run([find_shpool(), 'kill', *sessions], capture_output=True, text=True, timeout=4, env=env)
+        subprocess.run([find_zmx(), 'kill', '--force', *sessions], capture_output=True, text=True, timeout=4, env=env)
     print(json.dumps({'ok': True, 'killed': sessions}))
+
+elif op == 'prune':
+    live_map = zmx_list_map()
+    referenced = set()
+    for p in glob.glob(os.path.join(ws_dir, '*.json')):
+        try:
+            with open(p, encoding='utf-8') as f:
+                d = json.load(f)
+            for t in d.get('tabs') or []:
+                for pn in t.get('panes') or []:
+                    s = pn.get('shpool_session')
+                    if s:
+                        referenced.add(s)
+        except Exception:
+            continue
+    orphans = sorted(s for s in live_map.keys() if s.startswith('kmux_') and s not in referenced)
+    if orphans:
+        env = dict(os.environ)
+        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+        subprocess.run([find_zmx(), 'kill', '--force', *orphans], capture_output=True, text=True, timeout=4, env=env)
+    print(json.dumps({'ok': True, 'pruned': orphans}))
 
 elif op == 'delete_if_owner':
     ws_id, expected_client = sys.argv[2], sys.argv[3]
@@ -499,11 +531,11 @@ elif op == 'delete_if_owner':
             'owner_host': cur.get('owner_host', ''),
         }))
         sys.exit(0)
-    # Never delete a workspace manifest if any of its shpool PTYs are still alive
+    # Never delete a workspace manifest if any of its zmx PTYs are still alive
     # (e.g., user detached by closing the OS window with Cmd+Shift+W or the red X button).
-    live_map = shpool_list_map()
-    prefix = f'ws_{ws_id}_p'
-    live_for_ws = [s for s in live_map.keys() if s.startswith(prefix)]
+    live_map = zmx_list_map()
+    prefixes = (f'kmux_{ws_id}_p', f'ws_{ws_id}_p')
+    live_for_ws = [s for s in live_map.keys() if s.startswith(prefixes)]
     if not live_for_ws:
         for t in cur.get('tabs') or []:
             for pn in t.get('panes') or []:
@@ -696,6 +728,15 @@ def kill_workspace(host: str, ws_id: str) -> tuple[bool, str]:
         return (False, err or 'kill failed')
     killed = data.get('killed') or []
     return (True, f'Killed workspace ({len(killed)} pane(s))')
+
+
+def prune_orphan_sessions(host: str) -> tuple[bool, list[str], str]:
+    """Kill any orphaned `kmux_*` zmx sessions on `host` not referenced by a workspace JSON."""
+    ok, data, err = _run_remote_mux(host, ['prune'], timeout=6.0)
+    if not ok:
+        return (False, [], err or 'prune failed')
+    pruned = data.get('pruned') or []
+    return (True, [str(x) for x in pruned], '')
 
 
 def delete_workspace_if_owner(host: str, ws_id: str, expected_client_id: str) -> tuple[bool, dict[str, Any], str]:

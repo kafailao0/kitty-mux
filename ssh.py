@@ -61,10 +61,10 @@ _TTY_CLEANUP_SEQ = (
     '\033[?2004l\033[?1049l\033[<u\033[?25h\033[0m'
 )
 
-REMOTE_SHPOOL = (
+REMOTE_ZMX = (
     'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
-    'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
-    '[ -x "$b" ] && exec "$b" "$@"; done; echo "shpool not found" >&2; exit 127\' _'
+    'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
+    '[ -x "$b" ] && exec "$b" "$@"; done; echo "zmx not found" >&2; exit 127\' _'
 )
 
 
@@ -93,49 +93,64 @@ def _is_local_host(host: str | None) -> bool:
     return bool(host and host.strip().lower() == 'local')
 
 
-def _find_local_shpool() -> str | None:
-    found = shutil.which('shpool')
+def _find_local_zmx() -> str | None:
+    found = shutil.which('zmx')
     if found and os.access(found, os.X_OK):
         return found
     for cand in (
-        os.path.expanduser('~/.local/bin/shpool'),
-        os.path.expanduser('~/.cargo/bin/shpool'),
-        '/usr/local/bin/shpool',
-        '/opt/homebrew/bin/shpool',
-        '/usr/bin/shpool',
+        os.path.expanduser('~/.local/bin/zmx'),
+        os.path.expanduser('~/.cargo/bin/zmx'),
+        '/opt/homebrew/bin/zmx',
+        '/usr/local/bin/zmx',
+        '/usr/bin/zmx',
     ):
         if os.path.exists(cand) and os.access(cand, os.X_OK):
             return cand
     return None
 
 
-def _local_shpool_env() -> dict[str, str]:
+def _local_zmx_env() -> dict[str, str]:
     env = dict(os.environ)
+    env['ZMX_NO_DETACH_KEY'] = '1'
+    env['KMUX_MANAGED'] = '1'
     if sys.platform.startswith('linux'):
         env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     return env
 
 
-def _resolve_local_auto_session(shpool_bin: str, prefix: str = 's') -> str:
+def _parse_zmx_list_names(stdout: str) -> set[str]:
+    names: set[str] = set()
+    for line in stdout.splitlines():
+        s = line.strip()
+        if not s or s.startswith('no sessions found'):
+            continue
+        for tok in s.split():
+            if tok.startswith('name='):
+                val = tok[5:].strip()
+                if val:
+                    names.add(val)
+                break
+        else:
+            first = s.split()[0]
+            if first:
+                names.add(first)
+    return names
+
+
+def _resolve_local_auto_session(zmx_bin: str, prefix: str = 's') -> str:
     used: set[str] = set()
     try:
         res = subprocess.run(
-            [shpool_bin, 'list'],
+            [zmx_bin, 'list', '--short'],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=2.0,
-            env=_local_shpool_env(),
+            env=_local_zmx_env(),
             check=False,
         )
         if res.returncode == 0:
-            for idx, line in enumerate(res.stdout.splitlines()):
-                s = line.strip()
-                if not s or (idx == 0 and s.upper().startswith('NAME')):
-                    continue
-                parts = s.split()
-                if parts:
-                    used.add(parts[0])
+            used = _parse_zmx_list_names(res.stdout)
     except Exception:
         pass
     n = 1
@@ -271,7 +286,7 @@ def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | N
                 '-o', 'BatchMode=yes',
                 '-o', 'ConnectTimeout=2',
                 host,
-                f'{REMOTE_SHPOOL} list',
+                f'{REMOTE_ZMX} list --short',
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -281,14 +296,7 @@ def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | N
         )
         if res.returncode != 0:
             return None
-        used: set[str] = set()
-        for idx, line in enumerate(res.stdout.splitlines()):
-            s = line.strip()
-            if not s or (idx == 0 and s.upper().startswith('NAME')):
-                continue
-            parts = s.split()
-            if parts:
-                used.add(parts[0])
+        used = _parse_zmx_list_names(res.stdout)
         n = 1
         while f'{prefix}{n}' in used:
             n += 1
@@ -304,30 +312,33 @@ def _build_ssh_cmd(
     auto: bool,
     remote_dir: str | None,
     connect_timeout: int,
+    ws_id: str | None = None,
 ) -> list[str]:
     cmd = [ssh_bin, '-t']
     if connect_timeout > 0:
         cmd.append(f'-oConnectTimeout={connect_timeout}')
     cmd.append(host)
 
+    eff_sess = session or 'main'
+    labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     env_parts = [
         f'KITTY_SSH_HOST={shlex.quote(host)}',
         'TERM=xterm-kitty',
         'COLORTERM=truecolor',
+        'ZMX_NO_DETACH_KEY=1',
+        'KMUX_MANAGED=1',
+        f'KMUX_SESSION={shlex.quote(eff_sess)}',
+        f'KMUX_LABELS={shlex.quote(labels)}',
     ]
-    if session:
-        env_parts.append(f'SHPOOL_SESSION={shlex.quote(session)}')
-    elif auto:
-        env_parts.append('SHPOOL_AUTO=1')
     if remote_dir:
-        env_parts.append(f'SHPOOL_TARGET_DIR={shlex.quote(remote_dir)}')
+        env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
 
     remote_script = (
-        'if [ -x "$HOME/.local/bin/shpool-attach" ]; then exec "$HOME/.local/bin/shpool-attach"; fi; '
         'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
-        'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
-        '[ -x "$b" ] && exec "$b" attach -f ${SHPOOL_TARGET_DIR:+--dir "$SHPOOL_TARGET_DIR"} "${SHPOOL_SESSION:-main}"; '
-        'done; echo "shpool not found" >&2; exit 127'
+        '[ -n "${KMUX_TARGET_DIR:-}" ] && cd "$KMUX_TARGET_DIR" 2>/dev/null || true; '
+        'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
+        '[ -x "$b" ] && exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '
+        'done; echo "zmx not found" >&2; exit 127'
     )
     cmd.append('env ' + ' '.join(env_parts) + ' sh -c ' + shlex.quote(remote_script))
     return cmd
@@ -675,13 +686,13 @@ def _run_local_loop(
     ws_id: str | None = None,
     client_id: str | None = None,
 ) -> int:
-    shpool_bin = _find_local_shpool()
-    if not shpool_bin:
-        sys.stderr.write(f'{FG_RED}shpool not found on local machine{RST}\n')
+    zmx_bin = _find_local_zmx()
+    if not zmx_bin:
+        sys.stderr.write(f'{FG_RED}zmx not found on local machine{RST}\n')
         return 127
 
     if auto and not session:
-        session = _resolve_local_auto_session(shpool_bin)
+        session = _resolve_local_auto_session(zmx_bin)
     eff_session = session or 'main'
 
     tty_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
@@ -709,15 +720,17 @@ def _run_local_loop(
         signal.signal(signal.SIGHUP, _on_term)
 
     _tag_kitty_remote('local', eff_session)
-    cmd = [shpool_bin, 'attach', '-f']
-    if remote_dir:
-        cmd.extend(['--dir', remote_dir])
-    cmd.append(eff_session)
+    labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
+    cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
 
     prev_int = signal.signal(signal.SIGINT, _ignore_sigint_in_parent)
     rc = 0
     try:
-        proc = subprocess.Popen(cmd, env=_local_shpool_env())
+        proc = subprocess.Popen(
+            cmd,
+            env=_local_zmx_env(),
+            cwd=remote_dir if (remote_dir and os.path.isdir(remote_dir)) else None,
+        )
         active_proc[0] = proc
         while True:
             try:
@@ -835,7 +848,7 @@ def run_loop(
         while not terminated[0]:
             attempt += 1
             _tag_kitty_remote(host, session)
-            cmd = _build_ssh_cmd(ssh_bin, host, session, auto, remote_dir, connect_timeout)
+            cmd = _build_ssh_cmd(ssh_bin, host, session, auto, remote_dir, connect_timeout, ws_id=ws_id)
 
             if attempt > 1 and sys.stdout.isatty():
                 sys.stdout.write(

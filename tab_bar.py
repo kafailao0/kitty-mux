@@ -528,7 +528,7 @@ def _probe_remote_session_cwds_async(host: str) -> None:
                     '-o', 'BatchMode=yes',
                     '-o', 'ConnectTimeout=2',
                     host,
-                    'sh -c \'for p in /proc/[0-9]*; do [ -O "$p/environ" ] || continue; s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^SHPOOL_SESSION_NAME=/{s///p;q;}"); [ -n "$s" ] || continue; d=$(readlink "$p/cwd" 2>/dev/null || true); [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; done\'',
+                    'sh -c \'for p in /proc/[0-9]*; do [ -O "$p/environ" ] || continue; s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); [ -n "$s" ] || continue; d=$(readlink "$p/cwd" 2>/dev/null || true); [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; done\'',
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,

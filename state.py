@@ -192,27 +192,34 @@ def is_local_host(host: str | None) -> bool:
     return bool(host and host.strip().lower() == LOCAL_HOST_ALIAS)
 
 
-def find_local_shpool() -> str | None:
-    found = shutil.which('shpool')
+def find_local_zmx() -> str | None:
+    found = shutil.which('zmx')
     if found and os.access(found, os.X_OK):
         return found
     for cand in (
-        os.path.expanduser('~/.local/bin/shpool'),
-        os.path.expanduser('~/.cargo/bin/shpool'),
-        '/usr/local/bin/shpool',
-        '/opt/homebrew/bin/shpool',
-        '/usr/bin/shpool',
+        os.path.expanduser('~/.local/bin/zmx'),
+        os.path.expanduser('~/.cargo/bin/zmx'),
+        '/opt/homebrew/bin/zmx',
+        '/usr/local/bin/zmx',
+        '/usr/bin/zmx',
     ):
         if os.path.exists(cand) and os.access(cand, os.X_OK):
             return cand
     return None
 
 
-def _local_shpool_env() -> dict[str, str]:
+find_local_shpool = find_local_zmx
+
+
+def _local_zmx_env() -> dict[str, str]:
     env = dict(os.environ)
+    env['ZMX_NO_DETACH_KEY'] = '1'
     if sys.platform.startswith('linux'):
         env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     return env
+
+
+_local_shpool_env = _local_zmx_env
 
 # Options that take a following argument in `ssh` CLI parsing
 _SSH_VALUE_OPTS = frozenset(
@@ -717,35 +724,50 @@ def is_control_master_alive(host: str) -> bool:
         return False
 
 
+def _parse_zmx_list_output(stdout: str) -> list[tuple[str, str]]:
+    """Parse `zmx list` lines into [(name, 'attached'|'detached'), ...]."""
+    sessions: list[tuple[str, str]] = []
+    for line in stdout.splitlines():
+        s = line.strip()
+        if not s or s.startswith('no sessions found'):
+            continue
+        kv: dict[str, str] = {}
+        for tok in s.split():
+            if '=' in tok:
+                k, v = tok.split('=', 1)
+                kv[k] = v
+        name = kv.get('name', '').strip()
+        if not name:
+            continue
+        clients = 0
+        with suppress(ValueError):
+            clients = int(kv.get('clients', '0'))
+        status = 'attached' if clients > 0 else 'detached'
+        sessions.append((name, status))
+    return sessions
+
+
 def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str]]:
-    """Return [(name, status), ...] from local or remote `shpool list`."""
+    """Return [(name, status), ...] from local or remote `zmx list`."""
     if not host:
         return []
     if is_local_host(host):
-        shpool_bin = find_local_shpool()
-        if not shpool_bin:
+        zmx_bin = find_local_zmx()
+        if not zmx_bin:
             return []
         try:
             res = subprocess.run(
-                [shpool_bin, 'list'],
+                [zmx_bin, 'list'],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env=_local_shpool_env(),
+                env=_local_zmx_env(),
                 check=False,
             )
             if res.returncode != 0:
                 return []
-            sessions: list[tuple[str, str]] = []
-            for idx, line in enumerate(res.stdout.splitlines()):
-                line = line.strip()
-                if not line or (idx == 0 and line.upper().startswith('NAME')):
-                    continue
-                parts = line.split()
-                if parts:
-                    sessions.append((parts[0], ' '.join(parts[1:]) if len(parts) > 1 else ''))
-            return sessions
+            return _parse_zmx_list_output(res.stdout)
         except Exception:
             return []
     if not is_control_master_alive(host):
@@ -760,7 +782,7 @@ def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str
                 '-o', 'BatchMode=yes',
                 '-o', 'ConnectTimeout=1',
                 host,
-                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do [ -x "$b" ] && exec "$b" list; done\' 2>/dev/null',
+                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do [ -x "$b" ] && exec "$b" list; done\' 2>/dev/null',
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -770,23 +792,13 @@ def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str
         )
         if res.returncode != 0:
             return []
-        sessions: list[tuple[str, str]] = []
-        for idx, line in enumerate(res.stdout.splitlines()):
-            line = line.strip()
-            if not line or (idx == 0 and line.upper().startswith('NAME')):
-                continue
-            parts = line.split()
-            if parts:
-                name = parts[0]
-                status = ' '.join(parts[1:]) if len(parts) > 1 else ''
-                sessions.append((name, status))
-        return sessions
+        return _parse_zmx_list_output(res.stdout)
     except Exception:
         return []
 
 
 def next_unique_session_name(host: str, open_sessions: set[str], prefix: str = 's') -> str:
-    """Pick the lowest unused shpool session name across both local Kitty panes and remote shpool list."""
+    """Pick the lowest unused zmx session name across both local Kitty panes and remote zmx list."""
     used = set(open_sessions)
     for name, _status in list_remote_sessions(host, timeout=0.6):
         used.add(name)
@@ -799,22 +811,22 @@ def next_unique_session_name(host: str, open_sessions: set[str], prefix: str = '
 
 
 def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -> tuple[bool, str]:
-    """Kill one or more local or remote `shpool` sessions."""
+    """Kill one or more local or remote `zmx` sessions."""
     clean = [s.strip() for s in sessions if s and s.strip()]
     if not host or not clean:
         return (True, '')
     if is_local_host(host):
-        shpool_bin = find_local_shpool()
-        if not shpool_bin:
-            return (False, 'shpool not found')
+        zmx_bin = find_local_zmx()
+        if not zmx_bin:
+            return (False, 'zmx not found')
         try:
             res = subprocess.run(
-                [shpool_bin, 'kill', *clean],
+                [zmx_bin, 'kill', '--force', *clean],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env=_local_shpool_env(),
+                env=_local_zmx_env(),
                 check=False,
             )
         except Exception as err:
@@ -822,9 +834,9 @@ def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -
         if res.returncode == 0:
             return (True, '')
         err = (res.stderr or res.stdout or '').strip()
-        if 'not found' in err.lower():
+        if 'not found' in err.lower() or 'no session' in err.lower():
             return (True, '')
-        return (False, err or f'shpool kill exited {res.returncode}')
+        return (False, err or f'zmx kill exited {res.returncode}')
     quoted = ' '.join(shlex.quote(s) for s in clean)
     try:
         res = subprocess.run(
@@ -836,8 +848,8 @@ def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -
                 '-o', 'ConnectTimeout=3',
                 host,
                 'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
-                'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
-                '[ -x "$b" ] && exec "$b" kill "$@"; done; echo "shpool not found" >&2; exit 127\' _ ' + quoted,
+                'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
+                '[ -x "$b" ] && exec "$b" kill --force "$@"; done; echo "zmx not found" >&2; exit 127\' _ ' + quoted,
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -850,7 +862,7 @@ def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -
     if res.returncode == 0:
         return (True, '')
     err = (res.stderr or res.stdout or '').strip()
-    if 'not found' in err.lower() and 'shpool not found' not in err.lower():
+    if ('not found' in err.lower() or 'no session' in err.lower()) and 'zmx not found' not in err.lower():
         return (True, '')
     return (False, err or f'ssh exited {res.returncode}')
 

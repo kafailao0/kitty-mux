@@ -374,7 +374,7 @@ _WS_OWNERS_PY_B64 = base64.b64encode(
     (
         "import glob, json, os\n"
         "d = {}\n"
-        "for p in glob.glob(os.path.expanduser('~/.local/state/shpool-mux/workspaces/*.json')):\n"
+        "for p in glob.glob(os.path.expanduser('~/.local/state/kitty-mux/workspaces/*.json')):\n"
         "    try:\n"
         "        j = json.load(open(p, encoding='utf-8'))\n"
         "        d[j['id']] = {\n"
@@ -406,12 +406,12 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         '[ -n "$os_id" ] && printf "OS %s\\n" "$os_id"; '
         'for p in /proc/[0-9]*; do '
         '  [ -O "$p/environ" ] || continue; '
-        '  s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^SHPOOL_SESSION_NAME=/{s///p;q;}"); '
+        '  s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
         '  [ -n "$s" ] || continue; '
         '  d=$(readlink "$p/cwd" 2>/dev/null || true); '
         '  [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
         'done; '
-        'if [ -d "$HOME/.local/state/shpool-mux/workspaces" ]; then '
+        'if [ -d "$HOME/.local/state/kitty-mux/workspaces" ]; then '
         f'  python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_WS_OWNERS_PY_B64} 2>/dev/null || true; '
         'fi'
         '\''
@@ -871,42 +871,8 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
 
 
 def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str]]:
-    """Return [(name, status), ...] from remote `shpool list` via existing ControlMaster."""
-    if not host or not is_control_master_alive(host):
-        return []
-    try:
-        res = subprocess.run(
-            [
-                SSH_BIN,
-                '-n',
-                '-T',
-                '-o', 'ControlMaster=no',
-                '-o', 'BatchMode=yes',
-                '-o', 'ConnectTimeout=1',
-                host,
-                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do [ -x "$b" ] && exec "$b" list; done\' 2>/dev/null',
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if res.returncode != 0:
-            return []
-        sessions: list[tuple[str, str]] = []
-        for idx, line in enumerate(res.stdout.splitlines()):
-            line = line.strip()
-            if not line or (idx == 0 and line.upper().startswith('NAME')):
-                continue
-            parts = line.split()
-            if parts:
-                name = parts[0]
-                status = ' '.join(parts[1:]) if len(parts) > 1 else ''
-                sessions.append((name, status))
-        return sessions
-    except Exception:
-        return []
+    """Return [(name, status), ...] from local or remote `zmx list`."""
+    return _ws_state.list_remote_sessions(host, timeout=timeout)
 
 
 def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -> tuple[bool, str]:

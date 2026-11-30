@@ -11,7 +11,7 @@ from typing import Any
 
 from . import state
 
-_WS_SESSION_RE = re.compile(r'^ws_[0-9a-f]{4,12}_p\d+$')
+_WS_SESSION_RE = re.compile(r'^(?:kmux|ws)_[0-9a-f]{4,12}_p\d+$')
 
 
 def is_workspace_session_name(name: str | None) -> bool:
