@@ -13,6 +13,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -1022,29 +1023,63 @@ def cmd_rename(host: str, old_ref: str, new_name: str) -> None:
 
 def cmd_install_ctl(host: str) -> None:
     src = os.path.join(_PKG_DIR, 'kmux_ctl.py')
+    skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux-ctl', 'SKILL.md')
     if not os.path.isfile(src):
         print(f'kmux_ctl.py not found at {src}', file=sys.stderr)
         sys.exit(1)
     with open(src, 'rb') as f:
-        data = f.read()
+        ctl_data = f.read()
+    skill_data = b''
+    if os.path.isfile(skill_src):
+        with open(skill_src, 'rb') as f:
+            skill_data = f.read()
+
     if shpool_mux.is_local_host(host):
         dst_dir = os.path.expanduser('~/.local/bin')
         os.makedirs(dst_dir, exist_ok=True)
         dst = os.path.join(dst_dir, 'kmux-ctl')
         with open(dst, 'wb') as f:
-            f.write(data)
+            f.write(ctl_data)
         os.chmod(dst, 0o755)
-        print(f'Installed local kmux-ctl -> {dst}')
+        msg = f'Installed local kmux-ctl -> {dst}'
+        if skill_data:
+            sdir = os.path.expanduser('~/.agents/skills/kmux-ctl')
+            os.makedirs(sdir, exist_ok=True)
+            sdst = os.path.join(sdir, 'SKILL.md')
+            with open(sdst, 'wb') as f:
+                f.write(skill_data)
+            os.chmod(sdst, 0o644)
+            msg += f' + skill -> {sdst}'
+        print(msg)
         return
+
+    payload = json.dumps({
+        'ctl_b64': base64.b64encode(ctl_data).decode('ascii'),
+        'skill_b64': base64.b64encode(skill_data).decode('ascii') if skill_data else '',
+    }).encode('utf-8')
+    remote_py = (
+        'import base64, json, os, sys; '
+        'd = json.loads(sys.stdin.read()); '
+        'bdir = os.path.expanduser("~/.local/bin"); os.makedirs(bdir, exist_ok=True); '
+        'bp = os.path.join(bdir, "kmux-ctl"); '
+        'open(bp + ".tmp", "wb").write(base64.b64decode(d["ctl_b64"])); '
+        'os.chmod(bp + ".tmp", 0o755); os.replace(bp + ".tmp", bp); '
+        'sb = d.get("skill_b64") or ""; '
+        'sdir = os.path.expanduser("~/.agents/skills/kmux-ctl"); '
+        '(os.makedirs(sdir, exist_ok=True), '
+        'open(os.path.join(sdir, "SKILL.md.tmp"), "wb").write(base64.b64decode(sb)), '
+        'os.chmod(os.path.join(sdir, "SKILL.md.tmp"), 0o644), '
+        'os.replace(os.path.join(sdir, "SKILL.md.tmp"), os.path.join(sdir, "SKILL.md"))) if sb else None'
+    )
     res = subprocess.run(
         [
             SSH_BIN,
             '-T',
             '-o', 'ConnectTimeout=10',
             host,
-            'sh -c \'mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/kmux-ctl.tmp" && chmod 755 "$HOME/.local/bin/kmux-ctl.tmp" && mv -f "$HOME/.local/bin/kmux-ctl.tmp" "$HOME/.local/bin/kmux-ctl"\'',
+            f'python3 -c {shlex.quote(remote_py)}',
         ],
-        input=data,
+        input=payload,
         capture_output=True,
         check=False,
         timeout=15,
@@ -1053,7 +1088,8 @@ def cmd_install_ctl(host: str) -> None:
         err = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
         print(f'Failed to install kmux-ctl on {host}: {err or res.returncode}', file=sys.stderr)
         sys.exit(1)
-    print(f'Installed kmux-ctl on {host} -> ~/.local/bin/kmux-ctl')
+    extra = ' + ~/.agents/skills/kmux-ctl/SKILL.md' if skill_data else ''
+    print(f'Installed kmux-ctl on {host} -> ~/.local/bin/kmux-ctl{extra}')
 
 
 def cmd_status(host: str) -> None:
