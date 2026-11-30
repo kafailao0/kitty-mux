@@ -1272,7 +1272,7 @@ def run_tui(
                 f.write(str(os.getpid()))
 
     persistent = bool(rc_sock)
-    start_in_tree = persistent or (not initial_host)
+    start_in_tree = persistent or bool(visible_flag) or (not initial_host)
     st = _TuiState(discover_ssh_hosts(), initial_host, start_in_tree=start_in_tree)
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
