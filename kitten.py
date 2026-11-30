@@ -18,6 +18,7 @@ import ctypes
 import importlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1466,6 +1467,103 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             boss.close_os_window()
         return
 
+    if action == 'goto_tab':
+        if len(args) < 3:
+            return
+        icon = args[2].strip()
+        title_re_raw = args[3].strip() if len(args) > 3 else ''
+        label = (args[4].strip() if len(args) > 4 else '') or icon
+        title_pat = None
+        if title_re_raw:
+            with suppress(re.error):
+                title_pat = re.compile(title_re_raw, re.IGNORECASE)
+
+        matched_tm: Any = None
+        matched_tab: Any = None
+        fallback_tm: Any = None
+        fallback_tab: Any = None
+
+        for cand_tm in boss.all_tab_managers:
+            for cand_tab in getattr(cand_tm, 'tabs', ()):
+                live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+                if icon and any(
+                    ((getattr(w, 'user_vars', None) or {}).get('pin_icon') or '').strip() == icon
+                    for w in live_ws
+                ):
+                    matched_tm = cand_tm
+                    matched_tab = cand_tab
+                    break
+                if fallback_tab is None and title_pat is not None:
+                    t_names = [
+                        (getattr(cand_tab, 'name', '') or '').strip(),
+                        (getattr(cand_tab, 'title', '') or '').strip(),
+                    ]
+                    t_names.extend((getattr(w, 'title', '') or '').strip() for w in live_ws)
+                    if any(nm and title_pat.search(nm) for nm in t_names):
+                        fallback_tm = cand_tm
+                        fallback_tab = cand_tab
+            if matched_tab is not None:
+                break
+
+        if matched_tab is None:
+            matched_tm, matched_tab = fallback_tm, fallback_tab
+
+        if matched_tab is None or matched_tm is None:
+            _notify(boss, target_window_id, 'Goto', f'{label} tab not found')
+            return
+
+        target_ow = getattr(matched_tm, 'os_window_id', None)
+        cur_tab_on_tm = getattr(matched_tm, 'active_tab', None)
+        target_sn = shpool_state.tab_session_name(matched_tab)
+        if cur_tab_on_tm is not None and cur_tab_on_tm is not matched_tab and target_ow is not None:
+            cur_sn = shpool_state.tab_session_name(cur_tab_on_tm)
+            if cur_sn != target_sn:
+                shpool_state.record_session_active_tab(
+                    target_ow, cur_sn or '__local__', getattr(cur_tab_on_tm, 'id', None)
+                )
+        with suppress(Exception):
+            matched_tm.set_active_tab(matched_tab)
+        if target_sn:
+            with suppress(Exception):
+                from kitty.session import append_to_session_history
+                append_to_session_history(target_sn)
+        if target_ow is not None:
+            with suppress(Exception):
+                focus_os_window(target_ow)
+        with suppress(Exception):
+            shpool_state.sync_tab_bar_filter(boss)
+        with suppress(Exception):
+            matched_tm.mark_tab_bar_dirty()
+        return
+
+    if action == 'pin_tab':
+        if window is None:
+            return
+        icon = args[2].strip() if len(args) > 2 else ''
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        if icon:
+            window.user_vars['pin_icon'] = icon
+        else:
+            targets = list(getattr(tab, 'windows', ())) if tab is not None else [window]
+            for w in targets:
+                if getattr(w, 'destroyed', False):
+                    continue
+                uv_w = getattr(w, 'user_vars', None)
+                if isinstance(uv_w, dict):
+                    uv_w.pop('pin_icon', None)
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        if tm_cur is not None:
+            with suppress(Exception):
+                tm_cur.mark_tab_bar_dirty()
+        ws_meta = shpool_state.get_workspace_for_window(window)
+        if ws_meta and os_wid_cur is not None:
+            sname = shpool_state.window_session_name(window)
+            wmod = sys.modules.get('kitty_mux.watcher')
+            if wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
+                with suppress(Exception):
+                    wmod.schedule_workspace_save(boss, os_wid_cur, sname or None)
+        return
+
     if action == 'close_pane':
         if window is None:
             return
@@ -1475,7 +1573,29 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if uv.get('shpool_reattach_placeholder') == '1' or (ws_meta and ws_meta.get('detached')):
             boss.close_window_no_confirm(window)
             return
+        pin_icon = (uv.get('pin_icon') or '').strip()
         if not ws_meta:
+            if pin_icon:
+                win_id = window.id
+
+                def _on_confirm_pinned_local(confirmed: bool) -> None:
+                    if not confirmed:
+                        return
+                    w_target = boss.window_id_map.get(win_id)
+                    if w_target is not None:
+                        with suppress(Exception):
+                            if hasattr(boss, 'close_windows_no_confirm'):
+                                boss.close_windows_no_confirm([w_target])
+                            else:
+                                boss.close_window_no_confirm(w_target)
+
+                boss.confirm(
+                    f'Close pinned tab ({pin_icon})?',
+                    _on_confirm_pinned_local,
+                    window=window,
+                    title='Close Pinned Tab',
+                )
+                return
             boss.close_window_with_confirmation()
             return
 
@@ -1484,6 +1604,27 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         p_host = (ws_meta.get('host') or w_ctx.get('host') or '').strip()
         p_sess = (w_ctx.get('session') or uv.get('shpool_session') or '').strip()
         if not p_host or not p_sess:
+            if pin_icon:
+                win_id = window.id
+
+                def _on_confirm_pinned_unmanaged(confirmed: bool) -> None:
+                    if not confirmed:
+                        return
+                    w_target = boss.window_id_map.get(win_id)
+                    if w_target is not None:
+                        with suppress(Exception):
+                            if hasattr(boss, 'close_windows_no_confirm'):
+                                boss.close_windows_no_confirm([w_target])
+                            else:
+                                boss.close_window_no_confirm(w_target)
+
+                boss.confirm(
+                    f'Close pinned tab ({pin_icon})?',
+                    _on_confirm_pinned_unmanaged,
+                    window=window,
+                    title='Close Pinned Tab',
+                )
+                return
             boss.close_window_with_confirmation()
             return
 
@@ -1499,10 +1640,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     total_panes += 1
 
         ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
+        pin_prefix = f'PINNED ({pin_icon}) — ' if pin_icon else ''
         if total_panes <= 1:
-            msg = f"Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
+            msg = f"{pin_prefix}Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
         else:
-            msg = f"Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
+            msg = f"{pin_prefix}Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
 
         win_id = window.id
 
@@ -1540,7 +1682,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             add_timer(_poll_done, 0.05, True)
             threading.Thread(target=_worker, name=f'kitty-mux-kill-pane-{p_host}', daemon=True).start()
 
-        boss.confirm(msg, _on_confirm_pane, window=window, title='Close Workspace Pane')
+        confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Workspace Pane'
+        boss.confirm(msg, _on_confirm_pane, window=window, title=confirm_title)
         return
 
     # Smart local/remote tab & split actions

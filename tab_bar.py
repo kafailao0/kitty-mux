@@ -320,6 +320,9 @@ def _in_shpool_attach_grace(window: Any) -> bool:
     return bool(telemetry.is_window_in_shpool_attach_grace(window))
 
 
+_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|now)\)?$')
+
+
 def _tab_summary(tab: TabBarData) -> dict[str, Any]:
     tab_obj = _get_tab_obj(tab.tab_id)
     active_win = tab_obj.active_window if tab_obj is not None else None
@@ -329,8 +332,27 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
     has_alert_agent = False
     has_unread_notif = False
     has_bell = False
+    pin_icon = ''
+    pin_badge = ''
+    tab_badges: list[str] = []
+    notify_priority = ''
+    notify_suppress = False
     if tab_obj is not None:
         for w in tab_obj.windows:
+            uv_w = getattr(w, 'user_vars', None) or {}
+            if not pin_icon:
+                pin_icon = (uv_w.get('pin_icon') or '').strip()
+            if not pin_badge:
+                pin_badge = (uv_w.get('pin_badge') or '').strip()
+            tb = (uv_w.get('tab_badge') or '').strip()
+            if tb and tb not in tab_badges:
+                tab_badges.append(tb)
+            np = (uv_w.get('notify_priority') or '').strip().lower()
+            if np == 'high' or (np == 'low' and notify_priority != 'high'):
+                notify_priority = np
+            if (uv_w.get('notify_suppress') or '').strip() == '1':
+                notify_suppress = True
+
             st = _effective_agent_status(w)
             if _in_shpool_attach_grace(w):
                 if getattr(w, 'needs_attention', False):
@@ -410,6 +432,12 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
                     raw_title = _workspace_or_dir(raw_title.split(':', 1)[0].strip())
                 label = raw_title or 'local'
 
+    if pin_icon and not pin_badge:
+        raw_t = (getattr(tab_obj, 'name', '') or tab.title or '').strip()
+        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
+        if m_cnt:
+            pin_badge = m_cnt.group(1)
+
     os_icon = _remote_host_icon(active_win, ctx['host']) if ctx['host'] else ''
 
     return {
@@ -422,6 +450,11 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
         'has_unread_notif': has_unread_notif,
         'has_bell': has_bell,
         'is_zoomed': is_zoomed,
+        'pin_icon': pin_icon,
+        'pin_badge': pin_badge,
+        'tab_badge': ' '.join(tab_badges[:3]),
+        'notify_priority': notify_priority,
+        'notify_suppress': notify_suppress,
     }
 
 
@@ -519,6 +552,29 @@ def _probe_remote_session_cwds_async(host: str) -> None:
 
     def _worker() -> None:
         by_pid: dict[str, tuple[int, str]] = {}
+        probe_cmd = (
+            'sh -c \''
+            'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
+            'ZMX=$(command -v zmx 2>/dev/null || true); '
+            'if [ -n "$ZMX" ]; then '
+            '  "$ZMX" list 2>/dev/null | while IFS= read -r line; do '
+            '    s=""; p=""; '
+            '    for tok in $line; do '
+            '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; esac; '
+            '    done; '
+            '    [ -n "$s" ] && [ -n "$p" ] && d=$(readlink "/proc/$p/cwd" 2>/dev/null || true) && [ -n "$d" ] && printf "%s %s %s\\n" "$p" "$s" "$d"; '
+            '  done; '
+            'else '
+            '  for p in /proc/[0-9]*; do '
+            '    [ -O "$p/environ" ] && [ -r "$p/environ" ] || continue; '
+            '    s=$({ tr "\\0" "\\n" < "$p/environ"; } 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
+            '    [ -n "$s" ] || continue; '
+            '    d=$(readlink "$p/cwd" 2>/dev/null || true); '
+            '    [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
+            '  done; '
+            'fi'
+            '\''
+        )
         try:
             res = subprocess.run(
                 [
@@ -529,12 +585,12 @@ def _probe_remote_session_cwds_async(host: str) -> None:
                     '-o', 'BatchMode=yes',
                     '-o', 'ConnectTimeout=2',
                     host,
-                    'sh -c \'for p in /proc/[0-9]*; do [ -O "$p/environ" ] && [ -r "$p/environ" ] || continue; s=$({ tr "\\0" "\\n" < "$p/environ"; } 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); [ -n "$s" ] || continue; d=$(readlink "$p/cwd" 2>/dev/null || true); [ -n "$d" ] && printf "%s %s %s\\n" "${p#/proc/}" "$s" "$d"; done\'',
+                    probe_cmd,
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=2.5,
+                timeout=3.0,
                 check=False,
             )
             if res.returncode == 0:
@@ -547,24 +603,31 @@ def _probe_remote_session_cwds_async(host: str) -> None:
                             cwd = parts[2].strip()
                             if sess and cwd.startswith('/'):
                                 prev = by_pid.get(sess)
-                                if prev is None or pid > prev[0]:
+                                if prev is None or pid < prev[0]:
                                     by_pid[sess] = (pid, cwd)
         except Exception:
             pass
         cwds = {s: d for s, (_, d) in by_pid.items()}
+        changed = False
         with _REMOTE_SESS_CWD_LOCK:
             _REMOTE_SESS_CWD_INFLIGHT.discard(host)
-            _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), cwds)
+            prev_entry = _REMOTE_SESS_CWD_CACHE.get(host)
+            prev_cwds = dict(prev_entry[1]) if prev_entry is not None else {}
+            if cwds:
+                merged = dict(prev_cwds)
+                merged.update(cwds)
+                changed = merged != prev_cwds
+                _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), merged)
+            elif prev_entry is not None:
+                # Keep previous known CWDs on transient SSH hiccup; retry after TTL
+                _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), prev_cwds)
+        if changed:
+            _schedule_tab_bar_redraw()
 
     threading.Thread(target=_worker, name=f'kitty-mux-cwd-probe-{host}', daemon=True).start()
 
 
 def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
-    metrics = telemetry.get_host_telemetry(host)
-    if metrics and isinstance(metrics.get('session_cwds'), dict):
-        found = metrics['session_cwds'].get(session)
-        if found:
-            return found
     now = time.monotonic()
     with _REMOTE_SESS_CWD_LOCK:
         cached = _REMOTE_SESS_CWD_CACHE.get(host)
@@ -572,8 +635,16 @@ def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
         ts, cwds = cached
         if now - ts > _REMOTE_SESS_CWD_TTL:
             _probe_remote_session_cwds_async(host)
-        return cwds.get(session)
-    _probe_remote_session_cwds_async(host)
+        found = cwds.get(session)
+        if found:
+            return found
+    else:
+        _probe_remote_session_cwds_async(host)
+    metrics = telemetry.get_host_telemetry(host)
+    if metrics and isinstance(metrics.get('session_cwds'), dict):
+        found = metrics['session_cwds'].get(session)
+        if found:
+            return found
     return None
 
 
@@ -1019,58 +1090,95 @@ def draw_tab(
 
     info = _tab_summary(tab)
     label = info['label']
+    pin_icon = info.get('pin_icon') or ''
+    pin_badge = info.get('pin_badge') or ''
+    tab_badge = info.get('tab_badge') or ''
+    notify_priority = info.get('notify_priority') or ''
+    notify_suppress = bool(info.get('notify_suppress'))
 
     agent_str = info['agent_icons']
     extra_bits: list[str] = []
+    if tab_badge:
+        extra_bits.append(tab_badge)
     if info['is_zoomed']:
         extra_bits.append(ICON_ZOOM)
-    if not tab.is_active and tab.has_activity_since_last_focus and not (
-        info['has_bell'] or info['has_alert_agent'] or info['has_unread_notif']
-    ):
+
+    raw_alert = (
+        info['has_bell']
+        or info['has_alert_agent']
+        or info['has_unread_notif']
+        or notify_priority == 'high'
+        or (bool(pin_icon) and pin_badge in ('0m', 'now'))
+    )
+    is_alert = (not tab.is_active) and (not notify_suppress) and raw_alert
+
+    if not pin_icon and not tab.is_active and tab.has_activity_since_last_focus and not raw_alert and not notify_suppress:
         extra_bits.append('●')
 
     extra = (' ' + ' '.join(extra_bits)) if extra_bits else ''
     suffix = f'{agent_str}{extra}'
-    budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
-    if len(label) > budget:
-        label = label[: max(1, budget - 1)] + '…'
 
-    is_alert = (not tab.is_active) and (
-        info['has_bell'] or info['has_alert_agent'] or info['has_unread_notif']
-    )
-
-    if tab.is_active:
-        _draw_twotone_pill(
-            screen,
-            bar_bg,
-            left_text=f'{index} ',
-            left_fg=C_CRUST,
-            left_bg=chip_accent,
-            right_segments=[(f' {label}{suffix} ', C_TEXT, False)],
-            right_bg=C_SURFACE1,
-            left_bold=True,
-        )
-    elif is_alert:
-        _draw_solid_pill(
-            screen,
-            bar_bg,
-            [
-                (f'{index}', C_CRUST, True),
-                (f' {label}{suffix} ', C_CRUST, False),
-            ],
-            C_YELLOW,
-        )
+    if pin_icon:
+        if pin_badge:
+            pin_text = f'{pin_icon} {pin_badge}{suffix}'
+        elif suffix:
+            pin_text = f'{pin_icon}{suffix}' if suffix.startswith(' ') else f'{pin_icon} {suffix}'
+        else:
+            pin_text = f'{pin_icon} '
+        if tab.is_active:
+            if kb_mode:
+                pin_bg = C_YELLOW
+            elif notify_suppress:
+                pin_bg = C_OVERLAY0
+            elif notify_priority == 'low':
+                pin_bg = C_PEACH
+            else:
+                pin_bg = chip_accent
+            _draw_solid_pill(screen, bar_bg, [(pin_text, C_CRUST, True)], pin_bg)
+        elif is_alert:
+            _draw_solid_pill(screen, bar_bg, [(pin_text, C_CRUST, True)], C_YELLOW)
+        else:
+            pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_SUBTEXT0)
+            _draw_solid_pill(screen, bar_bg, [(pin_text, pin_fg, False)], C_SURFACE1)
     else:
-        _draw_twotone_pill(
-            screen,
-            bar_bg,
-            left_text=f'{index} ',
-            left_fg=C_SUBTEXT0,
-            left_bg=C_SURFACE1,
-            right_segments=[(f' {label}{suffix} ', C_SUBTEXT0, False)],
-            right_bg=C_SURFACE0,
-            left_bold=False,
-        )
+        budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
+        if len(label) > budget:
+            label = label[: max(1, budget - 1)] + '…'
+
+        if tab.is_active:
+            act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_TEXT)
+            _draw_twotone_pill(
+                screen,
+                bar_bg,
+                left_text=f'{index} ',
+                left_fg=C_CRUST,
+                left_bg=chip_accent,
+                right_segments=[(f' {label}{suffix} ', act_fg, False)],
+                right_bg=C_SURFACE1,
+                left_bold=True,
+            )
+        elif is_alert:
+            _draw_solid_pill(
+                screen,
+                bar_bg,
+                [
+                    (f'{index}', C_CRUST, True),
+                    (f' {label}{suffix} ', C_CRUST, False),
+                ],
+                C_YELLOW,
+            )
+        else:
+            norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_SUBTEXT0)
+            _draw_twotone_pill(
+                screen,
+                bar_bg,
+                left_text=f'{index} ',
+                left_fg=norm_fg,
+                left_bg=C_SURFACE1,
+                right_segments=[(f' {label}{suffix} ', norm_fg, False)],
+                right_bg=C_SURFACE0,
+                left_bold=False,
+            )
 
     _draw_seg(screen, ' ', C_TEXT, bar_bg)
     tab_end = screen.cursor.x

@@ -850,11 +850,15 @@ def serialize_tab_manager_to_workspace(
             id_map[w.id] = norm_id
             if active_win is not None and w.id == active_win.id:
                 active_pid = norm_id
-            panes.append({
+            pane_obj: dict[str, Any] = {
                 'id': norm_id,
                 'shpool_session': sess,
                 'cwd': (ctx.get('cwd') or '').strip(),
-            })
+            }
+            pin_icon = (uv.get('pin_icon') or '').strip()
+            if pin_icon:
+                pane_obj['pin_icon'] = pin_icon
+            panes.append(pane_obj)
 
         if not panes:
             continue
@@ -966,6 +970,9 @@ def build_kitty_session_text(host: str, ws_data: dict[str, Any], client_id: str 
             ]
             if cwd:
                 parts.append(f'--var={shlex.quote("remote_cwd=" + cwd)}')
+            pin_icon = (pane.get('pin_icon') or '').strip()
+            if pin_icon:
+                parts.append(f'--var={shlex.quote("pin_icon=" + pin_icon)}')
             parts.extend([
                 shlex.quote(PYTHON_BIN),
                 shlex.quote(SHPOOL_SSH_SCRIPT),

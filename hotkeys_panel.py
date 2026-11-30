@@ -319,13 +319,15 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     """Parse ~/.config/kitty/kitty.conf (following `include` directives) into categorized bindings."""
     raw_maps: list[tuple[str, str]] = []
     prefix_mode_raw = ''
+    goto_mode_raw = ''
+    goto_mode_keys: list[str] = []
     resize_mode_chord = ''
     move_pane_mode_chord = ''
     kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
     visited: set[str] = set()
 
     def _parse_file(path: str) -> None:
-        nonlocal prefix_mode_raw, resize_mode_chord, move_pane_mode_chord, kitty_mod
+        nonlocal prefix_mode_raw, goto_mode_raw, resize_mode_chord, move_pane_mode_chord, kitty_mod
         real = os.path.realpath(path)
         if real in visited or not os.path.isfile(real):
             return
@@ -357,6 +359,8 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                             key_raw = toks[-1] if toks else ''
                             if mname == 'prefix' and key_raw:
                                 prefix_mode_raw = key_raw
+                            elif mname == 'goto' and key_raw:
+                                goto_mode_raw = key_raw
                             elif mname == 'resize' and key_raw:
                                 full_raw = f'{prefix_mode_raw}>{key_raw}' if ('--mode' in toks and prefix_mode_raw) else key_raw
                                 resize_mode_chord = _format_chord(full_raw, kitty_mod)
@@ -368,6 +372,12 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                 chord_raw, action = _strip_map_options(rest)
                                 if chord_raw and action and action not in ('no_op', 'pop_keyboard_mode'):
                                     raw_maps.append((f'{prefix_mode_raw}>{chord_raw}', action))
+                            elif len(toks) >= 4 and toks[1] == 'goto' and goto_mode_raw:
+                                chord_raw, action = _strip_map_options(rest)
+                                if chord_raw and action and action not in ('no_op', 'pop_keyboard_mode'):
+                                    key_disp = _format_single_chord(chord_raw, is_prefix_suffix=True)
+                                    if key_disp and key_disp not in goto_mode_keys:
+                                        goto_mode_keys.append(key_disp)
                             continue
                         chord_raw, action = _strip_map_options(rest)
                         if chord_raw and action and action != 'no_op':
@@ -432,6 +442,14 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
         nums = [n for _, n in goto_tabs]
         lo, hi = min(nums), max(nums)
         by_cat['tabs'].append((15, f'{pref}{lo}…{hi}', f'Jump directly to tab {lo}–{hi}'))
+
+    if goto_mode_raw:
+        goto_chord = _format_chord(goto_mode_raw, kitty_mod)
+        if goto_mode_keys:
+            keys_str = '/'.join(goto_mode_keys[:12])
+            by_cat['tabs'].append((18, f'{goto_chord} <key>', f'Goto pinned tab ({keys_str})'))
+        else:
+            by_cat['tabs'].append((18, f'{goto_chord} <key>', 'Goto pinned tab leader'))
 
     if IS_MACOS:
         by_cat['tools'].append((20, '⌘Q', 'Quit Kitty (detach & save all ws)'))

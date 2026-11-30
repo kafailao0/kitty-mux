@@ -404,13 +404,25 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         'os_id=""; [ -r /etc/os-release ] && os_id=$(awk -F= "/^ID=/{gsub(/[^a-zA-Z0-9._-]/, \\"\\", \\$2); print tolower(\\$2); exit}" /etc/os-release 2>/dev/null); '
         '[ -z "$os_id" ] && os_id=$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]"); '
         '[ -n "$os_id" ] && printf "OS %s\\n" "$os_id"; '
-        'for p in /proc/[0-9]*; do '
-        '  [ -O "$p/environ" ] || continue; '
-        '  s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
-        '  [ -n "$s" ] || continue; '
-        '  d=$(readlink "$p/cwd" 2>/dev/null || true); '
-        '  [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
-        'done; '
+        'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
+        'ZMX=$(command -v zmx 2>/dev/null || true); '
+        'if [ -n "$ZMX" ]; then '
+        '  "$ZMX" list 2>/dev/null | while IFS= read -r line; do '
+        '    s=""; p=""; '
+        '    for tok in $line; do '
+        '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; esac; '
+        '    done; '
+        '    [ -n "$s" ] && [ -n "$p" ] && d=$(readlink "/proc/$p/cwd" 2>/dev/null || true) && [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
+        '  done; '
+        'else '
+        '  for p in /proc/[0-9]*; do '
+        '    [ -O "$p/environ" ] || continue; '
+        '    s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
+        '    [ -n "$s" ] || continue; '
+        '    d=$(readlink "$p/cwd" 2>/dev/null || true); '
+        '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
+        '  done; '
+        'fi; '
         'if [ -d "$HOME/.local/state/kitty-mux/workspaces" ]; then '
         f'  python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_WS_OWNERS_PY_B64} 2>/dev/null || true; '
         'fi'
@@ -482,7 +494,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
                         sc_dir = sc_parts[2].strip()
                         if sc_sess and sc_dir.startswith('/'):
                             prev_sc = sess_cwd_by_pid.get(sc_sess)
-                            if prev_sc is None or sc_pid > prev_sc[0]:
+                            if prev_sc is None or sc_pid < prev_sc[0]:
                                 sess_cwd_by_pid[sc_sess] = (sc_pid, sc_dir)
             elif tag == 'WS_OWNERS':
                 with suppress(Exception):
