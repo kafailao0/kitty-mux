@@ -104,9 +104,9 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py prev_workspace': ('tools', 'Switch to previous workspace session', 17),
     'kitten kitty_mux/kitten.py copy_mode': ('tools', 'Vi scrollback & copy mode', 18),
     'kitten kitty_mux/kitten.py copy_mode_search': ('tools', 'Vi copy mode (direct / search)', 19),
-    'kitten kitty_mux/kitten.py join_pane prev': ('panes', 'Join pane into previous tab', 60),
-    'kitten kitty_mux/kitten.py join_pane next': ('panes', 'Join pane into next tab', 61),
-    'kitten kitty_mux/kitten.py break_pane': ('panes', 'Break pane into new tab', 62),
+    'kitten kitty_mux/kitten.py join_pane prev': ('splits', 'Join pane into previous tab', 60),
+    'kitten kitty_mux/kitten.py join_pane next': ('splits', 'Join pane into next tab', 61),
+    'kitten kitty_mux/kitten.py break_pane': ('splits', 'Break pane into new tab', 62),
     # Tabs
     'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
     'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),
@@ -316,37 +316,55 @@ def _strip_map_options(rest: str) -> tuple[str, str]:
 
 
 def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str, str]]]:
-    """Parse ~/.config/kitty/kitty.conf into categorized [(chord, description), ...]."""
+    """Parse ~/.config/kitty/kitty.conf (following `include` directives) into categorized bindings."""
     raw_maps: list[tuple[str, str]] = []
     resize_mode_chord = ''
+    move_pane_mode_chord = ''
     kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
-    try:
-        with open(conf_path, encoding='utf-8') as f:
-            for line in f:
-                s = line.strip()
-                if not s or s.startswith('#'):
-                    continue
-                if s.startswith('kitty_mod '):
-                    km = s[10:].strip()
-                    if km:
-                        kitty_mod = km
-                    continue
-                if s.startswith('map '):
-                    rest = s[4:].strip()
-                    if rest.startswith('--mode '):
-                        # Inner modal sub-bindings (summarized on the --new-mode entry)
+    visited: set[str] = set()
+
+    def _parse_file(path: str) -> None:
+        nonlocal resize_mode_chord, move_pane_mode_chord, kitty_mod
+        real = os.path.realpath(path)
+        if real in visited or not os.path.isfile(real):
+            return
+        visited.add(real)
+        base_dir = os.path.dirname(path)
+        try:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith('#'):
                         continue
-                    if rest.startswith('--new-mode '):
-                        toks = rest.split()
-                        # e.g. --new-mode resize --on-unknown end cmd+b>r
-                        if len(toks) >= 3 and toks[1] == 'resize':
-                            resize_mode_chord = _format_chord(toks[-1], kitty_mod)
+                    if s.startswith('include '):
+                        inc = os.path.expanduser(s[8:].strip())
+                        if not os.path.isabs(inc):
+                            inc = os.path.join(base_dir, inc)
+                        _parse_file(inc)
                         continue
-                    chord_raw, action = _strip_map_options(rest)
-                    if chord_raw and action and action != 'no_op':
-                        raw_maps.append((chord_raw, action))
-    except OSError:
-        pass
+                    if s.startswith('kitty_mod '):
+                        km = s[10:].strip()
+                        if km:
+                            kitty_mod = km
+                        continue
+                    if s.startswith('map '):
+                        rest = s[4:].strip()
+                        if rest.startswith('--mode '):
+                            continue
+                        if rest.startswith('--new-mode '):
+                            toks = rest.split()
+                            if len(toks) >= 3 and toks[1] == 'resize':
+                                resize_mode_chord = _format_chord(toks[-1], kitty_mod)
+                            elif len(toks) >= 3 and toks[1] == 'move_pane':
+                                move_pane_mode_chord = _format_chord(toks[-1], kitty_mod)
+                            continue
+                        chord_raw, action = _strip_map_options(rest)
+                        if chord_raw and action and action != 'no_op':
+                            raw_maps.append((chord_raw, action))
+        except OSError:
+            pass
+
+    _parse_file(conf_path)
 
     # Group known actions by (category, sort_order, description)
     known_actions = _load_effective_known_actions()
@@ -393,6 +411,8 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     by_cat: dict[str, list[tuple[int, str, str]]] = {c[0]: [] for c in CATEGORIES}
     if resize_mode_chord:
         by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
+    if move_pane_mode_chord:
+        by_cat['splits'].append((63, move_pane_mode_chord, 'Move pane mode (h/j/k/l edge, </>, !)'))
     for (cat, order, desc), chords in grouped.items():
         by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
 

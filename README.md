@@ -1,24 +1,28 @@
 # kitty-mux
 
-Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal workbench** with persistent local/remote [shpool](https://github.com/shell-pool/shpool) workspaces, an extensible Catppuccin Mocha status bar with live async telemetry, AI agent status badges & desktop notifications, session autosave with command prefill, and a dynamic floating hotkeys cheatsheet.
+Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal workbench** with persistent local/remote [zmx](https://github.com/neurosnap/zmx) workspaces, instant in-window session switching, Vi-style scrollback & copy mode, pane move/join/break, an extensible Catppuccin Mocha status bar with live async telemetry, AI agent status badges & desktop notifications, session autosave with command prefill, and a dynamic floating hotkeys cheatsheet.
 
 ## Features
 
-- **Window-level persistent workspaces (`kmux` + `shpool`)**:
-  - **1 workspace = 1 Kitty OS window**: Full tabs, splits, and working directories persisted atomically in `~/.local/state/shpool-mux/workspaces/<id>.json` on the target host.
-  - **Single-client hand-off**: Claiming a workspace from another machine transitions the previous client's Kitty window into a Catppuccin `"Taken over"` reconnect screen (press `Enter` to pull the latest layout back in-place).
-  - **Native `local` + remote SSH workspaces**: Connect directly to local `shpool` (`kmux local`) with zero SSH overhead or remote SSH hosts over OpenSSH `ControlMaster` with auto-reconnect and optional Wake-on-LAN.
-  - **Floating `kmux` picker popup**: Centered floating `kitten panel` TUI and CLI (`kmux`) to list, create, attach, rename, and kill workspaces.
+- **Persistent workspaces (`kmux` + `zmx`) & instant in-window session switching**:
+  - **Multi-session OS windows (0 ms switching)**: Load multiple workspaces (even across different hosts) into the same Kitty OS window via Kitty 0.51 native sessions + `tab_bar_filter session:~`, keeping local scrollback intact with zero SSH reconnects.
+  - **Tmux `prefix+s`-style live tree (`Cmd+S`)**: Floating `kitten panel` TUI (`kmux`) showing all active OS windows, nested `zmx` + unmanaged local sessions, per-session color pool + inline `c` color picker, and direct switch/attach/detach/rename/kill actions.
+  - **Native `zmx` labels & orphan pruning**: Every pane is named `kmux_<ws_id>_p<N>` and labeled `managed_by=kmux ws_id=<ws_id>` in `zmx` (`ZMX_NO_DETACH_KEY=1`), with `kmux <host> prune` to clean up orphaned sessions.
+  - **Single-client hand-off**: Layouts persist atomically in `~/.local/state/kitty-mux/workspaces/<id>.json`; claiming from another machine transitions the previous client's session into a `"Taken over"` reconnect screen.
+- **Vi-style scrollback & copy mode (`copy_mode.py`)**:
+  - Zero-dependency Catppuccin Mocha overlay (`Cmd+Opt+C` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
+- **Pane move / join / break**:
+  - `Cmd+B` → `<` / `>` joins a pane into the previous/next tab within the active session, `Cmd+B` → `!` breaks a pane into its own tab, and `Cmd+Opt+M` opens modal `move_pane` mode (`h/j/k/l` far-edge move, `<`/`>`, `!`).
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
-  - Far-left OS / workspace pill with local & remote Linux/macOS distro icons and per-host accent colors.
+  - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, and hidden-session alert badges.
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).
-  - Right-aligned live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts (piggybacks on existing `ControlMaster` sockets with zero extra logins).
+  - Right-aligned live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
   - **External extensibility outside this repo**: Customize host aliases/colors/rules in `~/.config/kitty/kitty_mux.toml` and drop custom tab-bar chips, async pollers, or custom kitten actions into `~/.config/kitty/kitty_mux.d/*.py`.
 - **AI Agent Status & Alert Jumping**:
   - Built-in lifecycle hook ([`hooks/kitty_agent_hook.py`](hooks/kitty_agent_hook.py)) for Antigravity CLI (`agy`) emitting `OSC 1337 SetUserVar=agent_status` + unfocused `OSC 99` desktop notifications (with tmux fallback).
   - `next_alert` action cycles focus directly to any tab/pane with unread notifications, bells, or `done`/`needs_input`/`error` agent alerts.
-- **Dynamic Floating Hotkeys Cheatsheet**:
-  - Parses `~/.config/kitty/kitty.conf` dynamically into a 1–2 column Catppuccin Mocha card TUI with live `/` filtering and plugin hotkey descriptions.
+- **Dynamic Floating Hotkeys Cheatsheet (`Cmd+?`)**:
+  - Parses `~/.config/kitty/kitty.conf` (including `include`d files) dynamically into a 1–2 column Catppuccin Mocha card TUI with live `/` filtering and plugin hotkey descriptions.
 - **Session Autosave & Command Prompt Prefill**:
   - Periodically autosaves `~/.config/kitty/last.kitty-session` and snapshots each local pane's running foreground command, then prefills commands safely at the restored shell prompt without auto-executing.
 - **Remote URL Opener (`OSC 1337`)**:
@@ -82,42 +86,22 @@ runpy.run_path(script, run_name='__main__')
 
 ## Kitty Configuration (`~/.config/kitty/kitty.conf`)
 
-Add the unified watcher, custom tab bar settings, and keybindings (use `cmd+...` on macOS or `super+...` on Linux):
+Include the bundled [`kitty_mux.conf`](kitty_mux.conf) (which wires the watcher, `tab_bar_filter session:~`, splits, session switching, `kmux`, Vi copy mode, and pane move/join/break shortcuts), and add any per-machine overrides below it:
 
 ```conf
 # Remote control (required for floating `kmux` popup and workspace hand-off)
 allow_remote_control socket-only
-listen_on unix:${XDG_RUNTIME_DIR}/kitty     # Linux (or unix:/tmp/kitty-{kitty_pid} on macOS)
-
-# Layouts & custom bottom tab/status bar
-enabled_layouts splits:split_axis=vertical,stack
-tab_bar_style custom
-tab_bar_edge bottom
-tab_bar_min_tabs 1
-tab_bar_margin_width 6.0
-tab_bar_margin_height 2.0 4.0
+listen_on unix:/tmp/kitty-{kitty_pid}       # macOS (or unix:${XDG_RUNTIME_DIR}/kitty on Linux)
 
 # Session restore
 restore_session_after_logout yes
 startup_session ~/.config/kitty/last.kitty-session
 
-# Unified kitty-mux watcher (workspaces, telemetry, alerts, session prefill, open_url, plugins)
-watcher kitty_mux/watcher.py
+# kitty-mux defaults & keybindings
+include kitty_mux/kitty_mux.conf
+```
 
-# Direct shortcuts
-map super+alt+h       kitten kitty_mux/kitten.py nav left
-map super+alt+j       kitten kitty_mux/kitten.py nav down
-map super+alt+k       kitten kitty_mux/kitten.py nav up
-map super+alt+l       kitten kitty_mux/kitten.py nav right
-map super+alt+z       toggle_layout stack
-map super+alt+w       kitten kitty_mux/kitten.py next_alert
-map super+alt+p       kitten kitty_mux/kitten.py pick
-map super+/           kitten kitty_mux/kitten.py hotkeys
-
-# Tabs & workspaces
-map super+t           kitten kitty_mux/kitten.py new_tab
-map super+shift+t     kitten kitty_mux/kitten.py new_local_tab
-map super+w           kitten kitty_mux/kitten.py close_pane
+*(On Linux, you can override `cmd+...` bindings with `super+...` below the `include` line.)*
 map super+shift+w     kitten kitty_mux/kitten.py detach_workspace
 
 # Prefix shortcuts (tmux-style Super+B / Cmd+B -> <key>)
