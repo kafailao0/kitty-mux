@@ -543,6 +543,7 @@ def _cleanup_floating_panels() -> None:
             os.path.join(state_dir, f'{prefix}-rc-{kpid}.sock'),
             os.path.join(state_dir, f'{prefix}-visible-{kpid}'),
             os.path.join(state_dir, f'{prefix}-host-{kpid}'),
+            os.path.join(state_dir, f'{prefix}-tabs-{kpid}.json'),
         ):
             with suppress(OSError):
                 if os.path.exists(p):

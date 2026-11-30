@@ -1156,6 +1156,12 @@ class _TuiState:
         self.ws_scroll: int = 0
         self.ws_filter: str = ''
 
+        # Spotlight tab finder view (`Cmd+P`)
+        self.tabs_items: list[dict[str, Any]] = []
+        self.tabs_query: str = ''
+        self.tabs_idx: int = 0
+        self.tabs_scroll: int = 0
+
         # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color' | 'move_win' | 'move_tab'
         self.mode: str = 'normal'
         self.input_buf: str = ''
@@ -1316,6 +1322,59 @@ class _TuiState:
             or q in (w.get('owner_host') or '').lower()
         ]
 
+    def filtered_tabs(self) -> list[dict[str, Any]]:
+        q = self.tabs_query.strip().lower()
+        if not q:
+            return list(self.tabs_items)
+        tokens = [tok for tok in q.split() if tok]
+        if not tokens:
+            return list(self.tabs_items)
+
+        def _is_subseq(needle: str, haystack: str) -> bool:
+            if not needle:
+                return True
+            it = iter(haystack)
+            return all(ch in it for ch in needle)
+
+        scored: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+        for tab in self.tabs_items:
+            label = (tab.get('label') or '').lower()
+            title = (tab.get('title') or '').lower()
+            ws = (tab.get('ws_name') or '').lower()
+            host_d = (tab.get('host_disp') or '').lower()
+            host = (tab.get('host') or '').lower()
+            pin = (tab.get('pin_icon') or '').lower()
+            hay = f'{label} {title} {ws} {host_d} {host} {pin}'
+            best_rank = 0
+            matched = True
+            for tok in tokens:
+                if label == tok:
+                    r = 0
+                elif label.startswith(tok):
+                    r = 1
+                elif tok in label:
+                    r = 2
+                elif tok in ws or tok in host_d:
+                    r = 3
+                elif tok in title or tok in host:
+                    r = 4
+                elif _is_subseq(tok, label):
+                    r = 5
+                elif _is_subseq(tok, hay):
+                    r = 6
+                else:
+                    matched = False
+                    break
+                if r > best_rank:
+                    best_rank = r
+            if matched:
+                scored.append((
+                    (best_rank, 0 if tab.get('in_current_win') else 1, int(tab.get('seq') or 0)),
+                    tab,
+                ))
+        scored.sort(key=lambda pair: pair[0])
+        return [tab for _, tab in scored]
+
     def os_window_choices(self) -> list[dict[str, Any]]:
         wins_by_num: dict[int, dict[str, Any]] = {}
         for grp in self.host_groups:
@@ -1359,7 +1418,144 @@ def _fit_footer(hints: list[tuple[str, str]], max_w: int) -> str:
     return sep.join(parts)
 
 
+def _render_tabs_tui(st: _TuiState, cols: int, lines: int) -> str:
+    cols = max(28, cols)
+    lines = max(8, lines)
+    box_w = min(74, max(28, cols - 2))
+    inner_w = box_w - 2
+    left_pad = ' ' * max(0, (cols - box_w) // 2)
+
+    filtered = st.filtered_tabs()
+    total = len(st.tabs_items)
+    n_filt = len(filtered)
+    if n_filt == 0:
+        st.tabs_idx = 0
+        st.tabs_scroll = 0
+    else:
+        st.tabs_idx = max(0, min(st.tabs_idx, n_filt - 1))
+
+    # Top border(1) + search(1) + div(1) + body(body_h) + bot(1) + footer(1) = body_h + 5
+    max_body = max(3, min(10, lines - 6))
+    body_h = max(3, min(max_body, max(n_filt, 3)))
+    if st.tabs_idx < st.tabs_scroll:
+        st.tabs_scroll = st.tabs_idx
+    elif st.tabs_idx >= st.tabs_scroll + body_h:
+        st.tabs_scroll = st.tabs_idx - body_h + 1
+    st.tabs_scroll = max(0, min(st.tabs_scroll, max(0, n_filt - body_h)))
+
+    count_str = f' {n_filt}/{total} ' if st.tabs_query.strip() else f' {total} tabs '
+    dashes_left = max(1, inner_w - _vis_len(count_str) - 1)
+    top_border = f'{left_pad}{FG_SURFACE1}╭{"─" * dashes_left}{FG_OVERLAY0}{count_str}{FG_SURFACE1}─╮{RST}'
+    div_border = f'{left_pad}{FG_SURFACE1}├{"─" * inner_w}┤{RST}'
+    bot_border = f'{left_pad}{FG_SURFACE1}╰{"─" * inner_w}╯{RST}'
+
+    prompt_prefix = f' {FG_MAUVE}{BOLD}\uf002{RST}  {FG_SUBTEXT0}goto tab:{RST} '
+    q_avail = max(4, inner_w - _vis_len(prompt_prefix) - 2)
+    q_disp = st.tabs_query[-q_avail:] if len(st.tabs_query) > q_avail else st.tabs_query
+    search_row = _pad_box_line(f'{prompt_prefix}{FG_TEXT}{BOLD}{q_disp}{FG_MAUVE}▏{RST}', inner_w)
+
+    body_rows: list[str] = []
+    if not filtered:
+        body_rows.append(_pad_box_line(f' {FG_OVERLAY0}No matching tabs{RST}', inner_w))
+    else:
+        visible = filtered[st.tabs_scroll : st.tabs_scroll + body_h]
+        for off, tab in enumerate(visible):
+            selected = (st.tabs_scroll + off) == st.tabs_idx
+            bg = BG_SURFACE0 if selected else ''
+            ptr = f'{bg}{FG_MAUVE}{BOLD}▸{RST}' if selected else f'{bg} '
+
+            pin = (tab.get('pin_icon') or '').strip()
+            badge = (tab.get('pin_badge') or '').strip()
+            label = (tab.get('label') or '').strip()
+            title = (tab.get('title') or '').strip()
+            host = tab.get('host') or 'local'
+            host_disp = tab.get('host_disp') or 'local'
+            ws_name = tab.get('ws_name') or 'local'
+            color = tab.get('color') or 'teal'
+            win_num = int(tab.get('win_num') or 1)
+            in_cur = bool(tab.get('in_current_win', True))
+            is_active = bool(tab.get('is_active'))
+
+            sess_fg = _COLOR_FG.get(color, FG_TEAL)
+            sess_text = 'local' if host == 'local' else (f'{host_disp}:{ws_name}' if ws_name else host_disp)
+            win_tag = '' if in_cur else f' [W{win_num}]'
+            active_dot = '●' if is_active else ''
+            right_plain = f'{sess_text}{active_dot}{win_tag}'
+            right_styled = f'{bg}{sess_fg}{sess_text}{RST}'
+            if active_dot:
+                right_styled += f'{bg}{FG_GREEN}{active_dot}{RST}'
+            if win_tag:
+                right_styled += f'{bg}{FG_OVERLAY0}{win_tag}{RST}'
+            right_w = _vis_len(right_plain)
+
+            left_budget = max(8, inner_w - right_w - 5)
+            prefix_icon = f'{pin} ' if pin else ''
+            badge_str = f' {badge}' if badge else ''
+            show_title = bool(
+                title
+                and title.lower() != label.lower()
+                and not pin
+                and title not in ('bash', 'zsh', 'fish', 'sh', 'ssh')
+            )
+
+            name_fg = f'{bg}{FG_TEXT}{BOLD}' if selected else f'{bg}{FG_TEXT}'
+            icon_styled = f'{bg}{FG_LAVENDER}{prefix_icon}{RST}' if prefix_icon else ''
+            badge_styled = f'{bg}{FG_YELLOW}{BOLD}{badge_str}{RST}' if badge_str else ''
+            used_w = _vis_len(prefix_icon) + _vis_len(badge_str)
+            rem_w = max(4, left_budget - used_w)
+
+            if show_title and rem_w > _vis_len(label) + 5:
+                lbl_t = _truncate_plain(label, rem_w)
+                t_avail = rem_w - _vis_len(lbl_t) - 3
+                title_t = _truncate_plain(title, t_avail) if t_avail >= 3 else ''
+                if title_t:
+                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{bg}{FG_OVERLAY0} · {title_t}{RST}{badge_styled}'
+                else:
+                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{badge_styled}'
+            else:
+                lbl_t = _truncate_plain(label, rem_w)
+                left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{badge_styled}'
+
+            left_part = f' {ptr} {left_styled}'
+            gap = max(1, inner_w - _vis_len(left_part) - right_w - 1)
+            row = f'{left_part}{bg}{" " * gap}{right_styled}{bg} {RST}'
+            body_rows.append(_pad_box_line(row, inner_w, bg=bg))
+
+    while len(body_rows) < body_h:
+        body_rows.append(_pad_box_line('', inner_w))
+
+    if st.busy_msg:
+        footer_line = f'{left_pad}{FG_YELLOW}{_truncate_plain(st.busy_msg, box_w)}{RST}'
+    elif st.toast:
+        c = FG_GREEN if st.toast_kind == 'ok' else (FG_RED if st.toast_kind == 'err' else FG_SUBTEXT0)
+        footer_line = f'{left_pad}{c}{_truncate_plain(st.toast, box_w)}{RST}'
+    else:
+        hints = [
+            ('Enter', 'jump'),
+            ('↑/↓/Tab', 'select'),
+            ('^U', 'clear'),
+            ('^S', 'sessions'),
+            ('Esc', 'close'),
+        ]
+        footer_line = f'{left_pad} {_fit_footer(hints, box_w - 1)}'
+
+    total_h = 1 + 1 + 1 + len(body_rows) + 1 + 1
+    top_blank = max(0, (lines - total_h) // 2)
+    out: list[str] = ['\033[H\033[2J']
+    out.extend(['\r\n'] * top_blank)
+    out.append(top_border + '\r\n')
+    out.append(f'{left_pad}{FG_SURFACE1}│{RST}{search_row}{FG_SURFACE1}│{RST}\r\n')
+    out.append(div_border + '\r\n')
+    for row in body_rows:
+        out.append(f'{left_pad}{FG_SURFACE1}│{RST}{row}{FG_SURFACE1}│{RST}\r\n')
+    out.append(bot_border + '\r\n')
+    out.append(footer_line)
+    return ''.join(out)
+
+
 def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
+    if st.view == 'tabs':
+        return _render_tabs_tui(st, cols, lines)
     cols = max(24, cols)
     lines = max(10, lines)
     box_w = min(76, max(24, cols - 2))
@@ -1822,7 +2018,7 @@ def _read_key_events(raw: bytes) -> list[str]:
                     events.append({
                         b'\x1b[A': 'UP', b'\x1b[B': 'DOWN', b'\x1b[C': 'RIGHT', b'\x1b[D': 'LEFT',
                         b'\x1b[H': 'HOME', b'\x1b[F': 'END', b'\x1b[1~': 'HOME', b'\x1b[4~': 'END',
-                        b'\x1b[3~': 'DELETE',
+                        b'\x1b[3~': 'DELETE', b'\x1b[Z': 'SHIFT_TAB',
                     }.get(seq, ''))
                     continue
             elif i + 2 < n and raw[i + 1 : i + 2] == b'O':
@@ -1847,11 +2043,26 @@ def _read_key_events(raw: bytes) -> list[str]:
         elif b == b'\x03':
             events.append('CTRL_C')
             i += 1
+        elif b == b'\x1d':
+            events.append('CLOSE')
+            i += 1
         elif b == b'\x15':
             events.append('CTRL_U')
             i += 1
         elif b == b'\x17':
             events.append('CTRL_W')
+            i += 1
+        elif b == b'\x10':
+            events.append('CTRL_P')
+            i += 1
+        elif b == b'\x0e':
+            events.append('CTRL_N')
+            i += 1
+        elif b == b'\x0b':
+            events.append('CTRL_K')
+            i += 1
+        elif b == b'\x13':
+            events.append('CTRL_S')
             i += 1
         else:
             first = raw[i]
@@ -1871,6 +2082,7 @@ def run_tui(
     visible_flag: str = '',
     rc_sock: str = '',
     host_file: str = '',
+    tabs_file: str = '',
 ) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print('kmux: interactive TUI requires a terminal (TTY).', file=sys.stderr)
@@ -1880,6 +2092,9 @@ def run_tui(
         with suppress(OSError):
             with open(pid_file, 'w', encoding='utf-8') as f:
                 f.write(str(os.getpid()))
+
+    if not tabs_file and host_file and '-host-' in host_file:
+        tabs_file = host_file.replace('-host-', '-tabs-') + '.json'
 
     persistent = bool(rc_sock)
     start_in_tree = persistent or bool(visible_flag) or (not initial_host)
@@ -1897,10 +2112,20 @@ def run_tui(
         if visible_flag and os.path.exists(visible_flag):
             with suppress(OSError):
                 with open(visible_flag, encoding='utf-8') as f:
-                    raw_wid = f.read().strip()
+                    raw_wid = f.read().strip().split(':', 1)[0]
                 if raw_wid.isdigit():
                     return int(raw_wid)
         return None
+
+    def load_tabs_snapshot() -> list[dict[str, Any]]:
+        if not tabs_file or not os.path.exists(tabs_file):
+            return []
+        try:
+            with open(tabs_file, encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
 
     sync_gen = [0]
 
@@ -2109,6 +2334,20 @@ def run_tui(
             with suppress(OSError):
                 with open(host_file, encoding='utf-8') as f:
                     new_host = f.read().strip()
+        if new_host == '__TABS__':
+            tabs_snap = load_tabs_snapshot()
+            with st.lock:
+                st.tabs_items = tabs_snap
+                st.tabs_query = ''
+                st.tabs_idx = 0
+                st.tabs_scroll = 0
+                st.mode = 'normal'
+                st.input_buf = ''
+                st.busy_msg = ''
+                st.toast = ''
+                st.should_exit = False
+                st.view = 'tabs'
+            return
         hosts_fresh = discover_ssh_hosts()
         with st.lock:
             st.hosts = hosts_fresh
@@ -2142,7 +2381,20 @@ def run_tui(
         signal.signal(signal.SIGTERM, on_term)
         tty.setraw(fd)
         os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
-        if start_in_tree:
+        init_mode_tok = ''
+        if host_file and os.path.exists(host_file):
+            with suppress(OSError):
+                with open(host_file, encoding='utf-8') as f:
+                    init_mode_tok = f.read().strip()
+        if init_mode_tok == '__TABS__':
+            tabs_snap = load_tabs_snapshot()
+            with st.lock:
+                st.tabs_items = tabs_snap
+                st.tabs_query = ''
+                st.tabs_idx = 0
+                st.tabs_scroll = 0
+                st.view = 'tabs'
+        elif start_in_tree:
             refresh_tree(select_active=True)
             start_remote_tree_sync()
         elif initial_host:
@@ -2201,7 +2453,7 @@ def run_tui(
                 break
 
             for ev in _read_key_events(raw):
-                if ev == 'CTRL_C':
+                if ev in ('CTRL_C', 'CLOSE'):
                     if not dismiss_popup(opened=False):
                         running = False
                     break
@@ -2439,6 +2691,71 @@ def run_tui(
 
                 if st.toast:
                     st.toast = ''
+
+                if st.view == 'tabs':
+                    t_rows = st.filtered_tabs()
+                    if ev == 'ESC':
+                        if st.tabs_query:
+                            st.tabs_query = ''
+                            st.tabs_idx = 0
+                            st.tabs_scroll = 0
+                        else:
+                            if not dismiss_popup(opened=False):
+                                running = False
+                            break
+                    elif ev in ('UP', 'SHIFT_TAB', 'CTRL_P', 'CTRL_K'):
+                        if t_rows:
+                            st.tabs_idx = (st.tabs_idx - 1) % len(t_rows)
+                    elif ev in ('DOWN', 'TAB', 'CTRL_N'):
+                        if t_rows:
+                            st.tabs_idx = (st.tabs_idx + 1) % len(t_rows)
+                    elif ev == 'HOME':
+                        st.tabs_idx = 0
+                        st.tabs_scroll = 0
+                    elif ev == 'END':
+                        if t_rows:
+                            st.tabs_idx = len(t_rows) - 1
+                    elif ev == 'BACKSPACE':
+                        if st.tabs_query:
+                            st.tabs_query = st.tabs_query[:-1]
+                            st.tabs_idx = 0
+                            st.tabs_scroll = 0
+                    elif ev == 'CTRL_U':
+                        if st.tabs_query:
+                            st.tabs_query = ''
+                            st.tabs_idx = 0
+                            st.tabs_scroll = 0
+                    elif ev == 'CTRL_W':
+                        if st.tabs_query:
+                            q2 = st.tabs_query.rstrip()
+                            sp = q2.rfind(' ')
+                            st.tabs_query = q2[: sp + 1] if sp >= 0 else ''
+                            st.tabs_idx = 0
+                            st.tabs_scroll = 0
+                    elif ev == 'CTRL_S':
+                        st.view = 'tree'
+                        st.mode = 'normal'
+                        refresh_tree(select_active=True)
+                        start_remote_tree_sync()
+                    elif ev == 'ENTER':
+                        if t_rows and 0 <= st.tabs_idx < len(t_rows):
+                            chosen = t_rows[st.tabs_idx]
+                            ow_id = int(chosen.get('os_wid') or 0)
+                            sname = chosen.get('session_name') or '__local__'
+                            tid = chosen.get('tab_id')
+                            label = chosen.get('label') or chosen.get('title') or 'tab'
+                            start_action(
+                                f'Jumping to {label}…',
+                                lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                exit_on_ok=True,
+                            )
+                    elif ev.startswith('CHAR:'):
+                        st.tabs_query += ev[5:]
+                        st.tabs_idx = 0
+                        st.tabs_scroll = 0
+                    need_render = True
+                    continue
+
                 if ev == 'CHAR:q':
                     if not dismiss_popup(opened=False):
                         running = False
@@ -2904,6 +3221,7 @@ def main() -> None:
     parser.add_argument('--visible-flag', dest='visible_flag', default='', help=argparse.SUPPRESS)
     parser.add_argument('--rc-sock', dest='rc_sock', default='', help=argparse.SUPPRESS)
     parser.add_argument('--host-file', dest='host_file', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--tabs-file', dest='tabs_file', default='', help=argparse.SUPPRESS)
     parser.add_argument('args', nargs='*', help='[host] [workspace | ls | new [name] | attach <name> | rename <old> <new> | kill <name...|--all> | status | reset]')
     ns, unknown = parser.parse_known_args()
 
@@ -2929,6 +3247,7 @@ def main() -> None:
             visible_flag=ns.visible_flag,
             rc_sock=ns.rc_sock,
             host_file=ns.host_file,
+            tabs_file=ns.tabs_file,
         )
         return
 
@@ -2948,6 +3267,7 @@ def main() -> None:
             visible_flag=ns.visible_flag,
             rc_sock=ns.rc_sock,
             host_file=ns.host_file,
+            tabs_file=ns.tabs_file,
         )
         return
 
