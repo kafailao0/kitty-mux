@@ -551,6 +551,7 @@ def _cleanup_floating_panels() -> None:
 def _periodic_tick(boss: Boss) -> None:
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
         telemetry.sync_all_tab_bars(boss)
         hosts = _active_remote_hosts(boss)
         dirty = False
@@ -742,6 +743,7 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         mux_plugins.dispatch_lifecycle('on_focus_change', boss, window, data)
         return
     with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
         telemetry.sync_all_tab_bars(boss)
     tab = None
     tabref = getattr(window, 'tabref', None)

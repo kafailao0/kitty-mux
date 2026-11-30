@@ -566,17 +566,31 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             clear_tab_bar_caches()
         boss.load_config_file()
         for tm in boss.all_tab_managers:
+            local_session_name = ''
             for t in getattr(tm, 'tabs', ()):
                 for w in getattr(t, 'windows', ()):
                     if getattr(w, 'destroyed', False):
                         continue
+                    uv = getattr(w, 'user_vars', None) or {}
+                    if not (uv.get('shpool_host') and uv.get('shpool_ws_id')):
+                        cur_sn = (getattr(w, 'created_in_session_name', None) or '').strip()
+                        if cur_sn and not local_session_name:
+                            local_session_name = cur_sn
+            for t in getattr(tm, 'tabs', ()):
+                for w in getattr(t, 'windows', ()):
+                    if getattr(w, 'destroyed', False):
+                        continue
+                    uv = getattr(w, 'user_vars', None) or {}
+                    is_ws = bool(uv.get('shpool_host') and uv.get('shpool_ws_id'))
                     if not (getattr(w, 'created_in_session_name', None) or '').strip():
-                        p_sname = shpool_state.window_session_name(w)
+                        p_sname = shpool_state.window_session_name(w) if is_ws else local_session_name
                         if p_sname:
                             with suppress(Exception):
                                 w.created_in_session_name = p_sname
             with suppress(Exception):
                 tm.mark_tab_bar_dirty()
+        with suppress(Exception):
+            shpool_state.sync_tab_bar_filter(boss)
         return
 
     if action == 'save_session':
@@ -597,6 +611,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         for tm in boss.all_tab_managers:
             with suppress(Exception):
                 tm.mark_tab_bar_dirty()
+        with suppress(Exception):
+            shpool_state.sync_tab_bar_filter(boss)
         return
 
     if action == 'toggle_bar':
@@ -1498,7 +1514,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 sess = shpool_state.next_unique_session_name(host, open_sessions)
                 _launch_remote_shpool(boss, host, sess, cwd, 'tab')
             else:
-                boss.launch('--type=tab', '--cwd=current')
+                boss.launch('--type=tab', '--cwd=current', '--add-to-session=.')
             return
 
         direction = (args[2] if len(args) > 2 else '').lower()
@@ -1512,7 +1528,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 tab.goto_layout('splits')
 
         if not host:
-            boss.launch(f'--location={axis}', '--cwd=current')
+            boss.launch(f'--location={axis}', '--cwd=current', '--add-to-session=.')
         elif ws_meta and os_wid_cur is not None:
             seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
             sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)

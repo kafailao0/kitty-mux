@@ -188,6 +188,48 @@ def tab_session_name(tab: Any) -> str:
     return ''
 
 
+def sync_tab_bar_filter(boss: Any) -> str:
+    """Keep Kitty's tab_bar_filter matching EVERY OS window's active session.
+
+    Kitty's built-in `session:~` only tracks the globally focused OS window's session,
+    which hides inactive tabs in unfocused OS windows (e.g. a Local window with
+    `session=last` when a remote OS window is focused). Setting `tab_bar_filter` to
+    the OR of each OS window's active session keeps every OS window's active session
+    tabs visible simultaneously while still hiding inactive sessions in each window.
+    """
+    if boss is None:
+        return ''
+    active_sessions: list[str] = []
+    seen: set[str] = set()
+    has_empty = False
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        active_tab = getattr(tm, 'active_tab', None)
+        if active_tab is None:
+            continue
+        sn = tab_session_name(active_tab)
+        if sn:
+            if sn not in seen:
+                seen.add(sn)
+                active_sessions.append(sn)
+        else:
+            has_empty = True
+    parts = [f'session:^{re.escape(sn)}$' for sn in sorted(active_sessions)]
+    if has_empty:
+        parts.append('session:^$')
+    expr = ' or '.join(parts) if parts else 'session:~'
+    try:
+        from kitty.fast_data_types import get_options
+        opts = get_options()
+        if getattr(opts, 'tab_bar_filter', '') != expr:
+            opts.tab_bar_filter = expr
+            for tm in getattr(boss, 'all_tab_managers', ()) or ():
+                with suppress(Exception):
+                    tm.mark_tab_bar_dirty()
+    except Exception:
+        pass
+    return expr
+
+
 def is_local_host(host: str | None) -> bool:
     return bool(host and host.strip().lower() == LOCAL_HOST_ALIAS)
 

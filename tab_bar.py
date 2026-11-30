@@ -938,6 +938,9 @@ def draw_tab(
     if index == 1 and not extra_data.for_layout:
         _ensure_notification_hook()
         _clear_focused_tab_alerts(draw_data.os_window_id)
+        boss = get_boss()
+        if boss is not None:
+            mux_state.sync_tab_bar_filter(boss)
 
     bar_bg = _bar_bg(draw_data)
 
