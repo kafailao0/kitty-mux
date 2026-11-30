@@ -122,12 +122,12 @@ def _detect_local_os_icon() -> str:
 
 ICON_LOCAL = _detect_local_os_icon()
 
-_REMOTE_OS_CACHE: dict[str, str] = {}
-_REMOTE_OS_INFLIGHT: set[str] = set()
+_REMOTE_OS_CACHE: dict[str, str] = globals().get('_REMOTE_OS_CACHE', {})
+_REMOTE_OS_INFLIGHT: set[str] = globals().get('_REMOTE_OS_INFLIGHT', set())
 _REMOTE_OS_LOCK = threading.Lock()
-_REMOTE_SESS_CWD_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
-_REMOTE_SESS_CMD_CACHE: dict[str, dict[str, tuple[str, str]]] = {}
-_REMOTE_SESS_CWD_INFLIGHT: set[str] = set()
+_REMOTE_SESS_CWD_CACHE: dict[str, tuple[float, dict[str, str]]] = globals().get('_REMOTE_SESS_CWD_CACHE', {})
+_REMOTE_SESS_CMD_CACHE: dict[str, dict[str, tuple[str, str]]] = globals().get('_REMOTE_SESS_CMD_CACHE', {})
+_REMOTE_SESS_CWD_INFLIGHT: set[str] = globals().get('_REMOTE_SESS_CWD_INFLIGHT', set())
 _REMOTE_SESS_CWD_LOCK = threading.Lock()
 _REMOTE_SESS_CWD_TTL = 10.0
 

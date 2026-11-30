@@ -1844,6 +1844,132 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             boss.close_os_window()
         return
 
+    if action == 'find_tab':
+        cur_ow = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+
+        def _jump_query(raw_q: str | None) -> None:
+            q = (raw_q or '').strip()
+            if not q:
+                return
+            ql = q.lower()
+            tbmod = sys.modules.get('kitty_mux.tab_bar')
+
+            best_rank: tuple[int, int, int] | None = None
+            best_target: tuple[Any, Any] | None = None
+            seq = 0
+
+            for cand_tm in boss.all_tab_managers:
+                ow_id = getattr(cand_tm, 'os_window_id', None)
+                ow_pen = 0 if (cur_ow is not None and ow_id == cur_ow) else 1
+                for cand_tab in getattr(cand_tm, 'tabs', ()):
+                    seq += 1
+                    live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+                    primary_names: list[str] = []
+                    secondary_names: list[str] = []
+
+                    t_name = (getattr(cand_tab, 'name', '') or '').strip()
+                    t_title = (getattr(cand_tab, 'title', '') or '').strip()
+                    if t_name:
+                        primary_names.append(t_name)
+                    if t_title:
+                        primary_names.append(t_title)
+
+                    for w in live_ws:
+                        uv = getattr(w, 'user_vars', None) or {}
+                        tn = (uv.get('tab_name') or '').strip()
+                        if tn:
+                            primary_names.append(tn)
+                        wt = (getattr(w, 'title', '') or '').strip()
+                        if wt:
+                            primary_names.append(wt)
+                        w_ctx = shpool_state.detect_remote_context(w)
+                        host = (w_ctx.get('host') or '').strip()
+                        sess = (w_ctx.get('session') or '').strip()
+                        cwd = ''
+                        if host and sess and tbmod is not None and hasattr(tbmod, 'get_cached_session_cwds'):
+                            cwd = (tbmod.get_cached_session_cwds(host).get(sess) or '').strip()
+                        if not cwd and host and sess:
+                            tmet = telemetry.get_host_telemetry(host)
+                            if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
+                                cwd = (tmet['session_cwds'].get(sess) or '').strip()
+                        if not cwd:
+                            cwd = (w_ctx.get('cwd') or '').strip()
+                        if not cwd and not host:
+                            with suppress(Exception):
+                                cwd = (getattr(w, 'cwd_of_child', '') or '').strip()
+                        if cwd:
+                            if tbmod is not None and hasattr(tbmod, '_workspace_or_dir'):
+                                ws_dir = (tbmod._workspace_or_dir(cwd) or '').strip()
+                                if ws_dir:
+                                    primary_names.append(ws_dir)
+                            primary_names.append(os.path.basename(cwd.rstrip('/')) or cwd)
+                        ws_nm = (uv.get('shpool_ws_name') or '').strip()
+                        if ws_nm:
+                            secondary_names.append(ws_nm)
+
+                    match_tier: int | None = None
+                    for nm in primary_names:
+                        nml = nm.lower()
+                        if nml == ql:
+                            match_tier = 0
+                            break
+                        if nml.startswith(ql):
+                            match_tier = min(match_tier, 1) if match_tier is not None else 1
+                        elif ql in nml:
+                            match_tier = min(match_tier, 2) if match_tier is not None else 2
+                    if match_tier is None:
+                        for nm in secondary_names:
+                            if ql in nm.lower():
+                                match_tier = 3
+                                break
+
+                    if match_tier is not None:
+                        rank = (match_tier, ow_pen, seq)
+                        if best_rank is None or rank < best_rank:
+                            best_rank = rank
+                            best_target = (cand_tm, cand_tab)
+
+            if best_target is None:
+                _notify(boss, target_window_id, 'Goto Tab', f'No tab matching: {q}')
+                return
+
+            matched_tm, matched_tab = best_target
+            target_ow = getattr(matched_tm, 'os_window_id', None)
+            cur_tab_on_tm = getattr(matched_tm, 'active_tab', None)
+            target_sn = shpool_state.tab_session_name(matched_tab)
+            if cur_tab_on_tm is not None and cur_tab_on_tm is not matched_tab and target_ow is not None:
+                cur_sn = shpool_state.tab_session_name(cur_tab_on_tm)
+                if cur_sn != target_sn:
+                    shpool_state.record_session_active_tab(
+                        target_ow, cur_sn or '__local__', getattr(cur_tab_on_tm, 'id', None)
+                    )
+            with suppress(Exception):
+                matched_tm.set_active_tab(matched_tab)
+            if target_sn:
+                with suppress(Exception):
+                    from kitty.session import append_to_session_history
+                    append_to_session_history(target_sn)
+            if target_ow is not None:
+                with suppress(Exception):
+                    focus_os_window(target_ow)
+            with suppress(Exception):
+                shpool_state.sync_tab_bar_filter(boss)
+            with suppress(Exception):
+                matched_tm.mark_tab_bar_dirty()
+
+        if len(args) > 2 and args[2].strip():
+            _jump_query(' '.join(args[2:]))
+            return
+
+        boss.get_line(
+            '',
+            _jump_query,
+            window=window,
+            prompt='goto tab: ',
+            window_title='Goto Tab',
+        )
+        return
+
     if action == 'goto_tab':
         if len(args) < 3:
             return

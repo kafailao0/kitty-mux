@@ -117,6 +117,7 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'move_tab_backward': ('tabs', 'Move tab left / right', 30),
     'move_tab_forward': ('tabs', 'Move tab left / right', 30),
     'set_tab_title': ('tabs', 'Rename current tab', 40),
+    'kitten kitty_mux/kitten.py find_tab': ('tabs', 'Quick goto tab prompt (all sessions)', 42),
     'select_tab': ('tabs', 'Visual tab switcher modal', 45),
     'toggle_fullscreen': ('ui', 'Toggle fullscreen', 25),
     # Scroll, View & Config
