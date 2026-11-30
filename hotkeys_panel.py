@@ -102,6 +102,11 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py detach_workspace': ('tools', 'Detach active workspace session', 15),
     'kitten kitty_mux/kitten.py cycle_workspace': ('tools', 'Cycle workspace sessions in window', 16),
     'kitten kitty_mux/kitten.py prev_workspace': ('tools', 'Switch to previous workspace session', 17),
+    'kitten kitty_mux/kitten.py copy_mode': ('tools', 'Vi scrollback & copy mode', 18),
+    'kitten kitty_mux/kitten.py copy_mode_search': ('tools', 'Vi copy mode (direct / search)', 19),
+    'kitten kitty_mux/kitten.py join_pane prev': ('panes', 'Join pane into previous tab', 60),
+    'kitten kitty_mux/kitten.py join_pane next': ('panes', 'Join pane into next tab', 61),
+    'kitten kitty_mux/kitten.py break_pane': ('panes', 'Break pane into new tab', 62),
     # Tabs
     'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
     'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),

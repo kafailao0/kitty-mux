@@ -92,6 +92,7 @@ PYTHON_BIN = (
 )
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
 KMUX_SCRIPT = os.path.join(_PKG_DIR, 'kmux.py')
+COPY_MODE_SCRIPT = os.path.join(_PKG_DIR, 'copy_mode.py')
 HOTKEYS_PANEL_SCRIPT = os.path.join(_PKG_DIR, 'hotkeys_panel.py')
 STATE_DIR = os.path.expanduser('~/.local/state/kitty')
 
@@ -977,6 +978,135 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         if not raw_wid.isdigit():
             return
         shpool_mux.detach_workspace_session(boss, int(raw_wid), sname, shpool_state)
+        return
+
+    if action in ('copy_mode', 'copy_mode_search'):
+        if window is None:
+            return
+        # Check if active window is already the copy_mode overlay (toggle / search)
+        cur_cmd = list(getattr(getattr(window, 'child', None), 'cmdline', ()) or ())
+        if any(os.path.basename(tok) == 'copy_mode.py' for tok in cur_cmd):
+            if action == 'copy_mode':
+                with suppress(Exception):
+                    boss.close_window_no_confirm(window)
+            else:
+                with suppress(Exception):
+                    window.write_to_child('/')
+            return
+        try:
+            raw_text = window.as_text(as_ansi=True, add_history=True)
+        except Exception as err:
+            log_error(f'kitty_mux copy_mode capture failed: {err}')
+            return
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        import tempfile
+        fd, tmp_path = tempfile.mkstemp(prefix='.copy-mode-', suffix='.ansi', dir=STATE_DIR)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(raw_text)
+        except Exception as err:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            log_error(f'kitty_mux copy_mode write failed: {err}')
+            return
+        launch_args = ['--type=overlay', '--title=Copy Mode', PYTHON_BIN, COPY_MODE_SCRIPT]
+        if action == 'copy_mode_search':
+            launch_args.append('--search')
+        launch_args.append(tmp_path)
+        boss.launch(*launch_args)
+        return
+
+    if action in ('join_pane', 'break_pane', 'move_pane_edge'):
+        if window is None or tab is None:
+            return
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        if tm_cur is None:
+            return
+        sname = shpool_state.window_session_name(window)
+        ws_meta = shpool_state.get_workspace_for_window(window)
+
+        def _schedule_ws_save() -> None:
+            if not ws_meta or os_wid_cur is None:
+                return
+            wmod = sys.modules.get('kitty_mux.watcher')
+            if wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
+                with suppress(Exception):
+                    wmod.schedule_workspace_save(boss, os_wid_cur, sname or None)
+
+        if action == 'move_pane_edge':
+            live_wins = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if len(live_wins) <= 1:
+                _notify(boss, target_window_id, 'Move Pane', 'Only 1 pane in current tab')
+                return
+            raw_dir = (args[2] if len(args) > 2 else '').strip().lower()
+            edge_map = {'left': 'left', 'right': 'right', 'up': 'top', 'top': 'top', 'down': 'bottom', 'bottom': 'bottom'}
+            edge = edge_map.get(raw_dir)
+            if not edge:
+                return
+            with suppress(Exception):
+                tab.goto_layout('splits')
+                tab.layout_action('move_to_screen_edge', (edge,))
+            _schedule_ws_save()
+            return
+
+        if action == 'break_pane':
+            live_wins = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if len(live_wins) <= 1:
+                _notify(boss, target_window_id, 'Break Pane', 'Pane is already alone in its tab')
+                return
+            if ws_meta and os_wid_cur is not None:
+                shpool_state.set_os_window_detaching(os_wid_cur, True, session_name=sname or None)
+            try:
+                boss._move_window_to(
+                    window=window,
+                    target_tab_id='new',
+                    target_os_window_id=os_wid_cur,
+                    new_tab_location='neighbor',
+                )
+                if sname and (getattr(window, 'created_in_session_name', None) or '') != sname:
+                    with suppress(Exception):
+                        window.created_in_session_name = sname
+            finally:
+                if ws_meta and os_wid_cur is not None:
+                    shpool_state.set_os_window_detaching(os_wid_cur, False, session_name=sname or None)
+            with suppress(Exception):
+                tm_cur.mark_tab_bar_dirty()
+            _schedule_ws_save()
+            return
+
+        # join_pane <prev|next>
+        direction = (args[2] if len(args) > 2 else 'prev').strip().lower()
+        delta = 1 if direction in ('next', 'right', '+1', '>') else -1
+        visible_tabs = list(getattr(tm_cur, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(tm_cur, 'tabs', ()))
+        if len(visible_tabs) <= 1:
+            _notify(boss, target_window_id, 'Join Pane', 'Only 1 tab in current session')
+            return
+        try:
+            cur_idx = visible_tabs.index(tab)
+        except ValueError:
+            return
+        target_tab = visible_tabs[(cur_idx + delta) % len(visible_tabs)]
+        if target_tab is tab:
+            return
+        if ws_meta and os_wid_cur is not None:
+            shpool_state.set_os_window_detaching(os_wid_cur, True, session_name=sname or None)
+        try:
+            with suppress(Exception):
+                target_tab.goto_layout('splits')
+            boss._move_window_to(window=window, target_tab_id=target_tab.id)
+            if sname and (getattr(window, 'created_in_session_name', None) or '') != sname:
+                with suppress(Exception):
+                    window.created_in_session_name = sname
+            with suppress(Exception):
+                tm_cur.set_active_tab(target_tab)
+                boss.set_active_window(window)
+        finally:
+            if ws_meta and os_wid_cur is not None:
+                shpool_state.set_os_window_detaching(os_wid_cur, False, session_name=sname or None)
+        with suppress(Exception):
+            tm_cur.mark_tab_bar_dirty()
+        _schedule_ws_save()
         return
 
     if action == 'set_session_color':
