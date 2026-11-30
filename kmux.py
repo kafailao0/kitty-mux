@@ -952,32 +952,31 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
 
                     if is_shpool:
                         s_label = f"{item['host']}:{item['ws_name']}"
-                        scolor = _COLOR_FG.get(item.get('color') or '', FG_BLUE)
+                        cname = item.get('color') or 'blue'
+                        scolor = _COLOR_FG.get(cname, FG_BLUE)
                         if detached:
                             dot = f'{FG_YELLOW}○'
                             badge = 'detached'
                             badge_fg = FG_YELLOW
-                        elif is_focused:
-                            dot = f'{scolor}●'
-                            badge = 'active'
-                            badge_fg = scolor
+                            nfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
                         elif is_active:
                             dot = f'{scolor}●'
-                            badge = ''
-                            badge_fg = FG_OVERLAY0
+                            badge = 'active' if is_focused else ''
+                            badge_fg = scolor
+                            nfg = f'{scolor}{BOLD}'
                         else:
                             dot = f'{scolor}○'
                             badge = ''
                             badge_fg = FG_OVERLAY0
-                        nfg = f'{FG_TEXT}{BOLD}' if (selected or is_focused) else FG_TEXT
+                            nfg = f'{scolor}{BOLD}' if selected else scolor
                     else:
                         s_label = 'local'
                         dot = f'{FG_TEAL}●' if is_active else f'{FG_TEAL}○'
                         badge = 'unmanaged'
                         badge_fg = FG_OVERLAY0
-                        nfg = f'{FG_TEXT}{BOLD}' if selected else FG_SUBTEXT0
+                        nfg = f'{FG_TEAL}{BOLD}' if (selected or is_active) else FG_TEAL
 
-                    # Indented: "  ●  label   2t·2p  summary   badge"
+                    # Indented: "  ● label   summary  2t·2p  badge"
                     indent = '  '
                     inner_avail = max(10, avail - len(indent) - 2)
                     right_parts: list[str] = []
