@@ -1020,6 +1020,42 @@ def cmd_rename(host: str, old_ref: str, new_name: str) -> None:
     print(f"Renamed workspace on {host}: '{found.get('name') or found['id']}' -> '{new_name}'")
 
 
+def cmd_install_ctl(host: str) -> None:
+    src = os.path.join(_PKG_DIR, 'kmux_ctl.py')
+    if not os.path.isfile(src):
+        print(f'kmux_ctl.py not found at {src}', file=sys.stderr)
+        sys.exit(1)
+    with open(src, 'rb') as f:
+        data = f.read()
+    if shpool_mux.is_local_host(host):
+        dst_dir = os.path.expanduser('~/.local/bin')
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, 'kmux-ctl')
+        with open(dst, 'wb') as f:
+            f.write(data)
+        os.chmod(dst, 0o755)
+        print(f'Installed local kmux-ctl -> {dst}')
+        return
+    res = subprocess.run(
+        [
+            SSH_BIN,
+            '-T',
+            '-o', 'ConnectTimeout=10',
+            host,
+            'sh -c \'mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/kmux-ctl.tmp" && chmod 755 "$HOME/.local/bin/kmux-ctl.tmp" && mv -f "$HOME/.local/bin/kmux-ctl.tmp" "$HOME/.local/bin/kmux-ctl"\'',
+        ],
+        input=data,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    if res.returncode != 0:
+        err = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
+        print(f'Failed to install kmux-ctl on {host}: {err or res.returncode}', file=sys.stderr)
+        sys.exit(1)
+    print(f'Installed kmux-ctl on {host} -> ~/.local/bin/kmux-ctl')
+
+
 def cmd_status(host: str) -> None:
     if shpool_mux.is_local_host(host):
         shpool_bin = shpool_mux.find_local_shpool()
@@ -2704,6 +2740,8 @@ def main() -> None:
             print(f'Pruned {len(pruned)} orphaned kmux zmx session(s) on {host}: {", ".join(pruned)}')
         else:
             print(f'No orphaned kmux zmx sessions on {host}.')
+    elif sub == 'install-ctl':
+        cmd_install_ctl(host)
     elif sub == 'reset':
         print(reset_control_master(host))
     else:

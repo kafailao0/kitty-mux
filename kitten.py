@@ -591,6 +591,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 tm.mark_tab_bar_dirty()
         with suppress(Exception):
             shpool_state.sync_tab_bar_filter(boss)
+        with suppress(Exception):
+            from kitty_mux import ctl_server
+            ctl_server.stop_all_servers()
+            ctl_server = importlib.reload(ctl_server)
+            ctl_server.sync_servers_for_boss(boss)
         return
 
     if action == 'save_session':
@@ -613,6 +618,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 tm.mark_tab_bar_dirty()
         with suppress(Exception):
             shpool_state.sync_tab_bar_filter(boss)
+        with suppress(Exception):
+            from kitty_mux import ctl_server
+            ctl_server.stop_all_servers()
+            ctl_server = importlib.reload(ctl_server)
+            ctl_server.sync_servers_for_boss(boss)
         return
 
     if action == 'toggle_bar':
@@ -1015,6 +1025,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     break
         with suppress(Exception):
             shpool_state.sync_tab_bar_filter(boss)
+        with suppress(Exception):
+            from kitty_mux import ctl_server
+            ctl_server.stop_all_servers()
+            ctl_server = importlib.reload(ctl_server)
+            ctl_server.sync_servers_for_boss(boss)
         return
 
     if action == 'detach_session':

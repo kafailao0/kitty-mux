@@ -317,6 +317,33 @@ def _build_ssh_cmd(
     cmd = [ssh_bin, '-t']
     if connect_timeout > 0:
         cmd.append(f'-oConnectTimeout={connect_timeout}')
+
+    # Forward host-scoped Kitty ctl Unix socket when running inside Kitty
+    ctl_remote_sock = ''
+    try:
+        import glob as _glob
+        import hashlib as _hashlib
+        clean_h = re.sub(r'[^a-zA-Z0-9._-]', '_', (host or '').strip())
+        if len(clean_h) > 36:
+            clean_h = f'{clean_h[:27]}_{_hashlib.sha256(host.encode("utf-8")).hexdigest()[:8]}'
+        state_dir = os.path.expanduser('~/.local/state/kitty')
+        local_ctl_sock = ''
+        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+        m_pid = re.search(r'kitty-(\d+)$', listen_on)
+        if m_pid:
+            cand = os.path.join(state_dir, f'kmux-ctl-{m_pid.group(1)}-{clean_h}.sock')
+            if os.path.exists(cand):
+                local_ctl_sock = cand
+        if not local_ctl_sock:
+            cands = sorted(_glob.glob(os.path.join(state_dir, f'kmux-ctl-*-{clean_h}.sock')))
+            if cands:
+                local_ctl_sock = cands[-1]
+        if local_ctl_sock and os.path.exists(local_ctl_sock):
+            ctl_remote_sock = f'/tmp/kmux-ctl-{os.getpid()}-{int(time.time())}.sock'
+            cmd.extend(['-o', 'ExitOnForwardFailure=no', '-R', f'{ctl_remote_sock}:{local_ctl_sock}'])
+    except Exception:
+        ctl_remote_sock = ''
+
     cmd.append(host)
 
     eff_sess = session or 'main'
@@ -330,11 +357,24 @@ def _build_ssh_cmd(
         f'KMUX_SESSION={shlex.quote(eff_sess)}',
         f'KMUX_LABELS={shlex.quote(labels)}',
     ]
+    if ws_id:
+        env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
     if remote_dir:
         env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
 
+    ctl_setup = ''
+    if ctl_remote_sock:
+        q_rs = shlex.quote(ctl_remote_sock)
+        ctl_setup = (
+            f'chmod 600 {q_rs} 2>/dev/null || true; '
+            f'mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true; '
+            f'ln -sfn {q_rs} "$XDG_RUNTIME_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            'export KMUX_CTL_SOCK="$XDG_RUNTIME_DIR/kmux-ctl.sock"; '
+        )
+
     remote_script = (
         'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        f'{ctl_setup}'
         '[ -n "${KMUX_TARGET_DIR:-}" ] && cd "$KMUX_TARGET_DIR" 2>/dev/null || true; '
         'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
         '[ -x "$b" ] && exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '

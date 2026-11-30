@@ -34,6 +34,7 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 from kitty_mux import config as mux_config
+from kitty_mux import ctl_server
 from kitty_mux import mux as shpool_mux
 from kitty_mux import open_url as mux_open_url
 from kitty_mux import plugins as mux_plugins
@@ -552,6 +553,7 @@ def _periodic_tick(boss: Boss) -> None:
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     with suppress(Exception):
         shpool_state.sync_tab_bar_filter(boss)
+        ctl_server.sync_servers_for_boss(boss)
         telemetry.sync_all_tab_bars(boss)
         hosts = _active_remote_hosts(boss)
         dirty = False
@@ -586,6 +588,8 @@ def _periodic_tick(boss: Boss) -> None:
 def on_load(boss: Boss, data: dict[str, Any]) -> None:
     global _TIMER_STARTED
     _hook_notification_manager(boss)
+    with suppress(Exception):
+        ctl_server.sync_servers_for_boss(boss)
     mux_plugins.load_plugins(force=False)
     mux_plugins.dispatch_lifecycle('on_load', boss, data)
 
@@ -766,6 +770,8 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    with suppress(Exception):
+        ctl_server.notify_window_closed(window)
     if telemetry.clear_notification(window.id):
         _mark_all_tab_bars_dirty(boss)
     with suppress(Exception):
