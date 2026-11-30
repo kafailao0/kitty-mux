@@ -663,6 +663,14 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         mux_open_url.on_set_user_var(boss, window, data)
         return
 
+    if key == 'kmux_reconnect_host' and isinstance(val, str) and val.strip():
+        target_host = val.strip()
+        uv_w = getattr(window, 'user_vars', None)
+        if isinstance(uv_w, dict):
+            uv_w.pop('kmux_reconnect_host', None)
+        mux_plugins.trigger_reconnect_host(boss, target_host, window)
+        return
+
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
             mux_session_prefill.on_set_user_var(boss, window, data)

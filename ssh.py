@@ -646,10 +646,17 @@ def _maybe_wake_host(
     return True
 
 
-def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, can_wake: bool = False) -> str:
+def _wait_for_retry(
+    delay: float | None,
+    host: str,
+    label: str,
+    attempt: int,
+    can_wake: bool = False,
+    wake_flag: list[bool] | None = None,
+) -> str:
     """Interactive countdown (or indefinite wait when delay is None).
 
-    Returns 'retry' | 'now' | 'wake' | 'reset' | 'quit'.
+    Returns 'retry' | 'now' | 'all' | 'wake' | 'reset' | 'quit'.
     """
     if not sys.stdin.isatty():
         if delay is None:
@@ -669,12 +676,19 @@ def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, ca
     deadline = (time.monotonic() + delay) if delay is not None else None
     last_shown = -1
     wake_hint = f'[{FG_TEXT}w{FG_OVERLAY0}] wake  ' if can_wake else ''
+    all_hint = f'[{FG_TEXT}a{FG_OVERLAY0}] all panes  ' if os.environ.get('KITTY_WINDOW_ID') else ''
+    wait_marker = os.path.join(STATE_DIR, f'ssh-wait-{os.getpid()}')
+    with suppress(OSError):
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(wait_marker, 'w', encoding='utf-8') as mf:
+            mf.write(host)
     try:
         if deadline is None:
             sys.stdout.write(
                 f'\r\033[K{FG_YELLOW}⏸{RST} {FG_TEXT}Auto-reconnect paused for {BOLD}{host}{RST}'
                 f'{FG_SUBTEXT0} ({label})'
                 f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] reconnect  '
+                f'{all_hint}'
                 f'{wake_hint}'
                 f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
                 f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
@@ -682,7 +696,13 @@ def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, ca
             sys.stdout.flush()
 
         while True:
-            timeout: float | None = None
+            if wake_flag and wake_flag[0]:
+                wake_flag[0] = False
+                sys.stdout.write('\r\033[K')
+                sys.stdout.flush()
+                return 'now'
+
+            timeout: float | None = 0.15
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -698,12 +718,13 @@ def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, ca
                         f'\r\033[K{FG_YELLOW}↻{RST} {FG_TEXT}Reconnecting to {BOLD}{host}{RST}'
                         f'{FG_SUBTEXT0} ({label}) in {FG_PEACH}{secs}s{FG_SUBTEXT0}…{attempt_str}'
                         f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] now  '
+                        f'{all_hint}'
                         f'{wake_hint}'
                         f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
                         f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
                     )
                     sys.stdout.flush()
-                timeout = min(0.2, max(0.02, rem))
+                timeout = min(0.15, max(0.02, rem))
 
             try:
                 r, _, _ = select.select([fd], [], [], timeout)
@@ -719,6 +740,32 @@ def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, ca
                 sys.stdout.write('\r\033[K')
                 sys.stdout.flush()
                 return 'now'
+            if raw in (b'a', b'A') and os.environ.get('KITTY_WINDOW_ID'):
+                sys.stdout.write(
+                    f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}Reconnecting all panes for {FG_TEXT}{host}{FG_SUBTEXT0}…{RST}'
+                )
+                sys.stdout.flush()
+                triggered_rc = False
+                listen_on = os.environ.get('KITTY_LISTEN_ON', '').strip()
+                if listen_on:
+                    with suppress(Exception):
+                        res_rc = subprocess.run(
+                            [
+                                _find_kitten(), '@', '--to', listen_on,
+                                'action', 'kitten', 'kitty_mux/kitten.py', 'reconnect_host', host,
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        triggered_rc = (res_rc.returncode == 0)
+                if not triggered_rc:
+                    _emit_kitty_user_var('kmux_reconnect_host', host)
+                # Stay in wait loop so SIGUSR2 wakes this pane (and user can still press Enter/q)
+                deadline = None
+                continue
             if can_wake and raw in (b'w', b'W'):
                 sys.stdout.write('\r\033[K')
                 sys.stdout.flush()
@@ -732,6 +779,9 @@ def _wait_for_retry(delay: float | None, host: str, label: str, attempt: int, ca
                 sys.stdout.flush()
                 return 'quit'
     finally:
+        with suppress(OSError):
+            if os.path.exists(wait_marker):
+                os.unlink(wait_marker)
         if orig is not None:
             with suppress(termios.error, OSError):
                 termios.tcsetattr(fd, termios.TCSANOW, orig)
@@ -949,6 +999,7 @@ def run_loop(
 
     active_proc: list[subprocess.Popen[Any] | None] = [None]
     terminated = [False]
+    wake_flag = [False]
 
     def _on_term(sig: int, _frame: Any) -> None:
         terminated[0] = True
@@ -958,6 +1009,9 @@ def run_loop(
                 p.terminate()
         raise SystemExit(128 + sig)
 
+    def _on_wake(_sig: int, _frame: Any) -> None:
+        wake_flag[0] = True
+
     def _ignore_sigint_in_parent(_sig: int, _frame: Any) -> None:
         # Python handler resets to SIG_DFL in child across execve, so Ctrl+C reaches kitten ssh
         pass
@@ -965,6 +1019,8 @@ def run_loop(
     signal.signal(signal.SIGTERM, _on_term)
     with suppress(Exception):
         signal.signal(signal.SIGHUP, _on_term)
+    with suppress(Exception):
+        signal.signal(signal.SIGUSR2, _on_wake)
 
     attempt = 0
     backoff_idx = 0
@@ -973,6 +1029,7 @@ def run_loop(
     try:
         while not terminated[0]:
             attempt += 1
+            wake_flag[0] = False
             _tag_kitty_remote(host, session)
             eff_resurrect = resurrect_cmd if attempt == 1 else None
             eff_prefill = prefill_cmd if attempt == 1 else None
@@ -1072,7 +1129,7 @@ def run_loop(
                 sys.stdout.flush()
 
             wait_delay: float | None = None if paused else (base_delay + random.uniform(0.0, 0.35))
-            action = _wait_for_retry(wait_delay, host, label, attempt, can_wake=can_wake)
+            action = _wait_for_retry(wait_delay, host, label, attempt, can_wake=can_wake, wake_flag=wake_flag)
             if action == 'quit':
                 _clear_kitty_remote()
                 return 0

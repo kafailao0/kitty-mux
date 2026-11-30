@@ -608,6 +608,19 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         mux_session_prefill.save_session_action(boss, target_window_id)
         return
 
+    if action == 'reconnect_host':
+        win = window or boss.active_window
+        ctx = shpool_state.detect_remote_context(win)
+        ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
+        host = (args[2].strip() if len(args) > 2 and args[2].strip() else '') or (
+            (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or ''
+        )
+        if host and not shpool_state.is_local_host(host):
+            mux_plugins.trigger_reconnect_host(boss, host, win)
+        else:
+            _notify(boss, target_window_id, 'Reconnect Host', 'Active pane is not a remote host')
+        return
+
     if action == 'reset_ssh':
         with suppress(Exception):
             boss.close_shared_ssh_connections()

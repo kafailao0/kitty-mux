@@ -11,6 +11,7 @@ from contextlib import suppress
 import glob
 import importlib.util
 import os
+import signal
 import sys
 import threading
 from types import ModuleType
@@ -144,6 +145,59 @@ def dispatch_lifecycle(hook_name: str, *args: Any, **kwargs: Any) -> bool:
             except Exception as err:
                 _log_error(f'kitty_mux: plugin {mod.__name__}.{hook_name} failed: {err}')
     return any_truthy
+
+
+def wake_host_panes(boss: Any, host: str) -> int:
+    """Send SIGUSR2 to `ssh.py` panes for `host` that are currently waiting in `_wait_for_retry`."""
+    if boss is None or not host:
+        return 0
+    from . import state as shpool_state
+
+    state_dir = os.path.expanduser('~/.local/state/kitty')
+    woken = 0
+    for w in getattr(boss, 'all_windows', ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        ctx = shpool_state.detect_remote_context(w)
+        ws = shpool_state.get_workspace_for_window(w)
+        w_host = (ws.get('host') if ws else None) or ctx.get('host') or ''
+        if w_host != host:
+            continue
+        child = getattr(w, 'child', None)
+        pid = getattr(child, 'pid', None) if child is not None else None
+        cmdline = list(getattr(child, 'cmdline', ()) or ()) if child is not None else []
+        if not pid or not any(os.path.basename(str(tok)) == 'ssh.py' for tok in cmdline):
+            continue
+        # Only signal processes actively parked in _wait_for_retry (safe for live & older ssh.py)
+        wait_marker = os.path.join(state_dir, f'ssh-wait-{int(pid)}')
+        if not os.path.exists(wait_marker):
+            continue
+        with suppress(OSError):
+            os.kill(int(pid), signal.SIGUSR2)
+            woken += 1
+    return woken
+
+
+def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
+    """Coordinate a single host-wide reconnect across all `ssh.py` panes for `host`.
+
+    Gives external plugins first chance via `on_reconnect_host(boss, host, window)`
+    (e.g., to refresh auth / warm a ControlMaster once before waking panes); otherwise
+    resets stale ControlMasters for `host` and wakes all matching panes via SIGUSR2.
+    """
+    h = (host or '').strip()
+    if boss is None or not h:
+        return
+    if dispatch_lifecycle('on_reconnect_host', boss, h, window):
+        return
+    from . import telemetry
+
+    def _worker() -> None:
+        with suppress(Exception):
+            telemetry.reset_ssh_control_masters({h})
+        wake_host_panes(boss, h)
+
+    threading.Thread(target=_worker, name=f'kitty-mux-reconnect-{h}', daemon=True).start()
 
 
 def collect_pills(hook_name: str, ctx: dict[str, Any]) -> list[tuple[int, list[tuple[str, int, bool]], int]]:
