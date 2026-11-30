@@ -1033,6 +1033,211 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             ctl_server.sync_servers_for_boss(boss)
         return
 
+    if action == 'move_tab_to_session':
+        # Forms:
+        #   move_tab_to_session next|prev
+        #   move_tab_to_session <target_os_wid> <target_session_name> [tab_id]
+        if len(args) < 3:
+            return
+        arg2 = args[2].strip()
+
+        src_tm: Any = None
+        src_tab: Any = None
+        src_ow: int | None = None
+        dst_ow: int | None = None
+        dst_sn: str = ''
+
+        if arg2.lower() in ('next', 'prev', 'back', '-1', '+1'):
+            if window is None:
+                return
+            src_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
+            if src_tab is None:
+                return
+            src_ow = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+            src_tm = boss.os_window_map.get(src_ow) if src_ow is not None else None
+            if src_tm is None or src_ow is None:
+                return
+            src_sn = shpool_state.tab_session_name(src_tab) or '__local__'
+            src_ws = shpool_state.get_os_window_workspace(src_ow, src_sn) if src_sn != '__local__' else None
+            src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
+
+            ordered = shpool_state.get_ordered_sessions_in_os_window(boss, src_ow)
+            same_host_sessions: list[str] = []
+            for cand_sn in ordered:
+                if cand_sn == '__local__':
+                    cand_host = 'local'
+                else:
+                    cand_ws = shpool_state.get_os_window_workspace(src_ow, cand_sn)
+                    cand_host = (cand_ws.get('host') if cand_ws else '') or ''
+                if cand_host == src_host:
+                    same_host_sessions.append(cand_sn)
+
+            if len(same_host_sessions) <= 1:
+                _notify(boss, target_window_id, 'Move Tab', f'No other {src_host} session in this window')
+                return
+            delta = -1 if arg2.lower() in ('prev', 'back', '-1') else 1
+            try:
+                cur_idx = same_host_sessions.index(src_sn)
+                dst_sn = same_host_sessions[(cur_idx + delta) % len(same_host_sessions)]
+            except ValueError:
+                dst_sn = same_host_sessions[0]
+            dst_ow = src_ow
+        else:
+            if len(args) < 4 or not arg2.isdigit():
+                return
+            dst_ow = int(arg2)
+            dst_sn = args[3].strip()
+            tab_id_arg = int(args[4]) if (len(args) > 4 and args[4].strip().isdigit()) else None
+            if tab_id_arg is not None:
+                for cand_tm in boss.all_tab_managers:
+                    for cand_t in getattr(cand_tm, 'tabs', ()):
+                        if cand_t.id == tab_id_arg:
+                            src_tm = cand_tm
+                            src_tab = cand_t
+                            src_ow = getattr(cand_tm, 'os_window_id', None)
+                            break
+                    if src_tab is not None:
+                        break
+            elif tab is not None:
+                src_tab = tab
+                src_ow = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+                src_tm = boss.os_window_map.get(src_ow) if src_ow is not None else None
+            if src_tm is None or src_tab is None or src_ow is None or dst_ow not in boss.os_window_map:
+                return
+            src_sn = shpool_state.tab_session_name(src_tab) or '__local__'
+            src_ws = shpool_state.get_os_window_workspace(src_ow, src_sn) if src_sn != '__local__' else None
+            src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
+
+        if dst_ow == src_ow and dst_sn == src_sn:
+            return
+        dst_ws = shpool_state.get_os_window_workspace(dst_ow, dst_sn) if dst_sn != '__local__' else None
+        dst_host = (dst_ws.get('host') if dst_ws else 'local') or 'local'
+        if dst_host != src_host:
+            _notify(boss, target_window_id, 'Move Tab', f'Cannot move tab across hosts ({src_host} → {dst_host})')
+            return
+
+        src_tabs = [
+            t for t in getattr(src_tm, 'tabs', ())
+            if (shpool_state.tab_session_name(t) or '__local__') == src_sn
+        ]
+        is_final_tab = (len(src_tabs) <= 1) and (src_ws is not None)
+
+        def _execute_move() -> None:
+            live_wins = [w for w in getattr(src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if not live_wins:
+                return
+            explicit_name = (getattr(src_tab, 'name', '') or '').strip()
+            active_w = getattr(src_tab, 'active_window', None) or live_wins[0]
+
+            if src_ws is not None:
+                shpool_state.set_os_window_detaching(src_ow, True, session_name=src_sn)
+            if dst_ws is not None:
+                shpool_state.set_os_window_detaching(dst_ow, True, session_name=dst_sn)
+
+            moved_tab = src_tab
+            moved_tm = src_tm
+            try:
+                if dst_ow != src_ow:
+                    boss._move_window_to(
+                        window=live_wins[0],
+                        target_tab_id='new',
+                        target_os_window_id=dst_ow,
+                    )
+                    new_t = live_wins[0].tabref() if hasattr(live_wins[0], 'tabref') else None
+                    if new_t is not None:
+                        for extra_w in live_wins[1:]:
+                            with suppress(Exception):
+                                boss._move_window_to(
+                                    window=extra_w,
+                                    target_tab_id=new_t.id,
+                                    target_os_window_id=dst_ow,
+                                )
+                        if explicit_name:
+                            with suppress(Exception):
+                                new_t.set_title(explicit_name)
+                        moved_tab = new_t
+                    moved_tm = boss.os_window_map.get(dst_ow) or moved_tm
+
+                for w in live_wins:
+                    if getattr(w, 'destroyed', False):
+                        continue
+                    with suppress(Exception):
+                        w.created_in_session_name = '' if dst_sn == '__local__' else dst_sn
+                    uv_w = getattr(w, 'user_vars', None)
+                    if isinstance(uv_w, dict):
+                        if dst_ws is not None:
+                            uv_w['shpool_ws_id'] = dst_ws['ws_id']
+                            uv_w['shpool_ws_name'] = dst_ws.get('ws_name') or dst_ws['ws_id']
+                        elif dst_sn == '__local__':
+                            uv_w.pop('shpool_ws_id', None)
+                            uv_w.pop('shpool_ws_name', None)
+            finally:
+                if dst_ws is not None:
+                    shpool_state.set_os_window_detaching(dst_ow, False, session_name=dst_sn)
+                if src_ws is not None and not is_final_tab:
+                    shpool_state.set_os_window_detaching(src_ow, False, session_name=src_sn)
+
+            wmod = sys.modules.get('kitty_mux.watcher')
+            if is_final_tab and src_ws is not None:
+                shpool_state.unregister_os_window_workspace(src_ow, src_sn)
+                del_host = src_ws['host']
+                del_ws_id = src_ws['ws_id']
+                del_cid = src_ws['client_id']
+
+                def _del_empty_ws() -> None:
+                    with suppress(Exception):
+                        shpool_mux.delete_workspace_if_owner(del_host, del_ws_id, del_cid)
+
+                threading.Thread(target=_del_empty_ws, name=f'kitty-mux-del-ws-{del_ws_id}', daemon=True).start()
+            elif src_ws is not None and wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
+                with suppress(Exception):
+                    wmod.schedule_workspace_save(boss, src_ow, src_sn)
+
+            if dst_ws is not None and wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
+                with suppress(Exception):
+                    wmod.schedule_workspace_save(boss, dst_ow, dst_sn)
+
+            # Follow the moved tab into the destination session
+            if moved_tm is not None and moved_tab is not None:
+                with suppress(Exception):
+                    moved_tm.set_active_tab(moved_tab)
+                if active_w is not None and not getattr(active_w, 'destroyed', False):
+                    with suppress(Exception):
+                        boss.set_active_window(active_w)
+            if dst_sn and dst_sn != '__local__':
+                with suppress(Exception):
+                    from kitty.session import append_to_session_history
+                    append_to_session_history(dst_sn)
+            with suppress(Exception):
+                focus_os_window(dst_ow)
+            with suppress(Exception):
+                shpool_state.sync_tab_bar_filter(boss)
+            with suppress(Exception):
+                src_tm.mark_tab_bar_dirty()
+            if moved_tm is not None and moved_tm is not src_tm:
+                with suppress(Exception):
+                    moved_tm.mark_tab_bar_dirty()
+
+        if is_final_tab and src_ws is not None:
+            ws_label = src_ws.get('ws_name') or src_ws['ws_id']
+            dst_label = (dst_ws.get('ws_name') or dst_ws['ws_id']) if dst_ws else 'local'
+            confirm_win = getattr(src_tab, 'active_window', None) or window
+
+            def _on_confirm_final_move(confirmed: bool) -> None:
+                if confirmed:
+                    _execute_move()
+
+            boss.confirm(
+                f"Move final tab to '{dst_label}' and DELETE empty workspace '{ws_label}' on {src_host}?",
+                _on_confirm_final_move,
+                window=confirm_win,
+                title='Move Final Tab',
+            )
+            return
+
+        _execute_move()
+        return
+
     if action == 'reorder_session':
         if len(args) < 5:
             return

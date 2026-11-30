@@ -476,6 +476,14 @@ def reorder_session_in_kitty(os_wid: int, session_name: str, direction: str) -> 
     return _kitty_action(['reorder_session', str(os_wid), session_name, direction])
 
 
+def move_tab_to_session_in_kitty(
+    target_os_wid: int,
+    target_session_name: str,
+    tab_id: int,
+) -> tuple[bool, str]:
+    return _kitty_action(['move_tab_to_session', str(target_os_wid), target_session_name, str(tab_id)])
+
+
 def set_session_color_in_kitty(session_name: str, color: str) -> tuple[bool, str]:
     shpool_state.set_session_color(session_name, color)
     return _kitty_action(['set_session_color', session_name, color])
@@ -1148,7 +1156,7 @@ class _TuiState:
         self.ws_scroll: int = 0
         self.ws_filter: str = ''
 
-        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color' | 'move_win'
+        # mode: 'normal' | 'filter' | 'prompt_host' | 'prompt_new' | 'prompt_rename' | 'confirm_kill' | 'pick_color' | 'move_win' | 'move_tab'
         self.mode: str = 'normal'
         self.input_buf: str = ''
         self.target_host: str = ''
@@ -1157,6 +1165,10 @@ class _TuiState:
         self.target_session_name: str = ''
         self.target_tab_idx: int | None = None
         self.move_targets: list[dict[str, Any]] = []
+        self.move_tab_id: int | None = None
+        self.move_tab_title: str = ''
+        self.move_tab_targets: list[dict[str, Any]] = []
+        self.move_tab_idx: int = 0
         self.color_idx: int = 0
 
         self.busy_msg: str = ''
@@ -1696,6 +1708,15 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
             parts.append(f'{FG_LAVENDER}{BOLD}[{wn}]{RST} {FG_TEXT if cur_tag else FG_SUBTEXT0}{lbl}{cur_tag}{RST}')
         parts.append(f'{FG_TEAL}{BOLD}[n]{RST} {FG_TEAL}new{RST}')
         status_line = f'{left_pad}{FG_SUBTEXT0}Move to: {RST}' + '  '.join(parts)
+    elif st.mode == 'move_tab':
+        parts = []
+        for idx, tinfo in enumerate(st.move_tab_targets[:9]):
+            lbl = _truncate_plain(tinfo['label'], 16)
+            if idx == st.move_tab_idx:
+                parts.append(f'{BG_MAUVE}{FG_CRUST}{BOLD} [{idx + 1}] {lbl} {RST}')
+            else:
+                parts.append(f'{FG_LAVENDER}{BOLD}[{idx + 1}]{RST} {FG_SUBTEXT0}{lbl}{RST}')
+        status_line = f'{left_pad}{FG_SUBTEXT0}Move tab to: {RST}' + '  '.join(parts)
     elif st.mode == 'pick_color':
         pool = shpool_state.SESSION_COLOR_POOL
         swatches: list[str] = []
@@ -1723,6 +1744,8 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
         hints = [('y', 'kill'), ('n/Esc', 'cancel')]
     elif st.mode == 'move_win':
         hints = [('1-9', 'window'), ('n', 'new win'), ('Esc', 'cancel')]
+    elif st.mode == 'move_tab':
+        hints = [('1-9', 'pick'), ('←/→', 'select'), ('Enter', 'move'), ('Esc', 'cancel')]
     elif st.mode == 'pick_color':
         hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
@@ -1740,13 +1763,12 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
             hints = [
                 ('Enter', 'jump'),
                 ('Space/l', 'expand'),
-                ('n/N', 'new'),
+                ('m', 'move tab'),
                 ('w', 'move'),
                 ('v', 'by win'),
                 ('c', 'color'),
                 ('d', 'detach'),
                 ('x', 'kill'),
-                ('H', 'hosts'),
             ]
     elif st.view == 'hosts':
         hints = [
@@ -2324,6 +2346,38 @@ def run_tui(
                     need_render = True
                     continue
 
+                if st.mode == 'move_tab':
+                    targets = st.move_tab_targets
+                    chosen_t: dict[str, Any] | None = None
+                    if ev == 'ESC':
+                        st.mode = 'normal'
+                    elif ev in ('LEFT', 'CHAR:h', 'UP', 'CHAR:k') and targets:
+                        st.move_tab_idx = (st.move_tab_idx - 1) % len(targets)
+                    elif ev in ('RIGHT', 'CHAR:l', 'DOWN', 'CHAR:j', 'CHAR:m') and targets:
+                        st.move_tab_idx = (st.move_tab_idx + 1) % len(targets)
+                    elif ev == 'ENTER' and targets:
+                        chosen_t = targets[st.move_tab_idx % len(targets)]
+                    elif ev.startswith('CHAR:') and ev[5:] in '123456789':
+                        idx_pick = int(ev[5:]) - 1
+                        if 0 <= idx_pick < len(targets):
+                            chosen_t = targets[idx_pick]
+                        else:
+                            st.mode = 'normal'
+                            st.set_toast(f'Session #{idx_pick + 1} not found', 'info')
+                    if chosen_t is not None and st.move_tab_id is not None:
+                        st.mode = 'normal'
+                        dest_ow = chosen_t['os_wid']
+                        dest_sn = chosen_t['session_name']
+                        dest_lbl = chosen_t['label']
+                        tid = st.move_tab_id
+                        start_action(
+                            f'Moving tab to {dest_lbl}…',
+                            lambda ow=dest_ow, sn=dest_sn, t=tid: move_tab_to_session_in_kitty(ow, sn, t),
+                            exit_on_ok=True,
+                        )
+                    need_render = True
+                    continue
+
                 if st.mode == 'move_win':
                     if ev == 'ESC':
                         st.mode = 'normal'
@@ -2504,6 +2558,44 @@ def run_tui(
                             st.mode = 'prompt_new'
                         else:
                             enter_hosts_picker('new', 'New Window')
+                    elif ev == 'CHAR:m':
+                        if cur_item and cur_item.get('kind') == 'tab':
+                            if not cur_item.get('attached_here') or not cur_item.get('tab_id'):
+                                st.set_toast('Attach session first to move its tabs', 'info')
+                            else:
+                                src_h = cur_item['host']
+                                src_ow = cur_item.get('os_wid')
+                                src_sn = cur_item.get('session_name') or ''
+                                targets_m: list[dict[str, Any]] = []
+                                for grp in st.host_groups:
+                                    if grp.get('host') != src_h:
+                                        continue
+                                    for sess in grp.get('sessions') or []:
+                                        if not sess.get('attached_here'):
+                                            continue
+                                        s_ow = sess.get('os_wid')
+                                        s_sn = sess.get('session_name') or ''
+                                        if s_ow == src_ow and s_sn == src_sn:
+                                            continue
+                                        wn = int(sess.get('win_num') or 0)
+                                        s_lbl = sess.get('ws_name') or ('local' if s_sn == '__local__' else s_sn)
+                                        if s_ow != src_ow and wn:
+                                            s_lbl = f'{s_lbl} (W{wn})'
+                                        targets_m.append({
+                                            'os_wid': s_ow,
+                                            'session_name': s_sn,
+                                            'label': s_lbl,
+                                        })
+                                if not targets_m:
+                                    st.set_toast(f'No other open {_display_host(src_h)} session', 'info')
+                                else:
+                                    st.move_tab_id = int(cur_item['tab_id'])
+                                    st.move_tab_title = cur_item.get('title') or 'tab'
+                                    st.move_tab_targets = targets_m
+                                    st.move_tab_idx = 0
+                                    st.mode = 'move_tab'
+                        else:
+                            st.set_toast('Expand a session and select a tab to move', 'info')
                     elif ev == 'CHAR:w':
                         if cur_item and cur_item.get('kind') in ('session', 'tab'):
                             if not cur_item.get('is_shpool') or not cur_item.get('ws_id'):

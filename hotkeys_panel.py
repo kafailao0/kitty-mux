@@ -101,6 +101,7 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py close_pane': ('splits', 'Close pane (kills remote PTY in ws)', 60),
     'kitten kitty_mux/kitten.py detach_workspace': ('tools', 'Detach active workspace session', 15),
     'kitten kitty_mux/kitten.py cycle_workspace': ('tools', 'Cycle workspace sessions in window', 16),
+    'kitten kitty_mux/kitten.py move_tab_to_session next': ('tabs', 'Move active tab to next same-host session', 32),
     'kitten kitty_mux/kitten.py prev_workspace': ('tools', 'Switch to previous workspace session', 17),
     'kitten kitty_mux/kitten.py copy_mode': ('tools', 'Vi scrollback & copy mode', 18),
     'kitten kitty_mux/kitten.py copy_mode_search': ('tools', 'Vi copy mode (direct / search)', 19),
