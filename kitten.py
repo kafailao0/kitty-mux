@@ -552,7 +552,6 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             for _mod_name in (
                 'kitty_mux.config',
                 'kitty_mux.plugins',
-                'kitty_mux.telemetry',
                 'kitty_mux.mux',
                 'kitty_mux.tab_bar_helper',
                 'kitty_mux.tab_bar',

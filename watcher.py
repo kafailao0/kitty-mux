@@ -393,12 +393,14 @@ def _auto_reattach_saved_workspaces(boss: Boss) -> None:
 
 
 def _fallback_poll_host_owners(host: str) -> None:
-    if host in _FALLBACK_POLL_INFLIGHT or not shpool_state.is_control_master_alive(host):
+    if host in _FALLBACK_POLL_INFLIGHT:
         return
     _FALLBACK_POLL_INFLIGHT.add(host)
 
     def _worker() -> None:
         try:
+            if not shpool_state.is_control_master_alive(host):
+                return
             rows, err = shpool_mux.list_workspaces(host)
             if err is None and isinstance(rows, list):
                 owners = {

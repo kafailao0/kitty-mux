@@ -40,6 +40,15 @@ _POLL_HOSTS: set[str] = set()
 _TELEMETRY_VERSION = 0
 _POLLER_STARTED = False
 _POLL_EVENT = threading.Event()
+_STOP_EVENT = threading.Event()
+
+
+def stop_poller() -> None:
+    """Signal any running telemetry poller thread in this module to exit cleanly."""
+    global _POLLER_STARTED
+    _STOP_EVENT.set()
+    _POLL_EVENT.set()
+    _POLLER_STARTED = False
 
 # window_id -> {title, body, kind, ts}
 _NOTIFICATIONS: dict[int, dict[str, Any]] = {}
@@ -534,13 +543,16 @@ def _metrics_sig(m: dict[str, Any] | None) -> tuple[Any, ...] | None:
     )
 
 
-def _telemetry_loop() -> None:
+def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:
     """Daemon thread that polls local + active remote hosts without touching Kitty UI APIs."""
     global _TELEMETRY_VERSION
-    while True:
+    ev_stop = stop_ev or _STOP_EVENT
+    while not ev_stop.is_set():
         changed = False
 
         local_metrics = _fetch_local_metrics()
+        if ev_stop.is_set():
+            break
         with _LOCK:
             prev_local = _TELEMETRY.get(LOCAL_HOST_KEY)
             if prev_local:
@@ -554,6 +566,8 @@ def _telemetry_loop() -> None:
         with _LOCK:
             hosts = sorted(_POLL_HOSTS)
         for host in hosts:
+            if ev_stop.is_set():
+                break
             metrics = _fetch_host_metrics(host)
             with _LOCK:
                 prev = _TELEMETRY.get(host)
