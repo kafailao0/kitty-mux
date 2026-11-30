@@ -293,6 +293,42 @@ def _is_local_agent_running(window: Any) -> bool:
     return _matches(getattr(child, 'argv', None))
 
 
+def _remote_session_cmd(host: str, sess: str) -> tuple[str, str] | None:
+    if not host or not sess:
+        return None
+    with _REMOTE_SESS_CWD_LOCK:
+        cached = _REMOTE_SESS_CMD_CACHE.get(host)
+    if cached and sess in cached:
+        return cached[sess]
+    metrics = telemetry.get_host_telemetry(host)
+    if isinstance(metrics, dict):
+        scmds = metrics.get('session_cmds')
+        if isinstance(scmds, dict) and sess in scmds:
+            return scmds[sess]
+    return None
+
+
+def _is_remote_agent_cmd(comm: str, args: str, agent_cmds: set[str]) -> bool:
+    if not agent_cmds:
+        return False
+    c_base = os.path.basename((comm or '').strip())
+    if c_base in agent_cmds:
+        return True
+    tokens = (args or '').split()
+    for tok in tokens:
+        base = os.path.basename(tok.rstrip('/'))
+        if base in agent_cmds:
+            return True
+        if '=' in tok:
+            val = tok.split('=', 1)[1].strip()
+            if val in agent_cmds or os.path.basename(val.rstrip('/')) in agent_cmds:
+                return True
+        for ac in agent_cmds:
+            if f'/{ac}/' in tok:
+                return True
+    return False
+
+
 def _effective_agent_status(window: Any) -> str:
     """Resolve effective agent_status for both local (with live process check) and remote panes."""
     if window is None or getattr(window, 'destroyed', False):
@@ -304,6 +340,16 @@ def _effective_agent_status(window: Any) -> str:
         if _is_local_agent_running(window):
             return st if st in AGENT_ICONS else 'idle'
         return ''
+    sess = (ctx.get('session') or '').strip()
+    if sess:
+        rcmd = _remote_session_cmd(ctx['host'], sess)
+        if rcmd is not None:
+            agent_cmds = {str(c) for c in (_sb_cfg().get('agent_commands') or ()) if c}
+            if agent_cmds:
+                if _is_remote_agent_cmd(rcmd[0], rcmd[1], agent_cmds):
+                    return st if st in AGENT_ICONS else 'idle'
+                # Foreground process is known and is not an agent (e.g. returned to shell)
+                return ''
     return st if st in AGENT_ICONS else ''
 
 

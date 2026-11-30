@@ -204,7 +204,7 @@ def _build_remote_exec_cmd(
     env_map: dict[str, str],
 ) -> list[str]:
     """Build SSH command to run an ephemeral remote command (overlay or ephemeral split)."""
-    parts: list[str] = []
+    parts: list[str] = ['export KMUX_MANAGED=1']
     if cwd:
         parts.append(f'cd {shlex.quote(cwd)} 2>/dev/null || true')
     for k, v in (env_map or {}).items():
@@ -304,6 +304,8 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         if ctx is None:
             return {'ok': False, 'error': f'no window found on host {bound_host}'}
         tm, _t, w = ctx
+        if key == 'agent_status' and val == 'done' and getattr(w, 'is_focused', False):
+            val = 'idle'
         uv = getattr(w, 'user_vars', None)
         if isinstance(uv, dict):
             if val:
@@ -331,11 +333,14 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         ws_meta = shpool_state.get_workspace_for_window(orig_win)
         tab_session = shpool_state.tab_session_name(tab)
 
-        # Ensure target tab is active for boss.launch, restoring afterwards if dont_take_focus
+        # Ensure target tab (and caller pane for splits) is active for boss.launch
         prev_tab = getattr(tm, 'active_tab', None)
         if prev_tab is not tab:
             with suppress(Exception):
                 tm.set_active_tab(tab)
+        if op == 'split':
+            with suppress(Exception):
+                tab.set_active_window(orig_win)
 
         launch_args: list[str] = []
         if op == 'overlay':
@@ -352,6 +357,8 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
             with suppress(Exception):
                 tab.goto_layout('splits')
 
+        if tab_session and op in ('new_tab', 'split'):
+            launch_args.append(f'--add-to-session={tab_session}')
         if title:
             launch_args.append(f'--title={title}')
         if dont_take_focus and op != 'split':
@@ -392,6 +399,14 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
                 launch_args.extend(['--dir', cwd])
             launch_args.append(ws_meta['host'])
         else:
+            if ws_meta and op in ('new_tab', 'split'):
+                launch_args.extend([
+                    f'--var=shpool_host={ws_meta["host"]}',
+                    f'--var=shpool_ws_id={ws_meta["ws_id"]}',
+                    f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
+                ])
+                if cwd:
+                    launch_args.append(f'--var=remote_cwd={cwd}')
             launch_args.extend(_build_remote_exec_cmd(bound_host, cwd, cmd_args, env_map))
 
         new_win = boss.launch(*launch_args)
@@ -413,6 +428,12 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         if new_win is not None and tab_session:
             with suppress(Exception):
                 new_win.created_in_session_name = tab_session
+        if op == 'new_tab' and title and new_win is not None:
+            with suppress(Exception):
+                tref = getattr(new_win, 'tabref', None)
+                new_tab = tref() if callable(tref) else getattr(tm, 'active_tab', None)
+                if new_tab is not None and new_tab is not tab:
+                    new_tab.set_title(title)
 
         if op == 'split' and new_win is not None:
             edge = str(req.get('edge') or '').strip().lower()
