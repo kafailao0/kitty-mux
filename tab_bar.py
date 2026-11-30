@@ -818,6 +818,11 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
         if wid in os_win_ids and wid not in suppressed_win_ids
     }
 
+    alert_win_ids: set[int] = set(notifs.keys())
+    for w in os_windows:
+        if w.id not in suppressed_win_ids and _effective_agent_status(w) != 'running' and getattr(w, 'needs_attention', False):
+            alert_win_ids.add(w.id)
+
     notify_parts: list[str] = []
     if running > 0:
         notify_parts.append(f'\u2726{running}')
@@ -828,23 +833,14 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
     if errors > 0:
         notify_parts.append(f'\u2716{errors}')
 
-    osc_count = len(notifs)
-    has_alert = (done > 0 or unfocused_blocked > 0 or errors > 0 or osc_count > 0 or bells > 0)
+    alert_count = len(alert_win_ids)
+    has_alert = (done > 0 or unfocused_blocked > 0 or errors > 0 or alert_count > 0 or bells > 0)
 
     pill_text: str | None = None
     if notify_parts:
-        body = ' '.join(notify_parts)
-        pill_text = f'{ICON_BELL} {body}' if has_alert else body
-    elif osc_count > 0:
-        latest = max(notifs.values(), key=lambda x: x.get('ts', 0.0))
-        title = latest.get('title') or ''
-        if osc_count == 1 and title:
-            short_t = title if len(title) <= 20 else title[:19] + '…'
-            pill_text = f'{ICON_BELL} {short_t}'
-        else:
-            pill_text = f'{ICON_BELL} {osc_count}'
-    elif bells > 0:
-        pill_text = f'{ICON_BELL} {bells}'
+        pill_text = f'{ICON_BELL} {" ".join(notify_parts)}'
+    elif alert_count > 0:
+        pill_text = f'{ICON_BELL} {alert_count}'
 
     if pill_text is not None:
         if has_alert:
