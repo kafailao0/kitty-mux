@@ -675,28 +675,6 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
     if action in ('nav', 'swap_pane'):
         raw_dir = args[2] if len(args) > 2 else 'left'
         direction = {'up': 'top', 'down': 'bottom'}.get(raw_dir, raw_dir)
-        key_char = {'left': 'h', 'down': 'j', 'up': 'k', 'right': 'l'}.get(raw_dir, '')
-        num_groups = 1
-        if tab is not None:
-            if hasattr(tab, 'num_window_groups'):
-                with suppress(Exception):
-                    num_groups = int(tab.num_window_groups())
-            else:
-                num_groups = len([w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)])
-
-        if num_groups <= 1:
-            if window is not None and key_char:
-                spec = f'alt+shift+{key_char}' if action == 'swap_pane' else f'alt+{key_char}'
-                sent = False
-                if hasattr(window, 'send_key'):
-                    with suppress(Exception):
-                        sent = bool(window.send_key(spec))
-                if not sent:
-                    fallback_seq = f'\x1b{key_char.upper()}' if action == 'swap_pane' else f'\x1b{key_char}'
-                    with suppress(Exception):
-                        window.write_to_child(fallback_seq)
-            return
-
         if tab is not None:
             if action == 'nav':
                 cur_name = getattr(tab, '_current_layout_name', '') or getattr(
