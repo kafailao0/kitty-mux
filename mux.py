@@ -888,6 +888,10 @@ def serialize_tab_manager_to_workspace(
                 res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1])
                 if res_cmd:
                     pane_obj['cmd'] = res_cmd
+                else:
+                    pf_cmd = mux_config.resolve_prefill_command(cmd_info[0], cmd_info[1])
+                    if pf_cmd:
+                        pane_obj['prefill_cmd'] = pf_cmd
             panes.append(pane_obj)
 
         if not panes:
@@ -1016,8 +1020,12 @@ def build_kitty_session_text(host: str, ws_data: dict[str, Any], client_id: str 
             if cwd:
                 parts.extend(['--dir', shlex.quote(cwd)])
             resurrect_cmd = (pane.get('cmd') or '').strip()
-            if ws_data.get('_resurrecting') and resurrect_cmd:
-                parts.extend(['--resurrect-cmd', shlex.quote(resurrect_cmd)])
+            prefill_cmd = (pane.get('prefill_cmd') or '').strip()
+            if ws_data.get('_resurrecting'):
+                if resurrect_cmd:
+                    parts.extend(['--resurrect-cmd', shlex.quote(resurrect_cmd)])
+                elif prefill_cmd:
+                    parts.extend(['--prefill-cmd', shlex.quote(prefill_cmd)])
             parts.append(shlex.quote(host))
             lines.append(' '.join(parts))
             if pid == active_pid:

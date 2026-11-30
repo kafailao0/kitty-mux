@@ -45,6 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'resurrect': {
         'enabled': True,
+        'prefill_unlisted': True,
         'commands': [
             'nvim',
             'vim',
@@ -304,3 +305,28 @@ def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
         return comm_base
 
     return ''
+
+
+_PREFILL_IGNORE_SHELLS = frozenset((
+    'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'login', 'zmx',
+))
+
+
+def resolve_prefill_command(comm: str, cmdline: str = '') -> str:
+    """Return a safe shell-prompt prefill command for non-allowlisted foreground processes."""
+    cfg = load_config()
+    rcfg = cfg.get('resurrect') or {}
+    if not bool(rcfg.get('enabled', True)) or not bool(rcfg.get('prefill_unlisted', True)):
+        return ''
+    comm_base = os.path.basename((comm or '').strip().lstrip('-')).lower()
+    raw_cmd = (cmdline or '').strip()
+    if not raw_cmd or '\n' in raw_cmd or '\r' in raw_cmd or len(raw_cmd) > 512:
+        return ''
+    first_tok = raw_cmd.split(None, 1)[0]
+    argv0_base = os.path.basename(first_tok.lstrip('-')).lower()
+    if comm_base in _PREFILL_IGNORE_SHELLS or argv0_base in _PREFILL_IGNORE_SHELLS:
+        return ''
+    # Ephemeral temp binaries won't exist after a reboot
+    if first_tok.startswith(('/tmp/', '/var/tmp/')):
+        return ''
+    return raw_cmd

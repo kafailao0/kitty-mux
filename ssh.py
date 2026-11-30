@@ -314,6 +314,7 @@ def _build_ssh_cmd(
     connect_timeout: int,
     ws_id: str | None = None,
     resurrect_cmd: str | None = None,
+    prefill_cmd: str | None = None,
 ) -> list[str]:
     cmd = [ssh_bin, '-t']
     if connect_timeout > 0:
@@ -364,6 +365,8 @@ def _build_ssh_cmd(
         env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
     if resurrect_cmd:
         env_parts.append(f'KMUX_RESURRECT_CMD={shlex.quote(resurrect_cmd)}')
+    elif prefill_cmd:
+        env_parts.append(f'KMUX_PREFILL_CMD={shlex.quote(prefill_cmd)}')
 
     ctl_setup = ''
     if ctl_remote_sock:
@@ -387,6 +390,9 @@ def _build_ssh_cmd(
         'fish) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval $argv[1]; exec fish -l\' -- "$KMUX_RESURRECT_CMD" ;; '
         '*) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval "$1"; exec "${SHELL:-/bin/bash}" -l\' _ "$KMUX_RESURRECT_CMD" ;; '
         'esac; '
+        'fi; '
+        'if [ -n "${KMUX_PREFILL_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
+        '(for _i in 1 2 3 4 5 6 7 8 9 10; do "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION" && break; sleep 0.15; done; sleep 0.5; printf "%s" "$KMUX_PREFILL_CMD" | "$b" send "$KMUX_SESSION") >/dev/null 2>&1 & '
         'fi; '
         'exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '
         'fi; '
@@ -738,6 +744,7 @@ def _run_local_loop(
     ws_id: str | None = None,
     client_id: str | None = None,
     resurrect_cmd: str | None = None,
+    prefill_cmd: str | None = None,
 ) -> int:
     zmx_bin = _find_local_zmx()
     if not zmx_bin:
@@ -775,7 +782,8 @@ def _run_local_loop(
     _tag_kitty_remote('local', eff_session)
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
-    if resurrect_cmd:
+    pending_local_prefill = ''
+    if resurrect_cmd or prefill_cmd:
         already_live = False
         try:
             lr = subprocess.run(
@@ -792,11 +800,50 @@ def _run_local_loop(
         except Exception:
             already_live = False
         if not already_live:
-            sh_bin = os.environ.get('SHELL') or '/bin/bash'
-            if os.path.basename(sh_bin) == 'fish':
-                cmd.extend([sh_bin, '-i', '-c', 'eval $argv[1]; exec fish -l', '--', resurrect_cmd])
-            else:
-                cmd.extend([sh_bin, '-i', '-c', 'eval "$1"; exec "${SHELL:-/bin/bash}" -l', '_', resurrect_cmd])
+            if resurrect_cmd:
+                sh_bin = os.environ.get('SHELL') or '/bin/bash'
+                if os.path.basename(sh_bin) == 'fish':
+                    cmd.extend([sh_bin, '-i', '-c', 'eval $argv[1]; exec fish -l', '--', resurrect_cmd])
+                else:
+                    cmd.extend([sh_bin, '-i', '-c', 'eval "$1"; exec "${SHELL:-/bin/bash}" -l', '_', resurrect_cmd])
+            elif prefill_cmd:
+                pending_local_prefill = prefill_cmd
+
+    if pending_local_prefill:
+        import threading as _threading
+
+        def _send_local_prefill() -> None:
+            zenv = _local_zmx_env()
+            for _ in range(10):
+                try:
+                    lr = subprocess.run(
+                        [zmx_bin, 'list', '--short'],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        env=zenv,
+                        check=False,
+                    )
+                    if lr.returncode == 0 and eff_session in _parse_zmx_list_names(lr.stdout):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            time.sleep(0.5)
+            with suppress(Exception):
+                subprocess.run(
+                    [zmx_bin, 'send', eff_session],
+                    input=pending_local_prefill,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2.0,
+                    env=zenv,
+                    check=False,
+                )
+
+        _threading.Thread(target=_send_local_prefill, daemon=True).start()
 
     prev_int = signal.signal(signal.SIGINT, _ignore_sigint_in_parent)
     rc = 0
@@ -866,6 +913,7 @@ def run_loop(
     ws_id: str | None = None,
     client_id: str | None = None,
     resurrect_cmd: str | None = None,
+    prefill_cmd: str | None = None,
 ) -> int:
     if _is_local_host(host):
         return _run_local_loop(
@@ -875,6 +923,7 @@ def run_loop(
             ws_id=ws_id,
             client_id=client_id,
             resurrect_cmd=resurrect_cmd,
+            prefill_cmd=prefill_cmd,
         )
     kitten_bin = _find_kitten()
     ssh_bin = _find_ssh()
@@ -926,9 +975,10 @@ def run_loop(
             attempt += 1
             _tag_kitty_remote(host, session)
             eff_resurrect = resurrect_cmd if attempt == 1 else None
+            eff_prefill = prefill_cmd if attempt == 1 else None
             cmd = _build_ssh_cmd(
                 ssh_bin, host, session, auto, remote_dir, connect_timeout,
-                ws_id=ws_id, resurrect_cmd=eff_resurrect,
+                ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
             )
 
             if attempt > 1 and sys.stdout.isatty():
@@ -1075,6 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--ws-id', dest='ws_id', default=None, help='Workspace ID for takeover detection')
     parser.add_argument('--client-id', dest='client_id', default=None, help='Client lease ID for takeover detection')
     parser.add_argument('--resurrect-cmd', dest='resurrect_cmd', default=None, help='Command to relaunch if zmx session does not exist')
+    parser.add_argument('--prefill-cmd', dest='prefill_cmd', default=None, help='Command to prefill at prompt if zmx session does not exist')
     parser.add_argument('host', help='SSH host alias (e.g. devbox)')
     ns = parser.parse_args(argv)
 
@@ -1092,6 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
         ws_id=ns.ws_id,
         client_id=ns.client_id,
         resurrect_cmd=ns.resurrect_cmd,
+        prefill_cmd=ns.prefill_cmd,
     )
 
 
