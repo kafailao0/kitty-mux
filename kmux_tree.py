@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from typing import Any
+import urllib.parse
 
 from . import config as mux_config
 from . import json_store as mux_json_store
@@ -35,6 +36,26 @@ ICON_DETACHED = '\U000f0338'  # 󰌸
 ICON_OWNER = '\U000f0004'     # 󰀄
 ICON_REMOTE = '\U000f08c0'    # 󰣀
 ICON_LOCAL_FALLBACK = '\U000f0322'  # 󰌢
+ICON_BELL = '\U000f009a'      # 󰂚
+ICON_MUTED = '\U000f009b'     # 󰂛
+ICON_ZOOM = '\U000f004c'      # 󰁌
+
+AGENT_ICONS: dict[str, str] = {
+    'running': '\u2726',      # ✦
+    'idle': '\u2727',         # ✧
+    'needs_input': '?',
+    'done': '\u2714',         # ✔
+    'error': '\u2716',        # ✖
+}
+
+_COMPILED_PATH_PATTERNS_CACHE: tuple[tuple[str, ...], list[re.Pattern[str]]] = ((), [])
+_SHELL_TITLE_RE = re.compile(
+    r'^(?:-?(?:bash|zsh|fish|sh)|login|kitty)(?:\s+(?:/|~(?:/|$)).*)?$',
+    re.IGNORECASE,
+)
+_USER_HOST_TITLE_RE = re.compile(r'^[^\s@]+@[^\s:]+:')
+_CMD_PATH_TITLE_RE = re.compile(r'^\S+\s+(?:/|~(?:/|$))')
+_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()((?:0m|now|[1-9][0-9]*[a-z]*))\)?$')
 
 REMOTE_OS_ICONS = {
     'ubuntu': '\uf31b',
@@ -52,17 +73,74 @@ REMOTE_OS_ICONS = {
 }
 
 REMOTE_WS_CACHE_TTL = 60.0
+SESSION_CWDS_CACHE_TTL = 3600.0
 MAX_PASSIVE_PROBE_WORKERS = 6
+
+
+def _sb_cfg() -> dict[str, Any]:
+    return (mux_config.load_config().get('statusbar') or {})
 
 
 def display_host(host: str) -> str:
     h = (host or '').strip()
     if not h:
         return ''
-    aliases = ((mux_config.load_config().get('statusbar') or {}).get('host_aliases') or {})
+    aliases = (_sb_cfg().get('host_aliases') or {})
     if isinstance(aliases, dict) and h in aliases and aliases[h]:
         return str(aliases[h]).strip()
     return h
+
+
+def _path_workspace_patterns() -> list[re.Pattern[str]]:
+    global _COMPILED_PATH_PATTERNS_CACHE
+    raw = tuple(str(p) for p in (_sb_cfg().get('path_workspace_patterns') or ()) if p)
+    if _COMPILED_PATH_PATTERNS_CACHE[0] == raw:
+        return _COMPILED_PATH_PATTERNS_CACHE[1]
+    compiled: list[re.Pattern[str]] = []
+    for pat in raw:
+        with suppress(re.error):
+            compiled.append(re.compile(pat))
+    _COMPILED_PATH_PATTERNS_CACHE = (raw, compiled)
+    return compiled
+
+
+def workspace_or_dir(path: str | None) -> str:
+    """Resolve a path to a configured workspace match, `~`, or directory basename (mirrors tab_bar.py)."""
+    if not path:
+        return ''
+    p = path.strip()
+    if not p:
+        return ''
+    if p in ('~', '~/'):
+        return '~'
+    if p == '/':
+        return '/'
+    p = p.rstrip('/')
+    for rx in _path_workspace_patterns():
+        m = rx.match(p)
+        if m and m.lastindex:
+            return m.group(1)
+    home = os.path.expanduser('~').rstrip('/')
+    extra_homes = {str(h).rstrip('/') for h in (_sb_cfg().get('home_dirs') or ()) if h}
+    if p == home or p in extra_homes:
+        return '~'
+    if p.startswith('/home/') and p.count('/') == 2:
+        return '~'
+    return os.path.basename(p) or '/'
+
+
+def is_meaningful_app_title(title: str, local_cwd: str | None = None) -> bool:
+    """Return True iff `title` is a meaningful application title rather than shell/path boilerplate (mirrors tab_bar.py)."""
+    t = (title or '').strip()
+    if not t:
+        return False
+    if t == '~' or t.startswith(('~/', '/')):
+        return False
+    if _SHELL_TITLE_RE.match(t) or _USER_HOST_TITLE_RE.match(t) or _CMD_PATH_TITLE_RE.match(t):
+        return False
+    if local_cwd and t in (local_cwd, workspace_or_dir(local_cwd)):
+        return False
+    return True
 
 
 def short_cwd(path: str) -> str:
@@ -275,31 +353,246 @@ def load_remote_ws_cache() -> tuple[dict[str, list[dict[str, Any]]], dict[str, s
     return (ws_out, os_out)
 
 
+def load_cached_manifest_tabs() -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Load cached `(host, ws_id) -> tabs` from remote-ws-cache as stale-while-revalidate CWD fallback."""
+    out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    try:
+        data = mux_json_store.read_json(mux_paths.remote_ws_cache_path())
+        if not isinstance(data, dict):
+            return out
+        for host, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            rows = entry.get('workspaces')
+            if not isinstance(rows, list):
+                continue
+            h_str = str(host)
+            for ws in rows:
+                if not isinstance(ws, dict):
+                    continue
+                wid = str(ws.get('id') or '').strip()
+                tabs = ws.get('tabs')
+                if wid and isinstance(tabs, list):
+                    out[(h_str, wid)] = tabs
+    except Exception:
+        pass
+    return out
+
+
+def load_session_cwds_cache(
+    *,
+    now: float | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, float]]:
+    """Load cached per-host live zmx ``session_cwds`` maps with independent per-host TTL."""
+    try:
+        data = mux_json_store.read_json(mux_paths.remote_ws_cache_path())
+        if not isinstance(data, dict):
+            return ({}, {})
+        cur_now = time.time() if now is None else float(now)
+        cwds_out: dict[str, dict[str, str]] = {}
+        fetched_out: dict[str, float] = {}
+        for host, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            raw_cwds = entry.get('session_cwds')
+            if not isinstance(raw_cwds, dict) or not raw_cwds:
+                continue
+            raw_ts = entry.get('cwds_fetched_at')
+            if raw_ts is None:
+                raw_ts = entry.get('fetched_at')
+            if raw_ts is None:
+                raw_ts = entry.get('ts')
+            ts = float(raw_ts or 0.0)
+            if ts <= 0.0 or (cur_now - ts) > SESSION_CWDS_CACHE_TTL:
+                continue
+            clean_map: dict[str, str] = {}
+            for sk, sv in raw_cwds.items():
+                sk_s = str(sk or '').strip()
+                sv_s = mux_remote_ctx.sanitize_cwd(sv)
+                if sk_s and sv_s:
+                    clean_map[sk_s] = sv_s
+            if clean_map:
+                h_str = str(host)
+                cwds_out[h_str] = clean_map
+                fetched_out[h_str] = ts
+        return (cwds_out, fetched_out)
+    except Exception:
+        return ({}, {})
+
+
 def save_remote_ws_cache(
     by_host: dict[str, list[dict[str, Any]]],
     os_by_host: dict[str, str] | None = None,
     fetched_at_by_host: dict[str, float] | None = None,
     *,
+    session_cwds_by_host: dict[str, dict[str, str]] | None = None,
+    cwds_fetched_at_by_host: dict[str, float] | None = None,
     now: float | None = None,
 ) -> None:
-    """Persist per-host remote workspaces preserving each host's individual ``fetched_at`` timestamp."""
+    """Persist per-host remote workspaces and live session CWDs preserving per-host timestamps."""
     try:
         cur_now = time.time() if now is None else float(now)
         os_map = os_by_host or {}
         ts_map = fetched_at_by_host or {}
-        all_hosts = set(by_host.keys()) | set(os_map.keys())
+        cwds_map = session_cwds_by_host or {}
+        cwds_ts_map = cwds_fetched_at_by_host or {}
+        all_hosts = set(by_host.keys()) | set(os_map.keys()) | set(cwds_map.keys())
         payload: dict[str, dict[str, Any]] = {}
         for h in all_hosts:
+            has_ws = h in by_host or h in os_map
             h_ts = float(ts_map[h]) if h in ts_map else cur_now
-            payload[h] = {
+            entry: dict[str, Any] = {
                 'fetched_at': h_ts,
                 'ts': h_ts,
-                'workspaces': by_host.get(h, []),
+                'workspaces': by_host.get(h, []) if has_ws else None,
                 'os_id': os_map.get(h, ''),
             }
+            if h in cwds_map and isinstance(cwds_map[h], dict):
+                entry['session_cwds'] = dict(cwds_map[h])
+                entry['cwds_fetched_at'] = float(cwds_ts_map[h]) if h in cwds_ts_map else cur_now
+            payload[h] = entry
         mux_json_store.atomic_write_json(mux_paths.remote_ws_cache_path(), payload, separators=(',', ':'))
     except Exception:
         pass
+
+
+def _normalize_zmx_cwd(raw: str) -> str:
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if s.startswith('file://'):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path or '')
+    return mux_remote_ctx.sanitize_cwd(s) or ''
+
+
+def _parse_session_cwds_output(stdout: str) -> dict[str, str]:
+    """Parse ``SESS_CWD <pid> <session> <cwd>`` lines into ``{session: cwd}`` (lowest PID wins)."""
+    by_sess: dict[str, tuple[int, str]] = {}
+    for raw_line in (stdout or '').splitlines():
+        line = raw_line.strip()
+        if not line.startswith('SESS_CWD '):
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        with suppress(ValueError):
+            pid = int(parts[1])
+            sess = parts[2].strip()
+            cwd = _normalize_zmx_cwd(parts[3])
+            if sess and cwd:
+                prev = by_sess.get(sess)
+                if prev is None or pid < prev[0]:
+                    by_sess[sess] = (pid, cwd)
+    return {sess: cwd for sess, (_pid, cwd) in by_sess.items()}
+
+
+_REMOTE_CWD_PROBE_CMD = (
+    'sh -c \''
+    'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
+    'ZMX=$(command -v zmx 2>/dev/null || true); '
+    'if [ -n "$ZMX" ]; then '
+    '  zout=$("$ZMX" list 2>/dev/null); '
+    '  while IFS= read -r line; do '
+    '    s=""; p=""; c=""; '
+    '    for tok in $line; do '
+    '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; cwd=*) c="${tok#cwd=}" ;; esac; '
+    '    done; '
+    '    [ -n "$s" ] && [ -n "$p" ] || continue; '
+    '    d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); '
+    '    [ -z "$d" ] && [ -n "$c" ] && d="$c"; '
+    '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
+    '  done <<EOF\n$zout\nEOF\n'
+    'fi\''
+)
+
+
+def probe_local_session_cwds() -> dict[str, str]:
+    """Return live local zmx ``{session: cwd}`` mapping using telemetry's local zmx collector."""
+    try:
+        from . import telemetry as mux_telemetry
+        cwds, *_ = mux_telemetry._collect_local_zmx_sessions()
+        if not isinstance(cwds, dict):
+            return {}
+        out: dict[str, str] = {}
+        for sess, raw_cwd in cwds.items():
+            s = str(sess or '').strip()
+            c = _normalize_zmx_cwd(str(raw_cwd or ''))
+            if s and c:
+                out[s] = c
+        return out
+    except Exception:
+        return {}
+
+
+def probe_remote_session_cwds_passive(host: str) -> dict[str, str] | None:
+    """Probe live remote zmx session CWDs ONLY if ControlMaster is alive (never wakes sleeping hosts)."""
+    if not host or shpool_state.is_local_host(host):
+        return None
+    if not shpool_state.is_control_master_alive(host):
+        return None
+    try:
+        argv = mux_ssh_util.ssh_argv(
+            host,
+            _REMOTE_CWD_PROBE_CMD,
+            stdin_null=True,
+            disable_tty=True,
+            mux_only=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
+        res = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return _parse_session_cwds_output(res.stdout)
+    except Exception:
+        return None
+
+
+def probe_all_session_cwds_passive(
+    hosts: list[str],
+    *,
+    include_local: bool = True,
+    max_workers: int = MAX_PASSIVE_PROBE_WORKERS,
+    timeout: float = 5.0,
+) -> dict[str, dict[str, str]]:
+    """Concurrently probe live zmx session CWDs for local and open remote hosts."""
+    targets: list[str] = []
+    if include_local:
+        targets.append(shpool_mux.LOCAL_HOST_ALIAS)
+    for h in dict.fromkeys(hosts):
+        if h and not shpool_state.is_local_host(h):
+            targets.append(h)
+    if not targets:
+        return {}
+    workers = max(1, min(int(max_workers), len(targets)))
+    results: dict[str, dict[str, str]] = {}
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='kmux-cwd-probe')
+    try:
+        fut_to_host = {
+            pool.submit(
+                probe_local_session_cwds if h == shpool_mux.LOCAL_HOST_ALIAS else probe_remote_session_cwds_passive,
+                *(() if h == shpool_mux.LOCAL_HOST_ALIAS else (h,)),
+            ): h
+            for h in targets
+        }
+        done, _not_done = cf_wait(list(fut_to_host.keys()), timeout=timeout)
+        for fut in done:
+            h = fut_to_host[fut]
+            with suppress(Exception):
+                val = fut.result()
+                if isinstance(val, dict):
+                    results[h] = val
+    finally:
+        pool.shutdown(wait=False)
+    return results
 
 
 def list_remote_workspaces_passive(host: str) -> tuple[list[dict[str, Any]] | None, str]:
@@ -365,8 +658,6 @@ def selection_key_for_item(item: dict[str, Any] | None) -> tuple[Any, ...] | Non
         return ('host_header', item.get('host'))
     if kind == 'window_header':
         return ('window_header', item.get('os_wid'))
-    if kind == 'other_host':
-        return ('other_host',)
     return None
 
 
@@ -406,6 +697,321 @@ def _resolve_snapshot_pid(parent_kitty_pid: int, listen_on: str, target_to: str)
     return None
 
 
+def _is_ls_aux_window(w: dict[str, Any], reg_panes: dict[str, dict[str, Any]]) -> bool:
+    uv = w.get('user_vars') or {}
+    if uv.get('kmux_aux_pane') == '1':
+        return True
+    w_id_key = str(w.get('id')) if w.get('id') is not None else ''
+    if w_id_key:
+        reg = reg_panes.get(w_id_key)
+        if isinstance(reg, dict) and reg.get('aux'):
+            return True
+    return False
+
+
+def _ls_window_has_managed_session(w: dict[str, Any], reg_panes: dict[str, dict[str, Any]]) -> bool:
+    uv = w.get('user_vars') or {}
+    if uv.get('shpool_session'):
+        return True
+    w_id_key = str(w.get('id')) if w.get('id') is not None else ''
+    if w_id_key:
+        reg = reg_panes.get(w_id_key)
+        if isinstance(reg, dict) and reg.get('session'):
+            return True
+    return False
+
+
+def _primary_ls_tab_window(
+    t_wins: list[dict[str, Any]],
+    reg_panes: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the primary pane for a `kitten @ ls` tab, mirroring `tab_bar._primary_tab_window`."""
+    live_ws = [w for w in t_wins if isinstance(w, dict)]
+    if not live_ws:
+        return None
+    aw = next((w for w in live_ws if w.get('is_active')), live_ws[0])
+    if aw is not None and not _is_ls_aux_window(aw, reg_panes):
+        if _ls_window_has_managed_session(aw, reg_panes):
+            return aw
+        has_managed_sibling = any(
+            not _is_ls_aux_window(w, reg_panes)
+            and _ls_window_has_managed_session(w, reg_panes)
+            for w in live_ws
+            if w is not aw
+        )
+        if not has_managed_sibling:
+            return aw
+    for w in live_ws:
+        if _is_ls_aux_window(w, reg_panes):
+            continue
+        if _ls_window_has_managed_session(w, reg_panes):
+            return w
+    for w in live_ws:
+        if _is_ls_aux_window(w, reg_panes):
+            continue
+        uv_w = w.get('user_vars') or {}
+        if uv_w.get('remote_cwd') or uv_w.get('shpool_ws_id'):
+            return w
+    for w in live_ws:
+        if not _is_ls_aux_window(w, reg_panes):
+            return w
+    return aw or live_ws[0]
+
+
+def _ls_window_local_cwd(w: dict[str, Any] | None) -> str:
+    if not isinstance(w, dict):
+        return ''
+    fg = w.get('foreground_processes') or []
+    if isinstance(fg, list):
+        for proc in fg:
+            if isinstance(proc, dict):
+                pcwd = (proc.get('cwd') or '').strip()
+                if pcwd:
+                    return pcwd
+    return (w.get('cwd') or '').strip()
+
+
+def _ls_window_remote_context(
+    w: dict[str, Any] | None,
+    reg_panes: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    if not isinstance(w, dict):
+        return {'host': '', 'session': '', 'cwd': '', 'ws_id': ''}
+    w_id_key = str(w.get('id')) if w.get('id') is not None else ''
+    reg_ident = reg_panes.get(w_id_key) if w_id_key else None
+    if isinstance(reg_ident, dict):
+        ident = reg_ident
+    else:
+        ident = mux_remote_ctx.extract_identity_from_cmdline(w.get('cmdline') or []) or {}
+    host = (ident.get('host') or ident.get('ctl_host') or '').strip()
+    sess = (ident.get('session') or '').strip()
+    ws_id = (ident.get('ws_id') or '').strip()
+    if ws_id and mux_manifest.WS_ID_RE.fullmatch(ws_id) is None:
+        ws_id = ''
+    if host and not mux_ssh_util.is_local_host(host) and not mux_ssh_util.is_valid_host(host):
+        host = ''
+    if not host:
+        fg = w.get('foreground_processes') or []
+        if isinstance(fg, list):
+            for proc in fg:
+                if not isinstance(proc, dict):
+                    continue
+                cl = proc.get('cmdline')
+                if cl:
+                    fg_h, fg_s = mux_remote_ctx.extract_host_from_cmdline(list(cl))
+                    if fg_h:
+                        host = fg_h
+                        if not sess and fg_s:
+                            sess = fg_s
+                        break
+    if host and mux_ssh_util.is_local_host(host):
+        host = shpool_mux.LOCAL_HOST_ALIAS
+    uv = w.get('user_vars') or {}
+    if not sess:
+        cand_sess = (uv.get('shpool_session') or '').strip()
+        if cand_sess and not mux_manifest.has_control_chars(cand_sess):
+            sess = cand_sess
+    cwd = mux_remote_ctx.sanitize_cwd(uv.get('remote_cwd')) or ''
+    return {'host': host, 'session': sess, 'cwd': cwd, 'ws_id': ws_id}
+
+
+def resolve_ls_tab_summary(
+    t: dict[str, Any],
+    reg_panes: dict[str, dict[str, Any]],
+    *,
+    fallback_idx: int = 0,
+    session_cwds_by_host: dict[str, dict[str, str]] | None = None,
+    manifest_tab_cwd: str = '',
+) -> dict[str, Any]:
+    """Resolve tab-bar-matching label and live alert/agent/mute/pin/badge indicators from `kitten @ ls`."""
+    t_wins = [w for w in (t.get('windows') or []) if isinstance(w, dict)]
+    primary_win = _primary_ls_tab_window(t_wins, reg_panes)
+    ctx = _ls_window_remote_context(primary_win, reg_panes)
+
+    agent_statuses: list[str] = []
+    agent_icons: list[str] = []
+    has_alert_agent = False
+    has_bell = False
+    pin_icon = ''
+    pin_badge = ''
+    tab_badges: list[str] = []
+    notify_priority = ''
+    has_none_priority = False
+    notify_suppress = False
+
+    for w in t_wins:
+        uv_w = w.get('user_vars') or {}
+        if not pin_icon:
+            pin_icon = (uv_w.get('pin_icon') or '').strip()
+        if not pin_badge:
+            pin_badge = (uv_w.get('pin_badge') or '').strip()
+        tb = (uv_w.get('tab_badge') or '').strip()
+        if tb and tb not in tab_badges:
+            tab_badges.append(tb)
+        np = (uv_w.get('notify_priority') or '').strip().lower()
+        if np == 'high':
+            notify_priority = 'high'
+        elif np == 'low' and notify_priority != 'high':
+            notify_priority = 'low'
+        elif np == 'none':
+            has_none_priority = True
+        if (uv_w.get('notify_suppress') or '').strip() == '1':
+            notify_suppress = True
+
+        st = (uv_w.get('agent_status') or '').strip().lower()
+        if st in AGENT_ICONS:
+            agent_statuses.append(st)
+            agent_icons.append(AGENT_ICONS[st])
+        if st in ('done', 'needs_input', 'error'):
+            has_alert_agent = True
+        if st != 'running' and bool(w.get('needs_attention')):
+            has_bell = True
+
+    if not notify_priority and has_none_priority:
+        notify_priority = 'none'
+
+    raw_tab_title = (t.get('title') or '').strip()
+    explicit_name = (t.get('name') or '').strip() or (raw_tab_title if t.get('title_overridden') else '')
+    uv_primary = (primary_win.get('user_vars') or {}) if primary_win is not None else {}
+    script_tab_name = '' if explicit_name else (uv_primary.get('tab_name') or '').strip()
+
+    if pin_icon and not pin_badge:
+        raw_t = explicit_name or raw_tab_title
+        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
+        if m_cnt:
+            pin_badge = m_cnt.group(1)
+
+    resolved_cwd = ctx['cwd']
+    host = ctx['host']
+    sess = ctx['session']
+    if explicit_name:
+        label = explicit_name
+    elif script_tab_name:
+        label = script_tab_name
+    elif (
+        pin_icon
+        and raw_tab_title
+        and raw_tab_title not in ('python3', 'python', 'ssh')
+        and raw_tab_title != '~'
+        and not raw_tab_title.startswith(('/', '~/'))
+    ):
+        label = raw_tab_title
+    elif host:
+        short_host = display_host(host)
+        live_cwd = ''
+        if sess and isinstance(session_cwds_by_host, dict):
+            host_cwds = session_cwds_by_host.get(host)
+            if isinstance(host_cwds, dict):
+                live_cwd = mux_remote_ctx.sanitize_cwd(host_cwds.get(sess)) or ''
+        remote_cwd = live_cwd
+        if not remote_cwd and manifest_tab_cwd:
+            remote_cwd = mux_remote_ctx.sanitize_cwd(manifest_tab_cwd) or ''
+        if not remote_cwd:
+            remote_cwd = resolved_cwd
+        if not remote_cwd and shpool_state.is_local_host(host) and primary_win is not None:
+            remote_cwd = _ls_window_local_cwd(primary_win)
+        resolved_cwd = remote_cwd
+        ws = workspace_or_dir(remote_cwd)
+        is_ws_pane = bool(ctx['ws_id'] or uv_primary.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))
+        if is_ws_pane:
+            if not sess and is_meaningful_app_title(raw_tab_title, remote_cwd):
+                label = raw_tab_title
+            else:
+                label = ws or short_host
+        elif sess and ws:
+            label = sess if sess == ws else f'{sess}·{ws}'
+        elif sess:
+            label = sess
+        elif ws and ws != '~':
+            label = ws
+        else:
+            label = short_host
+    else:
+        local_cwd = _ls_window_local_cwd(primary_win) or resolved_cwd
+        resolved_cwd = local_cwd
+        if is_meaningful_app_title(raw_tab_title, local_cwd):
+            label = raw_tab_title
+        else:
+            label = workspace_or_dir(local_cwd)
+            if not label:
+                cand_t = raw_tab_title
+                if cand_t.startswith('/') or cand_t.startswith('~/') or cand_t == '~':
+                    cand_t = workspace_or_dir(cand_t.split(':', 1)[0].strip())
+                label = cand_t or 'local'
+
+    if not label:
+        label = short_cwd(resolved_cwd) or f'tab {fallback_idx + 1}'
+
+    suppressed_alerts = notify_suppress or (notify_priority == 'none')
+    eff_has_bell = has_bell and not suppressed_alerts
+    eff_has_alert_agent = has_alert_agent and not suppressed_alerts
+    raw_alert = (
+        eff_has_bell
+        or eff_has_alert_agent
+        or notify_priority == 'high'
+        or (bool(pin_icon) and pin_badge in ('0m', 'now'))
+    )
+    has_alert = (not suppressed_alerts) and raw_alert
+    is_zoomed = (t.get('layout') == 'stack') and (len(t_wins) > 1)
+
+    return {
+        'label': label,
+        'raw_title': raw_tab_title,
+        'cwd': resolved_cwd,
+        'pin_icon': pin_icon,
+        'pin_badge': pin_badge,
+        'tab_badge': ' '.join(tab_badges[:3]),
+        'agent_icons': ''.join(agent_icons[:3]),
+        'agent_statuses': agent_statuses[:3],
+        'has_bell': eff_has_bell,
+        'has_alert': has_alert,
+        'notify_suppress': notify_suppress,
+        'notify_priority': notify_priority,
+        'is_zoomed': is_zoomed,
+    }
+
+
+def _finalize_session_indicators(sess: dict[str, Any]) -> None:
+    tabs = sess.get('tabs') or []
+    running = done = needs_input = error = 0
+    has_bell = False
+    has_alert = False
+    muted_tabs = 0
+    alert_tabs = 0
+    for tab in tabs:
+        is_muted = bool(tab.get('notify_suppress'))
+        is_none = (tab.get('notify_priority') or '').strip().lower() == 'none'
+        if is_muted:
+            muted_tabs += 1
+        if tab.get('has_alert'):
+            has_alert = True
+            alert_tabs += 1
+        if tab.get('has_bell'):
+            has_bell = True
+        if is_muted or is_none:
+            continue
+        for st in (tab.get('agent_statuses') or ()):
+            if st == 'running':
+                running += 1
+            elif st == 'done':
+                done += 1
+            elif st == 'needs_input':
+                needs_input += 1
+            elif st == 'error':
+                error += 1
+    sess['agent_counts'] = {
+        'running': running,
+        'done': done,
+        'needs_input': needs_input,
+        'error': error,
+    }
+    sess['has_alert'] = has_alert
+    sess['has_bell'] = has_bell
+    sess['alert_tabs'] = alert_tabs
+    sess['all_muted'] = bool(tabs) and (muted_tabs == len(tabs))
+    sess['muted_tabs'] = muted_tabs
+
+
 def _build_unattached_session(host: str, ws: dict[str, Any]) -> dict[str, Any]:
     wid = str(ws.get('id') or '').strip()
     wname = (ws.get('name') or wid).strip()
@@ -421,7 +1027,8 @@ def _build_unattached_session(host: str, ws: dict[str, Any]) -> dict[str, Any]:
         scwd = short_cwd(rcwd)
         if scwd and not first_cwd:
             first_cwd = scwd
-        rtitle = (rt.get('title') or '').strip() or scwd or f'tab {idx + 1}'
+        raw_t = (rt.get('title') or '').strip()
+        rtitle = raw_t or workspace_or_dir(rcwd) or scwd or f'tab {idx + 1}'
         tab_rows.append({
             'kind': 'tab',
             'parent_key': skey,
@@ -435,11 +1042,22 @@ def _build_unattached_session(host: str, ws: dict[str, Any]) -> dict[str, Any]:
             'tab_id': None,
             'tab_idx': int(rt.get('idx', idx)),
             'title': rtitle,
+            'raw_title': raw_t,
             'cwd': scwd,
             'panes_count': int(rt.get('panes_count') or 1),
             'is_active': False,
+            'pin_icon': '',
+            'pin_badge': '',
+            'tab_badge': '',
+            'agent_icons': '',
+            'agent_statuses': [],
+            'has_bell': False,
+            'has_alert': False,
+            'notify_suppress': False,
+            'notify_priority': '',
+            'is_zoomed': False,
         })
-    return {
+    sess_dict = {
         'kind': 'session',
         'session_key': skey,
         'os_wid': None,
@@ -461,6 +1079,8 @@ def _build_unattached_session(host: str, ws: dict[str, Any]) -> dict[str, Any]:
         'summary': first_cwd,
         'tabs': tab_rows,
     }
+    _finalize_session_indicators(sess_dict)
+    return sess_dict
 
 
 def _collect_kitty_os_windows(
@@ -471,11 +1091,14 @@ def _collect_kitty_os_windows(
     reg_ws_by_key: dict[tuple[str, str], dict[str, Any]],
     snapshot_verified: bool,
     host_os: dict[str, str],
+    session_cwds_by_host: dict[str, dict[str, str]] | None = None,
+    manifest_tabs_by_ws: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[tuple[str, str]], set[str]]:
     by_host: dict[str, list[dict[str, Any]]] = {}
     open_ws_keys: set[tuple[str, str]] = set()
     focused_hosts: set[str] = set()
     win_num = 0
+    manifest_map = manifest_tabs_by_ws or {}
 
     for ow in os_windows:
         if not isinstance(ow, dict):
@@ -491,13 +1114,13 @@ def _collect_kitty_os_windows(
             current_os_wid is None and bool(ow.get('is_focused'))
         )
 
-        shpool_groups: dict[tuple[str, str], dict[str, Any]] = {}
-        local_group: dict[str, Any] | None = None
+        shpool_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        shpool_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        local_bucket: list[dict[str, Any]] = []
 
         for t in tabs:
             t_id = t.get('id')
             t_active = bool(t.get('is_active'))
-            t_title = (t.get('title') or '').strip()
             t_wins = t.get('windows') or []
             p_count = len(t_wins)
             found_host = ''
@@ -544,35 +1167,78 @@ def _collect_kitty_os_windows(
             if found_host and found_ws_id:
                 key = (found_host, found_ws_id)
                 open_ws_keys.add(key)
-                grp = shpool_groups.get(key)
-                if grp is None:
-                    sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
-                    grp = {
-                        'kind': 'session',
-                        'session_key': f'open:{ow_id}:{sname}',
-                        'os_wid': ow_id,
-                        'win_num': win_num,
-                        'in_current_win': is_current,
-                        'attached_here': True,
-                        'snapshot_verified': snapshot_verified,
-                        'is_shpool': True,
+                if key not in shpool_meta:
+                    shpool_meta[key] = {
                         'host': found_host,
                         'ws_id': found_ws_id,
                         'ws_name': found_ws_name or found_ws_id,
-                        'session_name': sname,
-                        'color': shpool_state.get_or_assign_session_color(sname),
                         'tab_id': t_id,
-                        'tabs_count': 0,
-                        'panes_count': 0,
-                        'is_active': False,
-                        'is_focused': False,
-                        'detached': is_placeholder,
-                        'owner_host': '',
-                        'summary': '',
-                        'tabs': [],
+                        'is_placeholder': is_placeholder,
                     }
-                    shpool_groups[key] = grp
-                tab_idx_in_sess = len(grp['tabs'])
+                shpool_buckets.setdefault(key, []).append({
+                    't': t,
+                    't_id': t_id,
+                    't_active': t_active,
+                    'p_count': p_count,
+                    'found_cwd': found_cwd,
+                    'is_placeholder': is_placeholder,
+                })
+            else:
+                local_bucket.append({
+                    't': t,
+                    't_id': t_id,
+                    't_active': t_active,
+                    'p_count': p_count,
+                })
+
+        for key, bucket in shpool_buckets.items():
+            meta = shpool_meta[key]
+            found_host = meta['host']
+            found_ws_id = meta['ws_id']
+            sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
+            grp: dict[str, Any] = {
+                'kind': 'session',
+                'session_key': f'open:{ow_id}:{sname}',
+                'os_wid': ow_id,
+                'win_num': win_num,
+                'in_current_win': is_current,
+                'attached_here': True,
+                'snapshot_verified': snapshot_verified,
+                'is_shpool': True,
+                'host': found_host,
+                'ws_id': found_ws_id,
+                'ws_name': meta['ws_name'],
+                'session_name': sname,
+                'color': shpool_state.get_or_assign_session_color(sname),
+                'tab_id': meta['tab_id'],
+                'tabs_count': 0,
+                'panes_count': 0,
+                'is_active': False,
+                'is_focused': False,
+                'detached': meta['is_placeholder'],
+                'owner_host': '',
+                'summary': '',
+                'tabs': [],
+            }
+            saved_tabs = manifest_map.get(key) or []
+            use_manifest_cwds = len(saved_tabs) == len(bucket)
+            for tab_idx_in_sess, item in enumerate(bucket):
+                t = item['t']
+                t_id = item['t_id']
+                t_active = item['t_active']
+                p_count = item['p_count']
+                found_cwd = item['found_cwd']
+                m_cwd = ''
+                if use_manifest_cwds and isinstance(saved_tabs[tab_idx_in_sess], dict):
+                    m_cwd = str(saved_tabs[tab_idx_in_sess].get('cwd') or '').strip()
+                tab_info = resolve_ls_tab_summary(
+                    t,
+                    reg_panes,
+                    fallback_idx=tab_idx_in_sess,
+                    session_cwds_by_host=session_cwds_by_host,
+                    manifest_tab_cwd=m_cwd,
+                )
+                eff_cwd = tab_info['cwd'] or found_cwd
                 grp['tabs'].append({
                     'kind': 'tab',
                     'parent_key': grp['session_key'],
@@ -586,14 +1252,25 @@ def _collect_kitty_os_windows(
                     'session_name': grp['session_name'],
                     'tab_id': t_id,
                     'tab_idx': tab_idx_in_sess,
-                    'title': t_title or short_cwd(found_cwd) or f'tab {tab_idx_in_sess + 1}',
-                    'cwd': short_cwd(found_cwd),
+                    'title': tab_info['label'],
+                    'raw_title': tab_info['raw_title'],
+                    'cwd': short_cwd(eff_cwd),
                     'panes_count': p_count,
                     'is_active': t_active,
+                    'pin_icon': tab_info['pin_icon'],
+                    'pin_badge': tab_info['pin_badge'],
+                    'tab_badge': tab_info['tab_badge'],
+                    'agent_icons': tab_info['agent_icons'],
+                    'agent_statuses': tab_info['agent_statuses'],
+                    'has_bell': tab_info['has_bell'],
+                    'has_alert': tab_info['has_alert'],
+                    'notify_suppress': tab_info['notify_suppress'],
+                    'notify_priority': tab_info['notify_priority'],
+                    'is_zoomed': tab_info['is_zoomed'],
                 })
                 grp['tabs_count'] += 1
                 grp['panes_count'] += p_count
-                if is_placeholder:
+                if item['is_placeholder']:
                     grp['detached'] = True
                 if t_active:
                     grp['is_active'] = True
@@ -601,38 +1278,50 @@ def _collect_kitty_os_windows(
                     grp['tab_id'] = t_id
                     if is_current:
                         focused_hosts.add(found_host)
-                if found_cwd and (t_active or not grp['summary']):
-                    grp['summary'] = short_cwd(found_cwd)
-                elif t_title and not grp['summary']:
-                    grp['summary'] = t_title
-            else:
-                if local_group is None:
-                    local_group = {
-                        'kind': 'session',
-                        'session_key': f'open:{ow_id}:__local__',
-                        'os_wid': ow_id,
-                        'win_num': win_num,
-                        'in_current_win': is_current,
-                        'attached_here': True,
-                        'snapshot_verified': snapshot_verified,
-                        'is_shpool': False,
-                        'host': 'local',
-                        'ws_id': '',
-                        'ws_name': 'unmanaged',
-                        'session_name': '__local__',
-                        'color': 'teal',
-                        'tab_id': t_id,
-                        'tabs_count': 0,
-                        'panes_count': 0,
-                        'is_active': False,
-                        'is_focused': False,
-                        'detached': False,
-                        'owner_host': '',
-                        'titles': [],
-                        'summary': '',
-                        'tabs': [],
-                    }
-                tab_idx_in_sess = len(local_group['tabs'])
+                if eff_cwd and (t_active or not grp['summary']):
+                    grp['summary'] = short_cwd(eff_cwd)
+                elif tab_info['label'] and not grp['summary']:
+                    grp['summary'] = tab_info['label']
+            _finalize_session_indicators(grp)
+            by_host.setdefault(grp['host'], []).append(grp)
+
+        if local_bucket:
+            local_group: dict[str, Any] = {
+                'kind': 'session',
+                'session_key': f'open:{ow_id}:__local__',
+                'os_wid': ow_id,
+                'win_num': win_num,
+                'in_current_win': is_current,
+                'attached_here': True,
+                'snapshot_verified': snapshot_verified,
+                'is_shpool': False,
+                'host': 'local',
+                'ws_id': '',
+                'ws_name': 'unmanaged',
+                'session_name': '__local__',
+                'color': 'teal',
+                'tab_id': local_bucket[0]['t_id'],
+                'tabs_count': 0,
+                'panes_count': 0,
+                'is_active': False,
+                'is_focused': False,
+                'detached': False,
+                'owner_host': '',
+                'titles': [],
+                'summary': '',
+                'tabs': [],
+            }
+            for tab_idx_in_sess, item in enumerate(local_bucket):
+                t = item['t']
+                t_id = item['t_id']
+                t_active = item['t_active']
+                p_count = item['p_count']
+                tab_info = resolve_ls_tab_summary(
+                    t,
+                    reg_panes,
+                    fallback_idx=tab_idx_in_sess,
+                    session_cwds_by_host=session_cwds_by_host,
+                )
                 local_group['tabs'].append({
                     'kind': 'tab',
                     'parent_key': local_group['session_key'],
@@ -646,10 +1335,21 @@ def _collect_kitty_os_windows(
                     'session_name': '__local__',
                     'tab_id': t_id,
                     'tab_idx': tab_idx_in_sess,
-                    'title': t_title or f'tab {tab_idx_in_sess + 1}',
-                    'cwd': '',
+                    'title': tab_info['label'],
+                    'raw_title': tab_info['raw_title'],
+                    'cwd': short_cwd(tab_info['cwd']),
                     'panes_count': p_count,
                     'is_active': t_active,
+                    'pin_icon': tab_info['pin_icon'],
+                    'pin_badge': tab_info['pin_badge'],
+                    'tab_badge': tab_info['tab_badge'],
+                    'agent_icons': tab_info['agent_icons'],
+                    'agent_statuses': tab_info['agent_statuses'],
+                    'has_bell': tab_info['has_bell'],
+                    'has_alert': tab_info['has_alert'],
+                    'notify_suppress': tab_info['notify_suppress'],
+                    'notify_priority': tab_info['notify_priority'],
+                    'is_zoomed': tab_info['is_zoomed'],
                 })
                 local_group['tabs_count'] += 1
                 local_group['panes_count'] += p_count
@@ -659,12 +1359,9 @@ def _collect_kitty_os_windows(
                     local_group['tab_id'] = t_id
                     if is_current:
                         focused_hosts.add('local')
-                if t_title and t_title not in local_group['titles']:
-                    local_group['titles'].append(t_title)
-
-        for grp in shpool_groups.values():
-            by_host.setdefault(grp['host'], []).append(grp)
-        if local_group is not None:
+                if tab_info['label'] and tab_info['label'] not in local_group['titles']:
+                    local_group['titles'].append(tab_info['label'])
+            _finalize_session_indicators(local_group)
             local_group['summary'] = ', '.join(local_group['titles'][:2])
             by_host.setdefault('local', []).append(local_group)
 
@@ -676,6 +1373,7 @@ def query_host_tree(
     remote_ws_by_host: dict[str, list[dict[str, Any]]] | None = None,
     remote_os_by_host: dict[str, str] | None = None,
     *,
+    session_cwds_by_host: dict[str, dict[str, str]] | None = None,
     registry_file: str = '',
     registry_token: str = '',
     parent_kitty_pid: int = 0,
@@ -724,6 +1422,26 @@ def query_host_tree(
     else:
         snapshot_warning = 'Registry snapshot unavailable/stale — attached actions gated (press r)'
 
+    local_rows, local_err = shpool_mux.list_workspaces('local')
+
+    eff_session_cwds = session_cwds_by_host
+    if eff_session_cwds is None:
+        eff_session_cwds, _ = load_session_cwds_cache()
+
+    manifest_tabs_by_ws: dict[tuple[str, str], list[dict[str, Any]]] = load_cached_manifest_tabs()
+    if local_err is None:
+        for ws in local_rows:
+            wid = str(ws.get('id') or '').strip()
+            if wid and isinstance(ws.get('tabs'), list):
+                manifest_tabs_by_ws[('local', wid)] = ws['tabs']
+    if remote_ws_by_host:
+        for rhost, rrows in remote_ws_by_host.items():
+            for ws in (rrows or ()):
+                if isinstance(ws, dict):
+                    wid = str(ws.get('id') or '').strip()
+                    if wid and isinstance(ws.get('tabs'), list):
+                        manifest_tabs_by_ws[(rhost, wid)] = ws['tabs']
+
     host_os: dict[str, str] = dict(remote_os_by_host or {})
     by_host, open_ws_keys, focused_hosts = _collect_kitty_os_windows(
         os_windows if isinstance(os_windows, list) else [],
@@ -732,6 +1450,8 @@ def query_host_tree(
         reg_ws_by_key=reg_ws_by_key,
         snapshot_verified=snapshot_verified,
         host_os=host_os,
+        session_cwds_by_host=eff_session_cwds,
+        manifest_tabs_by_ws=manifest_tabs_by_ws,
     )
 
     def _add_unattached(host: str, ws: dict[str, Any]) -> None:
@@ -740,7 +1460,6 @@ def query_host_tree(
             return
         by_host.setdefault(host, []).append(_build_unattached_session(host, ws))
 
-    local_rows, local_err = shpool_mux.list_workspaces('local')
     if local_err is None:
         for ws in local_rows:
             _add_unattached('local', ws)
@@ -813,9 +1532,12 @@ class TuiState:
         self.group_by: str = 'host'  # 'host' | 'window'
         self.expanded_sessions: set[str] = set()
         ws_cache, os_cache, fetched_cache = load_remote_ws_cache_detailed()
+        cwds_cache, cwds_fetched_cache = load_session_cwds_cache()
         self.remote_ws_cache: dict[str, list[dict[str, Any]]] = ws_cache
         self.remote_os_cache: dict[str, str] = os_cache
         self.remote_fetched_at: dict[str, float] = fetched_cache
+        self.session_cwds_cache: dict[str, dict[str, str]] = cwds_cache
+        self.session_cwds_fetched_at: dict[str, float] = cwds_fetched_cache
         self.remote_syncing: bool = False
         self.tree_error: str | None = None
         self.tree_idx: int = 0
@@ -870,7 +1592,7 @@ class TuiState:
                     break
 
     def prune_expired_remote_cache(self, *, now: float | None = None) -> bool:
-        """Expire in-memory remote workspace cache entries older than REMOTE_WS_CACHE_TTL (P1-6)."""
+        """Expire in-memory remote workspace and session CWD caches independently by TTL (P1-6)."""
         cur_now = time.time() if now is None else float(now)
         expired = [
             h for h in list(self.remote_ws_cache.keys())
@@ -880,7 +1602,15 @@ class TuiState:
         for h in expired:
             self.remote_ws_cache.pop(h, None)
             self.remote_fetched_at.pop(h, None)
-        return bool(expired)
+        expired_cwds = [
+            h for h in list(self.session_cwds_cache.keys())
+            if self.session_cwds_fetched_at.get(h, 0.0) <= 0.0
+            or (cur_now - self.session_cwds_fetched_at.get(h, 0.0)) > SESSION_CWDS_CACHE_TTL
+        ]
+        for h in expired_cwds:
+            self.session_cwds_cache.pop(h, None)
+            self.session_cwds_fetched_at.pop(h, None)
+        return bool(expired or expired_cwds)
 
     def filtered_tree(self) -> list[dict[str, Any]]:
         q = self.tree_filter.strip().lower()
@@ -925,7 +1655,7 @@ class TuiState:
                     sess_match = (not q) or (q in sess_hay)
                     matching_tabs = [
                         t for t in tabs
-                        if not q or q in f"{t.get('title', '')} {t.get('cwd', '')}".lower()
+                        if not q or q in f"{t.get('title', '')} {t.get('raw_title', '')} {t.get('cwd', '')}".lower()
                     ]
                     if not sess_match and not matching_tabs:
                         continue
@@ -945,16 +1675,18 @@ class TuiState:
                         'is_current': bool(win_current.get((wn, ow))),
                     })
                     out.extend(matched_rows)
-            if not q or 'other' in q or 'host' in q or not out:
-                out.append({'kind': 'other_host'})
             return out
 
+        seen_hosts: set[str] = set()
         for grp in self.host_groups:
             host = grp['host']
+            seen_hosts.add(host)
             disp_host = display_host(host)
             host_match = bool(q) and (q in host.lower() or q in disp_host.lower())
+            sessions = grp.get('sessions') or []
+            is_disc = bool(grp.get('disconnected', False))
             matched_rows = []
-            for sess in grp.get('sessions') or []:
+            for sess in sessions:
                 skey = sess.get('session_key') or ''
                 tabs = sess.get('tabs') or []
                 sess_hay = ' '.join([
@@ -970,7 +1702,7 @@ class TuiState:
                 sess_match = (not q) or host_match or (q in sess_hay)
                 matching_tabs = [
                     t for t in tabs
-                    if not q or host_match or q in f"{t.get('title', '')} {t.get('cwd', '')}".lower()
+                    if not q or host_match or q in f"{t.get('title', '')} {t.get('raw_title', '')} {t.get('cwd', '')}".lower()
                 ]
                 if not sess_match and not matching_tabs:
                     continue
@@ -981,16 +1713,50 @@ class TuiState:
                 matched_rows.append(row_s)
                 if is_expanded:
                     matched_rows.extend(matching_tabs if (q and not sess_match) else tabs)
-            if matched_rows:
+            if matched_rows or (
+                not sessions
+                and (not q or host_match or (is_disc and (q in 'disconnected' or q in 'offline')))
+            ):
                 out.append({
                     'kind': 'host_header',
                     'host': host,
                     'os_icon': grp.get('os_icon') or os_icon_for_host(host),
-                    'session_count': len(grp.get('sessions') or []),
+                    'session_count': len(sessions),
+                    'disconnected': is_disc,
+                    'has_open': any(s.get('attached_here') for s in sessions),
                 })
                 out.extend(matched_rows)
-        if not q or 'other' in q or 'host' in q or not out:
-            out.append({'kind': 'other_host'})
+
+        # Show configured/known disconnected (or 0-workspace) hosts directly in the main host view.
+        for entry in self.hosts:
+            h = (entry.alias or '').strip()
+            if not h or h in seen_hosts:
+                continue
+            seen_hosts.add(h)
+            disp_h = display_host(h)
+            sub_low = (entry.subtitle or '').lower()
+            is_git_only = (entry.user or '').strip().lower() == 'git'
+            if is_git_only and (not q or (q not in h.lower() and q not in sub_low)):
+                continue
+            is_local = shpool_mux.is_local_host(h)
+            is_probed_empty = (not is_local) and (h in self.remote_fetched_at)
+            is_disc = (not is_local) and (not is_probed_empty)
+            if q and not (
+                q in h.lower()
+                or q in disp_h.lower()
+                or q in sub_low
+                or (is_disc and (q in 'disconnected' or q in 'offline'))
+            ):
+                continue
+            out.append({
+                'kind': 'host_header',
+                'host': h,
+                'os_icon': os_icon_for_host(h, self.remote_os_cache.get(h, '')),
+                'session_count': 0,
+                'disconnected': is_disc,
+                'has_open': False,
+                'subtitle': entry.subtitle,
+            })
         return out
 
     def filtered_hosts(self) -> list[HostEntry | None]:

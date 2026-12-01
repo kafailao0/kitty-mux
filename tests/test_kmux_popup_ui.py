@@ -1,0 +1,965 @@
+"""Unit tests for kmux-popup UI improvements and P2-4 alert/agent/mute indicators."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+from unittest import mock
+
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _bootstrap  # noqa: F401,E402
+
+from kitty_mux import config as mux_config
+from kitty_mux import kmux
+from kitty_mux import kmux_render
+from kitty_mux import kmux_tree
+from kitty_mux import remote_context
+
+_ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
+
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub('', s)
+
+
+def _sample_session(
+    *,
+    host: str = 'devbox',
+    ws_id: str = 'w1',
+    ws_name: str = 'main',
+    tabs: list[dict[str, Any]] | None = None,
+    attached_here: bool = True,
+    os_wid: int | None = 1,
+    win_num: int = 1,
+    is_active: bool = True,
+    is_focused: bool = True,
+    **extra: Any,
+) -> dict[str, Any]:
+    sname = f'{host}:{ws_id}'
+    skey = f'open:{os_wid}:{sname}' if attached_here else f'avail:{host}:{ws_id}'
+    tab_list = tabs if tabs is not None else [{
+        'kind': 'tab',
+        'parent_key': skey,
+        'attached_here': attached_here,
+        'snapshot_verified': True,
+        'is_shpool': True,
+        'os_wid': os_wid,
+        'host': host,
+        'ws_id': ws_id,
+        'ws_name': ws_name,
+        'session_name': sname,
+        'tab_id': 101,
+        'tab_idx': 0,
+        'title': 'alpha',
+        'raw_title': 'alpha',
+        'cwd': '~/alpha',
+        'panes_count': 1,
+        'is_active': is_active,
+        'pin_icon': '',
+        'pin_badge': '',
+        'tab_badge': '',
+        'agent_icons': '',
+        'agent_statuses': [],
+        'has_bell': False,
+        'has_alert': False,
+        'notify_suppress': False,
+        'notify_priority': '',
+        'is_zoomed': False,
+    }]
+    sess: dict[str, Any] = {
+        'kind': 'session',
+        'session_key': skey,
+        'os_wid': os_wid,
+        'win_num': win_num,
+        'in_current_win': True,
+        'attached_here': attached_here,
+        'snapshot_verified': True,
+        'is_shpool': True,
+        'host': host,
+        'ws_id': ws_id,
+        'ws_name': ws_name,
+        'session_name': sname,
+        'color': 'blue',
+        'tab_id': 101,
+        'tabs_count': len(tab_list),
+        'panes_count': sum(int(t.get('panes_count') or 1) for t in tab_list),
+        'is_active': is_active,
+        'is_focused': is_focused,
+        'detached': not attached_here,
+        'owner_host': '',
+        'summary': '',
+        'tabs': tab_list,
+    }
+    sess.update(extra)
+    kmux_tree._finalize_session_indicators(sess)
+    return sess
+
+
+class TestKmuxHeaderAndTooltips(unittest.TestCase):
+    def test_header_shows_by_host_and_by_window(self) -> None:
+        st = kmux_tree.TuiState([kmux_tree.HostEntry(alias='devbox')], None, start_in_tree=True)
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session()]}]
+
+        frame_host = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+        self.assertIn('Sessions · by host', frame_host)
+        self.assertNotIn('Sessions · by window', frame_host)
+
+        st.group_by = 'window'
+        frame_win = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+        self.assertIn('Sessions · by window', frame_win)
+        self.assertNotIn('Sessions · by host', frame_win)
+
+    def test_redundant_inline_tooltips_removed(self) -> None:
+        st = kmux_tree.TuiState(
+            [kmux_tree.HostEntry(alias='devbox'), kmux_tree.HostEntry(alias='offlinebox')],
+            None,
+            start_in_tree=True,
+        )
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session()]}]
+
+        # Host view: no [n] new or [H] connect or + Other host…
+        frame_host = _strip_ansi(kmux_render.render_tui(st, 84, 24))
+        self.assertNotIn('[n] new', frame_host)
+        self.assertNotIn('[H] connect', frame_host)
+        self.assertNotIn('Other host', frame_host)
+        self.assertNotIn('[K/J] reorder', frame_host)
+
+        # Window view: no [K/J] reorder inline on window_header, but footer still has K/J reorder
+        st.group_by = 'window'
+        frame_win = _strip_ansi(kmux_render.render_tui(st, 84, 24))
+        self.assertNotIn('[K/J] reorder', frame_win)
+        self.assertNotIn('Other host', frame_win)
+        lines = [ln for ln in frame_win.split('\r\n') if ln.strip()]
+        win_hdr_lines = [ln for ln in lines if 'Window 1' in ln]
+        self.assertTrue(win_hdr_lines)
+        self.assertNotIn('reorder', win_hdr_lines[0])
+        self.assertIn('K/J reorder', lines[-1])
+
+
+class TestDisconnectedHostsInline(unittest.TestCase):
+    def test_disconnected_hosts_appear_inline_without_other_hosts(self) -> None:
+        hosts = [
+            kmux_tree.HostEntry(alias='local', hostname='macbook (this machine)', user='alice'),
+            kmux_tree.HostEntry(alias='devbox', hostname='10.0.0.10', user='alice'),
+            kmux_tree.HostEntry(alias='archbox', hostname='archbox.local', user='alice'),
+            kmux_tree.HostEntry(alias='gitforge.example', hostname='gitforge.example', user='git'),
+        ]
+        st = kmux_tree.TuiState(hosts, None, start_in_tree=True)
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+
+        items = st.filtered_tree()
+        kinds = [it.get('kind') for it in items]
+        self.assertNotIn('other_host', kinds)
+
+        host_headers = {it['host']: it for it in items if it.get('kind') == 'host_header'}
+        self.assertIn('devbox', host_headers)
+        self.assertIn('local', host_headers)
+        self.assertIn('archbox', host_headers)
+        # Git-only remote skipped by default unless searched explicitly
+        self.assertNotIn('gitforge.example', host_headers)
+
+        self.assertFalse(host_headers['devbox']['disconnected'])
+        self.assertEqual(host_headers['devbox']['session_count'], 1)
+        self.assertFalse(host_headers['local']['disconnected'])
+        self.assertEqual(host_headers['local']['session_count'], 0)
+        self.assertTrue(host_headers['archbox']['disconnected'])
+        self.assertEqual(host_headers['archbox']['session_count'], 0)
+
+        # Rendered output shows archbox as disconnected and local as no workspaces
+        frame = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+        self.assertIn('archbox', frame)
+        self.assertIn('disconnected', frame)
+        self.assertIn('no workspaces', frame)
+        self.assertNotIn('Other host', frame)
+
+        # Filter matches disconnected keyword and explicit git remote
+        st.tree_filter = 'offline'
+        filtered_off = [it['host'] for it in st.filtered_tree() if it.get('kind') == 'host_header']
+        self.assertEqual(filtered_off, ['archbox'])
+
+        st.tree_filter = 'gitforge'
+        filtered_git = [it['host'] for it in st.filtered_tree() if it.get('kind') == 'host_header']
+        self.assertEqual(filtered_git, ['gitforge.example'])
+
+    def test_probed_empty_remote_host_not_marked_disconnected(self) -> None:
+        st = kmux_tree.TuiState([kmux_tree.HostEntry(alias='buildbox')], None, start_in_tree=True)
+        st.host_groups = []
+        st.remote_fetched_at['buildbox'] = time.time()
+        st.remote_ws_cache['buildbox'] = []
+
+        items = st.filtered_tree()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['kind'], 'host_header')
+        self.assertEqual(items[0]['host'], 'buildbox')
+        self.assertFalse(items[0]['disconnected'])
+        frame = _strip_ansi(kmux_render.render_tui(st, 80, 20))
+        self.assertIn('no workspaces', frame)
+        self.assertNotIn('disconnected', frame)
+
+    def test_disconnected_host_actions_enter_new_reset_and_esc_return_to_tree(self) -> None:
+        hosts = [
+            kmux_tree.HostEntry(alias='devbox'),
+            kmux_tree.HostEntry(alias='archbox', user='alice'),
+        ]
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=hosts):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+        try:
+            items = st.filtered_tree()
+            disc_idx = next(
+                i for i, it in enumerate(items)
+                if it.get('kind') == 'host_header' and it.get('host') == 'archbox'
+            )
+            st.tree_idx = disc_idx
+
+            # Context-aware footer on disconnected host row shows connect/new/reset SSH
+            frame_disc = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+            footer_line = [ln for ln in frame_disc.split('\r\n') if ln.strip()][-1]
+            self.assertIn('Enter connect', footer_line)
+            self.assertIn('n new', footer_line)
+            self.assertIn('R reset SSH', footer_line)
+
+            # Pressing 'n' on disconnected host opens prompt_new targeting that host
+            ctrl._handle_tree_event('CHAR:n')
+            self.assertEqual(st.mode, 'prompt_new')
+            self.assertEqual(st.host, 'archbox')
+            self.assertEqual(st.attach_target, 'current')
+            st.mode = 'normal'
+
+            # Pressing 'N' on disconnected host targets new window
+            ctrl._handle_tree_event('CHAR:N')
+            self.assertEqual(st.mode, 'prompt_new')
+            self.assertEqual(st.host, 'archbox')
+            self.assertEqual(st.attach_target, 'new')
+            st.mode = 'normal'
+
+            # Pressing 'H' prompts directly for custom host (no hosts submenu!)
+            ctrl._handle_tree_event('CHAR:H')
+            self.assertEqual(st.mode, 'prompt_host')
+            self.assertEqual(st.view, 'tree')
+            st.mode = 'normal'
+
+            # Pressing 'R' on disconnected host resets SSH ControlMaster directly
+            reset_calls: list[str] = []
+            done_reset = threading.Event()
+            with mock.patch.object(kmux, 'reset_control_master', side_effect=lambda h: (reset_calls.append(h), f'Reset {h}')[1]), \
+                 mock.patch.object(kmux.time, 'sleep'), \
+                 mock.patch.object(ctrl, 'refresh_tree'), \
+                 mock.patch.object(ctrl, 'start_remote_tree_sync', side_effect=lambda: done_reset.set()):
+                ctrl._handle_tree_event('CHAR:R')
+                self.assertTrue(done_reset.wait(timeout=2.0))
+            self.assertEqual(reset_calls, ['archbox'])
+            orig_notify = ctrl.notify
+
+            # Pressing Enter on disconnected host enters workspaces view & caches fetched rows
+            fetched = threading.Event()
+
+            def _notify_fetch() -> None:
+                orig_notify()
+                if not st.ws_loading:
+                    fetched.set()
+
+            ctrl.notify = _notify_fetch
+            remote_rows = [{'id': 'ws9', 'name': 'lab', 'tabs_count': 1, 'panes_count': 1, 'attached_panes': 0}]
+            with mock.patch.object(kmux.shpool_mux, 'list_workspaces', return_value=(remote_rows, None)), \
+                 mock.patch.object(kmux_tree, 'save_remote_ws_cache'):
+                ctrl._handle_tree_event('ENTER')
+                self.assertEqual(st.view, 'workspaces')
+                self.assertEqual(st.host, 'archbox')
+                self.assertTrue(fetched.wait(timeout=2.0))
+            self.assertEqual(st.workspaces, remote_rows)
+            self.assertEqual(st.remote_ws_cache.get('archbox'), remote_rows)
+            self.assertIn('archbox', st.remote_fetched_at)
+            ctrl.notify = orig_notify
+
+            # Pressing Esc from workspaces returns directly to tree view (NOT 'hosts' submenu!)
+            with mock.patch.object(ctrl, 'refresh_tree') as m_ref, \
+                 mock.patch.object(ctrl, 'start_remote_tree_sync') as m_sync:
+                ctrl._handle_workspaces_event('ESC')
+            self.assertEqual(st.view, 'tree')
+            m_ref.assert_called_once_with(select_active=False)
+            m_sync.assert_called_once()
+        finally:
+            ctrl.wake.close()
+
+
+class TestTabBarLabelMatching(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._cfg_path = os.path.join(self._td.name, 'kitty_mux.toml')
+        with open(self._cfg_path, 'w', encoding='utf-8') as f:
+            f.write(
+                '[statusbar]\n'
+                'home_dirs = ["/srv/home/alice"]\n'
+                'path_workspace_patterns = [\n'
+                '  "^/srv/workspaces/[^/]+/([^/]+)(?:/.*)?$",\n'
+                ']\n'
+                '[statusbar.host_aliases]\n'
+                '"box-1.example.net" = "workbox"\n'
+            )
+        self._env_patch = mock.patch.dict(os.environ, {'KITTY_MUX_CONFIG': self._cfg_path})
+        self._env_patch.start()
+        mux_config.reload_config()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        mux_config.reload_config()
+        self._td.cleanup()
+
+    def test_workspace_or_dir_and_meaningful_title(self) -> None:
+        self.assertEqual(
+            kmux_tree.workspace_or_dir('/srv/workspaces/alice/feature_x/src/app'),
+            'feature_x',
+        )
+        self.assertEqual(kmux_tree.workspace_or_dir('/srv/home/alice'), '~')
+        self.assertEqual(kmux_tree.workspace_or_dir('/home/alice'), '~')
+        self.assertEqual(kmux_tree.workspace_or_dir('/home/alice/repos/demo'), 'demo')
+        self.assertEqual(kmux_tree.workspace_or_dir('/'), '/')
+
+        self.assertFalse(kmux_tree.is_meaningful_app_title('zsh'))
+        self.assertFalse(kmux_tree.is_meaningful_app_title('-bash /tmp'))
+        self.assertFalse(kmux_tree.is_meaningful_app_title('alice@devbox: ~/src'))
+        self.assertFalse(kmux_tree.is_meaningful_app_title('/home/alice/proj'))
+        self.assertFalse(kmux_tree.is_meaningful_app_title('demo', '/home/alice/repos/demo'))
+        self.assertTrue(kmux_tree.is_meaningful_app_title('nvim', '/home/alice/repos/demo'))
+
+    def test_parity_with_tab_bar_helpers_under_kitty(self) -> None:
+        try:
+            from kitty_mux import tab_bar
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+        paths = [
+            '/srv/workspaces/alice/alpha/src',
+            '/srv/home/alice',
+            '/home/alice',
+            '/home/alice/code/widget',
+            '~',
+            '/',
+            '',
+        ]
+        for p in paths:
+            self.assertEqual(kmux_tree.workspace_or_dir(p), tab_bar._workspace_or_dir(p), p)
+        titles = [
+            ('nvim', '/home/alice/code/widget'),
+            ('zsh', '/home/alice/code/widget'),
+            ('widget', '/home/alice/code/widget'),
+            ('alice@devbox: ~', None),
+            ('~/code', None),
+            ('Agent: Refactor', '/srv/workspaces/alice/alpha/src'),
+        ]
+        for t, cwd in titles:
+            self.assertEqual(
+                kmux_tree.is_meaningful_app_title(t, cwd),
+                tab_bar._is_meaningful_app_title(t, cwd),
+                (t, cwd),
+            )
+
+    def test_resolve_ls_tab_summary_matches_tab_bar_priority(self) -> None:
+        ssh_cmd = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p1', '--ws-id=w1', 'box-1.example.net']
+
+        # 1. Explicit overridden tab title wins over everything
+        t_explicit = {
+            'id': 1,
+            'title': 'my-custom-tab',
+            'title_overridden': True,
+            'windows': [{
+                'id': 10,
+                'is_active': True,
+                'cmdline': ssh_cmd,
+                'user_vars': {
+                    'tab_name': 'script-name',
+                    'remote_cwd': '/srv/workspaces/alice/feature_x/src',
+                    'shpool_ws_id': 'w1',
+                    'shpool_session': 'kmux_w1_p1',
+                },
+            }],
+        }
+        s1 = kmux_tree.resolve_ls_tab_summary(t_explicit, {})
+        self.assertEqual(s1['label'], 'my-custom-tab')
+
+        # 2. user_vars['tab_name'] wins when title is not overridden
+        t_script = {
+            'id': 2,
+            'title': 'Agent: Long Task Title',
+            'title_overridden': False,
+            'windows': [{
+                'id': 11,
+                'is_active': True,
+                'cmdline': ssh_cmd,
+                'user_vars': {
+                    'tab_name': 'build-watcher',
+                    'remote_cwd': '/srv/workspaces/alice/feature_x/src',
+                    'shpool_ws_id': 'w1',
+                    'shpool_session': 'kmux_w1_p1',
+                },
+            }],
+        }
+        s2 = kmux_tree.resolve_ls_tab_summary(t_script, {})
+        self.assertEqual(s2['label'], 'build-watcher')
+
+        # 3. Managed workspace tab uses path_workspace_patterns (NOT noisy window title)
+        #    AND skips auxiliary split pane with a different CWD!
+        t_ws = {
+            'id': 3,
+            'title': 'Agent: Auto-Repair 9999',
+            'title_overridden': False,
+            'windows': [
+                {
+                    'id': 12,
+                    'is_active': True,
+                    'cmdline': ssh_cmd,
+                    'user_vars': {
+                        'kmux_aux_pane': '1',
+                        'remote_cwd': '/srv/workspaces/alice/wrong_aux/src',
+                        'shpool_ws_id': 'w1',
+                        'shpool_session': 'kmux_w1_p2',
+                        'tab_badge': '\uf0e52',
+                    },
+                },
+                {
+                    'id': 13,
+                    'is_active': False,
+                    'cmdline': ssh_cmd,
+                    'user_vars': {
+                        'remote_cwd': '/srv/workspaces/alice/real_ws/src',
+                        'shpool_ws_id': 'w1',
+                        'shpool_session': 'kmux_w1_p1',
+                        'agent_status': 'running',
+                    },
+                },
+            ],
+        }
+        s3 = kmux_tree.resolve_ls_tab_summary(t_ws, {})
+        self.assertEqual(s3['label'], 'real_ws')
+        self.assertEqual(s3['tab_badge'], '\uf0e52')
+        self.assertEqual(s3['agent_icons'], '\u2726')
+
+        # 4. Pinned tab uses pin_icon + app title & extracts pin_badge from title fallback (including 0m/now)
+        t_pin = {
+            'id': 4,
+            'title': 'cal-dash·0m',
+            'title_overridden': False,
+            'windows': [{
+                'id': 14,
+                'is_active': True,
+                'cmdline': ssh_cmd,
+                'user_vars': {
+                    'pin_icon': '\U000f00ed',
+                    'remote_cwd': '/srv/home/alice',
+                    'shpool_ws_id': 'w1',
+                    'shpool_session': 'kmux_w1_p3',
+                },
+            }],
+        }
+        s4 = kmux_tree.resolve_ls_tab_summary(t_pin, {})
+        self.assertEqual(s4['label'], 'cal-dash·0m')
+        self.assertEqual(s4['pin_icon'], '\U000f00ed')
+        self.assertEqual(s4['pin_badge'], '0m')
+        self.assertTrue(s4['has_alert'])
+
+        # 5. Unpinned tab ending in (now) does NOT falsely extract pin_badge or trigger alert
+        t_unpinned_now = {
+            'id': 5,
+            'title': 'docs (now)',
+            'title_overridden': False,
+            'windows': [{
+                'id': 15,
+                'is_active': True,
+                'cmdline': ['/bin/zsh'],
+                'cwd': '/home/alice/docs',
+                'user_vars': {},
+            }],
+        }
+        s5 = kmux_tree.resolve_ls_tab_summary(t_unpinned_now, {})
+        self.assertEqual(s5['label'], 'docs (now)')
+        self.assertEqual(s5['pin_badge'], '')
+        self.assertFalse(s5['has_alert'])
+
+        # 6. Local unmanaged tab with shell title resolves foreground child CWD
+        t_local = {
+            'id': 6,
+            'title': 'zsh',
+            'title_overridden': False,
+            'windows': [{
+                'id': 16,
+                'is_active': True,
+                'cmdline': ['/bin/zsh'],
+                'cwd': '/home/alice',
+                'foreground_processes': [{'cwd': '/home/alice/code/myproj', 'cmdline': ['zsh']}],
+                'user_vars': {},
+            }],
+        }
+        s6 = kmux_tree.resolve_ls_tab_summary(t_local, {})
+        self.assertEqual(s6['label'], 'myproj')
+
+        # 7. Workspace tab with no remote_cwd falls back to display_host alias
+        t_no_cwd = {
+            'id': 7,
+            'title': 'ssh',
+            'title_overridden': False,
+            'windows': [{
+                'id': 17,
+                'is_active': True,
+                'cmdline': ssh_cmd,
+                'user_vars': {'shpool_ws_id': 'w1', 'shpool_session': 'kmux_w1_p4'},
+            }],
+        }
+        s7 = kmux_tree.resolve_ls_tab_summary(t_no_cwd, {})
+        self.assertEqual(s7['label'], 'workbox')
+
+    def test_unattached_session_tab_resolves_workspace_dir(self) -> None:
+        ws = {
+            'id': 'w9',
+            'name': 'saved',
+            'tabs_count': 1,
+            'panes_count': 1,
+            'attached_panes': 0,
+            'tabs': [{'idx': 0, 'title': '', 'cwd': '/srv/workspaces/alice/delta/src', 'panes_count': 1}],
+        }
+        sess = kmux_tree._build_unattached_session('devbox', ws)
+        self.assertEqual(sess['tabs'][0]['title'], 'delta')
+
+    def test_live_session_cwds_and_manifest_override_stale_remote_cwd(self) -> None:
+        """Two tabs launched from dev1 where tab 0 cd'd to dev must render ['dev', 'dev1'], never two dev1 tabs."""
+        ssh_p20 = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p20', '--ws-id=w1', 'box-1.example.net']
+        ssh_p1 = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p1', '--ws-id=w1', 'box-1.example.net']
+        ls_payload = [{
+            'id': 1,
+            'is_focused': True,
+            'tabs': [
+                {
+                    'id': 24,
+                    'is_active': False,
+                    'title': 'Agent',
+                    'title_overridden': False,
+                    'windows': [{
+                        'id': 34,
+                        'is_active': True,
+                        'cmdline': ssh_p20,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p20',
+                            'remote_cwd': '/srv/workspaces/alice/dev1/src',  # stale launch-time CWD!
+                        },
+                    }],
+                },
+                {
+                    'id': 12,
+                    'is_active': True,
+                    'title': 'Agent',
+                    'title_overridden': False,
+                    'windows': [{
+                        'id': 12,
+                        'is_active': True,
+                        'cmdline': ssh_p1,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p1',
+                            'remote_cwd': '/srv/workspaces/alice/dev1/src',
+                        },
+                    }],
+                },
+            ],
+        }]
+        fake_ls = mock.Mock(returncode=0, stdout=json.dumps(ls_payload), stderr='')
+
+        # 1. Live session_cwds wins over both stale uv.remote_cwd and older manifest tab CWD
+        stale_manifest = {
+            'box-1.example.net': [{
+                'id': 'w1',
+                'name': 'dev',
+                'tabs': [
+                    {'idx': 0, 'title': '', 'cwd': '/srv/workspaces/alice/old_ws/src'},
+                    {'idx': 1, 'title': '', 'cwd': '/srv/workspaces/alice/dev1/src'},
+                ],
+            }],
+        }
+        live_cwds = {
+            'box-1.example.net': {
+                'kmux_w1_p20': '/srv/workspaces/alice/dev/src',
+                'kmux_w1_p1': '/srv/workspaces/alice/dev1/src',
+            },
+        }
+        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+            groups, err, _ = kmux_tree.query_host_tree(
+                current_os_wid=1,
+                remote_ws_by_host=stale_manifest,
+                session_cwds_by_host=live_cwds,
+            )
+        self.assertIsNone(err)
+        self.assertEqual([t['title'] for t in groups[0]['sessions'][0]['tabs']], ['dev', 'dev1'])
+
+        # 2. Cold session_cwds falls back to manifest tab CWDs when tab count matches
+        good_manifest = {
+            'box-1.example.net': [{
+                'id': 'w1',
+                'name': 'dev',
+                'tabs': [
+                    {'idx': 0, 'title': '', 'cwd': '/srv/workspaces/alice/dev/src'},
+                    {'idx': 1, 'title': '', 'cwd': '/srv/workspaces/alice/dev1/src'},
+                ],
+            }],
+        }
+        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+            groups2, err2, _ = kmux_tree.query_host_tree(
+                current_os_wid=1,
+                remote_ws_by_host=good_manifest,
+                session_cwds_by_host={},
+            )
+        self.assertIsNone(err2)
+        self.assertEqual([t['title'] for t in groups2[0]['sessions'][0]['tabs']], ['dev', 'dev1'])
+
+        # 3. Manifest fallback is skipped when tab counts diverge (prevents mis-indexed labels)
+        mismatched_manifest = {
+            'box-1.example.net': [{
+                'id': 'w1',
+                'name': 'dev',
+                'tabs': [
+                    {'idx': 0, 'title': '', 'cwd': '/srv/workspaces/alice/wrong_idx/src'},
+                ],
+            }],
+        }
+        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+            groups3, err3, _ = kmux_tree.query_host_tree(
+                current_os_wid=1,
+                remote_ws_by_host=mismatched_manifest,
+                session_cwds_by_host={},
+            )
+        self.assertIsNone(err3)
+        self.assertEqual([t['title'] for t in groups3[0]['sessions'][0]['tabs']], ['dev1', 'dev1'])
+
+    def test_parse_session_cwds_output_and_cache_roundtrip(self) -> None:
+        raw = (
+            'SESS_CWD 200 kmux_w1_p1 /srv/workspaces/alice/child/src\n'
+            'SESS_CWD 100 kmux_w1_p1 /srv/workspaces/alice/dev/src\n'
+            'SESS_CWD 150 kmux_w1_p2 file://devbox/srv/workspaces/alice/dev%20two/src\n'
+            'SESS_CWD bad kmux_w1_p3 /tmp/ignored\n'
+        )
+        parsed = kmux_tree._parse_session_cwds_output(raw)
+        # Lowest PID wins for kmux_w1_p1; file:// URI decoded for kmux_w1_p2
+        self.assertEqual(parsed, {
+            'kmux_w1_p1': '/srv/workspaces/alice/dev/src',
+            'kmux_w1_p2': '/srv/workspaces/alice/dev two/src',
+        })
+
+        # Persist & reload session_cwds without polluting remote_ws_cache for local-only entries
+        kmux_tree.save_remote_ws_cache(
+            {'devbox': [{'id': 'w1', 'name': 'dev', 'tabs': [{'idx': 0, 'cwd': '/srv/workspaces/alice/dev/src'}]}]},
+            {'devbox': 'linux'},
+            fetched_at_by_host={'devbox': 1000.0},
+            session_cwds_by_host={
+                'devbox': {'kmux_w1_p1': '/srv/workspaces/alice/dev/src'},
+                'local': {'kmux_l1_p1': '/home/alice/myproj'},
+            },
+            cwds_fetched_at_by_host={'devbox': 1000.0, 'local': 1000.0},
+            now=1000.0,
+        )
+        ws_out, _os_out, _ts_out = kmux_tree.load_remote_ws_cache_detailed(now=1030.0)
+        self.assertIn('devbox', ws_out)
+        self.assertNotIn('local', ws_out)
+
+        cwds_out, cwds_ts = kmux_tree.load_session_cwds_cache(now=1200.0)
+        self.assertEqual(cwds_out.get('devbox'), {'kmux_w1_p1': '/srv/workspaces/alice/dev/src'})
+        self.assertEqual(cwds_out.get('local'), {'kmux_l1_p1': '/home/alice/myproj'})
+        self.assertEqual(cwds_ts.get('local'), 1000.0)
+
+        # Cached manifest tabs remain readable as CWD fallback even past 60s REMOTE_WS_CACHE_TTL
+        m_tabs = kmux_tree.load_cached_manifest_tabs()
+        self.assertEqual(m_tabs[('devbox', 'w1')][0]['cwd'], '/srv/workspaces/alice/dev/src')
+
+    def test_controller_remote_sync_probes_live_session_cwds_and_refreshes(self) -> None:
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        try:
+            ctrl.st.host_groups = [{
+                'host': 'devbox',
+                'os_icon': '',
+                'sessions': [_sample_session(host='devbox', ws_id='w1', ws_name='dev')],
+            }]
+            refreshed = threading.Event()
+            with mock.patch.object(kmux_tree, 'probe_remote_hosts_passive', return_value={'devbox': ([], 'linux')}), \
+                 mock.patch.object(
+                     kmux_tree,
+                     'probe_all_session_cwds_passive',
+                     return_value={'devbox': {'kmux_w1_p20': '/srv/workspaces/alice/dev/src'}},
+                 ), \
+                 mock.patch.object(kmux_tree, 'save_remote_ws_cache') as m_save, \
+                 mock.patch.object(ctrl, 'refresh_tree', side_effect=lambda **_kw: refreshed.set()):
+                ctrl.start_remote_tree_sync()
+                self.assertTrue(refreshed.wait(timeout=2.0))
+            self.assertEqual(
+                ctrl.st.session_cwds_cache.get('devbox'),
+                {'kmux_w1_p20': '/srv/workspaces/alice/dev/src'},
+            )
+            m_save.assert_called_once()
+        finally:
+            ctrl.wake.close()
+
+
+class TestP24SwitcherIndicators(unittest.TestCase):
+    def test_query_host_tree_extracts_alerts_agents_mute_and_badges(self) -> None:
+        ssh_cmd = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p1', '--ws-id=w1', 'devbox']
+        ls_payload = [{
+            'id': 1,
+            'is_focused': True,
+            'tabs': [
+                {
+                    'id': 10,
+                    'is_active': False,
+                    'layout': 'splits',
+                    'title': 'Agent: Done Task',
+                    'title_overridden': False,
+                    'windows': [{
+                        'id': 100,
+                        'is_active': True,
+                        'needs_attention': False,
+                        'cmdline': ssh_cmd,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p1',
+                            'remote_cwd': '/home/alice/repo-a',
+                            'agent_status': 'done',
+                        },
+                    }],
+                },
+                {
+                    'id': 11,
+                    'is_active': False,
+                    'layout': 'stack',
+                    'title': 'Agent: Blocked',
+                    'title_overridden': False,
+                    'windows': [
+                        {
+                            'id': 101,
+                            'is_active': True,
+                            'needs_attention': False,
+                            'cmdline': ssh_cmd,
+                            'user_vars': {
+                                'shpool_ws_id': 'w1',
+                                'shpool_ws_name': 'dev',
+                                'shpool_session': 'kmux_w1_p2',
+                                'remote_cwd': '/home/alice/repo-b',
+                                'agent_status': 'needs_input',
+                            },
+                        },
+                        {
+                            'id': 102,
+                            'is_active': False,
+                            'needs_attention': False,
+                            'cmdline': ssh_cmd,
+                            'user_vars': {
+                                'kmux_aux_pane': '1',
+                                'shpool_ws_id': 'w1',
+                                'shpool_ws_name': 'dev',
+                                'shpool_session': 'kmux_w1_p3',
+                                'tab_badge': '\uf0e53',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'id': 12,
+                    'is_active': False,
+                    'layout': 'splits',
+                    'title': 'muted-tab',
+                    'title_overridden': True,
+                    'windows': [{
+                        'id': 103,
+                        'is_active': True,
+                        'needs_attention': True,
+                        'cmdline': ssh_cmd,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p4',
+                            'notify_suppress': '1',
+                            'agent_status': 'error',
+                        },
+                    }],
+                },
+                {
+                    'id': 13,
+                    'is_active': False,
+                    'layout': 'splits',
+                    'title': 'quiet-dash',
+                    'title_overridden': True,
+                    'windows': [{
+                        'id': 104,
+                        'is_active': True,
+                        'needs_attention': True,
+                        'cmdline': ssh_cmd,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p5',
+                            'notify_priority': 'none',
+                        },
+                    }],
+                },
+                {
+                    'id': 14,
+                    'is_active': True,
+                    'layout': 'splits',
+                    'title': 'high-prio',
+                    'title_overridden': True,
+                    'windows': [{
+                        'id': 105,
+                        'is_active': True,
+                        'needs_attention': False,
+                        'cmdline': ssh_cmd,
+                        'user_vars': {
+                            'shpool_ws_id': 'w1',
+                            'shpool_ws_name': 'dev',
+                            'shpool_session': 'kmux_w1_p6',
+                            'notify_priority': 'high',
+                        },
+                    }],
+                },
+            ],
+        }]
+        fake_ls = mock.Mock(returncode=0, stdout=json.dumps(ls_payload), stderr='')
+        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+            groups, err, _warn = kmux_tree.query_host_tree(current_os_wid=1)
+        self.assertIsNone(err)
+        self.assertEqual(len(groups), 1)
+        sess = groups[0]['sessions'][0]
+        tabs = sess['tabs']
+        self.assertEqual([t['title'] for t in tabs], ['repo-a', 'repo-b', 'muted-tab', 'quiet-dash', 'high-prio'])
+
+        # Tab 0: done alert
+        self.assertTrue(tabs[0]['has_alert'])
+        self.assertEqual(tabs[0]['agent_icons'], '\u2714')
+
+        # Tab 1: needs_input + VCS badge + zoomed stack
+        self.assertTrue(tabs[1]['has_alert'])
+        self.assertEqual(tabs[1]['agent_icons'], '?')
+        self.assertEqual(tabs[1]['tab_badge'], '\uf0e53')
+        self.assertTrue(tabs[1]['is_zoomed'])
+
+        # Tab 2: notify_suppress suppresses bell and error alert
+        self.assertTrue(tabs[2]['notify_suppress'])
+        self.assertFalse(tabs[2]['has_alert'])
+        self.assertFalse(tabs[2]['has_bell'])
+
+        # Tab 3: notify_priority='none' suppresses bell without muting
+        self.assertEqual(tabs[3]['notify_priority'], 'none')
+        self.assertFalse(tabs[3]['notify_suppress'])
+        self.assertFalse(tabs[3]['has_alert'])
+        self.assertFalse(tabs[3]['has_bell'])
+
+        # Tab 4: notify_priority='high' triggers alert
+        self.assertEqual(tabs[4]['notify_priority'], 'high')
+        self.assertTrue(tabs[4]['has_alert'])
+
+        # Session rollup counts only non-suppressed active statuses
+        self.assertEqual(sess['agent_counts'], {'running': 0, 'done': 1, 'needs_input': 1, 'error': 0})
+        self.assertTrue(sess['has_alert'])
+        self.assertFalse(sess['all_muted'])
+
+        # Render expanded tree and verify indicators & exact box widths
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.host_groups = groups
+        st.expanded_sessions.add(sess['session_key'])
+        raw_frame = kmux_render.render_tui(st, 80, 24)
+        plain = _strip_ansi(raw_frame)
+        self.assertIn('\u2714', plain)           # ✔
+        self.assertIn('?', plain)                # ?
+        self.assertIn('\uf0e53', plain)          # VCS badge
+        self.assertIn(kmux_tree.ICON_MUTED, plain)
+        self.assertIn(kmux_tree.ICON_BELL, plain)
+        self.assertIn(kmux_tree.ICON_ZOOM, plain)
+
+        # Verify every rendered tree row stays within exact inner_w at narrow & wide widths
+        for inner_w in (26, 40, 74):
+            for it in st.filtered_tree():
+                for sel in (False, True):
+                    row = kmux_render._render_tree_row(it, sel, inner_w)
+                    self.assertEqual(kmux_render.vis_len(row), inner_w, (inner_w, sel, it.get('kind'), _strip_ansi(row)))
+
+    def test_all_muted_session_displays_muted_icon(self) -> None:
+        tab = {
+            'kind': 'tab', 'parent_key': 'open:1:devbox:w1', 'attached_here': True,
+            'is_shpool': True, 'os_wid': 1, 'host': 'devbox', 'ws_id': 'w1',
+            'ws_name': 'quiet', 'session_name': 'devbox:w1', 'tab_id': 1, 'tab_idx': 0,
+            'title': 't1', 'panes_count': 1, 'is_active': False,
+            'notify_suppress': True, 'has_alert': False, 'agent_statuses': [],
+        }
+        sess = _sample_session(ws_name='quiet', tabs=[tab])
+        self.assertTrue(sess['all_muted'])
+        row = kmux_render._render_tree_row(sess, False, 74)
+        self.assertIn(kmux_tree.ICON_MUTED, _strip_ansi(row))
+        self.assertEqual(kmux_render.vis_len(row), 74)
+
+    def test_render_tabs_tui_surfaces_alert_agent_mute_and_vcs_badges(self) -> None:
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.view = 'tabs'
+        st.tabs_items = [
+            {
+                'seq': 1, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
+                'tab_id': 10, 'session_name': 'devbox:w1', 'host': 'devbox',
+                'host_disp': 'devbox', 'ws_name': 'dev', 'color': 'blue',
+                'pin_icon': '', 'pin_badge': '', 'label': 'alpha', 'title': 'alpha',
+                'is_active': False, 'agent_status': 'done', 'has_alert': True,
+                'tab_badge': '\uf0e52',
+            },
+            {
+                'seq': 2, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
+                'tab_id': 11, 'session_name': 'devbox:w1', 'host': 'devbox',
+                'host_disp': 'devbox', 'ws_name': 'dev', 'color': 'blue',
+                'pin_icon': '\U000f00ed', 'pin_badge': 'now', 'label': 'cal-dash',
+                'title': 'cal-dash', 'is_active': False, 'has_alert': True,
+            },
+            {
+                'seq': 3, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
+                'tab_id': 12, 'session_name': 'devbox:w1', 'host': 'devbox',
+                'host_disp': 'devbox', 'ws_name': 'dev', 'color': 'blue',
+                'pin_icon': '', 'pin_badge': '', 'label': 'muted-work', 'title': 'muted-work',
+                'is_active': False, 'notify_suppress': True, 'has_alert': True,
+            },
+        ]
+        for cols in (34, 78):
+            frame = kmux_render.render_tabs_tui(st, cols, 16)
+            plain = _strip_ansi(frame)
+            self.assertIn('alpha', plain)
+            self.assertIn('muted-work', plain)
+            box_lines = [ln for ln in plain.split('\r\n') if '│' in ln]
+            self.assertTrue(box_lines)
+            widths = {kmux_render.vis_len(ln.strip()) for ln in box_lines}
+            self.assertEqual(len(widths), 1, (cols, widths))
+            if cols >= 70:
+                self.assertIn('cal-dash', plain)
+                self.assertIn('\u2714', plain)
+                self.assertIn('\uf0e52', plain)
+                self.assertIn('now', plain)
+                self.assertIn(kmux_tree.ICON_BELL, plain)
+                self.assertIn(kmux_tree.ICON_MUTED, plain)
+                # Muted tab must be dimmed in FG_OVERLAY0 and NOT yellow
+                muted_line = next(ln for ln in frame.split('\r\n') if 'muted-work' in ln)
+                self.assertIn(kmux_render.FG_OVERLAY0, muted_line)
+                self.assertNotIn(kmux_render.FG_YELLOW, muted_line)
+                # Alerting tab must be highlighted in FG_YELLOW
+                alert_line = next(ln for ln in frame.split('\r\n') if 'alpha' in ln)
+                self.assertIn(kmux_render.FG_YELLOW, alert_line)
+            else:
+                self.assertIn('cal-da', plain)
+
+
+if __name__ == '__main__':
+    unittest.main()

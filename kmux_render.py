@@ -11,6 +11,7 @@ from . import tui_term
 
 RST = tui_term.RST
 BOLD = tui_term.BOLD
+NOBOLD = tui_term.NOBOLD
 DIM = tui_term.DIM
 
 FG_CRUST = tui_term.FG_CRUST
@@ -127,6 +128,134 @@ def fit_footer(hints: list[tuple[str, str]], max_w: int) -> str:
     return sep.join(parts)
 
 
+_AGENT_GLYPH_STYLE: dict[str, tuple[str, str]] = {
+    'running': ('\u2726', FG_LAVENDER),             # ✦
+    'idle': ('\u2727', FG_OVERLAY0),                # ✧
+    'done': ('\u2714', f'{FG_GREEN}{BOLD}'),        # ✔
+    'needs_input': ('?', f'{FG_YELLOW}{BOLD}'),     # ?
+    'error': ('\u2716', f'{FG_RED}{BOLD}'),         # ✖
+}
+_ICON_TO_STATUS: dict[str, str] = {glyph: st for st, (glyph, _) in _AGENT_GLYPH_STYLE.items()}
+
+
+def _parse_agent_statuses(item: dict[str, Any]) -> list[str]:
+    raw_list = item.get('agent_statuses')
+    if isinstance(raw_list, (list, tuple)) and raw_list:
+        out = [str(s).strip().lower() for s in raw_list if str(s).strip().lower() in _AGENT_GLYPH_STYLE]
+        if out:
+            return out[:3]
+    raw_single = item.get('agent_status')
+    if isinstance(raw_single, (list, tuple)):
+        out = [str(s).strip().lower() for s in raw_single if str(s).strip().lower() in _AGENT_GLYPH_STYLE]
+        if out:
+            return out[:3]
+    elif isinstance(raw_single, str) and raw_single.strip():
+        out = [
+            tok.strip().lower()
+            for tok in raw_single.replace(',', ' ').split()
+            if tok.strip().lower() in _AGENT_GLYPH_STYLE
+        ]
+        if out:
+            return out[:3]
+    raw_icons = (item.get('agent_icons') or '').strip()
+    if raw_icons:
+        out = [_ICON_TO_STATUS[ch] for ch in raw_icons if ch in _ICON_TO_STATUS]
+        if out:
+            return out[:3]
+    return []
+
+
+def _format_tab_indicators(item: dict[str, Any], bg: str, *, title_text: str = '') -> tuple[str, int]:
+    """Return `(styled_suffix, vis_width)` for a tab's live badge/agent/alert/mute/zoom indicators."""
+    notify_suppress = bool(item.get('notify_suppress'))
+    notify_priority = (item.get('notify_priority') or '').strip().lower()
+    suppressed = notify_suppress or (notify_priority == 'none')
+    has_alert = bool(item.get('has_alert')) and not suppressed
+    has_bell = bool(item.get('has_bell')) and not suppressed
+    pin_badge = (item.get('pin_badge') or '').strip()
+    tab_badge = (item.get('tab_badge') or '').strip()
+    is_zoomed = bool(item.get('is_zoomed'))
+    statuses = _parse_agent_statuses(item)
+
+    pieces: list[tuple[str, str]] = []  # (plain_text, styled_text)
+
+    if pin_badge:
+        dup_in_title = bool(
+            title_text
+            and title_text.endswith(pin_badge)
+            and (f'·{pin_badge}' in title_text or f'({pin_badge})' in title_text)
+        )
+        if not dup_in_title:
+            p_style = FG_OVERLAY0 if notify_suppress else f'{FG_YELLOW}{BOLD}'
+            pieces.append((pin_badge, f'{RST}{bg}{p_style}{pin_badge}{RST}{bg}'))
+
+    if statuses:
+        a_plain = ''.join(_AGENT_GLYPH_STYLE[s][0] for s in statuses)
+        if notify_suppress:
+            a_styled = f'{RST}{bg}{FG_OVERLAY0}{a_plain}{RST}{bg}'
+        else:
+            a_styled = ''.join(
+                f'{RST}{bg}{_AGENT_GLYPH_STYLE[s][1]}{_AGENT_GLYPH_STYLE[s][0]}{RST}{bg}'
+                for s in statuses
+            )
+        pieces.append((a_plain, a_styled))
+
+    has_alert_agent_icon = any(s in ('done', 'needs_input', 'error') for s in statuses)
+    if has_bell or (has_alert and not has_alert_agent_icon):
+        pieces.append((kmux_tree.ICON_BELL, f'{RST}{bg}{FG_YELLOW}{BOLD}{kmux_tree.ICON_BELL}{RST}{bg}'))
+
+    if tab_badge:
+        tb_style = FG_OVERLAY0 if notify_suppress else FG_PEACH
+        pieces.append((tab_badge, f'{RST}{bg}{tb_style}{tab_badge}{RST}{bg}'))
+
+    if notify_suppress:
+        pieces.append((kmux_tree.ICON_MUTED, f'{RST}{bg}{FG_OVERLAY0}{kmux_tree.ICON_MUTED}{RST}{bg}'))
+
+    if is_zoomed:
+        pieces.append((kmux_tree.ICON_ZOOM, f'{RST}{bg}{FG_OVERLAY0}{kmux_tree.ICON_ZOOM}{RST}{bg}'))
+
+    if not pieces:
+        return ('', 0)
+    plain = ' ' + ' '.join(p for p, _ in pieces)
+    styled = f'{bg} ' + f'{bg} '.join(s for _, s in pieces)
+    return (styled, vis_len(plain))
+
+
+def _format_session_indicators(item: dict[str, Any], bg: str) -> tuple[str, int]:
+    """Return `(styled_suffix, vis_width)` for a session row's live alert/agent/mute rollup."""
+    counts = item.get('agent_counts') or {}
+    running = int(counts.get('running') or 0)
+    done = int(counts.get('done') or 0)
+    needs_input = int(counts.get('needs_input') or 0)
+    error = int(counts.get('error') or 0)
+    has_alert = bool(item.get('has_alert'))
+    all_muted = bool(item.get('all_muted'))
+
+    pieces: list[tuple[str, str]] = []
+    if running > 0:
+        txt = f'\u2726{running}' if running > 1 else '\u2726'
+        pieces.append((txt, f'{RST}{bg}{FG_LAVENDER}{txt}{RST}{bg}'))
+    if done > 0:
+        txt = f'\u2714{done}' if done > 1 else '\u2714'
+        pieces.append((txt, f'{RST}{bg}{FG_GREEN}{BOLD}{txt}{RST}{bg}'))
+    if needs_input > 0:
+        txt = f'?{needs_input}' if needs_input > 1 else '?'
+        pieces.append((txt, f'{RST}{bg}{FG_YELLOW}{BOLD}{txt}{RST}{bg}'))
+    if error > 0:
+        txt = f'\u2716{error}' if error > 1 else '\u2716'
+        pieces.append((txt, f'{RST}{bg}{FG_RED}{BOLD}{txt}{RST}{bg}'))
+    if has_alert and not (done > 0 or needs_input > 0 or error > 0):
+        pieces.append((kmux_tree.ICON_BELL, f'{RST}{bg}{FG_YELLOW}{BOLD}{kmux_tree.ICON_BELL}{RST}{bg}'))
+    if all_muted:
+        pieces.append((kmux_tree.ICON_MUTED, f'{RST}{bg}{FG_OVERLAY0}{kmux_tree.ICON_MUTED}{RST}{bg}'))
+
+    if not pieces:
+        return ('', 0)
+    plain = '  ' + ' '.join(p for p, _ in pieces)
+    styled = f'{bg}  ' + f'{bg} '.join(s for _, s in pieces)
+    return (styled, vis_len(plain))
+
+
 def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     cols = max(28, cols)
     lines = max(8, lines)
@@ -202,7 +331,12 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
 
             left_budget = max(8, inner_w - right_w - 5)
             prefix_icon = f'{pin} ' if pin else ''
-            badge_str = f' {badge}' if badge else ''
+            notify_suppress = bool(tab.get('notify_suppress'))
+            notify_priority = (tab.get('notify_priority') or '').strip().lower()
+            has_alert = bool(tab.get('has_alert')) and not notify_suppress and notify_priority != 'none'
+            ind_styled, ind_w = _format_tab_indicators(tab, bg, title_text=label)
+            if vis_len(prefix_icon) + ind_w + 4 > left_budget:
+                ind_styled, ind_w = '', 0
             show_title = bool(
                 title
                 and title.lower() != label.lower()
@@ -210,10 +344,20 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
                 and title not in ('bash', 'zsh', 'fish', 'sh', 'ssh')
             )
 
-            name_fg = f'{bg}{FG_TEXT}{BOLD}' if selected else f'{bg}{FG_TEXT}'
-            icon_styled = f'{bg}{FG_LAVENDER}{prefix_icon}{RST}' if prefix_icon else ''
-            badge_styled = f'{bg}{FG_YELLOW}{BOLD}{badge_str}{RST}' if badge_str else ''
-            used_w = vis_len(prefix_icon) + vis_len(badge_str)
+            if notify_suppress:
+                name_fg = f'{bg}{FG_OVERLAY0}{BOLD}' if selected else f'{bg}{FG_OVERLAY0}'
+                pin_fg = FG_OVERLAY0
+            elif has_alert:
+                name_fg = f'{bg}{FG_YELLOW}{BOLD}'
+                pin_fg = f'{FG_YELLOW}{BOLD}'
+            elif notify_priority == 'low':
+                name_fg = f'{bg}{FG_YELLOW}{BOLD}' if selected else f'{bg}{FG_YELLOW}'
+                pin_fg = FG_YELLOW
+            else:
+                name_fg = f'{bg}{FG_TEXT}{BOLD}' if selected else f'{bg}{FG_TEXT}'
+                pin_fg = FG_LAVENDER
+            icon_styled = f'{bg}{pin_fg}{prefix_icon}{RST}' if prefix_icon else ''
+            used_w = vis_len(prefix_icon) + ind_w
             rem_w = max(4, left_budget - used_w)
 
             if show_title and rem_w > vis_len(label) + 5:
@@ -221,12 +365,12 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
                 t_avail = rem_w - vis_len(lbl_t) - 3
                 title_t = truncate_plain(title, t_avail) if t_avail >= 3 else ''
                 if title_t:
-                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{bg}{FG_OVERLAY0} · {title_t}{RST}{badge_styled}'
+                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{bg}{FG_OVERLAY0} · {title_t}{RST}{ind_styled}'
                 else:
-                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{badge_styled}'
+                    left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{ind_styled}'
             else:
                 lbl_t = truncate_plain(label, rem_w)
-                left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{badge_styled}'
+                left_styled = f'{icon_styled}{name_fg}{lbl_t}{RST}{ind_styled}'
 
             left_part = f' {ptr} {left_styled}'
             gap = max(1, inner_w - vis_len(left_part) - right_w - 1)
@@ -271,7 +415,7 @@ def _render_header(st: kmux_tree.TuiState, box_w: int, left_pad: str) -> str:
     if st.view == 'tree':
         right_styled = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
         max_title = max(4, box_w - vis_len(pill) - vis_len(right_styled) - 2)
-        raw_tree_t = 'Sessions · by window' if st.group_by == 'window' else 'Sessions'
+        raw_tree_t = 'Sessions · by window' if st.group_by == 'window' else 'Sessions · by host'
         title = f'{FG_TEXT}{BOLD}{truncate_plain(raw_tree_t, max_title)}{RST}'
     elif st.view == 'hosts':
         right_label = f'{len(st.hosts)} host{"s" if len(st.hosts) != 1 else ""}'
@@ -296,7 +440,7 @@ def _render_header(st: kmux_tree.TuiState, box_w: int, left_pad: str) -> str:
 
 def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     bg = BG_SURFACE0 if selected else ''
-    pointer = f'{FG_MAUVE}{BOLD}▸{RST}' if selected else ' '
+    pointer = f'{bg}{FG_MAUVE}{BOLD}▸{RST}{bg}' if selected else ' '
     kind = item.get('kind')
     avail = inner_w - 4
 
@@ -304,38 +448,38 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
         wn = item.get('win_num', 1)
         cur_tag = ' (current)' if item.get('is_current') else ''
         left_t = f'▾ {kmux_tree.ICON_WIN} Window {wn}{cur_tag}'
-        right_t = '[K/J] reorder'
         lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
-        if avail >= vis_len(left_t) + vis_len(right_t) + 2:
-            mid_gap = max(2, avail - vis_len(left_t) - vis_len(right_t))
-            rfg = f'{FG_TEAL}' if selected else FG_OVERLAY0
-            row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
-        else:
-            row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
+        row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
         return pad_box_line(row, inner_w, bg=bg)
 
     if kind == 'host_header':
         h_name = item.get('host', '')
         h_disp = kmux_tree.display_host(h_name)
         os_ic = item.get('os_icon') or kmux_tree.os_icon_for_host(h_name)
-        left_t = f'▾ {os_ic} {h_disp}' if os_ic else f'▾ {h_disp}'
-        right_t = '[n] new'
-        lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
-        if avail >= vis_len(left_t) + vis_len(right_t) + 2:
-            mid_gap = max(2, avail - vis_len(left_t) - vis_len(right_t))
-            rfg = f'{FG_TEAL}' if selected else FG_OVERLAY0
-            row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
+        disconnected = bool(item.get('disconnected'))
+        sess_cnt = int(item.get('session_count') or 0)
+        if disconnected:
+            glyph = '○'
+            left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
+            right_t = 'disconnected'
+            lfg = f'{FG_SUBTEXT0}{BOLD}' if selected else FG_OVERLAY0
+            rfg = FG_YELLOW if selected else f'{FG_OVERLAY0}{DIM}'
+        elif sess_cnt == 0:
+            glyph = '○'
+            left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
+            right_t = 'no workspaces'
+            lfg = f'{FG_BLUE}{BOLD}' if selected else FG_SUBTEXT0
+            rfg = FG_SUBTEXT0 if selected else FG_OVERLAY0
         else:
-            row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
-        return pad_box_line(row, inner_w, bg=bg)
+            glyph = '▾'
+            left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
+            right_t = ''
+            lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
+            rfg = FG_OVERLAY0
 
-    if kind == 'other_host':
-        left_t = '+ Other host…'
-        right_t = '[H] connect'
-        lfg = f'{FG_TEAL}{BOLD}' if selected else FG_TEAL
-        if avail >= vis_len(left_t) + vis_len(right_t) + 2:
+        if right_t and avail >= vis_len(left_t) + vis_len(right_t) + 2:
             mid_gap = max(2, avail - vis_len(left_t) - vis_len(right_t))
-            row = f' {pointer} {bg}{lfg}{left_t}{bg}{" " * mid_gap}{FG_OVERLAY0}{right_t}{RST}'
+            row = f' {pointer} {bg}{lfg}{left_t}{RST}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
         else:
             row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
         return pad_box_line(row, inner_w, bg=bg)
@@ -343,27 +487,63 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     if kind == 'tab':
         t_num = int(item.get('tab_idx') or 0) + 1
         t_title = (item.get('title') or '').strip()
-        t_cwd = (item.get('cwd') or '').strip()
         t_pc = int(item.get('panes_count') or 1)
         t_act = bool(item.get('is_active'))
+        pin_icon = (item.get('pin_icon') or '').strip()
+        notify_suppress = bool(item.get('notify_suppress'))
+        notify_priority = (item.get('notify_priority') or '').strip().lower()
+        has_alert = bool(item.get('has_alert')) and not notify_suppress and notify_priority != 'none'
+
         indent = '      '
         inner_avail = max(10, avail - len(indent))
-        right_bits: list[str] = []
-        if t_cwd and t_cwd != t_title and inner_avail >= 30:
-            right_bits.append(truncate_plain(t_cwd, min(20, max(8, inner_avail // 3))))
+
+        right_parts_plain: list[str] = []
+        right_parts_styled: list[str] = []
         if t_pc > 1:
-            right_bits.append(f'{kmux_tree.ICON_PANES} {t_pc}')
-        right_plain = '  '.join(right_bits)
-        act_mark = f' {FG_GREEN}●' if t_act else ''
-        act_w = 2 if t_act else 0
+            p_txt = f'{kmux_tree.ICON_PANES} {t_pc}'
+            right_parts_plain.append(p_txt)
+            right_parts_styled.append(f'{RST}{bg}{FG_OVERLAY0}{p_txt}')
+        if t_act:
+            right_parts_plain.append('●')
+            right_parts_styled.append(f'{RST}{bg}{FG_GREEN}●')
+        right_plain = ' '.join(right_parts_plain)
+        right_styled = f'{bg} '.join(right_parts_styled)
+        right_w = vis_len(right_plain)
+
+        left_budget = max(6, inner_avail - (right_w + 1 if right_w else 0))
         num_str = f'{t_num} '
-        title_max = max(6, inner_avail - len(num_str) - vis_len(right_plain) - act_w - 2)
+        pin_prefix = f'{pin_icon} ' if pin_icon else ''
+        prefix_w = len(num_str) + vis_len(pin_prefix)
+        ind_styled, ind_w = _format_tab_indicators(item, bg, title_text=t_title)
+        if prefix_w + 4 + ind_w > left_budget:
+            ind_styled, ind_w = '', 0
+
+        title_max = max(1, left_budget - prefix_w - ind_w)
         title_t = truncate_plain(t_title, title_max)
-        mid_gap = max(2, inner_avail - len(num_str) - vis_len(title_t) - vis_len(right_plain) - act_w)
-        tfg = f'{FG_TEXT}{BOLD}' if (selected or t_act) else FG_SUBTEXT0
+        used_left = prefix_w + vis_len(title_t) + ind_w
+        mid_gap = max(1 if right_w else 0, inner_avail - used_left - right_w)
+
+        if notify_suppress:
+            num_fg = FG_OVERLAY0
+            pin_fg = FG_OVERLAY0
+            tfg = f'{FG_OVERLAY0}{BOLD}' if selected else FG_OVERLAY0
+        elif has_alert:
+            num_fg = f'{FG_YELLOW}{BOLD}'
+            pin_fg = f'{FG_YELLOW}{BOLD}'
+            tfg = f'{FG_YELLOW}{BOLD}'
+        elif notify_priority == 'low':
+            num_fg = FG_YELLOW
+            pin_fg = FG_YELLOW
+            tfg = f'{FG_YELLOW}{BOLD}' if (selected or t_act) else FG_YELLOW
+        else:
+            num_fg = FG_OVERLAY0
+            pin_fg = FG_LAVENDER
+            tfg = f'{FG_TEXT}{BOLD}' if (selected or t_act) else FG_SUBTEXT0
+
+        pin_styled = f'{RST}{bg}{pin_fg}{pin_prefix}' if pin_prefix else ''
         row = (
-            f' {pointer} {bg}{indent}{FG_OVERLAY0}{num_str}{bg}{tfg}{title_t}{bg}'
-            f'{" " * mid_gap}{FG_OVERLAY0}{right_plain}{bg}{act_mark}{RST}'
+            f' {pointer} {bg}{indent}{num_fg}{num_str}{pin_styled}{RST}{bg}{tfg}{title_t}{ind_styled}'
+            f'{RST}{bg}{" " * mid_gap}{right_styled}{RST}'
         )
         return pad_box_line(row, inner_w, bg=bg)
 
@@ -418,12 +598,15 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     inner_avail = max(10, avail - prefix_w)
     badge_str = f' {badge}' if badge else ''
     right_total_w = vis_len(meta_cnt) + vis_len(badge_str)
-    label_max = max(8, inner_avail - right_total_w - 2)
+    ind_styled, ind_w = _format_session_indicators(item, bg)
+    if ind_w > 0 and (inner_avail - right_total_w - 2) < (4 + ind_w):
+        ind_styled, ind_w = '', 0
+    label_max = max(4, inner_avail - right_total_w - ind_w - 2)
     label_t = truncate_plain(s_label, label_max)
-    mid_gap = max(2, inner_avail - vis_len(label_t) - right_total_w)
+    mid_gap = max(1, inner_avail - vis_len(label_t) - ind_w - right_total_w)
     row = (
-        f' {pointer} {bg}{indent}{FG_OVERLAY0}{exp_glyph} {bg}{dot} {bg}{nfg}{label_t}{bg}'
-        f'{" " * mid_gap}{FG_OVERLAY0}{meta_cnt}{bg}{badge_fg}{badge_str}{RST}'
+        f' {pointer} {bg}{indent}{FG_OVERLAY0}{exp_glyph} {bg}{dot} {bg}{nfg}{label_t}{ind_styled}'
+        f'{RST}{bg}{" " * mid_gap}{FG_OVERLAY0}{meta_cnt}{bg}{badge_fg}{badge_str}{RST}'
     )
     return pad_box_line(row, inner_w, bg=bg)
 
@@ -442,6 +625,16 @@ def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tupl
         eff_body_h = max(2, body_h - 1)
 
     t_items = st.filtered_tree()
+    if not t_items:
+        if st.tree_filter:
+            msg = f'No matches for "{st.tree_filter}"'
+        elif st.group_by == 'window':
+            msg = 'No open windows (press v for by host)'
+        else:
+            msg = 'No hosts or sessions found'
+        card_rows.append(pad_box_line(f' {FG_OVERLAY0}{truncate_plain(msg, inner_w - 2)}{RST}', inner_w))
+        return (card_rows, '')
+
     st.tree_idx = max(0, min(st.tree_idx, max(0, len(t_items) - 1)))
     if st.tree_idx < st.tree_scroll:
         st.tree_scroll = st.tree_idx
@@ -503,7 +696,8 @@ def _render_workspaces_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -
         for wline in wrap_plain(st.ws_error, max(10, inner_w - 4))[: max(1, body_h - 3)]:
             card_rows.append(pad_box_line(f'   {FG_SUBTEXT0}{wline}{RST}', inner_w))
         card_rows.append(pad_box_line('', inner_w))
-        hint = truncate_plain('Press r to retry · R to reset SSH · Esc for hosts', inner_w - 2)
+        back_lbl = 'sessions' if st.return_to_tree else 'hosts'
+        hint = truncate_plain(f'Press r to retry · R to reset SSH · Esc for {back_lbl}', inner_w - 2)
         card_rows.append(pad_box_line(f' {FG_OVERLAY0}{hint}{RST}', inner_w))
         return (card_rows, '')
 
@@ -626,15 +820,29 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
     elif st.mode == 'pick_color':
         hints = [('←/→', 'choose'), ('Enter', 'apply'), ('Esc', 'cancel')]
     elif st.view == 'tree':
+        t_items = st.filtered_tree()
+        cur_item = t_items[st.tree_idx] if (t_items and 0 <= st.tree_idx < len(t_items)) else None
+        cur_kind = cur_item.get('kind') if cur_item else ''
         if st.group_by == 'window':
             hints = [
-                ('Enter', 'jump'), ('K/J', 'reorder'), ('Space/l', 'expand'),
+                ('Enter', 'jump'), ('K/J', 'reorder'), ('Space', 'expand'),
                 ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
             ]
+        elif cur_kind == 'host_header':
+            if cur_item and cur_item.get('disconnected'):
+                hints = [
+                    ('Enter', 'connect'), ('n', 'new'), ('N', 'new win'),
+                    ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
+                ]
+            else:
+                hints = [
+                    ('Enter', 'browse'), ('n', 'new'), ('N', 'new win'),
+                    ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
+                ]
         else:
             hints = [
-                ('Enter', 'jump'), ('Space/l', 'expand'), ('m', 'move'),
-                ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
+                ('Enter', 'jump'), ('Space', 'expand'), ('n', 'new'),
+                ('m', 'move'), ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
             ]
     elif st.view == 'hosts':
         hints = [
@@ -645,7 +853,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
         hints = [
             ('Enter', 'attach' if st.attach_target != 'new' else 'open'),
             ('o', 'new win'), ('n', 'new'), ('e', 'rename'),
-            ('x', 'kill'), ('r', 'refresh'), ('Esc', 'hosts'),
+            ('x', 'kill'), ('r', 'refresh'), ('Esc', 'back' if st.return_to_tree else 'hosts'),
         ]
     return (status_line, f'{left_pad}{fit_footer(hints, box_w)}')
 

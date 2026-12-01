@@ -57,6 +57,7 @@ def query_host_tree(
     remote_ws_by_host: dict[str, list[dict[str, Any]]] | None = None,
     remote_os_by_host: dict[str, str] | None = None,
     *,
+    session_cwds_by_host: dict[str, dict[str, str]] | None = None,
     registry_file: str = '',
     registry_token: str = '',
     parent_kitty_pid: int = 0,
@@ -65,6 +66,7 @@ def query_host_tree(
         current_os_wid=current_os_wid,
         remote_ws_by_host=remote_ws_by_host,
         remote_os_by_host=remote_os_by_host,
+        session_cwds_by_host=session_cwds_by_host,
         registry_file=registry_file,
         registry_token=registry_token,
         parent_kitty_pid=parent_kitty_pid,
@@ -542,6 +544,7 @@ class _TuiController:
             self.st.prune_expired_remote_cache()
             cache_snap = {h: list(rows) for h, rows in self.st.remote_ws_cache.items()}
             os_snap = dict(self.st.remote_os_cache)
+            cwds_snap = {h: dict(m) for h, m in self.st.session_cwds_cache.items()}
             prev_flat = self.st.filtered_tree() if not select_active else []
             prev_key = (
                 kmux_tree.selection_key_for_item(prev_flat[self.st.tree_idx])
@@ -553,6 +556,7 @@ class _TuiController:
             current_os_wid=cur_wid,
             remote_ws_by_host=cache_snap,
             remote_os_by_host=os_snap,
+            session_cwds_by_host=cwds_snap,
             registry_file=self.registry_file,
             registry_token=self.registry_token,
             parent_kitty_pid=self.parent_kitty_pid,
@@ -584,30 +588,61 @@ class _TuiController:
             gen = self.sync_gen
             seen_h: set[str] = set()
             candidates: list[str] = []
+            open_remote_hosts: list[str] = []
+            has_local_open = False
             for grp in self.st.host_groups:
                 h = grp.get('host') or ''
-                if h and not shpool_mux.is_local_host(h) and h not in seen_h:
+                has_open_sess = any(s.get('attached_here') for s in (grp.get('sessions') or ()))
+                if shpool_mux.is_local_host(h):
+                    if any(s.get('attached_here') and s.get('is_shpool') for s in (grp.get('sessions') or ())):
+                        has_local_open = True
+                    continue
+                if h and h not in seen_h:
                     seen_h.add(h)
                     candidates.append(h)
+                if h and has_open_sess and h not in open_remote_hosts:
+                    open_remote_hosts.append(h)
             for entry in self.st.hosts:
                 h = entry.alias
                 if h and not shpool_mux.is_local_host(h) and h not in seen_h:
                     seen_h.add(h)
                     candidates.append(h)
-            if not candidates:
+            if not candidates and not has_local_open:
                 self.st.remote_syncing = False
                 return
             self.st.remote_syncing = True
         self.notify()
 
         def coordinator() -> None:
-            results = kmux_tree.probe_remote_hosts_passive(candidates)
+            ws_results: dict[str, tuple[list[dict[str, Any]] | None, str]] = {}
+            cwd_results: dict[str, dict[str, str]] = {}
+
+            def _run_ws() -> None:
+                if candidates:
+                    ws_results.update(kmux_tree.probe_remote_hosts_passive(candidates))
+
+            def _run_cwds() -> None:
+                if open_remote_hosts or has_local_open:
+                    cwd_results.update(
+                        kmux_tree.probe_all_session_cwds_passive(
+                            open_remote_hosts,
+                            include_local=has_local_open,
+                        )
+                    )
+
+            t_ws = threading.Thread(target=_run_ws, name='kmux-remote-ws-sync', daemon=True)
+            t_cwds = threading.Thread(target=_run_cwds, name='kmux-remote-cwd-sync', daemon=True)
+            t_ws.start()
+            t_cwds.start()
+            t_ws.join(timeout=6.0)
+            t_cwds.join(timeout=6.0)
+
             now = time.time()
             with self.st.lock:
                 if gen != self.sync_gen:
                     return
                 updated = False
-                for h, (rows, os_id) in results.items():
+                for h, (rows, os_id) in ws_results.items():
                     if os_id and self.st.remote_os_cache.get(h) != os_id:
                         self.st.remote_os_cache[h] = os_id
                         updated = True
@@ -616,14 +651,28 @@ class _TuiController:
                         if self.st.remote_ws_cache.get(h) != rows:
                             self.st.remote_ws_cache[h] = rows
                             updated = True
+                for h, cwds in cwd_results.items():
+                    if cwds:
+                        self.st.session_cwds_fetched_at[h] = now
+                        if self.st.session_cwds_cache.get(h) != cwds:
+                            self.st.session_cwds_cache[h] = cwds
+                            updated = True
                 if self.st.prune_expired_remote_cache(now=now):
                     updated = True
                 cache_to_save = {h: list(r) for h, r in self.st.remote_ws_cache.items()}
                 os_to_save = dict(self.st.remote_os_cache)
                 ts_to_save = dict(self.st.remote_fetched_at)
+                cwds_to_save = {h: dict(m) for h, m in self.st.session_cwds_cache.items()}
+                cwds_ts_to_save = dict(self.st.session_cwds_fetched_at)
                 self.st.remote_syncing = False
             if updated:
-                kmux_tree.save_remote_ws_cache(cache_to_save, os_to_save, ts_to_save)
+                kmux_tree.save_remote_ws_cache(
+                    cache_to_save,
+                    os_to_save,
+                    ts_to_save,
+                    session_cwds_by_host=cwds_to_save,
+                    cwds_fetched_at_by_host=cwds_ts_to_save,
+                )
                 self.refresh_tree(select_active=False)
             self.notify()
 
@@ -651,12 +700,45 @@ class _TuiController:
                 rows, err = shpool_mux.list_workspaces(host)
             except Exception as exc:
                 rows, err = ([], str(exc))
+            cache_payload: tuple[
+                dict[str, list[dict[str, Any]]],
+                dict[str, str],
+                dict[str, float],
+                dict[str, dict[str, str]],
+                dict[str, float],
+            ] | None = None
             with self.st.lock:
+                if err is None and host and not shpool_mux.is_local_host(host):
+                    self.st.remote_ws_cache[host] = list(rows)
+                    self.st.remote_fetched_at[host] = time.time()
+                    cache_payload = (
+                        {h: list(r) for h, r in self.st.remote_ws_cache.items()},
+                        dict(self.st.remote_os_cache),
+                        dict(self.st.remote_fetched_at),
+                        {h: dict(m) for h, m in self.st.session_cwds_cache.items()},
+                        dict(self.st.session_cwds_fetched_at),
+                    )
                 if gen != self.st.fetch_gen or self.st.view != 'workspaces' or self.st.host != host:
+                    if cache_payload is not None:
+                        kmux_tree.save_remote_ws_cache(
+                            cache_payload[0],
+                            cache_payload[1],
+                            cache_payload[2],
+                            session_cwds_by_host=cache_payload[3],
+                            cwds_fetched_at_by_host=cache_payload[4],
+                        )
                     return
                 self.st.ws_loading = False
                 self.st.ws_error = err
                 self.st.workspaces = rows if err is None else []
+            if cache_payload is not None:
+                kmux_tree.save_remote_ws_cache(
+                    cache_payload[0],
+                    cache_payload[1],
+                    cache_payload[2],
+                    session_cwds_by_host=cache_payload[3],
+                    cwds_fetched_at_by_host=cache_payload[4],
+                )
             self.notify()
 
         threading.Thread(target=worker, name='kmux-ws-fetch', daemon=True).start()
@@ -1162,8 +1244,21 @@ class _TuiController:
             self.refresh_tree(select_active=False)
             self.start_remote_tree_sync()
             st.set_toast('Refreshed', 'ok')
+        elif ev == 'CHAR:R':
+            if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab') and cur_item.get('host'):
+                th = cur_item['host']
+                self.start_action(
+                    f'Resetting SSH ControlMaster for {th}…',
+                    lambda h=th: (True, reset_control_master(h)),
+                    refresh_tree_after=True,
+                )
+            else:
+                st.set_toast('Select a host or session to reset SSH', 'info')
         elif ev in ('CHAR:H', 'CHAR:a'):
-            self.enter_hosts_picker(cur_wid_str, 'Current Window')
+            st.attach_target = cur_wid_str
+            st.attach_target_label = ''
+            st.input_buf = ''
+            st.mode = 'prompt_host'
         elif ev in ('CHAR:n', 'CHAR:N'):
             target_w = 'new' if ev == 'CHAR:N' else cur_wid_str
             target_lbl = 'New Window' if ev == 'CHAR:N' else 'Current Window'
@@ -1173,7 +1268,10 @@ class _TuiController:
                 st.input_buf = ''
                 st.mode = 'prompt_new'
             else:
-                self.enter_hosts_picker(target_w, target_lbl)
+                st.attach_target = target_w
+                st.attach_target_label = target_lbl
+                st.input_buf = ''
+                st.mode = 'prompt_host'
         elif ev == 'CHAR:m':
             self._prepare_move(cur_item)
         elif ev == 'CHAR:c':
@@ -1327,13 +1425,14 @@ class _TuiController:
         st = self.st
         kind = cur_item.get('kind')
         if kind == 'window_header':
-            self.enter_hosts_picker(str(cur_item['os_wid']), f"Window {cur_item.get('win_num', 1)}")
+            st.attach_target = str(cur_item['os_wid'])
+            st.attach_target_label = f"Window {cur_item.get('win_num', 1)}"
+            st.input_buf = ''
+            st.mode = 'prompt_host'
         elif kind == 'host_header':
             st.attach_target = cur_wid_str
             st.attach_target_label = ''
             self.enter_host(cur_item['host'])
-        elif kind == 'other_host':
-            self.enter_hosts_picker(cur_wid_str, 'Current Window')
         elif kind == 'session':
             if cur_item.get('attached_here'):
                 if not cur_item.get('snapshot_verified', True):
@@ -1426,6 +1525,17 @@ class _TuiController:
         if ev in ('ESC', 'BS', 'BACKSPACE'):
             if st.ws_filter:
                 st.ws_filter, st.ws_idx = '', 0
+            elif st.return_to_tree:
+                with st.lock:
+                    st.fetch_gen += 1
+                    st.view = 'tree'
+                    st.ws_loading = False
+                    st.ws_error = None
+                    st.toast = ''
+                    st.attach_target = 'current'
+                    st.attach_target_label = ''
+                self.refresh_tree(select_active=False)
+                self.start_remote_tree_sync()
             else:
                 with st.lock:
                     st.fetch_gen += 1
