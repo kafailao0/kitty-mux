@@ -31,11 +31,13 @@ from typing import Any
 from . import mainthread
 from . import manifest
 from . import mux as shpool_mux
+from . import panel_proto
 from . import paths
 from . import registry
 from . import remote_context
 from . import ssh_util
 from . import state as shpool_state
+from . import telemetry
 
 MAX_REQUEST_BYTES = 65536
 MAIN_THREAD_TIMEOUT_SECS = 8.0
@@ -123,6 +125,13 @@ def notify_window_closed(window: Any) -> None:
     for w in to_wake:
         _complete_waiter(w, exit_code)
 
+    uv = getattr(window, 'user_vars', None) or {}
+    if uv.get('kmux_ephemeral_panel') == '1':
+        ret_raw = str(uv.get('kmux_return_os_wid') or '').strip()
+        if ret_raw.isdigit():
+            with suppress(Exception):
+                panel_proto.restore_focus_os_window(int(ret_raw))
+
 
 def _window_host(window: Any) -> str:
     if window is None or getattr(window, 'destroyed', False):
@@ -152,6 +161,8 @@ def _find_host_windows(boss: Any, bound_host: str) -> list[tuple[Any, Any, Any]]
         for t in getattr(tm, 'tabs', ()) or ():
             for w in getattr(t, 'windows', ()) or ():
                 if getattr(w, 'destroyed', False):
+                    continue
+                if (getattr(w, 'user_vars', None) or {}).get('kmux_ephemeral_panel') == '1':
                     continue
                 if _host_matches(_window_host(w), bound_host):
                     out.append((tm, t, w))
@@ -563,6 +574,87 @@ def _op_set_var(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, An
     return {'ok': True, 'window_id': w.id, 'key': key}
 
 
+def _can_use_os_panel() -> bool:
+    """Return True iff Kitty's in-process ``--type=os-panel`` layer-shell is live and supported."""
+    try:
+        from kitty.fast_data_types import get_boss, is_layer_shell_supported
+        if get_boss() is None:
+            return False
+        return bool(is_layer_shell_supported())
+    except Exception:
+        return False
+
+
+def _compute_overlay_panel_size(os_wid: int | None, req: dict[str, Any]) -> tuple[int, int]:
+    """Return ``(columns, lines)`` sized proportionally to the originating Kitty OS window."""
+    req_cols = req.get('columns')
+    req_lines = req.get('lines')
+    win_cols = 150
+    win_rows = 46
+    if os_wid is not None:
+        with suppress(Exception):
+            from kitty.fast_data_types import get_os_window_size
+            sz = get_os_window_size(os_wid) or {}
+            w_raw = float(sz.get('width') or 0)
+            h_raw = float(sz.get('height') or 0)
+            cw = float(sz.get('cell_width') or 0)
+            ch = float(sz.get('cell_height') or 0)
+            # On macOS, get_os_window_size width/height are in logical points while
+            # cell_width/cell_height are in backing pixels (scaled by xscale/yscale).
+            if sys.platform == 'darwin':
+                w_raw *= float(sz.get('xscale') or 1.0)
+                h_raw *= float(sz.get('yscale') or 1.0)
+            if w_raw > 0 and cw > 0:
+                win_cols = max(60, int(w_raw / cw))
+            if h_raw > 0 and ch > 0:
+                win_rows = max(20, int(h_raw / ch))
+    cols = max(84, min(160, int(round(win_cols * 0.80))))
+    lines = max(24, min(72, int(round(win_rows * 0.75))))
+    if isinstance(req_cols, int) and not isinstance(req_cols, bool):
+        cols = max(40, min(220, req_cols))
+    if isinstance(req_lines, int) and not isinstance(req_lines, bool):
+        lines = max(10, min(80, req_lines))
+    return (cols, lines)
+
+
+def _build_overlay_panel_launch_args(
+    boss: Any,
+    orig_win: Any,
+    os_wid: int | None,
+    req: dict[str, Any],
+) -> list[str]:
+    cols, lines = _compute_overlay_panel_size(os_wid, req)
+    placed_os_wid, placement = panel_proto.compute_centered_panel_placement(
+        boss, cols, lines, window=orig_win
+    )
+    return_os_wid = placed_os_wid if placed_os_wid is not None else os_wid
+    edge = str(placement.get('edge') or 'center-sized')
+    args: list[str] = [
+        '--type=os-panel',
+        '--os-panel', f'edge={edge}',
+        '--os-panel', 'layer=overlay',
+        '--os-panel', 'focus-policy=exclusive',
+        '--os-panel', f'lines={lines}',
+        '--os-panel', f'columns={cols}',
+        '--var=hide_tab_bar=1',
+        '--var=kmux_ephemeral_panel=1',
+        '--var=kmux_aux_pane=1',
+    ]
+    if return_os_wid is not None:
+        args.append(f'--var=kmux_return_os_wid={int(return_os_wid)}')
+    if edge == 'none':
+        args.extend([
+            '--os-panel', f"margin-left={int(placement.get('margin_left', 0))}",
+            '--os-panel', f"margin-top={int(placement.get('margin_top', 0))}",
+            '--os-panel', 'margin-right=0',
+            '--os-panel', 'margin-bottom=0',
+        ])
+        out_name = str(placement.get('output_name') or '').strip()
+        if out_name:
+            args.extend(['--os-panel', f'output-name={out_name}'])
+    return args
+
+
 def _invoke_kitty_launch(
     boss: Any,
     launch_args: list[str],
@@ -570,6 +662,7 @@ def _invoke_kitty_launch(
     op: str,
     target_tab: Any,
     orig_win: Any,
+    use_os_panel: bool = False,
 ) -> Any:
     """Launch via `kitty.launch.launch()` directly so Kitty 0.51 returns the Window object."""
     try:
@@ -577,12 +670,13 @@ def _invoke_kitty_launch(
     except ImportError:
         return boss.launch(*launch_args)
     spec = parse_launch_args(launch_args)
+    pin_to_tab = (op in ('split', 'overlay')) and not use_os_panel
     return kitty_launch(
         boss,
         spec.opts,
         spec.args,
-        target_tab=(target_tab if op in ('split', 'overlay') else None),
-        force_target_tab=(op in ('split', 'overlay')),
+        target_tab=(target_tab if pin_to_tab else None),
+        force_target_tab=pin_to_tab,
         rc_from_window=orig_win,
     )
 
@@ -627,10 +721,15 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     prev_tab_active_win = getattr(tab, 'active_window', None)
 
     launch_args: list[str] = []
+    use_os_panel = False
     if op == 'overlay':
-        launch_args.append('--type=overlay')
-        if getattr(orig_win, 'id', None) is not None:
-            launch_args.append(f'--next-to=id:{orig_win.id}')
+        if not dont_take_focus and _can_use_os_panel():
+            use_os_panel = True
+            launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, req))
+        else:
+            launch_args.append('--type=overlay')
+            if getattr(orig_win, 'id', None) is not None:
+                launch_args.append(f'--next-to=id:{orig_win.id}')
     elif op == 'new_tab':
         launch_args.append('--type=tab')
         if getattr(orig_win, 'id', None) is not None:
@@ -685,11 +784,16 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             ])
             if cwd:
                 launch_args.append(f'--var=remote_cwd={cwd}')
+        exec_env = dict(env_map)
+        if use_os_panel and getattr(orig_win, 'id', None) is not None:
+            exec_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
         launch_args.extend(
-            _build_remote_exec_cmd(bound_host, cwd, cmd_args, env_map, pane_token=pane_token)
+            _build_remote_exec_cmd(bound_host, cwd, cmd_args, exec_env, pane_token=pane_token)
         )
 
-    new_win = _invoke_kitty_launch(boss, launch_args, op=op, target_tab=tab, orig_win=orig_win)
+    new_win = _invoke_kitty_launch(
+        boss, launch_args, op=op, target_tab=tab, orig_win=orig_win, use_os_panel=use_os_panel
+    )
 
     if wait_token:
         with _LOCK:
@@ -714,7 +818,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                 wait_token=wait_token,
                 pane_token=pane_token,
             )
-        if tab_session:
+        if tab_session and not use_os_panel:
             with suppress(Exception):
                 new_win.created_in_session_name = tab_session
             if op == 'new_tab':
@@ -723,6 +827,21 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                     new_tab_s = tref() if callable(tref) else None
                     if new_tab_s is not None:
                         new_tab_s.created_in_session_name = tab_session
+        if use_os_panel:
+            with suppress(Exception):
+                panel_tm = None
+                n_os_wid = getattr(new_win, 'os_window_id', None)
+                if n_os_wid is not None:
+                    panel_tm = (getattr(boss, 'os_window_map', None) or {}).get(n_os_wid)
+                if panel_tm is None:
+                    tref = getattr(new_win, 'tabref', None)
+                    ptab = tref() if callable(tref) else None
+                    tmref = getattr(ptab, 'tab_manager_ref', None) if ptab is not None else None
+                    panel_tm = tmref() if callable(tmref) else None
+                if panel_tm is not None:
+                    telemetry.apply_tab_bar_visibility_for_tm(panel_tm, True)
+            with suppress(Exception):
+                telemetry.sync_all_tab_bars(boss)
         if op == 'new_tab' and title:
             with suppress(Exception):
                 tref = getattr(new_win, 'tabref', None)

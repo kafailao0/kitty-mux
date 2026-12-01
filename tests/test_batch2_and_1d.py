@@ -282,13 +282,73 @@ class TestBatch1dDeltas(unittest.TestCase):
         self.assertEqual(tm.active_tab, fg_tab)
 
         # 2. Focus-taking overlay from background tab activates bg_tab and passes --next-to=id:10
-        with mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=fake_launch):
+        with mock.patch.object(ctl_server, '_can_use_os_panel', return_value=False), \
+             mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=fake_launch):
             res2 = ctl_server._handle_request_on_main(
                 boss, 'devbox', {'op': 'overlay', 'caller_session': 'kmux_w1_p1', 'cmd': ['true']}
             )
         self.assertTrue(res2['ok'])
         self.assertIn('--next-to=id:10', captured_args[-1])
         self.assertEqual(tm.active_tab, bg_tab)
+
+        # 2b. Floating --type=os-panel overlay when layer-shell is supported:
+        #     uses centered os-panel args, hides panel tab bar, skips panel in _find_host_windows,
+        #     and restores focus to originating OS window on close.
+        panel_tm_hidden: list[bool] = []
+        panel_tm = types.SimpleNamespace(
+            os_window_id=99,
+            tab_bar_hidden=False,
+            tabs=[],
+            mark_tab_bar_dirty=lambda: None,
+            resize=lambda: None,
+        )
+        w_panel = types.SimpleNamespace(
+            id=21,
+            os_window_id=99,
+            destroyed=False,
+            child_exit_code=0,
+            user_vars={'kmux_ephemeral_panel': '1', 'kmux_return_os_wid': '1', 'hide_tab_bar': '1'},
+        )
+        panel_tab = types.SimpleNamespace(id=990, windows=[w_panel], active_window=w_panel)
+        panel_tm.tabs = [panel_tab]
+        boss.os_window_map[99] = panel_tm
+        boss.all_tab_managers.append(panel_tm)
+
+        panel_launch_kw: list[dict[str, object]] = []
+
+        def fake_panel_launch(_boss, args, **kw):
+            captured_args.append(list(args))
+            panel_launch_kw.append(dict(kw))
+            return w_panel
+
+        with mock.patch.object(ctl_server, '_can_use_os_panel', return_value=True), \
+             mock.patch.object(
+                 ctl_server.panel_proto,
+                 'compute_centered_panel_placement',
+                 return_value=(1, {'edge': 'none', 'margin_left': 120, 'margin_top': 80, 'output_name': ''}),
+             ), \
+             mock.patch.object(ctl_server.telemetry, 'apply_tab_bar_visibility_for_tm', side_effect=lambda t, h: panel_tm_hidden.append(h)), \
+             mock.patch.object(ctl_server.telemetry, 'sync_all_tab_bars'), \
+             mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=fake_panel_launch):
+            res2b = ctl_server._handle_request_on_main(
+                boss, 'devbox', {'op': 'overlay', 'caller_session': 'kmux_w1_p1', 'cmd': ['vcs_pane', '--popup']}
+            )
+        self.assertTrue(res2b['ok'])
+        p_args = captured_args[-1]
+        self.assertIn('--type=os-panel', p_args)
+        self.assertIn('--var=hide_tab_bar=1', p_args)
+        self.assertIn('--var=kmux_ephemeral_panel=1', p_args)
+        self.assertIn('--var=kmux_return_os_wid=1', p_args)
+        self.assertTrue(panel_launch_kw[-1].get('use_os_panel'))
+        self.assertEqual(panel_tm_hidden, [True])
+        self.assertFalse(hasattr(w_panel, 'created_in_session_name'))
+        # Ephemeral panel is excluded from _find_host_windows so nested splits never split the popup
+        found_wins = [w.id for _tm, _t, w in ctl_server._find_host_windows(boss, 'devbox')]
+        self.assertNotIn(21, found_wins)
+        # Closing the panel restores focus to originating OS window 1
+        with mock.patch.object(ctl_server.panel_proto, 'restore_focus_os_window') as m_restore:
+            ctl_server.notify_window_closed(w_panel)
+        m_restore.assert_called_once_with(1)
 
         # 3. kmux_ctl: live KITTY_PID NEVER crosses over to another Kitty instance's socket (D-4),
         #    while a dead KITTY_PID (stale env after Kitty restart) falls back to newest socket (E-6c).

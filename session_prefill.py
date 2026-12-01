@@ -218,6 +218,11 @@ def _build_save_session_args() -> list[str]:
     return save_args
 
 
+def _is_ephemeral_panel_window(window: Any) -> bool:
+    uv = getattr(window, 'user_vars', None) or {}
+    return str(uv.get('kmux_ephemeral_panel') or '').strip() == '1'
+
+
 def _local_windows_for_tab_manager(tm: Any) -> list[Any]:
     """Filter per-tab/per-window to keep local non-workspace tabs even in OS windows hosting workspaces (P0-6 #9.13)."""
     os_wid = getattr(tm, 'os_window_id', None)
@@ -234,7 +239,7 @@ def _local_windows_for_tab_manager(tm: Any) -> list[Any]:
         for w in getattr(tab, 'windows', ()) or ():
             if getattr(w, 'destroyed', False):
                 continue
-            if _is_workspace_window(w):
+            if _is_ephemeral_panel_window(w) or _is_workspace_window(w):
                 continue
             local_wins.append(w)
     return local_wins
@@ -245,8 +250,9 @@ def _serialize_session_text(boss: Boss, save_args: list[str]) -> str | None:
         from kitty.session import parse_save_as_options_spec_args
 
         opts, _ = parse_save_as_options_spec_args(list(save_args))
+        all_wins = getattr(boss, 'all_windows', ()) or ()
         has_any_ws = bool(registry.all_workspaces()) or any(
-            _is_workspace_window(w) for w in getattr(boss, 'all_windows', ()) or ()
+            _is_workspace_window(w) or _is_ephemeral_panel_window(w) for w in all_wins
         )
         if not has_any_ws:
             return '\n'.join(boss.serialize_state_as_session(SESSION_FILE, opts))

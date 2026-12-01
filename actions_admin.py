@@ -45,6 +45,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.ws_sync',
     'kitty_mux.mux',
     'kitty_mux.panel_proto',
+    'kitty_mux.ctl_server',
     'kitty_mux.kmux_tree',
     'kitty_mux.kmux_render',
     'kitty_mux.tab_bar_helper',
