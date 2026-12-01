@@ -25,8 +25,14 @@ import sys
 import time
 from typing import Any
 
+from . import remote_context
 from . import ssh_util
 from . import zmx
+
+_MAX_PANE_ID = 1_000_000
+_MAX_PANE_SEQ = 1_000_000
+_MAX_GENERATION = 10 ** 12
+_MAX_REV = 10 ** 12
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
@@ -80,15 +86,18 @@ def sanitize_display_str(value: Any, *, max_len: int = 256, default: str = '', r
 
 
 def sanitize_cwd(value: Any) -> str:
-    """Total sanitizer for pane CWD (must be absolute `/` path; ssh.py does not expand `~`)."""
-    s = sanitize_display_str(value, max_len=4096, default='', replace_tabs=False)
-    if not s or not s.startswith('/'):
-        return ''
-    return s
+    """Single rejecting CWD sanitizer (delegates to ``remote_context.sanitize_cwd``)."""
+    return remote_context.sanitize_cwd(value) or ''
 
 
-def _coerce_int(value: Any, default: int, *, minimum: int = 0) -> int:
-    """Total int coercion (never raises on inf/nan/str/list/dict)."""
+def _coerce_int(
+    value: Any,
+    default: int,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
+    """Total int coercion with optional upper clamp (never raises on inf/nan/str/list/dict)."""
     if isinstance(value, bool) or value is None:
         return default
     if isinstance(value, float) and not math.isfinite(value):
@@ -97,7 +106,11 @@ def _coerce_int(value: Any, default: int, *, minimum: int = 0) -> int:
         n = int(value)
     except (ValueError, TypeError, OverflowError):
         return default
-    return n if n >= minimum else default
+    if n < minimum:
+        return default
+    if maximum is not None and n > maximum:
+        return maximum
+    return n
 
 
 def _coerce_float(value: Any, default: float = 0.0) -> float:
@@ -111,11 +124,19 @@ def _coerce_float(value: Any, default: float = 0.0) -> float:
     return f if math.isfinite(f) else default
 
 
-def _require_int(value: Any, field: str, *, minimum: int = 1) -> int:
+def _require_int(
+    value: Any,
+    field: str,
+    *,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ManifestValidationError(f'{field} must be an integer')
     if value < minimum:
         raise ManifestValidationError(f'{field} must be >= {minimum}')
+    if maximum is not None and value > maximum:
+        raise ManifestValidationError(f'{field} must be <= {maximum}')
     return value
 
 
@@ -160,18 +181,20 @@ def _sanitize_pairs(node: Any, valid_ids: set[int], seen_leaves: set[int], depth
     return one if one is not None else two
 
 
-def _rebuild_layout_state(raw_lstate: Any, pane_ids: list[int], active_pid: int) -> dict[str, Any]:
-    """Rebuild a clean, minimal Kitty Splits layout_state dict strictly from validated pane ids."""
+def _rebuild_splits_state(
+    raw_splits: Any,
+    pane_ids: list[int],
+    active_pid: int,
+) -> dict[str, Any]:
     valid_ids = set(pane_ids)
     eff_active = active_pid if active_pid in valid_ids else (pane_ids[0] if pane_ids else 1)
-    if not isinstance(raw_lstate, dict):
-        return default_single_pane_layout(eff_active)
+    src = raw_splits if isinstance(raw_splits, dict) else {}
 
     seen_leaves: set[int] = set()
-    sanitized_pairs = _sanitize_pairs(raw_lstate.get('pairs'), valid_ids, seen_leaves)
+    sanitized_pairs = _sanitize_pairs(src.get('pairs'), valid_ids, seen_leaves)
     pairs = normalize_pairs_root(sanitized_pairs, pane_ids)
 
-    raw_opts = raw_lstate.get('opts')
+    raw_opts = src.get('opts')
     clean_opts: dict[str, Any] = {
         'split_axis': 'vertical',
         'equalize_on_window_close': 'n',
@@ -198,6 +221,39 @@ def _rebuild_layout_state(raw_lstate: Any, pane_ids: list[int], active_pid: int)
     }
 
 
+def _rebuild_layout_state(
+    raw_lstate: Any,
+    pane_ids: list[int],
+    active_pid: int,
+    layout_name: str = 'splits:split_axis=vertical',
+) -> dict[str, Any]:
+    """Rebuild a clean, idempotent Kitty layout_state strictly from validated pane ids.
+
+    When ``layout_name == 'stack'`` (zoomed tab) and ``other_layouts`` contains a
+    saved ``splits*`` layout, preserves that Splits tree under ``other_layouts``
+    and sets ``last_used_layout`` so un-zooming restores the exact split tree.
+    """
+    state = _rebuild_splits_state(raw_lstate, pane_ids, active_pid)
+    if layout_name.split(':', 1)[0] == 'stack' and isinstance(raw_lstate, dict):
+        raw_others = raw_lstate.get('other_layouts')
+        if isinstance(raw_others, dict):
+            clean_others: dict[str, Any] = {}
+            for oname, ostate in raw_others.items():
+                if not isinstance(oname, str):
+                    continue
+                sanitized_name = sanitize_layout_name(oname)
+                if sanitized_name.split(':', 1)[0] == 'splits':
+                    clean_others[sanitized_name] = _rebuild_splits_state(ostate, pane_ids, active_pid)
+                    break
+            if clean_others:
+                splits_key = next(iter(clean_others))
+                state['other_layouts'] = clean_others
+                state['last_used_layout'] = splits_key
+                # Also mirror the pairs at top level for backward-compatible readers
+                state['pairs'] = clean_others[splits_key]['pairs']
+    return state
+
+
 def validate_manifest(ws_data: Any) -> dict[str, Any]:
     """Validate identity fields and totally sanitize presentation fields of a workspace manifest.
 
@@ -211,9 +267,9 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
     name = sanitize_display_str(ws_data.get('name'), max_len=128, default=ws_id)
     owner_client_id = sanitize_display_str(ws_data.get('owner_client_id'), max_len=128, default='')
     owner_host = sanitize_display_str(ws_data.get('owner_host'), max_len=128, default='')
-    version = _coerce_int(ws_data.get('version'), 1, minimum=1)
-    generation = _coerce_int(ws_data.get('generation'), 1, minimum=0)
-    next_pane_seq = _coerce_int(ws_data.get('next_pane_seq'), 2, minimum=1)
+    version = _coerce_int(ws_data.get('version'), 1, minimum=1, maximum=100)
+    generation = _coerce_int(ws_data.get('generation'), 1, minimum=0, maximum=_MAX_GENERATION)
+    next_pane_seq = _coerce_int(ws_data.get('next_pane_seq'), 2, minimum=1, maximum=_MAX_PANE_SEQ)
 
     raw_tabs = ws_data.get('tabs')
     if not isinstance(raw_tabs, list):
@@ -238,7 +294,12 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
         for pidx, pane in enumerate(raw_panes):
             if not isinstance(pane, dict):
                 raise ManifestValidationError(f'tabs[{tidx}].panes[{pidx}] must be an object')
-            pid = _require_int(pane.get('id'), f'tabs[{tidx}].panes[{pidx}].id', minimum=1)
+            pid = _require_int(
+                pane.get('id'),
+                f'tabs[{tidx}].panes[{pidx}].id',
+                minimum=1,
+                maximum=_MAX_PANE_ID,
+            )
             if pid in seen_pids:
                 raise ManifestValidationError(f'tabs[{tidx}] duplicate pane id {pid}')
             seen_pids.add(pid)
@@ -275,7 +336,7 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
         active_pid = _coerce_int(tab.get('active_pane_id'), default_pid, minimum=1)
         if active_pid not in seen_pids:
             active_pid = default_pid
-        lstate = _rebuild_layout_state(tab.get('layout_state'), pane_ids, active_pid)
+        lstate = _rebuild_layout_state(tab.get('layout_state'), pane_ids, active_pid, layout_name=layout_name)
 
         tabs_out.append({
             'title': title,
@@ -303,8 +364,8 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
         'active_tab_idx': active_tab_idx,
         'tabs': tabs_out,
     }
-    if 'rev' in ws_data and not isinstance(ws_data.get('rev'), bool) and isinstance(ws_data.get('rev'), int):
-        out['rev'] = ws_data['rev']
+    if 'rev' in ws_data:
+        out['rev'] = _coerce_int(ws_data.get('rev'), 0, minimum=0, maximum=_MAX_REV)
     if ws_data.get('_resurrecting'):
         out['_resurrecting'] = True
     return out
@@ -492,26 +553,19 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
             new_active_tab = len(new_tabs)
         keep_ids = {int(p['id']) for p in panes}
         pane_ids = [int(p['id']) for p in panes]
-        lstate = copy.deepcopy(tab.get('layout_state') or {})
-        if isinstance(lstate, dict) and lstate.get('class') == 'Splits':
-            pruned = prune_pairs(lstate.get('pairs'), keep_ids)
-            lstate['pairs'] = normalize_pairs_root(pruned, pane_ids)
-            groups = [{'id': pid, 'window_ids': [pid]} for pid in pane_ids]
-            active_pid = _coerce_int(tab.get('active_pane_id'), pane_ids[0], minimum=1)
-            if active_pid not in keep_ids:
-                active_pid = pane_ids[0]
-            active_g_idx = pane_ids.index(active_pid)
-            lstate['all_windows'] = {
-                'active_group_idx': active_g_idx,
-                'active_group_history': [],
-                'window_groups': groups,
-            }
-        else:
+        active_pid = _coerce_int(tab.get('active_pane_id'), pane_ids[0], minimum=1)
+        if active_pid not in keep_ids:
             active_pid = pane_ids[0]
-            lstate = default_single_pane_layout(active_pid)
+        tab_layout_name = sanitize_layout_name(tab.get('layout_name'))
+        lstate = _rebuild_layout_state(
+            tab.get('layout_state'),
+            pane_ids,
+            active_pid,
+            layout_name=tab_layout_name,
+        )
         new_tabs.append({
             'title': tab.get('title') or '',
-            'layout_name': tab.get('layout_name') or 'splits:split_axis=vertical',
+            'layout_name': tab_layout_name,
             'layout_state': lstate,
             'active_pane_id': active_pid,
             'panes': panes,

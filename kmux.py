@@ -60,7 +60,9 @@ def _find_kitten() -> str:
     return 'kitten'
 
 
+from kitty_mux import json_store as mux_json_store
 from kitty_mux import manifest as mux_manifest
+from kitty_mux import paths as mux_paths
 from kitty_mux import registry as mux_registry
 from kitty_mux import remote_context as mux_remote_ctx
 from kitty_mux import ssh_util as mux_ssh_util
@@ -398,21 +400,42 @@ def _kitty_action(action_args: list[str]) -> tuple[bool, str]:
     return (False, err.splitlines()[0])
 
 
-def _dispatch_workspace_payload(
-    host: str,
-    ws_data: dict[str, Any],
-    cid: str,
-    ohost: str,
-    target_os_wid: str = 'current',
-    force_move: bool = False,
+def _check_kitty_rc() -> tuple[bool, str]:
+    """Verify Kitty remote control is reachable BEFORE dispatching any workspace mutation (P0-4)."""
+    target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
+    listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
+    if not listen_on and not os.environ.get('KITTY_WINDOW_ID'):
+        return (False, 'Not running inside Kitty (or Kitty remote control not active)')
+    cmd = [KITTEN_BIN, '@']
+    if target_to:
+        cmd.extend(['--to', target_to])
+    cmd.append('ls')
+    pass_fds: tuple[int, ...] = ()
+    if listen_on.startswith('fd:'):
+        with suppress(ValueError):
+            pass_fds = (int(listen_on.split(':', 1)[1]),)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=2.0, pass_fds=pass_fds)
+    except Exception as err:
+        return (False, str(err))
+    if res.returncode == 0:
+        return (True, '')
+    err = (res.stderr or res.stdout or '').strip() or f'kitten @ ls exited {res.returncode}'
+    if 'remote control' in err.lower() and not listen_on:
+        return (False, 'Kitty remote control not active (restart Kitty once to enable listen_on)')
+    return (False, err.splitlines()[0])
+
+
+def move_workspace_os_window_in_kitty(
+    src_os_wid: int,
+    session_name: str,
+    target_os_wid: str = 'new',
 ) -> tuple[bool, str]:
-    payload = base64.urlsafe_b64encode(
-        json.dumps(ws_data, separators=(',', ':')).encode('utf-8')
-    ).decode('ascii')
-    args = ['open_workspace_payload', host, cid, ohost, payload, target_os_wid or 'current']
-    if force_move:
-        args.append('move')
-    return _kitty_action(args)
+    """Move a live workspace's tabs to another OS window without claiming or rebuilding (P0-5)."""
+    ok_rc, rc_err = _check_kitty_rc()
+    if not ok_rc:
+        return (False, rc_err)
+    return _kitty_action(['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new'])
 
 
 def open_workspace_in_kitty(
@@ -421,16 +444,17 @@ def open_workspace_in_kitty(
     target_os_wid: str = 'current',
     focus_tab_idx: int | None = None,
     force_move: bool = False,
+    *,
+    src_os_wid: int | None = None,
+    session_name: str = '',
 ) -> tuple[bool, str]:
-    cid, ohost = shpool_mux.get_client_identity()
-    ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
-    if ws_data is None:
-        return (False, err or 'failed to claim workspace')
-    if focus_tab_idx is not None:
-        ws_data['active_tab_idx'] = int(focus_tab_idx)
-    return _dispatch_workspace_payload(
-        host, ws_data, cid, ohost, target_os_wid=target_os_wid, force_move=force_move
-    )
+    """Dispatch workspace attach/move intent to Kitty — Kitty main process is the SOLE claimer (P0-4)."""
+    ok_rc, rc_err = _check_kitty_rc()
+    if not ok_rc:
+        return (False, rc_err)
+    if force_move and src_os_wid is not None and session_name:
+        return _kitty_action(['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new'])
+    return _kitty_action(['attach_workspace', host, ws_id, target_os_wid or 'current'])
 
 
 def create_workspace_in_kitty(
@@ -439,13 +463,11 @@ def create_workspace_in_kitty(
     remote_dir: str = '',
     target_os_wid: str = 'current',
 ) -> tuple[bool, str]:
-    cid, ohost = shpool_mux.get_client_identity()
-    ws_data, err = shpool_mux.create_workspace(
-        host, name or 'main', client_id=cid, owner_host=ohost, initial_cwd=remote_dir
-    )
-    if ws_data is None:
-        return (False, err or 'failed to create workspace')
-    return _dispatch_workspace_payload(host, ws_data, cid, ohost, target_os_wid=target_os_wid)
+    """Dispatch workspace creation intent to Kitty — Kitty main process is the SOLE creator (P0-4)."""
+    ok_rc, rc_err = _check_kitty_rc()
+    if not ok_rc:
+        return (False, rc_err)
+    return _kitty_action(['new_workspace', host, name or 'main', remote_dir or '', target_os_wid or 'current'])
 
 
 def switch_session_in_kitty(
@@ -566,14 +588,12 @@ def _os_icon_for_host(host: str, os_id: str = '') -> str:
     return ICON_REMOTE
 
 
-REMOTE_WS_CACHE_FILE = os.path.expanduser('~/.local/state/kitty/remote-ws-cache.json')
 REMOTE_WS_CACHE_TTL = 60.0
 
 
 def _load_remote_ws_cache() -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     try:
-        with open(REMOTE_WS_CACHE_FILE, encoding='utf-8') as f:
-            data = json.load(f)
+        data = mux_json_store.read_json(mux_paths.remote_ws_cache_path())
         if not isinstance(data, dict):
             return ({}, {})
         now = time.time()
@@ -599,8 +619,6 @@ def _save_remote_ws_cache(
     os_by_host: dict[str, str] | None = None,
 ) -> None:
     try:
-        parent = os.path.dirname(REMOTE_WS_CACHE_FILE)
-        os.makedirs(parent, mode=0o700, exist_ok=True)
         now = time.time()
         os_map = os_by_host or {}
         all_hosts = set(by_host.keys()) | set(os_map.keys())
@@ -612,9 +630,8 @@ def _save_remote_ws_cache(
             }
             for h in all_hosts
         }
-        with open(REMOTE_WS_CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, separators=(',', ':'))
-    except OSError:
+        mux_json_store.atomic_write_json(mux_paths.remote_ws_cache_path(), payload, separators=(',', ':'))
+    except Exception:
         pass
 
 
@@ -644,9 +661,14 @@ def query_host_tree(
     remote_os_by_host: dict[str, str] | None = None,
     *,
     registry_file: str = '',
+    registry_token: str = '',
     parent_kitty_pid: int = 0,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Build Group-by-Host tree combining live Kitty windows, local zmx workspaces, and cached/remote workspaces."""
+) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    """Build Group-by-Host tree combining live Kitty windows, local zmx workspaces, and cached/remote workspaces.
+
+    Returns ``(groups, hard_error, snapshot_warning)`` so a missing/stale registry
+    snapshot renders as a banner above the tree instead of hiding the tree (D-2).
+    """
     target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
     cmd = [KITTEN_BIN, '@']
     if target_to:
@@ -660,16 +682,16 @@ def query_host_tree(
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=2.0, pass_fds=pass_fds)
     except Exception as exc:
-        return ([], str(exc))
+        return ([], str(exc), None)
     if res.returncode != 0:
         err = (res.stderr or res.stdout or '').strip() or f'kitten @ ls exited {res.returncode}'
-        return ([], err.splitlines()[0])
+        return ([], err.splitlines()[0], None)
     try:
         os_windows = json.loads(res.stdout)
     except Exception as exc:
-        return ([], f'parse ls failed: {exc}')
+        return ([], f'parse ls failed: {exc}', None)
 
-    # Load Kitty's authoritative workspace & pane registry snapshot (C-2).
+    # Load Kitty's authoritative workspace & pane registry snapshot (C-2 / D-2).
     # NEVER key on $KITTY_PID inside `kitten panel` (that is the panel's own PID!).
     reg_panes: dict[str, dict[str, Any]] = {}
     reg_ws_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -686,9 +708,10 @@ def query_host_tree(
     snap = mux_registry.read_registry_snapshot(
         kitty_pid=snap_pid,
         path=(registry_file or None),
+        expected_token=(registry_token or None),
     )
     snapshot_verified = isinstance(snap, dict)
-    tree_warning: str | None = None
+    snapshot_warning: str | None = None
     if snapshot_verified:
         if isinstance(snap.get('panes'), dict):
             reg_panes = snap['panes']
@@ -696,7 +719,7 @@ def query_host_tree(
             if isinstance(wsr, dict) and wsr.get('host') and wsr.get('ws_id'):
                 reg_ws_by_key[(str(wsr['host']), str(wsr['ws_id']))] = wsr
     else:
-        tree_warning = 'Kitty registry snapshot unavailable or stale (destructive actions disabled)'
+        snapshot_warning = 'Registry snapshot unavailable/stale — attached actions gated (press r)'
 
     # host -> list of session dicts
     by_host: dict[str, list[dict[str, Any]]] = {}
@@ -993,7 +1016,7 @@ def query_host_tree(
             'os_icon': _os_icon_for_host(h, host_os.get(h, '')),
             'sessions': s_list,
         })
-    return (groups, tree_warning)
+    return (groups, None, snapshot_warning)
 
 
 query_live_tree = query_host_tree
@@ -1223,7 +1246,9 @@ class _TuiState:
         self.target_ws_id: str = ''
         self.target_ws_name: str = ''
         self.target_session_name: str = ''
+        self.target_src_os_wid: int | None = None
         self.target_tab_idx: int | None = None
+        self.snapshot_warning: str | None = None
         self.move_targets: list[dict[str, Any]] = []
         self.move_tab_id: int | None = None
         self.move_tab_title: str = ''
@@ -1664,15 +1689,20 @@ def _render_tui(st: _TuiState, cols: int, lines: int) -> str:
             head = _truncate_plain(f'Failed to query Kitty windows: {st.tree_error}', inner_w - 2)
             card_rows.append(_pad_box_line(f' {FG_RED}{BOLD}{head}{RST}', inner_w))
         else:
+            eff_body_h = body_h
+            if st.snapshot_warning:
+                warn_txt = _truncate_plain(f'⚠ {st.snapshot_warning}', inner_w - 2)
+                card_rows.append(_pad_box_line(f' {FG_YELLOW}{BOLD}{warn_txt}{RST}', inner_w))
+                eff_body_h = max(2, body_h - 1)
             t_items = st.filtered_tree()
             st.tree_idx = max(0, min(st.tree_idx, max(0, len(t_items) - 1)))
             if st.tree_idx < st.tree_scroll:
                 st.tree_scroll = st.tree_idx
-            elif st.tree_idx >= st.tree_scroll + body_h:
-                st.tree_scroll = st.tree_idx - body_h + 1
-            st.tree_scroll = max(0, min(st.tree_scroll, max(0, len(t_items) - body_h)))
-            visible = t_items[st.tree_scroll : st.tree_scroll + body_h]
-            if len(t_items) > body_h:
+            elif st.tree_idx >= st.tree_scroll + eff_body_h:
+                st.tree_scroll = st.tree_idx - eff_body_h + 1
+            st.tree_scroll = max(0, min(st.tree_scroll, max(0, len(t_items) - eff_body_h)))
+            visible = t_items[st.tree_scroll : st.tree_scroll + eff_body_h]
+            if len(t_items) > eff_body_h:
                 scroll_info = f'{st.tree_scroll + 1}-{st.tree_scroll + len(visible)}/{len(t_items)}'
 
             for offset, item in enumerate(visible):
@@ -2138,6 +2168,7 @@ def run_tui(
     host_file: str = '',
     tabs_file: str = '',
     registry_file: str = '',
+    registry_token: str = '',
 ) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print('kmux: interactive TUI requires a terminal (TTY).', file=sys.stderr)
@@ -2189,16 +2220,18 @@ def run_tui(
         with st.lock:
             cache_snap = {h: list(rows) for h, rows in st.remote_ws_cache.items()}
             os_snap = dict(st.remote_os_cache)
-        groups, err = query_host_tree(
+        groups, err, snap_warn = query_host_tree(
             current_os_wid=cur_wid,
             remote_ws_by_host=cache_snap,
             remote_os_by_host=os_snap,
             registry_file=registry_file,
+            registry_token=registry_token,
             parent_kitty_pid=parent_kitty_pid,
         )
         with st.lock:
             st.host_groups = groups
             st.tree_error = err
+            st.snapshot_warning = snap_warn
             flat = st.filtered_tree()
             if select_active and flat:
                 chosen_idx = 0
@@ -2695,12 +2728,15 @@ def run_tui(
                         wid = st.target_ws_id
                         wname = st.target_ws_name
                         f_idx = st.target_tab_idx
+                        src_ow = st.target_src_os_wid
+                        sname = st.target_session_name
                         st.mode = 'normal'
                         if host and wid:
                             start_action(
                                 f'Moving {host}:{wname} to new window…',
-                                lambda h=host, w=wid, fi=f_idx: open_workspace_in_kitty(
-                                    h, w, target_os_wid='new', focus_tab_idx=fi, force_move=True
+                                lambda h=host, w=wid, fi=f_idx, sow=src_ow, sn=sname: open_workspace_in_kitty(
+                                    h, w, target_os_wid='new', focus_tab_idx=fi, force_move=True,
+                                    src_os_wid=sow, session_name=sn,
                                 ),
                                 exit_on_ok=True,
                             )
@@ -2715,12 +2751,15 @@ def run_tui(
                             wid = st.target_ws_id
                             wname = st.target_ws_name
                             f_idx = st.target_tab_idx
+                            src_ow = st.target_src_os_wid
+                            sname = st.target_session_name
                             dest_wid = str(match_w['os_wid'])
                             if host and wid:
                                 start_action(
                                     f'Moving {host}:{wname} to Window {want_num}…',
-                                    lambda h=host, w=wid, tw=dest_wid, fi=f_idx: open_workspace_in_kitty(
-                                        h, w, target_os_wid=tw, focus_tab_idx=fi, force_move=True
+                                    lambda h=host, w=wid, tw=dest_wid, fi=f_idx, sow=src_ow, sn=sname: open_workspace_in_kitty(
+                                        h, w, target_os_wid=tw, focus_tab_idx=fi, force_move=True,
+                                        src_os_wid=sow, session_name=sn,
                                     ),
                                     exit_on_ok=True,
                                 )
@@ -2973,13 +3012,15 @@ def run_tui(
                     elif ev == 'CHAR:w':
                         if cur_item and cur_item.get('kind') in ('session', 'tab'):
                             if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
-                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
                             elif not cur_item.get('is_shpool') or not cur_item.get('ws_id'):
                                 st.set_toast('Local unmanaged tabs cannot be moved here', 'info')
                             else:
                                 st.target_host = cur_item['host']
                                 st.target_ws_id = cur_item['ws_id']
                                 st.target_ws_name = cur_item.get('ws_name') or cur_item['ws_id']
+                                st.target_src_os_wid = cur_item.get('os_wid') if cur_item.get('attached_here') else None
+                                st.target_session_name = cur_item.get('session_name') or ''
                                 st.target_tab_idx = cur_item.get('tab_idx') if cur_item.get('kind') == 'tab' else None
                                 st.move_targets = st.os_window_choices()
                                 st.mode = 'move_win'
@@ -3000,7 +3041,7 @@ def run_tui(
                     elif ev == 'CHAR:d':
                         if cur_item and cur_item.get('kind') == 'session':
                             if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
-                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
                             elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be detached', 'info')
                             elif not cur_item.get('attached_here'):
@@ -3023,7 +3064,7 @@ def run_tui(
                     elif ev == 'CHAR:e':
                         if cur_item and cur_item.get('kind') == 'session':
                             if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
-                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
                             elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be renamed', 'info')
                             else:
@@ -3037,7 +3078,7 @@ def run_tui(
                     elif ev in ('CHAR:x', 'DELETE'):
                         if cur_item and cur_item.get('kind') == 'session':
                             if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
-                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
                             elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be killed here', 'info')
                             else:
@@ -3060,18 +3101,21 @@ def run_tui(
                                 enter_hosts_picker(cur_wid_str, 'Current Window')
                             elif kind == 'session':
                                 if cur_item.get('attached_here'):
-                                    ow_id = cur_item['os_wid']
-                                    sname = cur_item['session_name']
-                                    label = (
-                                        f"{_display_host(cur_item['host'])}:{cur_item['ws_name']}"
-                                        if cur_item.get('is_shpool')
-                                        else 'local'
-                                    )
-                                    start_action(
-                                        f'Switching to {label}…',
-                                        lambda ow=ow_id, sn=sname: switch_session_in_kitty(ow, sn),
-                                        exit_on_ok=True,
-                                    )
+                                    if not cur_item.get('snapshot_verified', True):
+                                        st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
+                                    else:
+                                        ow_id = cur_item['os_wid']
+                                        sname = cur_item['session_name']
+                                        label = (
+                                            f"{_display_host(cur_item['host'])}:{cur_item['ws_name']}"
+                                            if cur_item.get('is_shpool')
+                                            else 'local'
+                                        )
+                                        start_action(
+                                            f'Switching to {label}…',
+                                            lambda ow=ow_id, sn=sname: switch_session_in_kitty(ow, sn),
+                                            exit_on_ok=True,
+                                        )
                                 else:
                                     host = cur_item['host']
                                     wid = cur_item['ws_id']
@@ -3085,15 +3129,18 @@ def run_tui(
                                     )
                             elif kind == 'tab':
                                 if cur_item.get('attached_here'):
-                                    ow_id = cur_item['os_wid']
-                                    sname = cur_item['session_name']
-                                    tid = cur_item.get('tab_id')
-                                    label = cur_item.get('title') or cur_item.get('ws_name') or 'tab'
-                                    start_action(
-                                        f'Jumping to {label}…',
-                                        lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
-                                        exit_on_ok=True,
-                                    )
+                                    if not cur_item.get('snapshot_verified', True):
+                                        st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
+                                    else:
+                                        ow_id = cur_item['os_wid']
+                                        sname = cur_item['session_name']
+                                        tid = cur_item.get('tab_id')
+                                        label = cur_item.get('title') or cur_item.get('ws_name') or 'tab'
+                                        start_action(
+                                            f'Jumping to {label}…',
+                                            lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                                            exit_on_ok=True,
+                                        )
                                 else:
                                     host = cur_item['host']
                                     wid = cur_item['ws_id']
@@ -3288,6 +3335,7 @@ def main() -> None:
     parser.add_argument('--host-file', dest='host_file', default='', help=argparse.SUPPRESS)
     parser.add_argument('--tabs-file', dest='tabs_file', default='', help=argparse.SUPPRESS)
     parser.add_argument('--registry-file', dest='registry_file', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--registry-token', dest='registry_token', default='', help=argparse.SUPPRESS)
     parser.add_argument('args', nargs='*', help='[host] [workspace | ls | new [name] | attach <name> | rename <old> <new> | kill <name...|--all> | status | reset]')
     ns, unknown = parser.parse_known_args()
 
@@ -3315,6 +3363,7 @@ def main() -> None:
             host_file=ns.host_file,
             tabs_file=ns.tabs_file,
             registry_file=ns.registry_file,
+            registry_token=ns.registry_token,
         )
         return
 
@@ -3336,6 +3385,7 @@ def main() -> None:
             host_file=ns.host_file,
             tabs_file=ns.tabs_file,
             registry_file=ns.registry_file,
+            registry_token=ns.registry_token,
         )
         return
 

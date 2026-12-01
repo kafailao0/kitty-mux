@@ -320,6 +320,76 @@ def _fetch_local_metrics() -> dict[str, Any]:
     }
 
 
+_SESS_FG_PY_B64 = base64.b64encode(
+    (
+        "import json, os, sys\n"
+        "def read_stat(pid):\n"
+        "    try:\n"
+        "        raw = open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace').read()\n"
+        "        rp = raw.rfind(')')\n"
+        "        if rp < 0:\n"
+        "            return None\n"
+        "        f = raw[rp + 2:].split()\n"
+        "        if len(f) < 6:\n"
+        "            return None\n"
+        "        return (int(f[1]), int(f[2]), int(f[5]))  # (ppid, pgrp, tpgid)\n"
+        "    except Exception:\n"
+        "        return None\n"
+        "def read_argv(pid):\n"
+        "    try:\n"
+        "        b = open(f'/proc/{pid}/cmdline', 'rb').read()\n"
+        "        parts = [p.decode('utf-8', errors='replace') for p in b.split(b'\\x00') if p]\n"
+        "        return parts\n"
+        "    except Exception:\n"
+        "        return []\n"
+        "def read_comm(pid):\n"
+        "    try:\n"
+        "        return open(f'/proc/{pid}/comm', encoding='utf-8', errors='replace').read().strip()\n"
+        "    except Exception:\n"
+        "        return ''\n"
+        "pairs = []\n"
+        "for tok in sys.argv[2:]:\n"
+        "    if '=' in tok:\n"
+        "        p, s = tok.split('=', 1)\n"
+        "        if p.isdigit() and s:\n"
+        "            pairs.append((int(p), s))\n"
+        "if not pairs:\n"
+        "    sys.exit(0)\n"
+        "procs = {}\n"
+        "for name in os.listdir('/proc'):\n"
+        "    if name.isdigit():\n"
+        "        st = read_stat(name)\n"
+        "        if st is not None:\n"
+        "            procs[int(name)] = st\n"
+        "for spid, sess in pairs:\n"
+        "    sst = procs.get(spid)\n"
+        "    if sst is None:\n"
+        "        continue\n"
+        "    _ppid, spgrp, tpgid = sst\n"
+        "    if tpgid <= 0 or tpgid == spgrp or tpgid == spid:\n"
+        "        print('SESS_IDLE ' + sess)\n"
+        "        continue\n"
+        "    cands = [pid for pid, (pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]\n"
+        "    if not cands:\n"
+        "        print('SESS_IDLE ' + sess)\n"
+        "        continue\n"
+        "    direct = [pid for pid in cands if procs[pid][0] == spid]\n"
+        "    if direct:\n"
+        "        fg_pid = min(direct)\n"
+        "    elif tpgid in cands:\n"
+        "        fg_pid = tpgid\n"
+        "    else:\n"
+        "        fg_pid = min(cands)\n"
+        "    comm = read_comm(fg_pid)\n"
+        "    argv = read_argv(fg_pid)\n"
+        "    if comm or argv:\n"
+        "        print('SESS_CMD_JSON ' + sess + ' ' + json.dumps({'comm': comm, 'argv': argv}, separators=(',', ':')))\n"
+        "    else:\n"
+        "        print('SESS_IDLE ' + sess)\n"
+    ).encode('utf-8')
+).decode('ascii')
+
+
 _WS_OWNERS_PY_B64 = base64.b64encode(
     (
         "import glob, json, os\n"
@@ -369,10 +439,8 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
         '    pairs="${pairs}${p}=${s} "; pids="${pids:+${pids},}${p}"; '
         '  done <<EOF\n$zout\nEOF\n'
-        '  if [ -n "$pids" ]; then '
-        '    ps --ppid "$pids" -o ppid=,comm=,args= 2>/dev/null | awk -v pairs="$pairs" "'
-        'BEGIN{n=split(pairs,a,\\" \\"); for(i=1;i<=n;i++){split(a[i],kv,\\"=\\"); if(kv[1]!=\\"\\") map[kv[1]]=kv[2]}} '
-        '{pp=\\$1; if((pp in map) && !(pp in seen)){seen[pp]=1; s=map[pp]; \\$1=\\"\\"; sub(/^ +/,\\"\\"); print \\"SESS_CMD \\" s \\" \\" \\$0}}"; '
+        '  if [ -n "$pairs" ]; then '
+        f'    python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_SESS_FG_PY_B64} $pairs 2>/dev/null || true; '
         '  fi; '
         'else '
         '  for p in /proc/[0-9]*; do '
@@ -418,6 +486,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         os_id: str | None = None
         sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
         session_cmds: dict[str, tuple[str, str]] = {}
+        session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
         ws_owners: dict[str, dict[str, Any]] = {}
 
         for raw_line in res.stdout.splitlines():
@@ -457,6 +526,27 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
                             prev_sc = sess_cwd_by_pid.get(sc_sess)
                             if prev_sc is None or sc_pid < prev_sc[0]:
                                 sess_cwd_by_pid[sc_sess] = (sc_pid, sc_dir)
+            elif tag == 'SESS_CMD_JSON':
+                cm_parts = rest.split(None, 1)
+                if len(cm_parts) == 2:
+                    cm_sess = cm_parts[0].strip()
+                    with suppress(Exception):
+                        obj = json.loads(cm_parts[1])
+                        if isinstance(obj, dict) and cm_sess:
+                            cm_comm = str(obj.get('comm') or '').strip()
+                            raw_argv = obj.get('argv')
+                            argv_list = [str(a) for a in raw_argv if isinstance(a, str)] if isinstance(raw_argv, list) else []
+                            if not cm_comm and argv_list:
+                                cm_comm = os.path.basename(argv_list[0].lstrip('-'))
+                            if cm_comm or argv_list:
+                                joined = ' '.join(shlex.quote(a) for a in argv_list) if argv_list else cm_comm
+                                session_cmds[cm_sess] = (cm_comm, joined)
+                                if argv_list:
+                                    session_cmd_argvs[cm_sess] = (cm_comm, argv_list)
+            elif tag == 'SESS_IDLE':
+                idle_sess = rest.strip()
+                if idle_sess:
+                    session_cmds[idle_sess] = ('', '')
             elif tag == 'SESS_CMD':
                 cm_parts = rest.split(None, 2)
                 if len(cm_parts) >= 2:
@@ -499,6 +589,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
             'os_id': os_id,
             'session_cwds': session_cwds,
             'session_cmds': session_cmds,
+            'session_cmd_argvs': session_cmd_argvs,
             'ws_owners': ws_owners,
             'updated_at': time.monotonic(),
             'ok': True,

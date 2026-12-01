@@ -65,9 +65,9 @@ kitty-open-url() {
   [ -n "${1:-}" ] && __kitty_set_user_var open_url "$1"
 }
 
-alias spls='shpool list'
-alias spkill='shpool kill'
-alias spdetach='shpool detach'
+alias spls='zmx list'
+alias spkill='zmx kill'
+alias spdetach='zmx detach'
 
 case ";${PROMPT_COMMAND:-};" in
   *";__kitty_prompt_hook;"*) ;;

@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 from typing import Any
@@ -39,6 +40,7 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 from kitty_mux import ctl_server
+from kitty_mux import paths
 from kitty_mux import ssh_util
 from kitty_mux import zmx
 
@@ -48,7 +50,6 @@ STABLE_UPTIME_SECS = 10.0
 AUTO_RECONNECT_MAX_SECS = 180.0  # Give up auto-reconnecting after 3 minutes and wait for Enter
 RESET_COOLDOWN_SECS = 5.0
 DEFAULT_WOL_WAIT_SECS = 25.0
-STATE_DIR = os.path.expanduser('~/.local/state/kitty')
 
 # Catppuccin Mocha ANSI accents (matching Kitty statusbar & popups)
 RST = '\033[0m'
@@ -146,8 +147,16 @@ def _emit_ctl_signal(kind: str, payload: str = '') -> tuple[bool, str]:
 
 
 def _tag_kitty_remote(host: str, session: str | None) -> None:
-    if session and os.environ.get('KITTY_WINDOW_ID'):
-        _emit_ctl_signal('pane_session', session)
+    """Notify Kitty's registry of an auto-resolved session name asynchronously without blocking connect (D-5)."""
+    if not session or not os.environ.get('KITTY_WINDOW_ID'):
+        return
+    threading.Thread(
+        target=ctl_server.send_local_signal,
+        args=('pane_session', session),
+        kwargs={'timeout': 1.5},
+        name='kitty-mux-tag-session',
+        daemon=True,
+    ).start()
 
 
 def _clear_kitty_remote() -> None:
@@ -187,10 +196,8 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
         except Exception:
             return False
 
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    key = _sanitize_host_key(host)
-    lock_path = os.path.join(STATE_DIR, f'ssh-reset-{key}.lock')
-    stamp_path = os.path.join(STATE_DIR, f'ssh-reset-{key}.stamp')
+    paths.ensure_state_dir()
+    lock_path, stamp_path = paths.ssh_reset_paths(host)
     exit_argv = ssh_util.ssh_argv(host, ssh_bin=ssh_bin, options=('-O', 'exit'))
     try:
         with open(lock_path, 'a+', encoding='utf-8') as lf:
@@ -277,21 +284,20 @@ def _build_ssh_cmd(
     # Forward host-scoped Kitty ctl Unix socket when running inside Kitty
     ctl_remote_sock = ''
     try:
-        import glob as _glob
-        import hashlib as _hashlib
-        clean_h = re.sub(r'[^a-zA-Z0-9._-]', '_', (host or '').strip())
-        if len(clean_h) > 36:
-            clean_h = f'{clean_h[:27]}_{_hashlib.sha256(host.encode("utf-8")).hexdigest()[:8]}'
-        state_dir = os.path.expanduser('~/.local/state/kitty')
+        clean_h = paths.safe_host_slug(host)
+        state_dir = paths.state_dir()
         local_ctl_sock = ''
-        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
-        m_pid = re.search(r'kitty-(\d+)$', listen_on)
-        if m_pid:
-            cand = os.path.join(state_dir, f'kmux-ctl-{m_pid.group(1)}-{clean_h}.sock')
+        kpid = (os.environ.get('KITTY_PID') or '').strip()
+        if not kpid.isdigit():
+            listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+            m_pid = re.search(r'kitty-(\d+)$', listen_on)
+            kpid = m_pid.group(1) if m_pid else ''
+        if kpid.isdigit():
+            cand = paths.ctl_sock_path(host, int(kpid))
             if os.path.exists(cand):
                 local_ctl_sock = cand
         if not local_ctl_sock:
-            cands = sorted(_glob.glob(os.path.join(state_dir, f'kmux-ctl-*-{clean_h}.sock')))
+            cands = sorted(glob.glob(os.path.join(state_dir, f'kmux-ctl-*-{clean_h}.sock')))
             if cands:
                 local_ctl_sock = cands[-1]
         if local_ctl_sock and os.path.exists(local_ctl_sock):
@@ -626,9 +632,9 @@ def _wait_for_retry(
     last_shown = -1
     wake_hint = f'[{FG_TEXT}w{FG_OVERLAY0}] wake  ' if can_wake else ''
     all_hint = f'[{FG_TEXT}a{FG_OVERLAY0}] all panes  ' if os.environ.get('KITTY_WINDOW_ID') else ''
-    wait_marker = os.path.join(STATE_DIR, f'ssh-wait-{os.getpid()}')
+    wait_marker = paths.ssh_wait_marker_path()
     with suppress(OSError):
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        paths.ensure_state_dir()
         with open(wait_marker, 'w', encoding='utf-8') as mf:
             mf.write(host)
     try:
@@ -788,7 +794,9 @@ def _run_local_loop(
     with suppress(Exception):
         signal.signal(signal.SIGHUP, _on_term)
 
-    _tag_kitty_remote('local', eff_session)
+    # Only signal Kitty when ssh.py resolved --auto itself (explicit --session= is already in child.argv, D-5)
+    if auto:
+        _tag_kitty_remote('local', eff_session)
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
     pending_local_prefill = ''
@@ -948,6 +956,7 @@ def run_loop(
         if resolved:
             session = resolved
             auto = False
+            _tag_kitty_remote(host, session)
 
     label = session or 'auto'
     tty_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
@@ -989,7 +998,6 @@ def run_loop(
         while not terminated[0]:
             attempt += 1
             wake_flag[0] = False
-            _tag_kitty_remote(host, session)
             eff_resurrect = resurrect_cmd if attempt == 1 else None
             eff_prefill = prefill_cmd if attempt == 1 else None
             cmd = _build_ssh_cmd(
@@ -1122,6 +1130,7 @@ def run_loop(
                     session = resolved
                     label = session
                     auto = False
+                    _tag_kitty_remote(host, session)
     except KeyboardInterrupt:
         _clear_kitty_remote()
         return 130
@@ -1131,7 +1140,8 @@ def run_loop(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog='shpool_ssh.py',
-        description='Auto-reconnecting Kitty SSH wrapper for remote shpool sessions.',
+        description='Auto-reconnecting Kitty SSH wrapper for remote zmx sessions.',
+        allow_abbrev=False,
     )
     parser.add_argument('-s', '--session', default=None, help='Remote shpool session name (default: main)')
     parser.add_argument('--auto', action='store_true', help='Auto-allocate a new shpool session (s1, s2, ...)')

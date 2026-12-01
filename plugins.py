@@ -160,10 +160,10 @@ def wake_host_panes(boss: Any, host: str) -> int:
         mainthread.call_on_main(lambda: wake_host_panes(boss, host))
         return 0
 
+    from . import paths
     from . import registry
     from . import remote_context
 
-    state_dir = os.path.expanduser('~/.local/state/kitty')
     woken = 0
     for w in list(getattr(boss, 'all_windows', ()) or ()):
         if getattr(w, 'destroyed', False):
@@ -179,7 +179,7 @@ def wake_host_panes(boss: Any, host: str) -> int:
         if not pid or not any(os.path.basename(str(tok)) == 'ssh.py' for tok in cmdline):
             continue
         # Only signal processes actively parked in _wait_for_retry (safe for live & older ssh.py)
-        wait_marker = os.path.join(state_dir, f'ssh-wait-{int(pid)}')
+        wait_marker = paths.ssh_wait_marker_path(int(pid))
         if not os.path.exists(wait_marker):
             continue
         with suppress(OSError):

@@ -58,10 +58,12 @@ if _PKG_PARENT not in sys.path:
 
 from kitty_mux import config as mux_config
 from kitty_mux import mux as shpool_mux
+from kitty_mux import paths
 from kitty_mux import plugins as mux_plugins
 from kitty_mux import session_prefill as mux_session_prefill
 from kitty_mux import state as shpool_state
 from kitty_mux import telemetry
+from kitty_mux import ws_sync
 
 
 def _find_kitten() -> str:
@@ -96,7 +98,6 @@ SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
 KMUX_SCRIPT = os.path.join(_PKG_DIR, 'kmux.py')
 COPY_MODE_SCRIPT = os.path.join(_PKG_DIR, 'copy_mode.py')
 HOTKEYS_PANEL_SCRIPT = os.path.join(_PKG_DIR, 'hotkeys_panel.py')
-STATE_DIR = os.path.expanduser('~/.local/state/kitty')
 
 HOTKEYS_PANEL_LINES = 34
 HOTKEYS_PANEL_COLUMNS = 118
@@ -415,10 +416,12 @@ def _open_sp_panel(
     """
     is_tabs = panel_mode == 'tabs'
     registry_file = ''
+    registry_token = ''
     with suppress(Exception):
         from kitty_mux import registry
         registry.flush_registry_snapshot(force=True)
         registry_file = registry.get_registry_snapshot_path()
+        registry_token = registry.get_session_token()
     popup_conf = _resolve_popup_conf()
 
     kpid = os.getpid()
@@ -434,13 +437,14 @@ def _open_sp_panel(
                 break
 
     if kitty_sock:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        paths.ensure_state_dir()
         panel_group = f'kitty-sp-panel-{kpid}'
-        pid_file = os.path.join(STATE_DIR, f'sp-panel-{kpid}.pid')
-        rc_sock = os.path.join(STATE_DIR, f'sp-panel-rc-{kpid}.sock')
-        visible_flag = os.path.join(STATE_DIR, f'sp-panel-visible-{kpid}')
-        host_file = os.path.join(STATE_DIR, f'sp-panel-host-{kpid}')
-        tabs_file = os.path.join(STATE_DIR, f'sp-panel-tabs-{kpid}.json')
+        sp_paths = paths.panel_paths('sp', kpid)
+        pid_file = sp_paths['pid']
+        rc_sock = sp_paths['rc_sock']
+        visible_flag = sp_paths['visible']
+        host_file = sp_paths['host']
+        tabs_file = sp_paths['tabs']
 
         panel_pid = None
         if os.path.exists(pid_file):
@@ -661,6 +665,8 @@ def _open_sp_panel(
             tabs_file,
             '--registry-file',
             registry_file,
+            '--registry-token',
+            registry_token,
         ])
         if not is_tabs and pick_host:
             cmd.append(pick_host)
@@ -679,16 +685,21 @@ def _open_sp_panel(
     # Fallback when remote control socket is unavailable
     launch_args = [
         '--type=overlay',
-        '--title=Goto Tab' if is_tabs else 'Workspaces',
+        '--title=Goto Tab' if is_tabs else '--title=Workspaces',
         '--allow-remote-control',
         PYTHON_BIN,
         KMUX_SCRIPT,
         '--os-window',
+        '--registry-file',
+        registry_file,
+        '--registry-token',
+        registry_token,
     ]
     if is_tabs:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        fb_host = os.path.join(STATE_DIR, f'sp-panel-host-{kpid}')
-        fb_tabs = os.path.join(STATE_DIR, f'sp-panel-tabs-{kpid}.json')
+        paths.ensure_state_dir()
+        fb_paths = paths.panel_paths('sp', kpid)
+        fb_host = fb_paths['host']
+        fb_tabs = fb_paths['tabs']
         with suppress(OSError):
             with open(fb_tabs, 'w', encoding='utf-8') as tf:
                 json.dump(tabs_snapshot or [], tf, separators=(',', ':'))
@@ -707,12 +718,13 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
     tab = boss.active_tab
 
     if action == 'hotkeys':
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        paths.ensure_state_dir()
         kpid = os.getpid()
         panel_group = f'kitty-hotkeys-panel-{kpid}'
-        pid_file = os.path.join(STATE_DIR, f'hotkeys-panel-{kpid}.pid')
-        rc_sock = os.path.join(STATE_DIR, f'hotkeys-panel-rc-{kpid}.sock')
-        visible_flag = os.path.join(STATE_DIR, f'hotkeys-panel-visible-{kpid}')
+        hk_paths = paths.panel_paths('hotkeys', kpid)
+        pid_file = hk_paths['pid']
+        rc_sock = hk_paths['rc_sock']
+        visible_flag = hk_paths['visible']
         popup_conf = _resolve_popup_conf()
 
         panel_pid: int | None = None
@@ -1357,15 +1369,31 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         # Forms:
         #   move_tab_to_session next|prev
         #   move_tab_to_session <target_os_wid> <target_session_name> [tab_id]
+        from kitty_mux import mainthread, registry
         if len(args) < 3:
             return
         arg2 = args[2].strip()
+
+        def _os_win_ws_set(ow: int | None) -> set[str]:
+            if ow is None:
+                return set()
+            return {m['session_name'] for m in shpool_state.get_workspaces_in_os_window(ow) if m.get('session_name')}
+
+        def _adopt_local_session_name(tm_obj: Any, ws_set: set[str]) -> str:
+            """Return the destination OS window's actual local session name (e.g. 'last' or '') so tabs stay grouped."""
+            if tm_obj is None:
+                return ''
+            for cand_t in getattr(tm_obj, 'tabs', ()):
+                t_sn = shpool_state.tab_session_name(cand_t)
+                if registry.canonical_session_key(t_sn, ws_set) == registry.LOCAL_SESSION_KEY:
+                    return t_sn
+            return ''
 
         src_tm: Any = None
         src_tab: Any = None
         src_ow: int | None = None
         dst_ow: int | None = None
-        dst_sn: str = ''
+        dst_key: str = ''
 
         if arg2.lower() in ('next', 'prev', 'back', '-1', '+1'):
             if window is None:
@@ -1377,17 +1405,20 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             src_tm = boss.os_window_map.get(src_ow) if src_ow is not None else None
             if src_tm is None or src_ow is None:
                 return
-            src_sn = shpool_state.tab_session_name(src_tab) or '__local__'
-            src_ws = shpool_state.get_os_window_workspace(src_ow, src_sn) if src_sn != '__local__' else None
+            src_ws_set = _os_win_ws_set(src_ow)
+            src_key = registry.canonical_session_key(shpool_state.tab_session_name(src_tab), src_ws_set)
+            src_ws = shpool_state.get_os_window_workspace(src_ow, src_key) if src_key != registry.LOCAL_SESSION_KEY else None
             src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
 
             ordered = shpool_state.get_ordered_sessions_in_os_window(boss, src_ow)
             same_host_sessions: list[str] = []
             for cand_sn in ordered:
-                if cand_sn == '__local__':
+                if cand_sn == registry.LOCAL_SESSION_KEY:
                     cand_host = 'local'
                 else:
                     cand_ws = shpool_state.get_os_window_workspace(src_ow, cand_sn)
+                    if not cand_ws or cand_ws.get('detached'):
+                        continue
                     cand_host = (cand_ws.get('host') if cand_ws else '') or ''
                 if cand_host == src_host:
                     same_host_sessions.append(cand_sn)
@@ -1397,16 +1428,16 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 return
             delta = -1 if arg2.lower() in ('prev', 'back', '-1') else 1
             try:
-                cur_idx = same_host_sessions.index(src_sn)
-                dst_sn = same_host_sessions[(cur_idx + delta) % len(same_host_sessions)]
+                cur_idx = same_host_sessions.index(src_key)
+                dst_key = same_host_sessions[(cur_idx + delta) % len(same_host_sessions)]
             except ValueError:
-                dst_sn = same_host_sessions[0]
+                dst_key = same_host_sessions[0]
             dst_ow = src_ow
         else:
             if len(args) < 4 or not arg2.isdigit():
                 return
             dst_ow = int(arg2)
-            dst_sn = args[3].strip()
+            raw_dst = args[3].strip()
             tab_id_arg = int(args[4]) if (len(args) > 4 and args[4].strip().isdigit()) else None
             if tab_id_arg is not None:
                 for cand_tm in boss.all_tab_managers:
@@ -1424,94 +1455,171 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 src_tm = boss.os_window_map.get(src_ow) if src_ow is not None else None
             if src_tm is None or src_tab is None or src_ow is None or dst_ow not in boss.os_window_map:
                 return
-            src_sn = shpool_state.tab_session_name(src_tab) or '__local__'
-            src_ws = shpool_state.get_os_window_workspace(src_ow, src_sn) if src_sn != '__local__' else None
+            src_ws_set = _os_win_ws_set(src_ow)
+            dst_ws_set = _os_win_ws_set(dst_ow)
+            src_key = registry.canonical_session_key(shpool_state.tab_session_name(src_tab), src_ws_set)
+            dst_key = registry.canonical_session_key(raw_dst, dst_ws_set)
+            src_ws = shpool_state.get_os_window_workspace(src_ow, src_key) if src_key != registry.LOCAL_SESSION_KEY else None
             src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
 
-        if dst_ow == src_ow and dst_sn == src_sn:
+        if dst_ow == src_ow and dst_key == src_key:
             return
-        dst_ws = shpool_state.get_os_window_workspace(dst_ow, dst_sn) if dst_sn != '__local__' else None
+        dst_ws = shpool_state.get_os_window_workspace(dst_ow, dst_key) if dst_key != registry.LOCAL_SESSION_KEY else None
+        # D-5 / P0-5: Refuse placeholder or detached source/destination workspaces
+        live_check = [w for w in getattr(src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        if not live_check:
+            return
+        if (src_ws is not None and src_ws.get('detached')) or any(registry.is_placeholder_window(w) for w in live_check):
+            _notify(boss, target_window_id, 'Move Tab', 'Cannot move a taken-over/placeholder tab')
+            return
+        if dst_ws is not None and dst_ws.get('detached'):
+            _notify(boss, target_window_id, 'Move Tab', 'Cannot move tab into a detached/taken-over workspace')
+            return
         dst_host = (dst_ws.get('host') if dst_ws else 'local') or 'local'
         if dst_host != src_host:
             _notify(boss, target_window_id, 'Move Tab', f'Cannot move tab across hosts ({src_host} → {dst_host})')
             return
+        # P0-5 #7.8: Refuse moving an unmanaged plain shell (no managed zmx PTY) into a workspace
+        if dst_ws is not None:
+            has_managed = any(
+                bool((registry.resolve_pane_identity(w) or {}).get('session'))
+                for w in live_check
+            )
+            if not has_managed:
+                _notify(boss, target_window_id, 'Move Tab', 'Cannot move an unmanaged local tab into a workspace')
+                return
 
+        src_tab_id = getattr(src_tab, 'id', None)
         src_tabs = [
             t for t in getattr(src_tm, 'tabs', ())
-            if (shpool_state.tab_session_name(t) or '__local__') == src_sn
+            if registry.canonical_session_key(shpool_state.tab_session_name(t), _os_win_ws_set(src_ow)) == src_key
         ]
-        is_final_tab = (len(src_tabs) <= 1) and (src_ws is not None)
+        is_final_tab_initial = (len(src_tabs) <= 1) and (src_ws is not None)
 
         def _execute_move() -> None:
-            live_wins = [w for w in getattr(src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
-            if not live_wins:
+            # P0-5 #7.9: Re-resolve and re-validate EVERYTHING inside _execute_move after confirm!
+            cur_src_tm = boss.os_window_map.get(src_ow) if src_ow is not None else None
+            cur_dst_tm = boss.os_window_map.get(dst_ow) if dst_ow is not None else None
+            if cur_src_tm is None or cur_dst_tm is None:
                 return
-            explicit_name = (getattr(src_tab, 'name', '') or '').strip()
-            active_w = getattr(src_tab, 'active_window', None) or live_wins[0]
+            cur_src_tab = next((t for t in getattr(cur_src_tm, 'tabs', ()) if getattr(t, 'id', None) == src_tab_id), None)
+            if cur_src_tab is None:
+                return
+            live_wins = [w for w in getattr(cur_src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if not live_wins or any(registry.is_placeholder_window(w) for w in live_wins):
+                return
 
-            if src_ws is not None:
-                shpool_state.set_os_window_detaching(src_ow, True, session_name=src_sn)
-            if dst_ws is not None:
-                shpool_state.set_os_window_detaching(dst_ow, True, session_name=dst_sn)
+            cur_src_ws_set = _os_win_ws_set(src_ow)
+            cur_dst_ws_set = _os_win_ws_set(dst_ow)
+            cur_src_key = registry.canonical_session_key(shpool_state.tab_session_name(cur_src_tab), cur_src_ws_set)
+            cur_src_ws = shpool_state.get_os_window_workspace(src_ow, cur_src_key) if cur_src_key != registry.LOCAL_SESSION_KEY else None
+            cur_dst_ws = shpool_state.get_os_window_workspace(dst_ow, dst_key) if dst_key != registry.LOCAL_SESSION_KEY else None
+            if (cur_src_ws is not None and cur_src_ws.get('detached')) or (cur_dst_ws is not None and cur_dst_ws.get('detached')):
+                _notify(boss, target_window_id, 'Move Tab', 'Workspace became detached; move cancelled')
+                return
+            if dst_key != registry.LOCAL_SESSION_KEY and cur_dst_ws is None:
+                _notify(boss, target_window_id, 'Move Tab', 'Destination workspace is no longer open')
+                return
 
-            moved_tab = src_tab
-            moved_tm = src_tm
+            cur_src_tabs = [
+                t for t in getattr(cur_src_tm, 'tabs', ())
+                if registry.canonical_session_key(shpool_state.tab_session_name(t), cur_src_ws_set) == cur_src_key
+            ]
+            is_final_tab = (len(cur_src_tabs) <= 1) and (cur_src_ws is not None)
+
+            moved_sessions: list[str] = []
+            for w in live_wins:
+                ident = registry.resolve_pane_identity(w) or {}
+                s = (ident.get('session') or '').strip()
+                if s and s not in moved_sessions:
+                    moved_sessions.append(s)
+
+            active_w = getattr(cur_src_tab, 'active_window', None) or live_wins[0]
+            eff_dst_sn = (
+                cur_dst_ws['session_name']
+                if cur_dst_ws is not None
+                else _adopt_local_session_name(cur_dst_tm, cur_dst_ws_set)
+            )
+
+            if cur_src_ws is not None:
+                shpool_state.set_os_window_detaching(src_ow, True, session_name=cur_src_key)
+            if cur_dst_ws is not None:
+                shpool_state.set_os_window_detaching(dst_ow, True, session_name=dst_key)
+
+            moved_tab = cur_src_tab
+            moved_tm = cur_src_tm
             try:
                 if dst_ow != src_ow:
-                    boss._move_window_to(
-                        window=live_wins[0],
-                        target_tab_id='new',
-                        target_os_window_id=dst_ow,
-                    )
-                    new_t = live_wins[0].tabref() if hasattr(live_wins[0], 'tabref') else None
-                    if new_t is not None:
-                        for extra_w in live_wins[1:]:
-                            with suppress(Exception):
-                                boss._move_window_to(
-                                    window=extra_w,
-                                    target_tab_id=new_t.id,
-                                    target_os_window_id=dst_ow,
-                                )
-                        if explicit_name:
-                            with suppress(Exception):
-                                new_t.set_title(explicit_name)
-                        moved_tab = new_t
-                    moved_tm = boss.os_window_map.get(dst_ow) or moved_tm
+                    # P0-5 #7.10: Use boss._move_tab_to to preserve split tree, layout, and scrollback!
+                    new_t = boss._move_tab_to(cur_src_tab, dst_ow)
+                    if new_t is None:
+                        return
+                    moved_tab = new_t
+                    moved_tm = boss.os_window_map.get(dst_ow) or cur_dst_tm
+                    live_wins = [w for w in getattr(moved_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
 
-                from kitty_mux import registry
                 registry.transfer_panes_workspace(
                     live_wins,
-                    dst_host=(dst_ws['host'] if dst_ws is not None else ''),
-                    dst_ws_id=(dst_ws['ws_id'] if dst_ws is not None else ''),
-                    dst_ws_name=((dst_ws.get('ws_name') or dst_ws['ws_id']) if dst_ws is not None else ''),
-                    dst_session_name=dst_sn,
+                    dst_host=(cur_dst_ws['host'] if cur_dst_ws is not None else ''),
+                    dst_ws_id=(cur_dst_ws['ws_id'] if cur_dst_ws is not None else ''),
+                    dst_ws_name=((cur_dst_ws.get('ws_name') or cur_dst_ws['ws_id']) if cur_dst_ws is not None else ''),
+                    dst_session_name=eff_dst_sn,
                     tab=moved_tab,
                 )
             finally:
-                if dst_ws is not None:
-                    shpool_state.set_os_window_detaching(dst_ow, False, session_name=dst_sn)
-                if src_ws is not None and not is_final_tab:
-                    shpool_state.set_os_window_detaching(src_ow, False, session_name=src_sn)
+                # Always reset detaching flags even on exception or final-tab move (P0-5 #7.9)
+                if cur_dst_ws is not None:
+                    shpool_state.set_os_window_detaching(dst_ow, False, session_name=dst_key)
+                if cur_src_ws is not None:
+                    shpool_state.set_os_window_detaching(src_ow, False, session_name=cur_src_key)
 
-            wmod = sys.modules.get('kitty_mux.watcher')
-            if is_final_tab and src_ws is not None:
-                shpool_state.unregister_os_window_workspace(src_ow, src_sn)
-                del_host = src_ws['host']
-                del_ws_id = src_ws['ws_id']
-                del_cid = src_ws['client_id']
+            if is_final_tab and cur_src_ws is not None:
+                ws_sync.clear_workspace(cur_src_ws['host'], cur_src_ws['ws_id'])
+                shpool_state.unregister_os_window_workspace(src_ow, cur_src_key)
+                ws_sync.save_desired_open_workspaces()
 
-                def _del_empty_ws() -> None:
-                    with suppress(Exception):
-                        shpool_mux.delete_workspace_if_owner(del_host, del_ws_id, del_cid)
+            # P0-5 #7.1 / #9.11: Atomic remote transfer_panes under flock rewriting both manifests
+            # (and deleting src manifest when its pane list becomes empty — never PTY-name prefix!)
+            if cur_src_ws is not None and moved_sessions:
+                t_host = cur_src_ws['host']
+                t_src_id = cur_src_ws['ws_id']
+                t_dst_id = cur_dst_ws['ws_id'] if cur_dst_ws is not None else ''
+                t_cid = cur_src_ws['client_id']
+                dst_payload = (
+                    shpool_mux.serialize_tab_manager_to_workspace(moved_tm, cur_dst_ws, shpool_state)
+                    if (cur_dst_ws is not None and moved_tm is not None)
+                    else None
+                )
+                ws_sync.reset_saved_sig(t_host, t_src_id)
+                if t_dst_id:
+                    ws_sync.reset_saved_sig(t_host, t_dst_id)
 
-                threading.Thread(target=_del_empty_ws, name=f'kitty-mux-del-ws-{del_ws_id}', daemon=True).start()
-            elif src_ws is not None and wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
-                with suppress(Exception):
-                    wmod.schedule_workspace_save(boss, src_ow, src_sn)
+                def _on_transfer_done(res: Any, exc: BaseException | None) -> None:
+                    if exc is not None or not isinstance(res, tuple) or not res[0]:
+                        err_msg = str(exc) if exc is not None else (res[2] if isinstance(res, tuple) and len(res) > 2 else 'transfer failed')
+                        _notify(boss, target_window_id, f'Transfer sync warning ({t_host})', str(err_msg))
+                        if cur_dst_ws is not None:
+                            ws_sync.schedule_save(boss, dst_ow, session_name=dst_key)
+                        if not is_final_tab:
+                            ws_sync.schedule_save(boss, src_ow, session_name=cur_src_key)
+                        return
+                    data = res[1] if isinstance(res[1], dict) else {}
+                    if isinstance(data.get('src_rev'), int) and not is_final_tab:
+                        registry.update_workspace_rev(src_ow, data['src_rev'], session_name=cur_src_key)
+                    if isinstance(data.get('dst_rev'), int) and cur_dst_ws is not None:
+                        registry.update_workspace_rev(dst_ow, data['dst_rev'], session_name=dst_key)
+                    if not is_final_tab:
+                        ws_sync.schedule_save(boss, src_ow, session_name=cur_src_key)
 
-            if dst_ws is not None and wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
-                with suppress(Exception):
-                    wmod.schedule_workspace_save(boss, dst_ow, dst_sn)
+                mainthread.run_async(
+                    lambda: shpool_mux.transfer_panes(
+                        t_host, t_src_id, t_dst_id, moved_sessions, t_cid, dst_payload=dst_payload
+                    ),
+                    _on_transfer_done,
+                    name=f'kitty-mux-transfer-{t_src_id}',
+                )
+            elif cur_dst_ws is not None:
+                ws_sync.schedule_save(boss, dst_ow, session_name=dst_key)
 
             # Follow the moved tab into the destination session
             if moved_tm is not None and moved_tab is not None:
@@ -1520,21 +1628,21 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 if active_w is not None and not getattr(active_w, 'destroyed', False):
                     with suppress(Exception):
                         boss.set_active_window(active_w)
-            if dst_sn and dst_sn != '__local__':
+            if eff_dst_sn and dst_key != registry.LOCAL_SESSION_KEY:
                 with suppress(Exception):
                     from kitty.session import append_to_session_history
-                    append_to_session_history(dst_sn)
+                    append_to_session_history(eff_dst_sn)
             with suppress(Exception):
                 focus_os_window(dst_ow)
             with suppress(Exception):
                 shpool_state.sync_tab_bar_filter(boss)
             with suppress(Exception):
-                src_tm.mark_tab_bar_dirty()
-            if moved_tm is not None and moved_tm is not src_tm:
+                cur_src_tm.mark_tab_bar_dirty()
+            if moved_tm is not None and moved_tm is not cur_src_tm:
                 with suppress(Exception):
                     moved_tm.mark_tab_bar_dirty()
 
-        if is_final_tab and src_ws is not None:
+        if is_final_tab_initial and src_ws is not None:
             ws_label = src_ws.get('ws_name') or src_ws['ws_id']
             dst_label = (dst_ws.get('ws_name') or dst_ws['ws_id']) if dst_ws else 'local'
             confirm_win = getattr(src_tab, 'active_window', None) or window
@@ -1552,6 +1660,20 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             return
 
         _execute_move()
+        return
+
+    if action == 'move_workspace_os_window':
+        # P0-5 #8.2: Move live tabs of an open workspace to another OS window (or 'new') without claiming/rebuilding
+        # Form: move_workspace_os_window <src_os_wid> <session_name> <dst_os_wid|new>
+        if len(args) < 5:
+            return
+        raw_src, sname, raw_dst = args[2].strip(), args[3].strip(), args[4].strip()
+        if not raw_src.isdigit() or not sname:
+            return
+        dst_wid_arg: int | None = int(raw_dst) if raw_dst.isdigit() else None
+        res_ow = shpool_mux.move_workspace_to_os_window(boss, int(raw_src), dst_wid_arg, sname, shpool_state)
+        if res_ow is None:
+            _notify(boss, target_window_id, 'Move Workspace', f'Could not move workspace {sname}')
         return
 
     if action == 'reorder_session':
@@ -1596,9 +1718,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         except Exception as err:
             log_error(f'kitty_mux copy_mode capture failed: {err}')
             return
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        state_d = paths.ensure_state_dir()
         import tempfile
-        fd, tmp_path = tempfile.mkstemp(prefix='.copy-mode-', suffix='.ansi', dir=STATE_DIR)
+        fd, tmp_path = tempfile.mkstemp(prefix='.copy-mode-', suffix='.ansi', dir=state_d)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(raw_text)
@@ -1627,10 +1749,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         def _schedule_ws_save() -> None:
             if not ws_meta or os_wid_cur is None:
                 return
-            wmod = sys.modules.get('kitty_mux.watcher')
-            if wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
-                with suppress(Exception):
-                    wmod.schedule_workspace_save(boss, os_wid_cur, sname or None)
+            ws_sync.schedule_save(boss, os_wid_cur, session_name=sname or None)
 
         if action == 'move_pane_edge':
             live_wins = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
@@ -1676,10 +1795,21 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             _schedule_ws_save()
             return
 
-        # join_pane <prev|next>
+        # join_pane <prev|next> — D-8: restrict candidates strictly to tabs in the SAME session!
+        from kitty_mux import registry
         direction = (args[2] if len(args) > 2 else 'prev').strip().lower()
         delta = 1 if direction in ('next', 'right', '+1', '>') else -1
-        visible_tabs = list(getattr(tm_cur, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(tm_cur, 'tabs', ()))
+        ws_set_j = {
+            m['session_name']
+            for m in (shpool_state.get_workspaces_in_os_window(os_wid_cur) if os_wid_cur is not None else ())
+            if m.get('session_name')
+        }
+        cur_tab_key = registry.canonical_session_key(shpool_state.tab_session_name(tab), ws_set_j)
+        all_vis = list(getattr(tm_cur, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(tm_cur, 'tabs', ()))
+        visible_tabs = [
+            t for t in all_vis
+            if registry.canonical_session_key(shpool_state.tab_session_name(t), ws_set_j) == cur_tab_key
+        ]
         if len(visible_tabs) <= 1:
             _notify(boss, target_window_id, 'Join Pane', 'Only 1 tab in current session')
             return
@@ -1923,28 +2053,12 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             existing_wid, existing_sname = found
             existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
             if force_move and (target_wid is None or target_wid != existing_wid):
-                from kitty_mux import manifest as _manifest
-                try:
-                    _manifest.validate_manifest(ws_data)
-                except _manifest.ManifestValidationError as err:
-                    _notify(boss, target_window_id, f'Move failed ({ws_host})', str(err))
-                    return
-                shpool_mux.detach_workspace_session(boss, existing_wid, existing_sname, shpool_state)
-                if target_wid is not None and target_wid in boss.os_window_map:
-                    ok = shpool_mux.open_workspace_in_os_window(
-                        boss, target_wid, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
-                    )
-                    dest_wid = target_wid if ok else None
-                else:
-                    dest_wid = shpool_mux.open_workspace_in_new_os_window(
-                        boss, ws_host, ws_data, shpool_state, client_id=cid, owner_host=ohost
-                    )
-                if dest_wid is not None:
-                    with suppress(Exception):
-                        from kitty.fast_data_types import focus_os_window
-                        focus_os_window(dest_wid)
-                else:
-                    _notify(boss, target_window_id, f'Move failed ({ws_host})', 'Failed to open workspace in target window')
+                # P0-5 #8.2: Move live tabs directly instead of detaching and rebuilding from stale JSON
+                dest_wid = shpool_mux.move_workspace_to_os_window(
+                    boss, existing_wid, target_wid, existing_sname, shpool_state
+                )
+                if dest_wid is None:
+                    _notify(boss, target_window_id, f'Move failed ({ws_host})', 'Failed to move workspace to target window')
                 return
             if existing_meta and existing_meta.get('detached'):
                 ok = shpool_mux.rebuild_workspace_in_os_window(
@@ -2324,10 +2438,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         ws_meta = shpool_state.get_workspace_for_window(window)
         if ws_meta and os_wid_cur is not None:
             sname = shpool_state.window_session_name(window)
-            wmod = sys.modules.get('kitty_mux.watcher')
-            if wmod is not None and hasattr(wmod, 'schedule_workspace_save'):
-                with suppress(Exception):
-                    wmod.schedule_workspace_save(boss, os_wid_cur, sname or None)
+            ws_sync.schedule_save(boss, os_wid_cur, session_name=sname or None)
         return
 
     if action == 'goto_last_tab':
@@ -2427,7 +2538,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         def _on_confirm_tab(confirmed: bool) -> None:
             if not confirmed:
                 return
-            if not remote_by_host:
+            # P0-3 #7.12: Only kill remote shells for workspace tabs (owner-gated);
+            # non-workspace tabs detach cleanly, consistent with close_pane.
+            if not ws_meta or not remote_by_host:
                 targets = [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map]
                 if targets:
                     with suppress(Exception):
@@ -2438,10 +2551,13 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                                 boss.close_window_no_confirm(w_t)
                 return
 
+            ws_id_k = ws_meta['ws_id']
+            ws_cid_k = ws_meta['client_id']
+
             def _kill_worker() -> list[str]:
                 errs: list[str] = []
                 for h, sess_list in remote_by_host.items():
-                    ok, err = shpool_state.kill_remote_sessions(h, sess_list)
+                    ok, _data, err = shpool_mux.kill_workspace_panes(h, ws_id_k, sess_list, ws_cid_k)
                     if not ok and err:
                         errs.append(f'{h}: {err}')
                 return errs
@@ -2555,6 +2671,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             if not confirmed:
                 return
 
+            ws_id_kp = ws_meta['ws_id']
+            ws_cid_kp = ws_meta['client_id']
+
             def _on_kill_pane_done(res: Any, exc: BaseException | None) -> None:
                 w_target = boss.window_id_map.get(win_id)
                 if w_target is not None:
@@ -2563,13 +2682,13 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 err_msg = ''
                 if exc is not None:
                     err_msg = str(exc)
-                elif isinstance(res, tuple) and not res[0] and res[1]:
-                    err_msg = str(res[1])
+                elif isinstance(res, tuple) and not res[0] and len(res) > 2 and res[2]:
+                    err_msg = str(res[2])
                 if err_msg:
                     _notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_msg)
 
             mainthread.run_async(
-                lambda: shpool_state.kill_remote_sessions(p_host, [p_sess]),
+                lambda: shpool_mux.kill_workspace_panes(p_host, ws_id_kp, [p_sess], ws_cid_kp),
                 _on_kill_pane_done,
                 name=f'kitty-mux-kill-pane-{p_host}',
             )

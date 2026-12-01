@@ -9,9 +9,10 @@ import shutil
 import sys
 from typing import Any
 
-# Valid zmx session name: starts with alnum, no whitespace/control chars/leading '-'
-SESSION_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
-PTY_NAME_RE = re.compile(r'^kmux_([A-Za-z0-9_-]+)_p(\d+)$')
+# Valid zmx session name and workspace id: starts with alnum, no whitespace/control chars/leading '-'
+SESSION_NAME_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}\Z')
+WS_ID_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
+PTY_NAME_RE = re.compile(r'\Akmux_([A-Za-z0-9_-]+)_p(\d+)\Z')
 
 # Canonical POSIX shell snippet to find `zmx` on a remote host (including cargo bin).
 REMOTE_ZMX_FIND_SH = (
@@ -39,6 +40,12 @@ def is_valid_session_name(name: str | None) -> bool:
         return True
     except ValueError:
         return False
+
+
+def is_valid_ws_id(ws_id: str | None) -> bool:
+    if not isinstance(ws_id, str):
+        return False
+    return bool(WS_ID_RE.match(ws_id))
 
 
 def find_local_zmx() -> str | None:

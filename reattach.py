@@ -199,20 +199,22 @@ def main() -> int:
     attrs[3] &= ~termios.ECHO
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
 
+    def _draw_now(msg: str) -> None:
+        try:
+            sz = os.get_terminal_size()
+            cols, lines = sz.columns, sz.lines
+        except OSError:
+            cols, lines = 80, 24
+        frame = _render(host, ws_name, owner, cols, lines, status=msg)
+        with suppress(OSError):
+            os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+
     status = ''
-    reconnecting = False
     need_render = True
     try:
         while True:
             if need_render:
-                try:
-                    sz = os.get_terminal_size()
-                    cols, lines = sz.columns, sz.lines
-                except OSError:
-                    cols, lines = 80, 24
-                frame = _render(host, ws_name, owner, cols, lines, status=status)
-                with suppress(OSError):
-                    os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+                _draw_now(status)
                 need_render = False
 
             try:
@@ -231,13 +233,13 @@ def main() -> int:
                 return 0
             if raw in (b'\x1b', b'q', b'Q', b'\x03'):
                 return 0
-            if raw in (b'\r', b'\n', b' ') and not reconnecting:
-                reconnecting = True
+            if raw in (b'\r', b'\n', b' '):
+                # Draw "Reconnecting…" BEFORE the blocking ctl signal, and never latch (D-5):
+                # Kitty already rejects concurrent attempts with "reattach already in progress".
                 status = f'Reconnecting to {host}:{ws_name}…'
-                need_render = True
+                _draw_now(status)
                 ok, err = ctl_server.send_local_signal('reattach')
                 if not ok:
-                    reconnecting = False
                     status = f'Reconnect failed: {err or "Kitty unreachable"}'
                     need_render = True
     finally:

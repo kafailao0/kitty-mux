@@ -24,19 +24,37 @@ from typing import Any
 
 from . import config as mux_config
 from . import manifest
+from . import paths
 from . import registry
 from . import remote_context
 from . import ssh_util
+from . import ws_sync
 from . import zmx
 
 WORKSPACE_DIR_REMOTE = '$HOME/.local/state/kitty-mux/workspaces'
-WORKSPACE_DIR_LOCAL = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 LOCAL_HOST_ALIAS = ssh_util.LOCAL_HOST_ALIAS
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
+REMOTE_HELPER_PATH = os.path.join(_PKG_DIR, 'remote_helper.py')
 SHPOOL_SSH_SCRIPT = manifest.SHPOOL_SSH_SCRIPT
 REATTACH_SCRIPT = manifest.REATTACH_SCRIPT
 PYTHON_BIN = manifest.PYTHON_BIN
 SSH_BIN = ssh_util.get_ssh_bin()
+
+_REMOTE_HELPER_CACHE: tuple[float, str] | None = None
+
+
+def _load_remote_helper_src() -> str:
+    global _REMOTE_HELPER_CACHE
+    try:
+        mt = os.stat(REMOTE_HELPER_PATH).st_mtime
+    except OSError:
+        mt = 0.0
+    if _REMOTE_HELPER_CACHE is not None and _REMOTE_HELPER_CACHE[0] == mt:
+        return _REMOTE_HELPER_CACHE[1]
+    with open(REMOTE_HELPER_PATH, encoding='utf-8') as f:
+        src = f.read()
+    _REMOTE_HELPER_CACHE = (mt, src)
+    return src
 
 is_local_host = ssh_util.is_local_host
 find_local_zmx = zmx.find_local_zmx
@@ -54,15 +72,16 @@ prune_dead_panes = manifest.prune_dead_panes
 
 
 def read_local_workspace_owners() -> dict[str, dict[str, Any]]:
-    """Fast local read of ~/.local/state/kitty-mux/workspaces/*.json (no subprocess)."""
+    """Fast local read of workspaces/*.json (no subprocess, honours KITTY_MUX_WORKSPACES_DIR)."""
     owners: dict[str, dict[str, Any]] = {}
-    if not os.path.isdir(WORKSPACE_DIR_LOCAL):
+    ws_dir = paths.workspaces_dir()
+    if not os.path.isdir(ws_dir):
         return owners
     try:
-        for entry in os.listdir(WORKSPACE_DIR_LOCAL):
+        for entry in os.listdir(ws_dir):
             if not entry.endswith('.json') or entry.startswith('.'):
                 continue
-            full = os.path.join(WORKSPACE_DIR_LOCAL, entry)
+            full = os.path.join(ws_dir, entry)
             with suppress(Exception):
                 with open(full, encoding='utf-8') as f:
                     d = json.load(f)
@@ -72,344 +91,20 @@ def read_local_workspace_owners() -> dict[str, dict[str, Any]]:
                         'owner_client_id': d.get('owner_client_id', ''),
                         'owner_host': d.get('owner_host', ''),
                         'name': d.get('name', ''),
-                        'generation': int(d.get('generation') or 0),
+                        'generation': manifest._coerce_int(d.get('generation'), 0, minimum=0),
                     }
     except OSError:
         pass
     return owners
 
 
-# --- Remote SSH JSON operations (stateless, zero daemon) ---
-
-_REMOTE_PY_HELPER = r'''
-import glob, json, os, re, subprocess, sys, tempfile, time
-
-op = sys.argv[1]
-ws_dir = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
-os.makedirs(ws_dir, mode=0o700, exist_ok=True)
-
-def find_zmx():
-    for cand in (
-        os.path.expanduser('~/.local/bin/zmx'),
-        os.path.expanduser('~/.cargo/bin/zmx'),
-        '/opt/homebrew/bin/zmx',
-        '/usr/local/bin/zmx',
-        '/usr/bin/zmx',
-    ):
-        if os.path.exists(cand) and os.access(cand, os.X_OK):
-            return cand
-    return 'zmx'
-
-def zmx_list_map():
-    env = dict(os.environ)
-    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
-    try:
-        res = subprocess.run([find_zmx(), 'list'], capture_output=True, text=True, timeout=3, env=env)
-        if res.returncode != 0:
-            return {}
-        out = {}
-        for line in res.stdout.splitlines():
-            s = line.strip()
-            if not s or s.startswith('no sessions found'):
-                continue
-            kv = {}
-            for tok in s.split():
-                if '=' in tok:
-                    k, v = tok.split('=', 1)
-                    kv[k] = v
-            name = kv.get('name', '').strip()
-            if not name:
-                continue
-            try:
-                clients = int(kv.get('clients', '0'))
-            except ValueError:
-                clients = 0
-            out[name] = 'attached' if clients > 0 else 'detached'
-        return out
-    except Exception:
-        return {}
-
-def atomic_write(path, data):
-    fd, tmp = tempfile.mkstemp(dir=ws_dir, prefix='.tmp-', suffix='.json')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, separators=(',', ':'))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-def ws_path(ws_id):
-    safe = ''.join(ch for ch in ws_id if ch.isalnum() or ch in '_-')
-    if not safe:
-        raise ValueError('invalid workspace id')
-    return os.path.join(ws_dir, f'{safe}.json')
-
-if op == 'list':
-    live = zmx_list_map()
-    items = []
-    for p in sorted(glob.glob(os.path.join(ws_dir, '*.json'))):
-        try:
-            with open(p, encoding='utf-8') as f:
-                d = json.load(f)
-            tabs = d.get('tabs') or []
-            panes = [pn for t in tabs for pn in (t.get('panes') or [])]
-            live_cnt = sum(1 for pn in panes if pn.get('shpool_session') in live)
-            att_cnt = sum(1 for pn in panes if 'attached' in live.get(pn.get('shpool_session', ''), '').lower())
-            tabs_summary = []
-            for t_idx, t in enumerate(tabs):
-                t_panes = t.get('panes') or []
-                t_cwd = ''
-                for pn in t_panes:
-                    if pn.get('cwd'):
-                        t_cwd = str(pn['cwd'])
-                        break
-                tabs_summary.append({
-                    'idx': t_idx,
-                    'title': (t.get('title') or '').strip(),
-                    'cwd': t_cwd,
-                    'panes_count': len(t_panes),
-                })
-            items.append({
-                'id': d.get('id', os.path.splitext(os.path.basename(p))[0]),
-                'name': d.get('name', ''),
-                'tabs_count': len(tabs),
-                'panes_count': len(panes),
-                'live_panes': live_cnt,
-                'attached_panes': att_cnt,
-                'owner_client_id': d.get('owner_client_id', ''),
-                'owner_host': d.get('owner_host', ''),
-                'generation': int(d.get('generation') or 0),
-                'updated_at': float(d.get('updated_at') or 0.0),
-                'tabs': tabs_summary,
-            })
-        except Exception:
-            continue
-    items.sort(key=lambda x: (-x['updated_at'], x['name'].lower()))
-    os_id = ''
-    try:
-        if os.path.exists('/etc/os-release'):
-            with open('/etc/os-release', encoding='utf-8') as f:
-                for line in f:
-                    if line.startswith('ID='):
-                        os_id = re.sub(r'[^a-zA-Z0-9._-]', '', line.split('=', 1)[1]).lower()
-                        break
-        if not os_id:
-            os_id = os.uname().sysname.lower()
-    except Exception:
-        os_id = ''
-    print(json.dumps({'ok': True, 'os_id': os_id, 'workspaces': items, 'live_sessions': sorted(live.keys())}))
-
-elif op == 'create':
-    payload = json.loads(sys.stdin.read())
-    p = ws_path(payload['id'])
-    atomic_write(p, payload)
-    print(json.dumps({'ok': True, 'workspace': payload}))
-
-elif op == 'claim':
-    ws_id, client_id, owner_host = sys.argv[2], sys.argv[3], sys.argv[4]
-    p = ws_path(ws_id)
-    if not os.path.exists(p):
-        print(json.dumps({'ok': False, 'error': 'not_found'}))
-        sys.exit(0)
-    with open(p, encoding='utf-8') as f:
-        d = json.load(f)
-    # Validate identity fields BEFORE mutating owner/generation on disk (B1-1c / C-5)
-    _id_re = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
-    _sess_re = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}\Z')
-    _err = ''
-    _non_empty_tabs = 0
-    if not isinstance(d, dict) or not isinstance(d.get('id'), str) or not _id_re.match(d['id']) or d['id'] != ws_id:
-        _err = 'invalid workspace id'
-    elif not isinstance(d.get('tabs'), list) or len(d['tabs']) > 256:
-        _err = 'tabs must be a list (max 256)'
-    else:
-        for _t in d['tabs']:
-            if not isinstance(_t, dict) or not isinstance(_t.get('panes'), list) or len(_t['panes']) > 128:
-                _err = 'invalid tab entry'
-                break
-            _seen_p = set()
-            for _pn in _t['panes']:
-                if not isinstance(_pn, dict):
-                    _err = 'invalid pane entry'
-                    break
-                _pid = _pn.get('id')
-                _ps = _pn.get('shpool_session')
-                if isinstance(_pid, bool) or not isinstance(_pid, int) or _pid < 1 or _pid in _seen_p:
-                    _err = 'invalid pane id'
-                    break
-                _seen_p.add(_pid)
-                if not isinstance(_ps, str) or not _sess_re.match(_ps):
-                    _err = 'invalid pane session'
-                    break
-            if _err:
-                break
-            if _seen_p:
-                _non_empty_tabs += 1
-        if not _err and _non_empty_tabs == 0:
-            _err = 'workspace has no valid panes'
-    if _err:
-        print(json.dumps({'ok': False, 'error': 'invalid_manifest: ' + _err}))
-        sys.exit(0)
-    d['owner_client_id'] = client_id
-    d['owner_host'] = owner_host
-    d['generation'] = int(d.get('generation') or 0) + 1
-    d['updated_at'] = time.time()
-    atomic_write(p, d)
-    live = sorted(zmx_list_map().keys())
-    print(json.dumps({'ok': True, 'workspace': d, 'live_sessions': live}))
-
-elif op == 'save':
-    expected_client = sys.argv[2]
-    payload = json.loads(sys.stdin.read())
-    p = ws_path(payload['id'])
-    if os.path.exists(p):
-        with open(p, encoding='utf-8') as f:
-            cur = json.load(f)
-        cur_owner = cur.get('owner_client_id', '')
-        if cur_owner and expected_client and cur_owner != expected_client:
-            print(json.dumps({
-                'ok': False,
-                'error': 'taken_over',
-                'owner_client_id': cur_owner,
-                'owner_host': cur.get('owner_host', ''),
-                'generation': int(cur.get('generation') or 0),
-            }))
-            sys.exit(0)
-        # Preserve server-side renamed name if client didn't explicitly override
-        if cur.get('name') and not payload.get('_force_name'):
-            payload['name'] = cur['name']
-        payload['generation'] = max(int(cur.get('generation') or 0), int(payload.get('generation') or 0))
-    payload.pop('_force_name', None)
-    payload['updated_at'] = time.time()
-    atomic_write(p, payload)
-    print(json.dumps({'ok': True, 'name': payload.get('name', '')}))
-
-elif op == 'rename':
-    ws_id, new_name = sys.argv[2], sys.argv[3]
-    p = ws_path(ws_id)
-    if not os.path.exists(p):
-        print(json.dumps({'ok': False, 'error': 'not_found'}))
-        sys.exit(0)
-    with open(p, encoding='utf-8') as f:
-        d = json.load(f)
-    d['name'] = new_name
-    d['updated_at'] = time.time()
-    atomic_write(p, d)
-    print(json.dumps({'ok': True, 'workspace': d}))
-
-elif op == 'kill':
-    ws_id = sys.argv[2]
-    p = ws_path(ws_id)
-    sessions = []
-    if os.path.exists(p):
-        with open(p, encoding='utf-8') as f:
-            d = json.load(f)
-        for t in d.get('tabs') or []:
-            for pn in t.get('panes') or []:
-                s = pn.get('shpool_session')
-                if s and s not in sessions:
-                    sessions.append(s)
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    if sessions:
-        env = dict(os.environ)
-        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
-        subprocess.run([find_zmx(), 'kill', '--force', *sessions], capture_output=True, text=True, timeout=4, env=env)
-    print(json.dumps({'ok': True, 'killed': sessions}))
-
-elif op == 'prune':
-    live_map = zmx_list_map()
-    referenced = set()
-    for p in glob.glob(os.path.join(ws_dir, '*.json')):
-        try:
-            with open(p, encoding='utf-8') as f:
-                d = json.load(f)
-            for t in d.get('tabs') or []:
-                for pn in t.get('panes') or []:
-                    s = pn.get('shpool_session')
-                    if s:
-                        referenced.add(s)
-        except Exception:
-            continue
-    orphans = sorted(s for s in live_map.keys() if s.startswith('kmux_') and s not in referenced)
-    if orphans:
-        env = dict(os.environ)
-        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
-        subprocess.run([find_zmx(), 'kill', '--force', *orphans], capture_output=True, text=True, timeout=4, env=env)
-    print(json.dumps({'ok': True, 'pruned': orphans}))
-
-elif op == 'delete_if_owner':
-    ws_id, expected_client = sys.argv[2], sys.argv[3]
-    p = ws_path(ws_id)
-    if not os.path.exists(p):
-        print(json.dumps({'ok': True, 'deleted': False}))
-        sys.exit(0)
-    with open(p, encoding='utf-8') as f:
-        cur = json.load(f)
-    cur_owner = cur.get('owner_client_id', '')
-    if cur_owner and expected_client and cur_owner != expected_client:
-        print(json.dumps({
-            'ok': False,
-            'error': 'taken_over',
-            'owner_client_id': cur_owner,
-            'owner_host': cur.get('owner_host', ''),
-        }))
-        sys.exit(0)
-    # Never delete a workspace manifest if any of its zmx PTYs are still alive
-    # (e.g., user detached by closing the OS window with Cmd+Shift+W or the red X button).
-    live_map = zmx_list_map()
-    prefixes = (f'kmux_{ws_id}_p', f'ws_{ws_id}_p')
-    live_for_ws = [s for s in live_map.keys() if s.startswith(prefixes)]
-    if not live_for_ws:
-        for t in cur.get('tabs') or []:
-            for pn in t.get('panes') or []:
-                s = pn.get('shpool_session')
-                if s and s in live_map:
-                    live_for_ws.append(s)
-    if live_for_ws:
-        print(json.dumps({'ok': True, 'deleted': False, 'reason': 'live_sessions', 'live_count': len(live_for_ws)}))
-        sys.exit(0)
-    try:
-        os.unlink(p)
-    except OSError:
-        pass
-    print(json.dumps({'ok': True, 'deleted': True}))
-
-elif op == 'owner':
-    ws_id = sys.argv[2]
-    p = ws_path(ws_id)
-    if not os.path.exists(p):
-        print(json.dumps({'ok': True, 'exists': False}))
-        sys.exit(0)
-    with open(p, encoding='utf-8') as f:
-        cur = json.load(f)
-    print(json.dumps({
-        'ok': True,
-        'exists': True,
-        'name': cur.get('name', ''),
-        'owner_client_id': cur.get('owner_client_id', ''),
-        'owner_host': cur.get('owner_host', ''),
-        'generation': int(cur.get('generation') or 0),
-    }))
-'''
+# --- Remote SSH JSON operations (stateless, backed by remote_helper.py) ---
 
 
 def maybe_wake_host(host: str, quiet: bool = True) -> bool:
-    """Wake a sleeping LAN host via shpool_ssh's Wake-on-LAN support before explicit SSH ops."""
+    """Wake a sleeping LAN host via ssh.py's Wake-on-LAN support before explicit SSH ops."""
     try:
-        cfg_dir = os.path.expanduser('~/.config/kitty')
-        if cfg_dir not in sys.path:
-            sys.path.insert(0, cfg_dir)
-        if _PKG_DIR not in sys.path:
-            sys.path.insert(0, _PKG_DIR)
-        from kitty_mux import ssh as shpool_ssh
+        from . import ssh as shpool_ssh
         return bool(shpool_ssh._maybe_wake_host(host, SSH_BIN, force=False, quiet=quiet))
     except Exception:
         return False
@@ -427,7 +122,7 @@ def _run_remote_mux(
     if is_local_host(host):
         try:
             res = subprocess.run(
-                [PYTHON_BIN, '-c', _REMOTE_PY_HELPER, *op_args],
+                [PYTHON_BIN, REMOTE_HELPER_PATH, *op_args],
                 input=inp,
                 capture_output=True,
                 text=True,
@@ -451,8 +146,9 @@ def _run_remote_mux(
 
     if allow_wake and not batch_mode:
         maybe_wake_host(host, quiet=True)
+    helper_src = _load_remote_helper_src()
     quoted_args = ' '.join(shlex.quote(a) for a in op_args)
-    remote_cmd = f'python3 -c {shlex.quote(_REMOTE_PY_HELPER)} {quoted_args}'
+    remote_cmd = f'python3 -c {shlex.quote(helper_src)} {quoted_args}'
     try:
         ssh_cmd = ssh_util.ssh_argv(
             host,
@@ -534,6 +230,8 @@ def claim_workspace(
     ws_id: str,
     client_id: str | None = None,
     owner_host: str | None = None,
+    *,
+    timeout: float = 6.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
     try:
         valid_ws_id = manifest.validate_ws_id(ws_id)
@@ -543,7 +241,7 @@ def claim_workspace(
     ok, data, err = _run_remote_mux(
         host,
         ['claim', valid_ws_id, client_id or cid, owner_host or ohost],
-        timeout=6.0,
+        timeout=timeout,
     )
     if not ok:
         return (None, err or 'failed to claim workspace')
@@ -556,8 +254,11 @@ def claim_workspace(
         return (None, f'invalid workspace manifest: {verr}')
     if validated['id'] != valid_ws_id:
         return (None, f'manifest id mismatch: expected {valid_ws_id!r}, got {validated["id"]!r}')
-    live_set = set(data.get('live_sessions') or ())
-    pruned = prune_dead_panes(validated, live_set)
+    if data.get('zmx_ok', True):
+        live_set = set(data.get('live_sessions') or ())
+        pruned = prune_dead_panes(validated, live_set)
+    else:
+        pruned = validated
     return (pruned, None)
 
 
@@ -566,6 +267,7 @@ def save_workspace(
     ws_data: dict[str, Any],
     expected_client_id: str,
     timeout: float = 4.0,
+    batch_mode: bool = True,
 ) -> tuple[bool, dict[str, Any], str]:
     force_name = bool(ws_data.get('_force_name')) if isinstance(ws_data, dict) else False
     try:
@@ -579,8 +281,67 @@ def save_workspace(
         ['save', expected_client_id],
         stdin_payload=clean,
         timeout=timeout,
-        batch_mode=True,
+        batch_mode=batch_mode,
     )
+
+
+def transfer_panes(
+    host: str,
+    src_ws_id: str,
+    dst_ws_id: str,
+    sessions: list[str],
+    client_id: str,
+    *,
+    dst_payload: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> tuple[bool, dict[str, Any], str]:
+    """Atomically transfer ``sessions`` from ``src_ws_id`` to ``dst_ws_id`` under remote flock (P0-5)."""
+    valid_sessions = [s for s in sessions if zmx.is_valid_session_name(s)]
+    if not src_ws_id or not valid_sessions:
+        return (False, {}, 'missing source workspace or valid sessions')
+    clean_dst: dict[str, Any] | None = None
+    if dst_payload is not None:
+        try:
+            clean_dst = manifest.validate_manifest(dst_payload)
+        except manifest.ManifestValidationError as verr:
+            return (False, {}, f'invalid destination manifest: {verr}')
+    req = {
+        'src_ws_id': src_ws_id,
+        'dst_ws_id': dst_ws_id or '',
+        'sessions': valid_sessions,
+        'client_id': client_id or '',
+        'dst_payload': clean_dst,
+    }
+    return _run_remote_mux(host, ['transfer_panes'], stdin_payload=req, timeout=timeout, batch_mode=True)
+
+
+def kill_workspace_panes(
+    host: str,
+    ws_id: str,
+    sessions: list[str],
+    client_id: str,
+    *,
+    timeout: float = 5.0,
+) -> tuple[bool, dict[str, Any], str]:
+    """Owner-gated kill of specific zmx PTYs on ``host`` (P0-3)."""
+    valid_sessions = [s for s in sessions if zmx.is_valid_session_name(s)]
+    if not valid_sessions:
+        return (True, {'killed': []}, '')
+    req = {
+        'ws_id': ws_id or '',
+        'sessions': valid_sessions,
+        'client_id': client_id or '',
+    }
+    return _run_remote_mux(host, ['kill_panes'], stdin_payload=req, timeout=timeout, batch_mode=True)
+
+
+def resolve_host_memberships(host: str, timeout: float = 5.0) -> tuple[bool, dict[str, dict[str, Any]], str]:
+    """Return ``{zmx_session: {ws_id, ws_name, owner_client_id, generation, rev}}`` from manifests on ``host``."""
+    ok, data, err = _run_remote_mux(host, ['resolve_memberships'], timeout=timeout, batch_mode=True)
+    if not ok:
+        return (False, {}, err or 'resolve_memberships failed')
+    raw = data.get('memberships')
+    return (True, raw if isinstance(raw, dict) else {}, '')
 
 
 def rename_workspace(host: str, ws_id: str, new_name: str) -> tuple[bool, str]:
@@ -661,15 +422,112 @@ def _tag_session_windows(tabs: list[Any], session_name: str) -> None:
                     w.created_in_session_name = session_name
 
 
+def _window_to_group_id_map(tab: Any, win_id_map: dict[int, int]) -> dict[int, int]:
+    """Map Kitty Splits window-GROUP ids (not window ids!) to normalized pane ids (P0-6 #9.7)."""
+    group_map: dict[int, int] = {}
+    windows_obj = getattr(tab, 'windows', None)
+    groups = getattr(windows_obj, 'groups', None) if windows_obj is not None else None
+    if groups is not None:
+        for g in groups:
+            gid = getattr(g, 'id', None)
+            if gid is None:
+                continue
+            for gw in getattr(g, 'windows', ()) or ():
+                wid = getattr(gw, 'id', None)
+                if wid in win_id_map:
+                    group_map[int(gid)] = win_id_map[wid]
+                    break
+    if group_map:
+        return group_map
+    # Fallback for test stubs without WindowList.groups
+    return dict(win_id_map)
+
+
+def _find_splits_layout(tab: Any) -> tuple[str, Any]:
+    """Locate the tab's live Splits layout object even when currently zoomed in ``stack`` (P0-6 #9.8)."""
+    cur_layout = getattr(tab, 'current_layout', None)
+    cur_name = getattr(tab, '_current_layout_name', '') or getattr(cur_layout, 'name', '') or ''
+    if cur_layout is not None and getattr(cur_layout, 'name', '') == 'splits':
+        key = cur_name if cur_name.startswith('splits') else 'splits:split_axis=vertical'
+        if key == 'splits':
+            key = 'splits:split_axis=vertical'
+        return (key, cur_layout)
+    used = getattr(tab, '_used_layouts', None)
+    if isinstance(used, dict):
+        for lname, lobj in used.items():
+            if getattr(lobj, 'name', '') == 'splits' or str(lname).startswith('splits'):
+                key = str(lname) if str(lname).startswith('splits') else 'splits:split_axis=vertical'
+                if key == 'splits':
+                    key = 'splits:split_axis=vertical'
+                return (key, lobj)
+    for cand in getattr(tab, 'enabled_layouts', ()) or ():
+        if getattr(cand, 'name', '') == 'splits':
+            return ('splits:split_axis=vertical', cand)
+    return ('splits:split_axis=vertical', None)
+
+
+def _build_tab_layout_state(
+    tab: Any,
+    panes: list[dict[str, Any]],
+    win_id_map: dict[int, int],
+    active_pid: int,
+    layout_name: str,
+) -> dict[str, Any]:
+    pane_ids = [p['id'] for p in panes]
+    groups = [{'id': pid, 'window_ids': [pid]} for pid in pane_ids]
+    active_g_idx = pane_ids.index(active_pid) if active_pid in pane_ids else 0
+    splits_key, splits_layout = _find_splits_layout(tab)
+    group_id_map = _window_to_group_id_map(tab, win_id_map)
+
+    splits_state: dict[str, Any] | None = None
+    if splits_layout is not None and hasattr(splits_layout, 'layout_state'):
+        try:
+            raw_state = splits_layout.layout_state()
+            remapped_pairs = _remap_pairs(raw_state.get('pairs'), group_id_map)
+            splits_state = {
+                'pairs': _normalize_pairs_root(remapped_pairs, pane_ids),
+                'opts': raw_state.get('opts') or {
+                    'split_axis': 'vertical',
+                    'equalize_on_window_close': 'n',
+                    'proportional': 'n',
+                },
+                'class': 'Splits',
+                'all_windows': {
+                    'active_group_idx': active_g_idx,
+                    'active_group_history': [],
+                    'window_groups': groups,
+                },
+                'last_used_layout': splits_key,
+            }
+        except Exception:
+            splits_state = None
+
+    if splits_state is None:
+        splits_state = manifest._rebuild_splits_state(None, pane_ids, active_pid)
+
+    if layout_name.split(':', 1)[0] == 'stack':
+        # Preserve the Splits arrangement inside other_layouts so un-zooming restores splits!
+        return {
+            'pairs': splits_state['pairs'],
+            'opts': splits_state['opts'],
+            'class': 'Splits',
+            'all_windows': splits_state['all_windows'],
+            'other_layouts': {splits_key: splits_state},
+            'last_used_layout': splits_key,
+        }
+    return splits_state
+
+
 def serialize_tab_manager_to_workspace(
     tm: Any,
     ws_meta: dict[str, Any],
-    shpool_state_mod: Any,
+    shpool_state_mod: Any = None,
 ) -> dict[str, Any] | None:
     """Serialize a live workspace session inside `tm` into a server-ready workspace JSON."""
+    state_mod = shpool_state_mod or registry
     host = ws_meta['host']
     ws_id = ws_meta['ws_id']
-    sname = (ws_meta.get('session_name') or '').strip() or shpool_state_mod.make_kitty_session_name(host, ws_id)
+    sname = (ws_meta.get('session_name') or '').strip() or state_mod.make_kitty_session_name(host, ws_id)
     tabs_out: list[dict[str, Any]] = []
     max_seq = int(ws_meta.get('next_pane_seq') or 1)
     active_tab = getattr(tm, 'active_tab', None)
@@ -678,6 +536,7 @@ def serialize_tab_manager_to_workspace(
     # Non-blocking lookup of cached per-session CWDs and foreground commands
     cached_cwds: dict[str, str] = {}
     cached_cmds: dict[str, tuple[str, str]] = {}
+    cached_argvs: dict[str, tuple[str, list[str]]] = {}
     with suppress(Exception):
         tmod = sys.modules.get('kitty_mux.telemetry')
         if tmod is not None and hasattr(tmod, 'get_host_telemetry'):
@@ -687,6 +546,8 @@ def serialize_tab_manager_to_workspace(
                     cached_cwds.update(tm_metrics['session_cwds'])
                 if isinstance(tm_metrics.get('session_cmds'), dict):
                     cached_cmds.update(tm_metrics['session_cmds'])
+                if isinstance(tm_metrics.get('session_cmd_argvs'), dict):
+                    cached_argvs.update(tm_metrics['session_cmd_argvs'])
     with suppress(Exception):
         tbmod = sys.modules.get('kitty_mux.tab_bar')
         if tbmod is not None:
@@ -696,7 +557,7 @@ def serialize_tab_manager_to_workspace(
                 cached_cmds.update(tbmod.get_cached_session_cmds(host))
 
     for tab in getattr(tm, 'tabs', ()):
-        if not _tab_belongs_to_session(tab, sname, host, ws_id, shpool_state_mod):
+        if not _tab_belongs_to_session(tab, sname, host, ws_id, state_mod):
             continue
         win_list = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
         panes: list[dict[str, Any]] = []
@@ -734,8 +595,10 @@ def serialize_tab_manager_to_workspace(
             if pin_icon and not manifest.has_control_chars(pin_icon):
                 pane_obj['pin_icon'] = pin_icon
             cmd_info = cached_cmds.get(sess)
-            if cmd_info:
-                res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1])
+            argv_info = cached_argvs.get(sess)
+            if cmd_info and (cmd_info[0] or cmd_info[1]):
+                lossless_argv = argv_info[1] if argv_info else None
+                res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1], argv=lossless_argv)
                 if res_cmd:
                     pane_obj['cmd'] = res_cmd
                 else:
@@ -755,44 +618,7 @@ def serialize_tab_manager_to_workspace(
         if layout_name == 'splits':
             layout_name = 'splits:split_axis=vertical'
 
-        # Extract Splits layout state even if currently zoomed in stack layout
-        splits_layout = None
-        if cur_layout is not None and getattr(cur_layout, 'name', '') == 'splits':
-            splits_layout = cur_layout
-        else:
-            for cand in getattr(tab, 'enabled_layouts', ()) or ():
-                if getattr(cand, 'name', '') == 'splits':
-                    splits_layout = cand
-                    break
-
-        lstate: dict[str, Any]
-        if splits_layout is not None and hasattr(splits_layout, 'layout_state'):
-            try:
-                raw_state = splits_layout.layout_state()
-                remapped_pairs = _remap_pairs(raw_state.get('pairs'), id_map)
-                pane_ids = [p['id'] for p in panes]
-                groups = [{'id': pid, 'window_ids': [pid]} for pid in pane_ids]
-                active_g_idx = pane_ids.index(active_pid) if active_pid in pane_ids else 0
-                lstate = {
-                    'pairs': _normalize_pairs_root(remapped_pairs, pane_ids),
-                    'opts': raw_state.get('opts') or {
-                        'split_axis': 'vertical',
-                        'equalize_on_window_close': 'n',
-                        'proportional': 'n',
-                    },
-                    'class': 'Splits',
-                    'all_windows': {
-                        'active_group_idx': active_g_idx,
-                        'active_group_history': [],
-                        'window_groups': groups,
-                    },
-                    'last_used_layout': 'splits:split_axis=vertical',
-                }
-            except Exception:
-                lstate = _default_single_pane_layout(active_pid)
-        else:
-            lstate = _default_single_pane_layout(active_pid)
-
+        lstate = _build_tab_layout_state(tab, panes, id_map, active_pid, layout_name)
         explicit_title = (getattr(tab, 'name', '') or '').strip()
         tabs_out.append({
             'title': explicit_title,
@@ -813,6 +639,7 @@ def serialize_tab_manager_to_workspace(
         'owner_client_id': ws_meta['client_id'],
         'owner_host': ws_meta['owner_host'],
         'generation': int(ws_meta.get('generation') or 1),
+        'rev': int(ws_meta.get('rev') or 0),
         'updated_at': time.time(),
         'next_pane_seq': max_seq,
         'active_tab_idx': max(0, min(active_tab_idx, len(tabs_out) - 1)),
@@ -865,8 +692,11 @@ def open_workspace_in_new_os_window(
         owner_host=owner_host or ohost,
         generation=int(clean_ws.get('generation') or 1),
         next_pane_seq=int(clean_ws.get('next_pane_seq') or 2),
+        rev=int(clean_ws.get('rev') or 0),
         session_name=sname,
     )
+    ws_sync.reset_saved_sig(host, ws_id)
+    ws_sync.save_desired_open_workspaces()
     with suppress(Exception):
         append_to_session_history(sname)
     with suppress(Exception):
@@ -991,6 +821,7 @@ def open_workspace_in_os_window(
         owner_host=owner_host or ohost,
         generation=int(clean_ws.get('generation') or 1),
         next_pane_seq=int(clean_ws.get('next_pane_seq') or 2),
+        rev=int(clean_ws.get('rev') or 0),
         detached=False,
         detaching=True,
         session_name=sname,
@@ -1009,6 +840,8 @@ def open_workspace_in_os_window(
                 tm.set_active_tab(new_tabs[active_idx])
     finally:
         shpool_state_mod.set_os_window_detaching(os_wid, False, session_name=sname)
+    ws_sync.reset_saved_sig(host, ws_id)
+    ws_sync.save_desired_open_workspaces()
     with suppress(Exception):
         append_to_session_history(sname)
     with suppress(Exception):
@@ -1024,13 +857,18 @@ def detach_workspace_session(
     session_name: str,
     shpool_state_mod: Any,
 ) -> bool:
-    """Detach a single workspace session from `os_wid` without closing sibling sessions."""
+    """Flush latest layout, then detach a single workspace session from `os_wid` (P0-6)."""
     tm = boss.os_window_map.get(os_wid)
     meta = shpool_state_mod.get_os_window_workspace(os_wid, session_name)
     if tm is None or meta is None:
         return False
     host = meta['host']
     ws_id = meta['ws_id']
+    # Synchronously flush pending layout edits BEFORE detaching (P0-6 / #7.11)
+    if not meta.get('detached'):
+        with suppress(Exception):
+            ws_sync.flush_workspace_save(boss, os_wid, session_name=session_name, timeout=4.0)
+
     session_tabs = [
         t for t in getattr(tm, 'tabs', ())
         if _tab_belongs_to_session(t, session_name, host, ws_id, shpool_state_mod)
@@ -1039,17 +877,94 @@ def detach_workspace_session(
 
     shpool_state_mod.set_os_window_detaching(os_wid, True, session_name=session_name)
     if other_tabs:
-        # Focus a sibling tab first so closing this session's tabs leaves a clean active tab.
         with suppress(Exception):
             tm.set_active_tab(other_tabs[-1])
     for t in session_tabs:
         with suppress(Exception):
             boss.close_tab_no_confirm(t)
     shpool_state_mod.unregister_os_window_workspace(os_wid, session_name)
+    ws_sync.clear_workspace(host, ws_id)
+    ws_sync.save_desired_open_workspaces()
     if other_tabs:
         with suppress(Exception):
             tm.mark_tab_bar_dirty()
     return True
+
+
+def move_workspace_to_os_window(
+    boss: Any,
+    src_os_wid: int,
+    dst_os_wid: int | None,
+    session_name: str,
+    shpool_state_mod: Any,
+) -> int | None:
+    """Move all live tabs of a workspace to ``dst_os_wid`` (or new OS window) preserving splits & scrollback (P0-5)."""
+    from kitty.fast_data_types import focus_os_window
+
+    src_tm = boss.os_window_map.get(src_os_wid)
+    meta = shpool_state_mod.get_os_window_workspace(src_os_wid, session_name)
+    if src_tm is None or meta is None:
+        return None
+    if dst_os_wid is not None and dst_os_wid == src_os_wid:
+        return src_os_wid
+    if dst_os_wid is not None and dst_os_wid not in boss.os_window_map:
+        return None
+
+    host = meta['host']
+    ws_id = meta['ws_id']
+    session_tabs = [
+        t for t in list(getattr(src_tm, 'tabs', ()))
+        if _tab_belongs_to_session(t, session_name, host, ws_id, shpool_state_mod)
+    ]
+    if not session_tabs:
+        return None
+
+    active_src_tab = getattr(src_tm, 'active_tab', None)
+    active_idx = 0
+    for idx, t in enumerate(session_tabs):
+        if t is active_src_tab:
+            active_idx = idx
+            break
+
+    target_os_wid = dst_os_wid
+    moved_tabs: list[Any] = []
+    shpool_state_mod.set_os_window_detaching(src_os_wid, True, session_name=session_name)
+    try:
+        for t in session_tabs:
+            moved = boss._move_tab_to(t, target_os_wid)
+            if moved is None:
+                continue
+            if target_os_wid is None:
+                target_os_wid = getattr(moved, 'os_window_id', None)
+                if target_os_wid is None:
+                    tm_ref = getattr(moved, 'tab_manager_ref', None)
+                    tm_obj = tm_ref() if callable(tm_ref) else None
+                    target_os_wid = getattr(tm_obj, 'os_window_id', None) if tm_obj is not None else None
+            _tag_session_windows([moved], session_name)
+            moved_tabs.append(moved)
+    finally:
+        shpool_state_mod.set_os_window_detaching(src_os_wid, False, session_name=session_name)
+
+    if target_os_wid is None or not moved_tabs:
+        return None
+
+    registry.rekey_workspace_os_window(src_os_wid, int(target_os_wid), session_name)
+    dst_tm = boss.os_window_map.get(int(target_os_wid))
+    if dst_tm is not None:
+        with suppress(Exception):
+            dst_tm.set_active_tab(moved_tabs[min(active_idx, len(moved_tabs) - 1)])
+        with suppress(Exception):
+            dst_tm.mark_tab_bar_dirty()
+    if src_tm is not None:
+        with suppress(Exception):
+            src_tm.mark_tab_bar_dirty()
+    with suppress(Exception):
+        focus_os_window(int(target_os_wid))
+    with suppress(Exception):
+        shpool_state_mod.sync_tab_bar_filter(boss)
+    ws_sync.save_desired_open_workspaces()
+    ws_sync.schedule_save(boss, int(target_os_wid), session_name=session_name)
+    return int(target_os_wid)
 
 
 def rebuild_workspace_in_os_window(
@@ -1103,6 +1018,7 @@ def rebuild_workspace_in_os_window(
         owner_host=owner_host or ohost,
         generation=int(clean_ws.get('generation') or 1),
         next_pane_seq=int(clean_ws.get('next_pane_seq') or 2),
+        rev=int(clean_ws.get('rev') or 0),
         detached=False,
         detaching=True,
         session_name=sname,
@@ -1124,6 +1040,8 @@ def rebuild_workspace_in_os_window(
                 tm.set_active_tab(new_tabs[active_idx])
     finally:
         shpool_state_mod.set_os_window_detaching(os_wid, False, session_name=sname)
+    ws_sync.reset_saved_sig(host, ws_id)
+    ws_sync.save_desired_open_workspaces()
     with suppress(Exception):
         append_to_session_history(sname)
     with suppress(Exception):
@@ -1198,9 +1116,16 @@ def reattach_workspace_in_place(
     ws_id: str,
     shpool_state_mod: Any,
 ) -> tuple[bool, str]:
-    """Async claim + rebuild of a detached workspace in `os_wid` (safe to call from main thread)."""
+    """Async claim + rebuild of a DETACHED workspace in `os_wid` (safe to call from main thread)."""
     from . import mainthread
     from . import plugins as mux_plugins
+
+    # D-5: Require a detached record for this exact (host, ws_id) in os_wid so a
+    # placeholder can NEVER claim/rebuild a live attached workspace!
+    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+    meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
+    if not meta or not meta.get('detached'):
+        return (False, 'workspace is not detached in this window')
 
     if not registry.mark_attaching(host, ws_id):
         return (False, 'reattach already in progress')
@@ -1210,6 +1135,10 @@ def reattach_workspace_in_place(
         registry.clear_attaching(host, ws_id)
         ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
         if ws_data is not None:
+            # Re-verify still detached in os_wid before rebuilding
+            cur_meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
+            if not cur_meta or not cur_meta.get('detached'):
+                return
             ok = rebuild_workspace_in_os_window(
                 boss,
                 os_wid,

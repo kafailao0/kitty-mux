@@ -275,8 +275,36 @@ def feature_enabled(name: str, default: bool = True) -> bool:
     return bool(val)
 
 
-def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
-    """Match a pane's foreground `(comm, cmdline)` against `[resurrect]` allowlist/overrides."""
+def format_safe_resurrect_argv(argv: list[str] | tuple[str, ...]) -> str:
+    """Safely shell-quote a lossless argv sequence from ``/proc/<pid>/cmdline`` (P0-9)."""
+    if not argv:
+        return ''
+    cleaned: list[str] = []
+    for tok in argv:
+        if not isinstance(tok, str) or '\x00' in tok or '\n' in tok or '\r' in tok:
+            return ''
+        cleaned.append(tok)
+    if not cleaned or not cleaned[0] or cleaned[0].startswith(('/tmp/', '/var/tmp/')):
+        return ''
+    joined = ' '.join(shlex.quote(tok) for tok in cleaned)
+    if len(joined) > 512:
+        return ''
+    return joined
+
+
+def resolve_resurrect_command(
+    comm: str,
+    cmdline: str = '',
+    *,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Match a pane's foreground ``(comm, cmdline, argv)`` against ``[resurrect]`` allowlist/overrides.
+
+    P0-9 safety: full arguments are ONLY re-emitted when captured losslessly via
+    NUL-split ``argv`` (and quoted with ``shlex.quote`` per element). When only a
+    lossy ``ps args`` string is available, falls back strictly to bare ``argv0`` /
+    ``comm`` so ``aider --message "a; touch x"`` can NEVER execute two commands.
+    """
     cfg = load_config()
     rcfg = cfg.get('resurrect') or {}
     if not bool(rcfg.get('enabled', True)):
@@ -288,10 +316,15 @@ def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
     raw_cmd = (cmdline or '').strip()
     argv0_raw = ''
     argv0_base = ''
-    if raw_cmd:
+    if argv and isinstance(argv, (list, tuple)) and isinstance(argv[0], str) and argv[0]:
+        argv0_raw = argv[0]
+        argv0_base = os.path.basename(argv0_raw.lstrip('-'))
+    elif raw_cmd:
         first_tok = raw_cmd.split(None, 1)[0]
         argv0_raw = first_tok
         argv0_base = os.path.basename(first_tok.lstrip('-'))
+
+    match_text = ' '.join(argv) if (argv and all(isinstance(x, str) for x in argv)) else raw_cmd
 
     if isinstance(overrides, dict):
         for cand in (comm_base, argv0_base):
@@ -299,7 +332,7 @@ def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
                 val = str(overrides[cand] or '').strip()
                 if val:
                     return val
-        if raw_cmd:
+        if match_text:
             for k, v in overrides.items():
                 ks = str(k or '')
                 if ks.startswith('re:') and len(ks) > 3:
@@ -307,12 +340,14 @@ def resolve_resurrect_command(comm: str, cmdline: str = '') -> str:
                     if not val:
                         continue
                     with suppress(re.error):
-                        if re.search(ks[3:], raw_cmd):
+                        if re.search(ks[3:], match_text):
                             return val
 
     if argv0_base and argv0_base in allowlist:
-        if raw_cmd and '\n' not in raw_cmd and '\r' not in raw_cmd and len(raw_cmd) <= 512 and not argv0_raw.startswith('/tmp/'):
-            return raw_cmd
+        if argv:
+            safe_joined = format_safe_resurrect_argv(argv)
+            if safe_joined:
+                return safe_joined
         return argv0_base
 
     if comm_base and comm_base in allowlist:

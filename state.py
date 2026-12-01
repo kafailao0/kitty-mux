@@ -15,6 +15,7 @@ import subprocess
 from typing import Any
 
 from . import json_store
+from . import paths
 from . import registry
 from . import remote_context
 from . import ssh_util
@@ -23,9 +24,6 @@ from . import zmx
 SSH_BIN = ssh_util.get_ssh_bin()
 LOCAL_HOST_ALIAS = ssh_util.LOCAL_HOST_ALIAS
 
-OPEN_WORKSPACES_FILE = registry.OPEN_WORKSPACES_FILE
-SESSION_COLORS_FILE = registry.SESSION_COLORS_FILE
-SESSION_ORDERS_FILE = registry.SESSION_ORDERS_FILE
 SESSION_COLOR_POOL = registry.SESSION_COLOR_POOL
 
 # Re-exported shared registry functions
@@ -150,12 +148,12 @@ def save_open_workspaces_snapshot(boss: Any) -> list[dict[str, Any]]:
             'ws_name': meta.get('ws_name') or ws_id,
             'os_window_group': os_wid,
         })
-    json_store.atomic_write_json(OPEN_WORKSPACES_FILE, {'version': 1, 'workspaces': items}, indent=2)
+    json_store.atomic_write_json(paths.open_workspaces_path(), {'version': 1, 'workspaces': items}, indent=2)
     return items
 
 
 def load_open_workspaces_snapshot() -> list[dict[str, Any]]:
-    data = json_store.read_json(OPEN_WORKSPACES_FILE)
+    data = json_store.read_json(paths.open_workspaces_path())
     if isinstance(data, dict):
         rows = data.get('workspaces')
         return rows if isinstance(rows, list) else []
@@ -163,9 +161,10 @@ def load_open_workspaces_snapshot() -> list[dict[str, Any]]:
 
 
 def clear_open_workspaces_snapshot() -> None:
+    p = paths.open_workspaces_path()
     with suppress(OSError):
-        if os.path.exists(OPEN_WORKSPACES_FILE):
-            os.unlink(OPEN_WORKSPACES_FILE)
+        if os.path.exists(p):
+            os.unlink(p)
 
 
 # --- Remote zmx session operations (safe ssh_argv + validated session names) ---

@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 from . import json_store
+from . import paths
 from . import ssh_util
 
 LOCAL_SESSION_KEY = '__local__'
@@ -58,11 +59,8 @@ ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
     'remote_cwd',
 ))
 
-STATE_DIR = os.path.expanduser('~/.local/state/kitty')
-OPEN_WORKSPACES_FILE = os.path.join(STATE_DIR, 'open-workspaces.json')
-SESSION_COLORS_FILE = os.path.join(STATE_DIR, 'session-colors.json')
-SESSION_ORDERS_FILE = os.path.join(STATE_DIR, 'session-orders.json')
 REGISTRY_SNAPSHOT_MAX_AGE_SECS = 60.0
+REGISTRY_HEARTBEAT_SECS = 25.0
 
 SESSION_COLOR_POOL: tuple[str, ...] = (
     'blue',
@@ -104,13 +102,22 @@ class _RegistryStore:
         self.attaching: set[tuple[str, str]] = set()
         self.snapshot_enabled: bool = True
         self.snapshot_dirty: bool = True
+        self.snapshot_last_write: float = 0.0
         self.quitting: bool = False
 
 
 def _migrate_store(prev: Any) -> _RegistryStore:
-    """Construct a fresh `_RegistryStore` and copy all known attributes from `prev` (C-3)."""
+    """Construct a fresh `_RegistryStore` and copy all known attributes from `prev` (C-3 / D-8)."""
     fresh = _RegistryStore()
-    if prev is not None and hasattr(prev, '__dict__'):
+    if prev is None or not hasattr(prev, '__dict__'):
+        return fresh
+    prev_lock = getattr(prev, 'lock', None)
+    if prev_lock is not None and hasattr(prev_lock, '__enter__'):
+        with prev_lock:
+            for k in list(fresh.__dict__.keys()):
+                if k in prev.__dict__:
+                    setattr(fresh, k, prev.__dict__[k])
+    else:
         for k in list(fresh.__dict__.keys()):
             if k in prev.__dict__:
                 setattr(fresh, k, prev.__dict__[k])
@@ -141,8 +148,12 @@ def mark_quitting() -> None:
 # --- Registry snapshot for out-of-process TUIs (kmux.py) ---
 
 def get_registry_snapshot_path(kitty_pid: int | None = None) -> str:
-    pid = int(kitty_pid) if kitty_pid is not None else os.getpid()
-    return os.path.join(STATE_DIR, f'registry-{pid}.json')
+    return paths.registry_snapshot_path(kitty_pid)
+
+
+def gc_stale_registry_snapshots() -> int:
+    """Remove leftover ``registry-<dead_pid>.json`` files from exited Kitty processes (D-8)."""
+    return paths.gc_dead_pid_files('registry-', '.json')
 
 
 def _mark_snapshot_dirty_locked() -> None:
@@ -150,12 +161,22 @@ def _mark_snapshot_dirty_locked() -> None:
         _STORE.snapshot_dirty = True
 
 
-def flush_registry_snapshot(*, force: bool = False, kitty_pid: int | None = None) -> bool:
-    """Atomically write Kitty's authoritative registry snapshot if dirty or `force=True`."""
+def flush_registry_snapshot(
+    *,
+    force: bool = False,
+    kitty_pid: int | None = None,
+    heartbeat_secs: float = REGISTRY_HEARTBEAT_SECS,
+) -> bool:
+    """Atomically write Kitty's authoritative registry snapshot if dirty, forced, or due for heartbeat."""
+    now = time.time()
     with _LOCK:
         if not _STORE.snapshot_enabled or _STORE.quitting:
             return False
-        if not force and not _STORE.snapshot_dirty:
+        heartbeat_due = (
+            heartbeat_secs > 0
+            and (_STORE.snapshot_last_write <= 0 or (now - _STORE.snapshot_last_write) >= heartbeat_secs)
+        )
+        if not force and not _STORE.snapshot_dirty and not heartbeat_due:
             return True
         ws_rows = [
             {
@@ -187,7 +208,7 @@ def flush_registry_snapshot(*, force: bool = False, kitty_pid: int | None = None
         'version': 1,
         'kitty_pid': int(kitty_pid) if kitty_pid is not None else os.getpid(),
         'session_token': token,
-        'updated_at': time.time(),
+        'updated_at': now,
         'workspaces': ws_rows,
         'panes': pane_rows,
     }
@@ -196,7 +217,10 @@ def flush_registry_snapshot(*, force: bool = False, kitty_pid: int | None = None
         payload,
         separators=(',', ':'),
     )
-    if not ok:
+    if ok:
+        with _LOCK:
+            _STORE.snapshot_last_write = now
+    else:
         with _LOCK:
             if not _STORE.quitting:
                 _STORE.snapshot_dirty = True
@@ -212,9 +236,10 @@ def read_registry_snapshot(
     kitty_pid: int | None = None,
     *,
     path: str | None = None,
+    expected_token: str | None = None,
     max_age_secs: float = REGISTRY_SNAPSHOT_MAX_AGE_SECS,
 ) -> dict[str, Any] | None:
-    """Read and validate freshness/ownership of Kitty's registry snapshot."""
+    """Read and validate freshness, PID, and optional session_token of Kitty's registry snapshot."""
     target = path or (get_registry_snapshot_path(kitty_pid) if kitty_pid is not None else '')
     if not target:
         return None
@@ -223,6 +248,10 @@ def read_registry_snapshot(
         return None
     if kitty_pid is not None and data.get('kitty_pid') != int(kitty_pid):
         return None
+    if expected_token:
+        tok = data.get('session_token')
+        if not isinstance(tok, str) or tok != expected_token:
+            return None
     if not isinstance(data.get('panes'), dict) or not isinstance(data.get('workspaces'), list):
         return None
     updated_at = data.get('updated_at')
@@ -297,6 +326,7 @@ def register_pane(
     is_placeholder: bool = False,
     ctl_host: str = '',
     wait_token: str = '',
+    pane_token: str = '',
 ) -> dict[str, Any]:
     """Register or update trusted identity for Kitty `window_id`."""
     wid = int(window_id)
@@ -315,12 +345,25 @@ def register_pane(
         'is_placeholder': bool(is_placeholder),
         'ctl_host': ch,
         'wait_token': (wait_token or '').strip(),
+        'pane_token': (pane_token or '').strip(),
     }
     with _LOCK:
         _STORE.unmanaged_panes.discard(wid)
         _STORE.panes[wid] = rec
         _mark_snapshot_dirty_locked()
         return dict(rec)
+
+
+def find_pane_by_token(pane_token: str) -> dict[str, Any] | None:
+    """Find a registered ephemeral pane by its unique ``KMUX_PANE_TOKEN``."""
+    tok = (pane_token or '').strip()
+    if not tok:
+        return None
+    with _LOCK:
+        for rec in _STORE.panes.values():
+            if rec.get('pane_token') == tok:
+                return dict(rec)
+    return None
 
 
 def update_pane_session(window_id: int, session: str) -> dict[str, Any] | None:
@@ -406,9 +449,10 @@ def transfer_panes_workspace(
                 eff_ws_id = (dst_ws_id or '').strip()
                 eff_ctl_host = prev.get('ctl_host', '')
                 eff_wait_tok = prev.get('wait_token', '')
+                eff_pane_tok = prev.get('pane_token', '')
                 eff_placeholder = bool(prev.get('is_placeholder', ident.get('is_placeholder', False) if ident else False))
                 # Do NOT write empty identity records for plain local windows (C-6)
-                if not (eff_host or eff_sess or eff_ws_id or eff_ctl_host or eff_wait_tok or eff_placeholder):
+                if not (eff_host or eff_sess or eff_ws_id or eff_ctl_host or eff_wait_tok or eff_pane_tok or eff_placeholder):
                     _STORE.panes.pop(iwid, None)
                 else:
                     _STORE.unmanaged_panes.discard(iwid)
@@ -421,6 +465,7 @@ def transfer_panes_workspace(
                         'is_placeholder': eff_placeholder,
                         'ctl_host': eff_ctl_host,
                         'wait_token': eff_wait_tok,
+                        'pane_token': eff_pane_tok,
                     }
 
             uv_w = getattr(w, 'user_vars', None)
@@ -641,6 +686,7 @@ def register_os_window_workspace(
     owner_host: str,
     generation: int = 1,
     next_pane_seq: int = 2,
+    rev: int = 0,
     detached: bool = False,
     detaching: bool = False,
     taken_over_by: str = '',
@@ -662,6 +708,7 @@ def register_os_window_workspace(
             'owner_host': owner_host,
             'generation': int(generation),
             'next_pane_seq': int(next_pane_seq),
+            'rev': max(0, int(rev)),
             'detached': bool(detached),
             'detaching': bool(detaching),
             'taken_over_by': taken_over_by,
@@ -819,6 +866,28 @@ def allocate_next_pane_seq(os_wid: int, session_name: str | None = None) -> int:
         return seq
 
 
+def update_workspace_rev(os_wid: int, rev: int, session_name: str | None = None) -> int:
+    with _LOCK:
+        key = _resolve_key_locked(os_wid, session_name)
+        meta = _STORE.workspaces.get(key) if key is not None else None
+        if not meta:
+            return max(0, int(rev))
+        new_rev = max(int(meta.get('rev') or 0), int(rev))
+        meta['rev'] = new_rev
+        return new_rev
+
+
+def bump_workspace_rev(os_wid: int, session_name: str | None = None) -> int:
+    with _LOCK:
+        key = _resolve_key_locked(os_wid, session_name)
+        meta = _STORE.workspaces.get(key) if key is not None else None
+        if not meta:
+            return 1
+        new_rev = max(0, int(meta.get('rev') or 0)) + 1
+        meta['rev'] = new_rev
+        return new_rev
+
+
 def mark_os_window_detached(
     os_wid: int,
     new_owner_host: str = '',
@@ -935,13 +1004,14 @@ def clear_ws_owners_cache() -> None:
 # --- Session colors ---
 
 def _load_session_colors_locked() -> None:
+    colors_file = paths.session_colors_path()
     try:
-        mtime = os.stat(SESSION_COLORS_FILE).st_mtime
+        mtime = os.stat(colors_file).st_mtime
     except OSError:
         return
     if mtime == _STORE.session_colors_mtime:
         return
-    data = json_store.read_json(SESSION_COLORS_FILE)
+    data = json_store.read_json(colors_file)
     if isinstance(data, dict):
         cleaned = {
             str(k).strip(): str(v).strip().lower()
@@ -954,9 +1024,10 @@ def _load_session_colors_locked() -> None:
 
 
 def _save_session_colors_locked() -> None:
-    if json_store.atomic_write_json(SESSION_COLORS_FILE, _STORE.session_colors, indent=2, sort_keys=True):
+    colors_file = paths.session_colors_path()
+    if json_store.atomic_write_json(colors_file, _STORE.session_colors, indent=2, sort_keys=True):
         with suppress(OSError):
-            _STORE.session_colors_mtime = os.stat(SESSION_COLORS_FILE).st_mtime
+            _STORE.session_colors_mtime = os.stat(colors_file).st_mtime
 
 
 def get_session_color(session_name: str | None) -> str | None:
@@ -1021,7 +1092,7 @@ def _load_session_orders_locked() -> None:
     if _STORE.session_orders_loaded:
         return
     _STORE.session_orders_loaded = True
-    data = json_store.read_json(SESSION_ORDERS_FILE)
+    data = json_store.read_json(paths.session_orders_path())
     if isinstance(data, dict):
         for k, v in data.items():
             if str(k).isdigit() and isinstance(v, list):
@@ -1030,12 +1101,12 @@ def _load_session_orders_locked() -> None:
 
 def _save_session_orders_locked() -> None:
     payload = {str(k): list(v) for k, v in _STORE.session_orders.items() if v}
-    json_store.atomic_write_json(SESSION_ORDERS_FILE, payload, separators=(',', ':'))
+    json_store.atomic_write_json(paths.session_orders_path(), payload, separators=(',', ':'))
 
 
 def load_session_orders_disk() -> dict[int, list[str]]:
     out: dict[int, list[str]] = {}
-    data = json_store.read_json(SESSION_ORDERS_FILE)
+    data = json_store.read_json(paths.session_orders_path())
     if isinstance(data, dict):
         for k, v in data.items():
             if str(k).isdigit() and isinstance(v, list):
@@ -1106,4 +1177,5 @@ def reset_for_tests(*, disable_snapshots: bool = True) -> None:
         _STORE.attaching.clear()
         _STORE.snapshot_enabled = not disable_snapshots
         _STORE.snapshot_dirty = True
+        _STORE.snapshot_last_write = 0.0
         _STORE.quitting = False

@@ -210,9 +210,8 @@ class TestRegistryAndContext(unittest.TestCase):
 
             th = _threading.Thread(target=_accept, daemon=True)
             th.start()
-            with _mock.patch.object(ctl_server, 'STATE_DIR', td):
-                with _mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '42', 'KITTY_PID': '77777'}):
-                    ok, err = ctl_server.send_local_signal('reconnect_host', 'devbox')
+            with _mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KITTY_WINDOW_ID': '42', 'KITTY_PID': '77777'}):
+                ok, err = ctl_server.send_local_signal('reconnect_host', 'devbox')
             th.join(timeout=2.0)
 
         self.assertTrue(ok, msg=err)

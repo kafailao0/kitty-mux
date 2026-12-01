@@ -71,10 +71,10 @@ if status is-interactive
         end
     end
 
-    # Quick shpool session aliases
-    alias spls='shpool list'
-    alias spkill='shpool kill'
-    alias spdetach='shpool detach'
+    # Quick zmx session aliases
+    alias spls='zmx list'
+    alias spkill='zmx kill'
+    alias spdetach='zmx detach'
 
     # Report context immediately on shell startup
     __kitty_report_mux_context

@@ -18,6 +18,7 @@ import os
 from typing import Any, Sequence
 
 from . import ssh_util
+from . import zmx
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _SSH_SCRIPT_REALPATH = os.path.realpath(os.path.join(_PKG_DIR, 'ssh.py'))
@@ -52,12 +53,8 @@ def _is_python_executable(arg0: str) -> bool:
 
 def _is_our_ssh_script(arg: str) -> bool:
     base = os.path.basename(arg)
-    if base == 'shpool_ssh.py':
-        return True
     if base != 'ssh.py':
         return False
-    if 'kitty_mux' in arg or 'kitty_shpool' in arg:
-        return True
     try:
         return os.path.realpath(arg) == _SSH_SCRIPT_REALPATH
     except OSError:
@@ -67,8 +64,6 @@ def _is_our_ssh_script(arg: str) -> bool:
 def _is_our_reattach_script(arg: str) -> bool:
     if os.path.basename(arg) != 'reattach.py':
         return False
-    if 'kitty_mux' in arg or 'kitty_shpool' in arg:
-        return True
     try:
         return os.path.realpath(arg) == _REATTACH_SCRIPT_REALPATH
     except OSError:
@@ -147,6 +142,10 @@ def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
 
     if host and not ssh_util.is_local_host(host) and not ssh_util.is_valid_host(host):
         host = None
+    if session is not None and not zmx.is_valid_session_name(session):
+        session = None
+    if ws_id is not None and not zmx.is_valid_ws_id(ws_id):
+        ws_id = None
     if host and not session and not auto:
         session = 'main'
     return {
@@ -200,6 +199,8 @@ def parse_reattach_argv(args: Sequence[str]) -> dict[str, Any] | None:
     if not ws_name and len(pos) >= 3:
         ws_name = pos[2]
     if not host or not ws_id:
+        return None
+    if not zmx.is_valid_ws_id(ws_id):
         return None
     if not ssh_util.is_local_host(host) and not ssh_util.is_valid_host(host):
         return None

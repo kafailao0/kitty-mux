@@ -58,8 +58,15 @@ def _zmx_env() -> dict[str, str]:
     return env
 
 
+def _kitty_state_dir() -> str:
+    override = (os.environ.get('KITTY_MUX_STATE_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser('~/.local/state/kitty')
+
+
 def _candidate_ctl_socks() -> list[str]:
-    """Return candidate ctl socket paths ordered best-first (newest mtime + int PID, never string-sorted)."""
+    """Return candidate ctl socket paths ordered best-first (newest mtime + int PID, never cross-instance when KITTY_PID known)."""
     cands: list[str] = []
     seen: set[str] = set()
 
@@ -75,8 +82,9 @@ def _candidate_ctl_socks() -> list[str]:
     if runtime_dir:
         _add(os.path.join(runtime_dir, 'kmux-ctl.sock'))
 
-    # Local Kitty fallback: prefer exact KITTY_PID / KITTY_LISTEN_ON, then newest-first by (mtime, int_pid)
-    kitty_state = os.path.expanduser('~/.local/state/kitty')
+    # Local Kitty fallback: when KITTY_PID / KITTY_LISTEN_ON identifies our instance,
+    # NEVER silently fall through to another Kitty instance's socket (D-4).
+    kitty_state = _kitty_state_dir()
     kpid = (os.environ.get('KITTY_PID') or '').strip()
     if not kpid.isdigit():
         import re as _re
@@ -84,15 +92,16 @@ def _candidate_ctl_socks() -> list[str]:
         kpid = m.group(1) if m else ''
     if kpid.isdigit():
         _add(os.path.join(kitty_state, f'kmux-ctl-{kpid}-local.sock'))
+        return cands
 
     local_socks = glob.glob(os.path.join(kitty_state, 'kmux-ctl-*-local.sock'))
+
     def _sort_key(p: str) -> tuple[float, int]:
         try:
             mt = os.path.getmtime(p)
         except OSError:
             mt = 0.0
         base = os.path.basename(p)
-        # kmux-ctl-<pid>-local.sock
         parts = base.split('-')
         pid_num = int(parts[2]) if len(parts) >= 4 and parts[2].isdigit() else 0
         return (mt, pid_num)
@@ -114,10 +123,13 @@ def _default_ctl_sock() -> str:
 
 
 def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -> dict[str, Any]:
-    paths = [sock_path] if sock_path else _candidate_ctl_socks()
-    if not paths:
+    paths_list = [sock_path] if sock_path else _candidate_ctl_socks()
+    if not paths_list:
         return {'ok': False, 'error': f'kmux-ctl socket not found ({_default_ctl_sock()})'}
     req = dict(req)
+    pane_tok = (os.environ.get('KMUX_PANE_TOKEN') or '').strip()
+    if pane_tok and 'caller_token' not in req:
+        req['caller_token'] = pane_tok
     if 'caller_session' not in req:
         cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
         if cur_sess:
@@ -126,19 +138,27 @@ def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -
         cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
         if cur_ws:
             req['caller_ws_id'] = cur_ws
-    if 'caller_wid' not in req:
-        cwid = (os.environ.get('KMUX_CALLER_WID') or os.environ.get('KITTY_WINDOW_ID') or '').strip()
+    # Only send KITTY_WINDOW_ID when neither pane_token nor zmx session is present (D-3)
+    if 'caller_wid' not in req and not req.get('caller_token') and not req.get('caller_session'):
+        cwid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
         if cwid.isdigit():
             req['caller_wid'] = int(cwid)
+
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
     last_err = 'no reachable kmux-ctl socket'
-    for path in paths:
+    for path in paths_list:
         if not os.path.exists(path):
             continue
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
+            s.settimeout(timeout)
+            try:
                 s.connect(path)
+            except OSError as err:
+                # Only fall through to next candidate socket on connect() failure (D-4)
+                last_err = f'{path}: {err}'
+                continue
+            try:
                 s.sendall(raw)
                 buf = b''
                 while b'\n' not in buf and len(buf) < 1048576:
@@ -146,16 +166,20 @@ def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -
                     if not chunk:
                         break
                     buf += chunk
+            except OSError as err:
+                return {'ok': False, 'error': f'{path}: {err}'}
             line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
             if not line:
                 return {'ok': False, 'error': 'empty response from Kitty'}
             data = json.loads(line)
             return data if isinstance(data, dict) else {'ok': True, 'result': data}
-        except OSError as err:
-            last_err = f'{path}: {err}'
-            continue
         except Exception as err:
             return {'ok': False, 'error': str(err)}
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
     return {'ok': False, 'error': last_err}
 
 

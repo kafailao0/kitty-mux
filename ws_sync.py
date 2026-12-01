@@ -1,0 +1,629 @@
+"""Importable workspace save/sync & durable auto-reattach pipeline (P0-5 / P0-6).
+
+Shared by BOTH ``watcher.py`` and ``kitten.py`` (fixing the broken
+``sys.modules.get('kitty_mux.watcher')`` lookup because Kitty loads watcher
+files via ``runpy.run_path``).
+
+Guarantees:
+  - Single-flight, latest-wins per-workspace saver:
+      * Trailing debounce (1.5 s) + max-wait cap (6.0 s) so frequent spinner
+        title changes cannot starve saves.
+      * Signature is recorded ONLY after remote save succeeds.
+      * Exponential backoff retry on transient SSH/network failures.
+      * Monotonic ``rev`` tracking prevents out-of-order saves.
+      * Synchronous ``flush_workspace_save`` / ``flush_all_saves`` for detach
+        and ``on_quit``.
+  - Durable desired-set open-workspaces snapshot:
+      * Mutated only on explicit register/unregister/permanent-missing, NEVER
+        deleted before auto-reattach claims finish.
+      * Auto-reattach retries with exponential backoff and user notifications.
+  - Overlapping attach guard via ``registry.mark_attaching`` + callback re-check.
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import json
+import os
+import threading
+import time
+from typing import Any
+
+from . import json_store
+from . import mainthread
+from . import paths
+from . import plugins
+from . import registry
+
+DEBOUNCE_SECS = 1.5
+MAX_WAIT_SECS = 6.0
+SAVE_BACKOFF_SECS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0)
+REATTACH_BACKOFF_SECS: tuple[float, ...] = (3.0, 6.0, 12.0, 24.0, 45.0, 60.0)
+REATTACH_MAX_ATTEMPTS = 8
+
+
+class _SaveSlot:
+    __slots__ = (
+        'dirty',
+        'first_dirty_at',
+        'last_dirty_at',
+        'inflight',
+        'last_saved_sig',
+        'backoff_until',
+        'consecutive_failures',
+    )
+
+    def __init__(self) -> None:
+        self.dirty: bool = False
+        self.first_dirty_at: float = 0.0
+        self.last_dirty_at: float = 0.0
+        self.inflight: bool = False
+        self.last_saved_sig: str = ''
+        self.backoff_until: float = 0.0
+        self.consecutive_failures: int = 0
+
+
+class _ReattachEntry:
+    __slots__ = ('host', 'ws_id', 'ws_name', 'os_window_group', 'attempts', 'next_try_at', 'notified_failure')
+
+    def __init__(self, host: str, ws_id: str, ws_name: str, os_window_group: int) -> None:
+        self.host = host
+        self.ws_id = ws_id
+        self.ws_name = ws_name or ws_id
+        self.os_window_group = os_window_group
+        self.attempts = 0
+        self.next_try_at = 0.0
+        self.notified_failure = False
+
+
+class _WsSyncStore:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.slots: dict[tuple[str, str], _SaveSlot] = {}
+        self.pending_reattach: dict[tuple[str, str], _ReattachEntry] = {}
+        self.reattach_group_os_wids: dict[int, int] = {}
+        self.reattach_initialized: bool = False
+
+
+def _migrate_store(prev: Any) -> _WsSyncStore:
+    fresh = _WsSyncStore()
+    if prev is None or not hasattr(prev, '__dict__'):
+        return fresh
+    prev_lock = getattr(prev, 'lock', None)
+    if prev_lock is not None and hasattr(prev_lock, '__enter__'):
+        with prev_lock:
+            for k in list(fresh.__dict__.keys()):
+                if k in prev.__dict__:
+                    setattr(fresh, k, prev.__dict__[k])
+    else:
+        for k in list(fresh.__dict__.keys()):
+            if k in prev.__dict__:
+                setattr(fresh, k, prev.__dict__[k])
+    return fresh
+
+
+_STORE: _WsSyncStore = _migrate_store(globals().get('_STORE'))
+_LOCK = _STORE.lock
+
+
+def _ws_key(host: str, ws_id: str) -> tuple[str, str]:
+    return ((host or '').strip(), (ws_id or '').strip())
+
+
+def _slot_for_locked(host: str, ws_id: str) -> _SaveSlot:
+    key = _ws_key(host, ws_id)
+    slot = _STORE.slots.get(key)
+    if slot is None:
+        slot = _SaveSlot()
+        _STORE.slots[key] = slot
+    return slot
+
+
+def compute_payload_sig(payload: dict[str, Any]) -> str:
+    """Stable content signature excluding volatile timestamps/rev."""
+    snap = {
+        'id': payload.get('id'),
+        'name': payload.get('name'),
+        'next_pane_seq': payload.get('next_pane_seq'),
+        'active_tab_idx': payload.get('active_tab_idx'),
+        'tabs': payload.get('tabs'),
+    }
+    return json.dumps(snap, sort_keys=True, separators=(',', ':'))
+
+
+def schedule_save(
+    boss: Any,
+    os_wid: int | None,
+    *,
+    session_name: str | None = None,
+    host: str = '',
+    ws_id: str = '',
+) -> bool:
+    """Mark a workspace dirty for single-flight debounced + max-wait saving."""
+    if not (host and ws_id):
+        if os_wid is None:
+            return False
+        meta = registry.get_os_window_workspace(os_wid, session_name=session_name)
+        if not meta or meta.get('detached') or meta.get('detaching'):
+            return False
+        host = str(meta.get('host') or '')
+        ws_id = str(meta.get('ws_id') or '')
+    if not host or not ws_id:
+        return False
+
+    now = time.monotonic()
+    with _LOCK:
+        slot = _slot_for_locked(host, ws_id)
+        if not slot.dirty:
+            slot.first_dirty_at = now
+        slot.dirty = True
+        slot.last_dirty_at = now
+    return True
+
+
+def reset_saved_sig(host: str, ws_id: str) -> None:
+    """Clear cached save signature (e.g., after reattach or transfer)."""
+    key = _ws_key(host, ws_id)
+    with _LOCK:
+        slot = _STORE.slots.get(key)
+        if slot is not None:
+            slot.last_saved_sig = ''
+            slot.consecutive_failures = 0
+            slot.backoff_until = 0.0
+
+
+def clear_workspace(host: str, ws_id: str) -> None:
+    key = _ws_key(host, ws_id)
+    with _LOCK:
+        _STORE.slots.pop(key, None)
+
+
+def _find_live_meta_and_tm(boss: Any, host: str, ws_id: str) -> tuple[dict[str, Any] | None, Any]:
+    loc = registry.find_workspace(host, ws_id)
+    if loc is None:
+        return (None, None)
+    os_wid, sname = loc
+    meta = registry.get_os_window_workspace(os_wid, session_name=sname)
+    if not meta or meta.get('detached') or meta.get('detaching'):
+        return (None, None)
+    tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid) if boss is not None else None
+    if tm is None:
+        return (None, None)
+    return (meta, tm)
+
+
+def _apply_save_result_on_main(
+    boss: Any,
+    host: str,
+    ws_id: str,
+    sig: str,
+    ok: bool,
+    data: dict[str, Any],
+    err: str,
+) -> bool:
+    key = _ws_key(host, ws_id)
+    loc = registry.find_workspace(host, ws_id)
+    os_wid, sname = loc if loc is not None else (None, None)
+    now = time.monotonic()
+
+    if ok:
+        with _LOCK:
+            slot = _slot_for_locked(host, ws_id)
+            slot.inflight = False
+            slot.last_saved_sig = sig
+            slot.consecutive_failures = 0
+            slot.backoff_until = 0.0
+        if os_wid is not None and sname:
+            if isinstance(data.get('rev'), int):
+                registry.update_workspace_rev(os_wid, data['rev'], session_name=sname)
+            srv_name = str(data.get('name') or '').strip()
+            if srv_name:
+                if registry.update_os_window_workspace_name(os_wid, srv_name, session_name=sname):
+                    with suppress(Exception):
+                        plugins.mark_tab_bars_dirty(boss)
+        return True
+
+    if err == 'taken_over':
+        with _LOCK:
+            _STORE.slots.pop(key, None)
+        if os_wid is not None and sname and boss is not None:
+            from . import mux as shpool_mux
+            from . import state as shpool_state
+            meta = registry.get_os_window_workspace(os_wid, session_name=sname) or {}
+            ws_name = str(meta.get('ws_name') or ws_id)
+            new_owner_host = str(data.get('owner_host') or 'another client')
+            shpool_mux.transition_os_window_to_taken_over(
+                boss, os_wid, host, ws_id, ws_name, new_owner_host, shpool_state
+            )
+        return False
+
+    if err == 'stale_rev':
+        if os_wid is not None and sname and isinstance(data.get('rev'), int):
+            registry.update_workspace_rev(os_wid, data['rev'], session_name=sname)
+        with _LOCK:
+            slot = _slot_for_locked(host, ws_id)
+            slot.inflight = False
+            slot.dirty = True
+            if slot.first_dirty_at <= 0:
+                slot.first_dirty_at = now
+            slot.last_dirty_at = now
+            slot.backoff_until = now + 0.5
+        return False
+
+    # Transient failure: DO NOT record last_saved_sig; retry with exponential backoff (P0-6)
+    with _LOCK:
+        slot = _slot_for_locked(host, ws_id)
+        slot.inflight = False
+        slot.dirty = True
+        if slot.first_dirty_at <= 0:
+            slot.first_dirty_at = now
+        slot.consecutive_failures += 1
+        idx = min(slot.consecutive_failures - 1, len(SAVE_BACKOFF_SECS) - 1)
+        slot.backoff_until = now + SAVE_BACKOFF_SECS[idx]
+    return False
+
+
+def process_save_tick(boss: Any, *, now: float | None = None) -> int:
+    """Inspect all dirty save slots and launch single-flight async saves when due."""
+    if boss is None:
+        return 0
+    from . import mux as shpool_mux
+
+    t_now = time.monotonic() if now is None else float(now)
+    due_keys: list[tuple[str, str]] = []
+    with _LOCK:
+        for key, slot in list(_STORE.slots.items()):
+            if not slot.dirty or slot.inflight:
+                continue
+            if t_now < slot.backoff_until:
+                continue
+            retry_ready = slot.consecutive_failures > 0 and t_now >= slot.backoff_until
+            quiet_ready = (t_now - slot.last_dirty_at) >= DEBOUNCE_SECS
+            max_wait_hit = slot.first_dirty_at > 0 and (t_now - slot.first_dirty_at) >= MAX_WAIT_SECS
+            if retry_ready or quiet_ready or max_wait_hit:
+                due_keys.append(key)
+
+    launched = 0
+    for host, ws_id in due_keys:
+        meta, tm = _find_live_meta_and_tm(boss, host, ws_id)
+        if meta is None or tm is None:
+            with _LOCK:
+                slot = _STORE.slots.get((host, ws_id))
+                if slot is not None:
+                    slot.dirty = False
+            continue
+
+        payload = shpool_mux.serialize_tab_manager_to_workspace(tm, meta)
+        if payload is None:
+            with _LOCK:
+                slot = _STORE.slots.get((host, ws_id))
+                if slot is not None:
+                    slot.dirty = False
+                    slot.first_dirty_at = 0.0
+            continue
+
+        sig = compute_payload_sig(payload)
+        with _LOCK:
+            slot = _slot_for_locked(host, ws_id)
+            if slot.inflight:
+                continue
+            if sig == slot.last_saved_sig and slot.consecutive_failures == 0:
+                slot.dirty = False
+                slot.first_dirty_at = 0.0
+                continue
+            slot.inflight = True
+            slot.dirty = False
+            slot.first_dirty_at = 0.0
+
+        client_id = str(meta.get('client_id') or '')
+
+        def _worker(h: str = host, p: dict[str, Any] = payload, cid: str = client_id) -> tuple[bool, dict[str, Any], str]:
+            return shpool_mux.save_workspace(h, p, cid, timeout=4.0, batch_mode=True)
+
+        def _on_done(
+            res: tuple[bool, dict[str, Any], str] | None,
+            exc: BaseException | None,
+            h: str = host,
+            wid: str = ws_id,
+            s: str = sig,
+        ) -> None:
+            if exc is not None or res is None:
+                _apply_save_result_on_main(boss, h, wid, s, False, {}, str(exc or 'save error'))
+                return
+            ok, data, err = res
+            _apply_save_result_on_main(boss, h, wid, s, ok, data, err)
+
+        mainthread.run_async(_worker, _on_done, name=f'kitty-mux-save-{ws_id}')
+        launched += 1
+    return launched
+
+
+def flush_workspace_save(
+    boss: Any,
+    os_wid: int,
+    *,
+    session_name: str | None = None,
+    timeout: float = 4.0,
+) -> bool:
+    """Synchronously serialize and save one workspace (used before detach / move / quit)."""
+    if boss is None:
+        return False
+    from . import mux as shpool_mux
+
+    meta = registry.get_os_window_workspace(os_wid, session_name=session_name)
+    if not meta or meta.get('detached'):
+        return False
+    tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid)
+    if tm is None:
+        return False
+    payload = shpool_mux.serialize_tab_manager_to_workspace(tm, meta)
+    if payload is None:
+        return False
+
+    host = str(meta.get('host') or '')
+    ws_id = str(meta.get('ws_id') or '')
+    client_id = str(meta.get('client_id') or '')
+    sig = compute_payload_sig(payload)
+    with _LOCK:
+        slot = _slot_for_locked(host, ws_id)
+        if sig == slot.last_saved_sig and not slot.dirty and slot.consecutive_failures == 0:
+            return True
+    ok, data, err = shpool_mux.save_workspace(host, payload, client_id, timeout=timeout, batch_mode=True)
+    return _apply_save_result_on_main(boss, host, ws_id, sig, ok, data, err)
+
+
+def flush_all_saves(boss: Any, *, timeout: float = 3.0) -> int:
+    """Synchronously flush all attached workspaces (called on Kitty ``on_quit``)."""
+    if boss is None:
+        return 0
+    flushed = 0
+    for (os_wid, sname), meta in list(registry.all_workspaces().items()):
+        if meta.get('detached'):
+            continue
+        with suppress(Exception):
+            if flush_workspace_save(boss, os_wid, session_name=sname, timeout=timeout):
+                flushed += 1
+    return flushed
+
+
+# --- Durable desired-set open-workspaces snapshot & auto-reattach ---
+
+def _read_desired_open_workspaces() -> list[dict[str, Any]]:
+    data = json_store.read_json(paths.open_workspaces_path())
+    if not isinstance(data, dict):
+        return []
+    rows = data.get('workspaces')
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        host = str(row.get('host') or '').strip()
+        ws_id = str(row.get('ws_id') or '').strip()
+        if not host or not ws_id:
+            continue
+        out.append({
+            'host': host,
+            'ws_id': ws_id,
+            'ws_name': str(row.get('ws_name') or ws_id).strip(),
+            'os_window_group': int(row.get('os_window_group') or 0) if not isinstance(row.get('os_window_group'), bool) else 0,
+        })
+    return out
+
+
+def _write_desired_open_workspaces(rows: list[dict[str, Any]]) -> None:
+    json_store.atomic_write_json(
+        paths.open_workspaces_path(),
+        {'version': 1, 'workspaces': rows},
+        indent=2,
+    )
+
+
+def save_desired_open_workspaces() -> list[dict[str, Any]]:
+    """Persist the durable desired set = currently open attached workspaces UNION pending auto-reattach."""
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for (os_wid, _sname), meta in registry.all_workspaces().items():
+        if meta.get('detached'):
+            continue
+        host = str(meta.get('host') or '').strip()
+        ws_id = str(meta.get('ws_id') or '').strip()
+        if not host or not ws_id or (host, ws_id) in seen:
+            continue
+        seen.add((host, ws_id))
+        items.append({
+            'host': host,
+            'ws_id': ws_id,
+            'ws_name': str(meta.get('ws_name') or ws_id),
+            'os_window_group': int(os_wid),
+        })
+    with _LOCK:
+        for entry in _STORE.pending_reattach.values():
+            key = (entry.host, entry.ws_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({
+                'host': entry.host,
+                'ws_id': entry.ws_id,
+                'ws_name': entry.ws_name,
+                'os_window_group': entry.os_window_group,
+            })
+    _write_desired_open_workspaces(items)
+    return items
+
+
+def begin_startup_auto_reattach(boss: Any) -> int:
+    """Load the durable desired set into pending auto-reattach (WITHOUT deleting the file, P0-6)."""
+    with _LOCK:
+        if _STORE.reattach_initialized:
+            return len(_STORE.pending_reattach)
+        _STORE.reattach_initialized = True
+        rows = _read_desired_open_workspaces()
+        for row in rows:
+            key = _ws_key(row['host'], row['ws_id'])
+            if registry.find_workspace(row['host'], row['ws_id']) is not None:
+                continue
+            _STORE.pending_reattach[key] = _ReattachEntry(
+                host=row['host'],
+                ws_id=row['ws_id'],
+                ws_name=row['ws_name'],
+                os_window_group=row['os_window_group'],
+            )
+    process_auto_reattach_tick(boss)
+    with _LOCK:
+        return len(_STORE.pending_reattach)
+
+
+def _drop_pending_reattach(host: str, ws_id: str, *, persist: bool = False) -> None:
+    with _LOCK:
+        _STORE.pending_reattach.pop(_ws_key(host, ws_id), None)
+    if persist:
+        save_desired_open_workspaces()
+
+
+def process_auto_reattach_tick(boss: Any, *, now: float | None = None) -> int:
+    """Retry any pending auto-reattach workspaces whose backoff window has elapsed (P0-6)."""
+    if boss is None:
+        return 0
+    from . import mux as shpool_mux
+    from . import state as shpool_state
+
+    t_now = time.monotonic() if now is None else float(now)
+    due: list[_ReattachEntry] = []
+    with _LOCK:
+        for key, entry in list(_STORE.pending_reattach.items()):
+            if registry.find_workspace(entry.host, entry.ws_id) is not None:
+                _STORE.pending_reattach.pop(key, None)
+                continue
+            if entry.attempts >= REATTACH_MAX_ATTEMPTS:
+                continue
+            if t_now >= entry.next_try_at:
+                due.append(entry)
+
+    launched = 0
+    client_id, owner_host = registry.get_client_identity()
+    for entry in due:
+        if not registry.mark_attaching(entry.host, entry.ws_id):
+            continue
+        entry.attempts += 1
+        idx = min(entry.attempts - 1, len(REATTACH_BACKOFF_SECS) - 1)
+        entry.next_try_at = t_now + REATTACH_BACKOFF_SECS[idx]
+
+        def _worker(
+            h: str = entry.host,
+            wid: str = entry.ws_id,
+            cid: str = client_id,
+            oh: str = owner_host,
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            return shpool_mux.claim_workspace(h, wid, client_id=cid, owner_host=oh, timeout=8.0)
+
+        def _on_done(
+            res: tuple[dict[str, Any] | None, str | None] | None,
+            exc: BaseException | None,
+            ent: _ReattachEntry = entry,
+        ) -> None:
+            try:
+                if exc is not None or res is None:
+                    ws_data, err = None, str(exc or 'auto-reattach error')
+                else:
+                    ws_data, err = res
+
+                if ws_data is not None:
+                    # Re-check in case user manually attached while our claim was in flight (P0-6)
+                    if registry.find_workspace(ent.host, ent.ws_id) is not None:
+                        _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                        return
+                    target_os_wid: int | None = None
+                    with _LOCK:
+                        if ent.os_window_group and ent.os_window_group in _STORE.reattach_group_os_wids:
+                            cand = _STORE.reattach_group_os_wids[ent.os_window_group]
+                            if cand in (getattr(boss, 'os_window_map', None) or {}):
+                                target_os_wid = cand
+                    if target_os_wid is None:
+                        active_tm = getattr(boss, 'active_tab_manager', None)
+                        if active_tm is not None:
+                            target_os_wid = getattr(active_tm, 'os_window_id', None)
+
+                    if target_os_wid is not None:
+                        opened_ok = shpool_mux.open_workspace_in_os_window(
+                            boss,
+                            target_os_wid,
+                            ent.host,
+                            ws_data,
+                            shpool_state,
+                            client_id=client_id,
+                            owner_host=owner_host,
+                        )
+                        new_owid: int | None = target_os_wid if opened_ok else None
+                    else:
+                        new_owid = shpool_mux.open_workspace_in_new_os_window(
+                            boss,
+                            ent.host,
+                            ws_data,
+                            shpool_state,
+                            client_id=client_id,
+                            owner_host=owner_host,
+                        )
+                    if new_owid is not None:
+                        with _LOCK:
+                            if ent.os_window_group:
+                                _STORE.reattach_group_os_wids[ent.os_window_group] = new_owid
+                        _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                        with suppress(Exception):
+                            shpool_state.sync_tab_bar_filter(boss)
+                    else:
+                        if not ent.notified_failure:
+                            ent.notified_failure = True
+                            plugins.notify(
+                                boss,
+                                'Workspace auto-reattach',
+                                f'Failed to open {ent.host}:{ent.ws_name}; will retry',
+                            )
+                    return
+
+                err_str = str(err or '')
+                # Permanent failure: remove from pending and desired set
+                if err_str == 'not_found' or err_str.startswith('invalid_manifest'):
+                    _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                    plugins.notify(
+                        boss,
+                        'Workspace auto-reattach',
+                        f'Skipped {ent.host}:{ent.ws_name}: {err_str}',
+                    )
+                    return
+
+                # Transient failure (network/VPN not up yet): keep in durable snapshot and retry!
+                if not ent.notified_failure:
+                    ent.notified_failure = True
+                    plugins.notify(
+                        boss,
+                        'Workspace auto-reattach',
+                        f'Waiting for {ent.host}:{ent.ws_name} ({err_str or "unreachable"}); will retry',
+                    )
+                elif ent.attempts >= REATTACH_MAX_ATTEMPTS:
+                    plugins.notify(
+                        boss,
+                        'Workspace auto-reattach',
+                        f'Could not reach {ent.host}:{ent.ws_name} after {ent.attempts} tries; attach manually when online',
+                    )
+            finally:
+                registry.clear_attaching(ent.host, ent.ws_id)
+
+        mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reattach-{entry.ws_id}')
+        launched += 1
+    return launched
+
+
+def pending_reattach_count() -> int:
+    with _LOCK:
+        return len(_STORE.pending_reattach)
+
+
+def reset_for_tests() -> None:
+    with _LOCK:
+        _STORE.slots.clear()
+        _STORE.pending_reattach.clear()
+        _STORE.reattach_group_os_wids.clear()
+        _STORE.reattach_initialized = False

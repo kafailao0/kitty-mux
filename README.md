@@ -196,7 +196,7 @@ Source the companion script for your shell (on both local and remote hosts) to r
    }
    ```
 
-3. **Enable shell integration** (above) so `KITTY_TTY` is exported — this allows detached `agy` hook processes (and remote SSH/`shpool` sessions) to write OSC sequences back to the exact owning Kitty pane.
+3. **Enable shell integration** (above) so `KITTY_TTY` is exported — this allows detached `agy` hook processes (and remote SSH/`zmx` sessions) to write OSC sequences back to the exact owning Kitty pane.
 
 > **Using another AI CLI (Claude Code, Codex, etc.)?** Any tool can participate in `kitty-mux` tab badges by emitting `OSC 1337 SetUserVar=agent_status=<base64(running|idle|needs_input|done|error)>` terminated with ST (`\x1b\\`).
 
@@ -206,7 +206,7 @@ Source the companion script for your shell (on both local and remote hosts) to r
 
 ```bash
 kmux                              # Open interactive Workspace TUI
-kmux local                        # Open Workspace TUI for this machine (local shpool)
+kmux local                        # Open Workspace TUI for this machine (local zmx)
 kmux local ls                     # List local workspaces on this machine
 kmux devbox                       # Open Workspace TUI for SSH host "devbox"
 kmux devbox ls                    # List workspaces on devbox

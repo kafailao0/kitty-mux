@@ -119,27 +119,30 @@ class TestBatch1c(unittest.TestCase):
             # Even when $KITTY_PID is the panel's own PID (11111), explicit registry_file + parent_kitty_pid=9999 hits!
             with mock.patch.dict(os.environ, {'KITTY_PID': '11111'}):
                 with mock.patch.object(kmux.subprocess, 'run', return_value=fake_ls):
-                    groups, err = kmux.query_host_tree(
+                    groups, err, warn = kmux.query_host_tree(
                         current_os_wid=7,
                         registry_file=snap_path,
+                        registry_token='tok1',
                         parent_kitty_pid=9999,
                     )
             self.assertIsNone(err)
+            self.assertIsNone(warn)
             sessions = [s for g in groups for s in g.get('sessions', [])]
             self.assertEqual(len(sessions), 1)
             self.assertEqual(sessions[0]['ws_id'], 'bbb222')
             self.assertEqual(sessions[0]['ws_name'], 'prod')
             self.assertTrue(sessions[0]['snapshot_verified'])
 
-            # Missing/stale snapshot fails closed (returns warning + snapshot_verified=False)
+            # Missing/stale snapshot returns warning SEPARATELY from tree_error + snapshot_verified=False (D-2)
             with mock.patch.dict(os.environ, {'KITTY_PID': '11111'}):
                 with mock.patch.object(kmux.subprocess, 'run', return_value=fake_ls):
-                    groups2, err2 = kmux.query_host_tree(
+                    groups2, err2, warn2 = kmux.query_host_tree(
                         current_os_wid=7,
                         registry_file=os.path.join(td, 'missing.json'),
                         parent_kitty_pid=9999,
                     )
-            self.assertIsNotNone(err2)
+            self.assertIsNone(err2)
+            self.assertIsNotNone(warn2)
             sessions2 = [s for g in groups2 for s in g.get('sessions', [])]
             self.assertFalse(sessions2[0]['snapshot_verified'])
 
@@ -214,10 +217,18 @@ class TestBatch1c(unittest.TestCase):
         self.assertEqual(row['tabs'], [])
         self.assertEqual(row['generation'], 0)
 
-    def test_c6_kitten_move_paths_use_transfer_api_and_plain_local_not_stored(self) -> None:
-        with open(os.path.join(_bootstrap.REPO_DIR, 'kitten.py'), encoding='utf-8') as f:
-            src = f.read()
-        self.assertIn('registry.transfer_panes_workspace(', src)
+    def test_c6_transfer_preserves_placeholder_and_plain_local_not_stored(self) -> None:
+        # Moving a managed pane into destination workspace updates ws_id/ws_name cleanly
+        managed_win = types.SimpleNamespace(
+            id=887, os_window_id=1, created_in_session_name='dev:a', user_vars={}, destroyed=False,
+            child=types.SimpleNamespace(argv=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_a_p1', '--ws-id=a', 'dev']),
+        )
+        registry.register_pane(887, host='dev', session='kmux_a_p1', ws_id='a', ws_name='A')
+        registry.transfer_panes_workspace([managed_win], dst_host='dev', dst_ws_id='b', dst_ws_name='B', dst_session_name='dev:b')
+        ident_after = registry.get_pane_identity(887)
+        self.assertIsNotNone(ident_after)
+        self.assertEqual(ident_after['ws_id'], 'b')
+        self.assertEqual(managed_win.created_in_session_name, 'dev:b')
 
         # Plain local window moved to local must NOT create an empty pane record
         local_win = types.SimpleNamespace(
@@ -227,7 +238,7 @@ class TestBatch1c(unittest.TestCase):
         registry.transfer_panes_workspace([local_win], dst_session_name='__local__')
         self.assertIsNone(registry.get_pane_identity(888))
 
-    def test_p0_7_ctl_timer_count_stays_one_across_restart_and_reload(self) -> None:
+    def test_p0_7_ctl_timer_count_stays_one_across_reload(self) -> None:
         timers: dict[int, object] = {}
         next_tid = [1]
 
@@ -242,23 +253,22 @@ class TestBatch1c(unittest.TestCase):
 
         boss = types.SimpleNamespace(all_tab_managers=[], window_id_map={})
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(ctl_server, 'STATE_DIR', td):
-                with mock.patch.object(ctl_server, '_get_kitty_loop_hooks', return_value=(fake_add, fake_rem, lambda: None)):
+            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td}):
+                with mock.patch.object(mainthread, '_get_kitty_loop_hooks', return_value=(fake_add, fake_rem, lambda: None)):
                     ctl_server.sync_servers_for_boss(boss)
                     self.assertEqual(len(timers), 1)
                     tid1 = ctl_server.active_timer_id()
-                    ctl_server.restart_servers(boss)
+                    # Repeated sync keeps single unified mainthread timer
+                    ctl_server.sync_servers_for_boss(boss)
                     self.assertEqual(len(timers), 1)
                     self.assertEqual(ctl_server.active_timer_id(), tid1)
 
                     importlib.reload(ctl_server)
                     self.assertEqual(ctl_server.active_timer_id(), tid1)
-                    with mock.patch.object(ctl_server, 'STATE_DIR', td):
-                        with mock.patch.object(ctl_server, '_get_kitty_loop_hooks', return_value=(fake_add, fake_rem, lambda: None)):
-                            ctl_server.sync_servers_for_boss(boss)
-                            self.assertEqual(len(timers), 1)
-                            ctl_server.stop_all_servers()
-                            self.assertEqual(len(timers), 0)
+                    ctl_server.sync_servers_for_boss(boss)
+                    self.assertEqual(len(timers), 1)
+                    ctl_server.stop_all_servers()
+                    self.assertEqual(len(timers), 0)
 
     def test_p0_7_cancelled_pending_entry_never_executes_and_waiter_reports_real_exit_code(self) -> None:
         executed = [0]
@@ -272,7 +282,7 @@ class TestBatch1c(unittest.TestCase):
         res_box: list[tuple] = []
 
         def caller() -> None:
-            with mock.patch.object(ctl_server, '_get_kitty_loop_hooks', return_value=(None, None, lambda: None)):
+            with mock.patch.object(mainthread, '_get_kitty_loop_hooks', return_value=(None, None, lambda: None)):
                 res_box.append(ctl_server._run_on_main_thread(boss, slow_op, timeout=0.05))
 
         t = threading.Thread(target=caller)
@@ -280,7 +290,7 @@ class TestBatch1c(unittest.TestCase):
         t.join(timeout=2.0)
         self.assertEqual(res_box[0][0], False)
         # Draining after caller timed out must skip the cancelled entry!
-        ctl_server._drain_pending()
+        mainthread.drain()
         self.assertEqual(executed[0], 0)
 
         # Waiter lifecycle reports real child_exit_code
@@ -331,9 +341,8 @@ class TestBatch1c(unittest.TestCase):
             os.utime(p_old, (1000, 1000))
             os.utime(p_new, (2000, 2000))
 
-            with mock.patch.dict(os.environ, {'KMUX_CTL_SOCK': '', 'XDG_RUNTIME_DIR': '', 'KITTY_PID': '', 'KITTY_LISTEN_ON': ''}):
-                with mock.patch('os.path.expanduser', side_effect=lambda p: td if p == '~/.local/state/kitty' else p):
-                    cands = kmux_ctl._candidate_ctl_socks()
+            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KMUX_CTL_SOCK': '', 'XDG_RUNTIME_DIR': '', 'KITTY_PID': '', 'KITTY_LISTEN_ON': ''}):
+                cands = kmux_ctl._candidate_ctl_socks()
             self.assertEqual(cands[0], p_new)
             self.assertEqual(cands[1], p_old)
 

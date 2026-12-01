@@ -1,14 +1,14 @@
-"""Single main-thread async dispatcher for Kitty background work.
+"""Single main-thread dispatcher (async + sync) for Kitty background work.
 
 Background worker threads MUST NEVER access Kitty UI objects (`boss`, `tab`,
 `window`, `user_vars`, `get_options`, `add_timer`, etc.). Instead:
   - Main-thread callers invoke `run_async(worker, on_done)`.
-  - `worker()` runs on a daemon thread doing only subprocess / I/O work.
-  - Results/errors are queued and delivered to `on_done(result, err)` on Kitty's
-    main thread via a single shared timer preserved across module reloads.
-  - Long-lived background subsystems (e.g. `ctl_server`) can hold a keepalive
-    ref via `acquire_keepalive()` / `release_keepalive()` so `call_on_main()`
-    deliveries run within 30ms instead of waiting for the 2s periodic tick.
+  - Background request threads (e.g. `ctl_server`) invoke `call_sync(fn, timeout)`
+    with race-safe cancellation (`started` / `cancelled` flags).
+  - Both share ONE queue and ONE 30 ms repeating Kitty timer preserved across
+    `importlib.reload`.
+  - Long-lived producers hold a named keepalive key via
+    `set_keepalive(name, True/False)` (idempotent across reloads/events).
 """
 
 from __future__ import annotations
@@ -24,20 +24,41 @@ T = TypeVar('T')
 _POLL_INTERVAL = 0.03
 
 
+class _SyncEntry:
+    __slots__ = ('fn', 'event', 'started', 'cancelled', 'result', 'error')
+
+    def __init__(self, fn: Callable[[], Any]) -> None:
+        self.fn = fn
+        self.event = threading.Event()
+        self.started = False
+        self.cancelled = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
 class _MainThreadStore:
     """Process-lifetime dispatcher state preserved and migrated across `importlib.reload`."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.queue: deque[tuple[Callable[[Any, BaseException | None], None], Any, BaseException | None]] = deque()
+        self.queue: deque[Any] = deque()
         self.inflight: int = 0
         self.keepalive: int = 0
+        self.keepalive_keys: set[str] = set()
         self.timer_id: int | None = None
 
 
 def _migrate_store(prev: Any) -> _MainThreadStore:
     fresh = _MainThreadStore()
-    if prev is not None and hasattr(prev, '__dict__'):
+    if prev is None or not hasattr(prev, '__dict__'):
+        return fresh
+    prev_lock = getattr(prev, 'lock', None)
+    if prev_lock is not None and hasattr(prev_lock, '__enter__'):
+        with prev_lock:
+            for k in list(fresh.__dict__.keys()):
+                if k in prev.__dict__:
+                    setattr(fresh, k, prev.__dict__[k])
+    else:
         for k in list(fresh.__dict__.keys()):
             if k in prev.__dict__:
                 setattr(fresh, k, prev.__dict__[k])
@@ -66,12 +87,21 @@ def _get_kitty_loop_hooks() -> tuple[Any, Any, Any]:
         return (None, None, None)
 
 
+def _has_active_work_locked() -> bool:
+    return (
+        _STORE.inflight > 0
+        or _STORE.keepalive > 0
+        or bool(_STORE.keepalive_keys)
+        or bool(_STORE.queue)
+    )
+
+
 def _stop_timer_if_idle_on_main() -> None:
     if threading.current_thread() is not threading.main_thread():
         return
     timer_to_stop: int | None = None
     with _LOCK:
-        if _STORE.inflight <= 0 and _STORE.keepalive <= 0 and not _STORE.queue and _STORE.timer_id is not None:
+        if not _has_active_work_locked() and _STORE.timer_id is not None:
             timer_to_stop = _STORE.timer_id
             _STORE.timer_id = None
     if timer_to_stop is not None:
@@ -82,20 +112,37 @@ def _stop_timer_if_idle_on_main() -> None:
 
 
 def drain() -> int:
-    """Execute all queued main-thread callbacks. Must be called on the main thread."""
-    items: list[tuple[Callable[[Any, BaseException | None], None], Any, BaseException | None]] = []
+    """Execute all queued async callbacks and sync calls. Must run on the main thread."""
+    items: list[Any] = []
     with _LOCK:
         while _STORE.queue:
             items.append(_STORE.queue.popleft())
 
-    for cb, res, err in items:
+    executed = 0
+    for item in items:
+        if isinstance(item, _SyncEntry):
+            with _LOCK:
+                if item.cancelled:
+                    continue
+                item.started = True
+            executed += 1
+            try:
+                item.result = item.fn()
+            except Exception as exc:
+                item.error = exc
+            finally:
+                item.event.set()
+            continue
+
+        cb, res, err = item
+        executed += 1
         try:
             cb(res, err)
         except Exception as cb_err:
             _log_error(f'kitty_mux.mainthread callback error: {cb_err}')
 
     _stop_timer_if_idle_on_main()
-    return len(items)
+    return executed
 
 
 def _timer_callback(_tid: int) -> None:
@@ -121,6 +168,28 @@ def _ensure_timer_on_main_thread() -> None:
                     remove_timer(tid)
 
 
+def set_keepalive(key: str, active: bool) -> None:
+    """Idempotently enable or disable a named keepalive on the drain timer."""
+    k = str(key or '').strip()
+    if not k:
+        return
+    need_main_stop = False
+    with _LOCK:
+        if active:
+            _STORE.keepalive_keys.add(k)
+        else:
+            _STORE.keepalive_keys.discard(k)
+            if not _has_active_work_locked() and _STORE.timer_id is not None:
+                need_main_stop = True
+    if active:
+        _ensure_timer_on_main_thread()
+    elif need_main_stop:
+        if threading.current_thread() is threading.main_thread():
+            _stop_timer_if_idle_on_main()
+        else:
+            call_on_main(_stop_timer_if_idle_on_main)
+
+
 def acquire_keepalive() -> None:
     """Keep the main-thread drain timer active for background `call_on_main` producers."""
     with _LOCK:
@@ -133,7 +202,7 @@ def release_keepalive() -> None:
     need_main_stop = False
     with _LOCK:
         _STORE.keepalive = max(0, _STORE.keepalive - 1)
-        if _STORE.inflight <= 0 and _STORE.keepalive <= 0 and not _STORE.queue and _STORE.timer_id is not None:
+        if not _has_active_work_locked() and _STORE.timer_id is not None:
             need_main_stop = True
     if need_main_stop:
         if threading.current_thread() is threading.main_thread():
@@ -153,6 +222,51 @@ def call_on_main(fn: Callable[[], None]) -> None:
     if wakeup_main_loop is not None:
         with suppress(Exception):
             wakeup_main_loop()
+
+
+def call_sync(fn: Callable[[], T], timeout: float = 8.0) -> tuple[bool, T | None, BaseException | None]:
+    """Execute ``fn()`` synchronously on Kitty's main thread from any thread.
+
+    Race-safe cancellation:
+      - If ``timeout`` expires BEFORE ``drain()`` starts ``fn``, marks the
+        entry cancelled so a late drain skips it and returns
+        ``(False, None, TimeoutError('main thread timed out'))``.
+      - If ``drain()`` already started ``fn`` when ``timeout`` expires, waits
+        for completion so the caller receives the real outcome of an op that
+        actually ran.
+    """
+    if threading.current_thread() is threading.main_thread():
+        try:
+            return (True, fn(), None)
+        except Exception as exc:
+            return (False, None, exc)
+
+    entry = _SyncEntry(fn)
+    with _LOCK:
+        _STORE.queue.append(entry)
+    _, _, wakeup_main_loop = _get_kitty_loop_hooks()
+    if wakeup_main_loop is not None:
+        with suppress(Exception):
+            wakeup_main_loop()
+
+    wait_s = max(0.01, float(timeout))
+    if not entry.event.wait(timeout=wait_s):
+        already_started = False
+        with _LOCK:
+            if entry.started:
+                already_started = True
+            else:
+                entry.cancelled = True
+        if not already_started:
+            return (False, None, TimeoutError('main thread timed out'))
+        # Execution raced the timeout and is already running on the main thread:
+        # wait for its actual completion rather than falsely reporting failure.
+        if not entry.event.wait(timeout=max(5.0, wait_s)):
+            return (False, None, TimeoutError('main thread execution stalled'))
+
+    if entry.error is not None:
+        return (False, None, entry.error)
+    return (True, entry.result, None)
 
 
 def run_async(
@@ -208,4 +322,5 @@ def reset_for_tests() -> None:
         _STORE.queue.clear()
         _STORE.inflight = 0
         _STORE.keepalive = 0
+        _STORE.keepalive_keys.clear()
         _STORE.timer_id = None
