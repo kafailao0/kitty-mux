@@ -610,7 +610,7 @@ def serialize_tab_manager_to_workspace(
             pane_title = manifest.sanitize_display_str(ident.get('pane_title'), max_len=128, default='')
             if pane_title:
                 pane_obj['title'] = pane_title
-            exec_cmd = manifest.sanitize_display_str(ident.get('exec_cmd'), max_len=1024, default='')
+            exec_cmd = manifest.sanitize_display_str(ident.get('exec_cmd'), max_len=manifest.MAX_EXEC_CMD_LEN, default='')
             if exec_cmd:
                 pane_obj['exec_cmd'] = exec_cmd
             else:

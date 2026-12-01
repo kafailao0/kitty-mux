@@ -310,6 +310,20 @@ def _find_caller_context(
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('pane_token') or '').strip() == caller_token:
                 return (tm, t, w)
+        if not include_ephemeral_panels and not strict_match:
+            # An os-panel overlay stores its originating window id in `kmux_caller_wid`
+            # so nested split/new_tab launches target the exact originating tab even if
+            # the remote CLI did not forward `KMUX_CALLER_WID`.
+            panel_rec = registry.find_pane_by_token(caller_token)
+            panel_wid = panel_rec.get('window_id') if panel_rec else None
+            panel_win = (getattr(boss, 'window_id_map', None) or {}).get(panel_wid) if panel_wid is not None else None
+            if panel_win is not None:
+                raw_orig = (getattr(panel_win, 'user_vars', None) or {}).get('kmux_caller_wid', '')
+                if isinstance(raw_orig, str) and raw_orig.strip().isdigit():
+                    orig_wid = int(raw_orig.strip())
+                    for tm, t, w in candidates:
+                        if getattr(w, 'id', None) == orig_wid:
+                            return (tm, t, w)
         if strict_match:
             return None
     if caller_session:
@@ -416,6 +430,23 @@ def _build_remote_exec_cmd(
     )
 
 
+def _build_managed_exec_cmd(cmd_args: list[str], env_map: dict[str, str]) -> str:
+    """Build a shell-quoted POSIX exec string for a managed zmx pane launched with a command."""
+    if not cmd_args and not env_map:
+        return ''
+    parts: list[str] = []
+    for k, v in (env_map or {}).items():
+        ks = str(k)
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', ks):
+            parts.append(f'export {ks}={shlex.quote(str(v))}')
+    if cmd_args:
+        cmd_str = ' '.join(shlex.quote(str(a)) for a in cmd_args)
+        parts.append(f'exec {cmd_str}')
+    else:
+        parts.append('exec "${SHELL:-/bin/sh}" -l')
+    return '; '.join(parts)
+
+
 def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """Validate ALL launch request fields before any UI or pane-seq side effect (P0-7 / D-4)."""
     raw_cmd = req.get('cmd')
@@ -464,7 +495,14 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
 
     title = manifest.sanitize_display_str(req.get('title'), max_len=256, default='')
     dont_take_focus = bool(req.get('dont_take_focus'))
-    ephemeral = bool(req.get('ephemeral')) or (op == 'overlay') or bool(cmd_args)
+    wait_mode = bool(req.get('wait'))
+    # Non-wait `split`/`new_tab` launches with a command stay zmx-backed so sibling
+    # discovery (`kmux-ctl ls`), pane reuse, and restart persistence work automatically.
+    ephemeral = bool(req.get('ephemeral')) or (op == 'overlay') or (wait_mode and bool(cmd_args))
+    if not ephemeral and (cmd_args or env_map):
+        cand_exec = _build_managed_exec_cmd(cmd_args, env_map)
+        if len(cand_exec) > manifest.MAX_EXEC_CMD_LEN or manifest.has_control_chars(cand_exec):
+            ephemeral = True
     return ({
         'cmd_args': cmd_args,
         'env_map': env_map,
@@ -993,6 +1031,8 @@ def _build_overlay_panel_launch_args(
     ]
     if return_os_wid is not None:
         args.append(f'--var=kmux_return_os_wid={int(return_os_wid)}')
+    if getattr(orig_win, 'id', None) is not None:
+        args.append(f'--var=kmux_caller_wid={int(orig_win.id)}')
     if edge == 'none':
         args.extend([
             '--os-panel', f"margin-left={int(placement.get('margin_left', 0))}",
@@ -1123,12 +1163,15 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
 
     new_sess_name = ''
     pane_token = ''
+    managed_exec_cmd = ''
     if not ephemeral and ws_meta and os_wid is not None:
         ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
             ws_meta['host'], ws_meta['ws_id']
         )
         seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
         new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        if cmd_args or env_map:
+            managed_exec_cmd = _build_managed_exec_cmd(cmd_args, env_map)
         launch_args = manifest.build_managed_pane_launch_args(
             ws_meta['host'],
             new_sess_name,
@@ -1136,6 +1179,8 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             ws_id=ws_meta['ws_id'],
             ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
             client_id=ws_meta.get('client_id') or '',
+            title=title,
+            exec_cmd=managed_exec_cmd,
             extra_opts=launch_args,
         )
     else:
@@ -1208,6 +1253,8 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                 ctl_host=bound_host,
                 wait_token=wait_token,
                 pane_token=pane_token,
+                exec_cmd=managed_exec_cmd,
+                pane_title=title,
             )
         if tab_session and not use_os_panel:
             with suppress(Exception):
@@ -1247,6 +1294,9 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             if edge in ('top', 'bottom', 'left', 'right'):
                 with suppress(Exception):
                     tab.layout_action('move_to_screen_edge', (edge,))
+                if bias is not None:
+                    with suppress(Exception):
+                        tab.layout_action('bias', (f'{bias:g}',))
             elif direction in ('left', 'up'):
                 with suppress(Exception):
                     tab.layout_action('rotate', ('180',))
@@ -1270,17 +1320,36 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
         if getattr(tm, 'active_tab', None) is not tab:
             with suppress(Exception):
                 tm.set_active_tab(tab)
+        if os_wid is not None and op == 'split':
+            with suppress(Exception):
+                from kitty.fast_data_types import focus_os_window
+                focus_os_window(os_wid)
+    elif op == 'new_tab' and new_win is not None:
+        with suppress(Exception):
+            tref = getattr(new_win, 'tabref', None)
+            new_tab_f = tref() if callable(tref) else None
+            if new_tab_f is not None and getattr(tm, 'active_tab', None) is not new_tab_f:
+                tm.set_active_tab(new_tab_f)
+        if os_wid is not None:
+            with suppress(Exception):
+                from kitty.fast_data_types import focus_os_window
+                focus_os_window(os_wid)
 
     if not ephemeral and ws_meta and os_wid is not None and new_win is not None:
+        save_sname = (
+            ws_meta.get('session_name')
+            or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        )
         with suppress(Exception):
-            ws_sync.schedule_save(
-                boss,
-                os_wid,
-                session_name=(
-                    ws_meta.get('session_name')
-                    or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
-                ),
-            )
+            ws_sync.schedule_save(boss, os_wid, session_name=save_sname)
+        # Immediately persist on a background thread so server-side `kmux-ctl ls` sees
+        # the newly created pane within ~100ms (without waiting for the 1.5s debounce).
+        threading.Thread(
+            target=_flush_workspace_save_from_bg,
+            args=(boss, int(os_wid), save_sname),
+            name=f'kitty-mux-ctl-save-{new_sess_name or os_wid}',
+            daemon=True,
+        ).start()
 
     with suppress(Exception):
         shpool_state.sync_tab_bar_filter(boss)

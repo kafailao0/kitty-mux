@@ -33,6 +33,7 @@ _MAX_PANE_ID = 1_000_000
 _MAX_PANE_SEQ = 1_000_000
 _MAX_GENERATION = 10 ** 12
 _MAX_REV = 10 ** 12
+MAX_EXEC_CMD_LEN = 16384
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
@@ -367,7 +368,7 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
             pane_title = sanitize_display_str(pane.get('title'), max_len=128, default='')
             if pane_title:
                 pane_clean['title'] = pane_title
-            exec_cmd = sanitize_display_str(pane.get('exec_cmd'), max_len=1024, default='')
+            exec_cmd = sanitize_display_str(pane.get('exec_cmd'), max_len=MAX_EXEC_CMD_LEN, default='')
             if exec_cmd:
                 pane_clean['exec_cmd'] = exec_cmd
             cmd = sanitize_display_str(pane.get('cmd'), max_len=1024, default='')
@@ -673,7 +674,7 @@ def build_managed_pane_launch_args(
     clean_aux_role = sanitize_aux_role(aux_role)
     clean_title = sanitize_display_str(title, max_len=128, default='')
     clean_cid = sanitize_display_str(client_id, max_len=128, default='')
-    clean_exec = sanitize_display_str(exec_cmd, max_len=1024, default='')
+    clean_exec = sanitize_display_str(exec_cmd, max_len=MAX_EXEC_CMD_LEN, default='')
     clean_resurrect = sanitize_display_str(resurrect_cmd, max_len=1024, default='')
     clean_prefill = sanitize_display_str(prefill_cmd, max_len=1024, default='')
 

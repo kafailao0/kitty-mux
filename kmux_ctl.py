@@ -235,11 +235,16 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
         cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
         if cur_ws:
             req['caller_ws_id'] = cur_ws
-    # Only send KITTY_WINDOW_ID when neither pane_token nor zmx session is present (D-3)
-    if 'caller_wid' not in req and not req.get('caller_token') and not req.get('caller_session'):
-        cwid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
-        if cwid.isdigit():
-            req['caller_wid'] = int(cwid)
+    # Inside an os-panel overlay, KMUX_CALLER_WID points to the originating workspace pane.
+    # Otherwise, only send KITTY_WINDOW_ID when neither pane_token nor zmx session is present (D-3).
+    if 'caller_wid' not in req:
+        ov_caller = (os.environ.get('KMUX_CALLER_WID') or '').strip()
+        if ov_caller.isdigit():
+            req['caller_wid'] = int(ov_caller)
+        elif not req.get('caller_token') and not req.get('caller_session'):
+            cwid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
+            if cwid.isdigit():
+                req['caller_wid'] = int(cwid)
 
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
     last_err = 'no reachable kmux-ctl socket'

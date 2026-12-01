@@ -396,6 +396,208 @@ class TestBatch1c(unittest.TestCase):
         self.assertIn('.local/state/kitty-mux/pane-vars/$KMUX_SESSION.json', joined)
         self.assertIn('SetUserVar=', joined)
 
+    def test_managed_command_launch_edge_bias_and_new_tab_focus(self) -> None:
+        # 1. Validation: split/new_tab with cmd stays managed unless ephemeral/wait/control-chars/too-long
+        v_split, err = ctl_server._validate_launch_request(
+            'split',
+            {'cmd': ['/usr/bin/nvim', '-c', 'echo "hi"', '/tmp/a.rs'], 'env': {'FOO': 'bar baz'}},
+        )
+        self.assertEqual(err, '')
+        self.assertIsNotNone(v_split)
+        self.assertFalse(v_split['ephemeral'])
+
+        v_tab, err = ctl_server._validate_launch_request('new_tab', {'cmd': ['/usr/bin/nvim', '/tmp/a.rs']})
+        self.assertEqual(err, '')
+        self.assertFalse(v_tab['ephemeral'])
+
+        v_wait, err = ctl_server._validate_launch_request('split', {'cmd': ['/bin/true'], 'wait': True})
+        self.assertEqual(err, '')
+        self.assertTrue(v_wait['ephemeral'])
+
+        v_eph, err = ctl_server._validate_launch_request('split', {'cmd': ['/bin/true'], 'ephemeral': True})
+        self.assertEqual(err, '')
+        self.assertTrue(v_eph['ephemeral'])
+
+        v_ovl, err = ctl_server._validate_launch_request('overlay', {'cmd': ['/usr/bin/nvim']})
+        self.assertEqual(err, '')
+        self.assertTrue(v_ovl['ephemeral'])
+
+        v_ctrl, err = ctl_server._validate_launch_request('split', {'cmd': ['python3', '-c', 'a\nb']})
+        self.assertEqual(err, '')
+        self.assertTrue(v_ctrl['ephemeral'])
+
+        v_huge, err = ctl_server._validate_launch_request(
+            'split', {'cmd': ['nvim', 'x' * (manifest.MAX_EXEC_CMD_LEN + 100)]}
+        )
+        self.assertEqual(err, '')
+        self.assertTrue(v_huge['ephemeral'])
+
+        # 2. _build_managed_exec_cmd quotes env and command safely; manifest preserves >1024 chars up to MAX_EXEC_CMD_LEN
+        exec_str = ctl_server._build_managed_exec_cmd(
+            ['/usr/bin/nvim', '-c', "lua print('ok')", '/tmp/my file.rs'],
+            {'REVIEW_ID': '12345', 'BAD-KEY': 'ignored'},
+        )
+        self.assertIn("export REVIEW_ID=12345", exec_str)
+        self.assertNotIn('BAD-KEY', exec_str)
+        self.assertIn("exec /usr/bin/nvim -c", exec_str)
+        self.assertIn("'/tmp/my file.rs'", exec_str)
+
+        long_exec = 'exec /usr/bin/nvim ' + ' '.join(f'/tmp/file_{i:04d}.rs' for i in range(150))
+        self.assertGreater(len(long_exec), 2048)
+        self.assertLess(len(long_exec), manifest.MAX_EXEC_CMD_LEN)
+        ws = manifest.make_initial_workspace('dev', 'cid', 'mac', ws_id='abc123')
+        ws['tabs'][0]['panes'][0]['exec_cmd'] = long_exec
+        clean_ws = manifest.validate_manifest(ws)
+        self.assertEqual(clean_ws['tabs'][0]['panes'][0]['exec_cmd'], long_exec)
+
+        # 3. _op_launch split with cmd + --edge bottom --bias 55 launches managed zmx pane and applies bias after move
+        registry.register_os_window_workspace(
+            1,
+            host='devbox',
+            ws_id='w1',
+            ws_name='dev',
+            client_id='cid1',
+            owner_host='mac',
+            session_name='devbox:w1',
+        )
+        registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='dev')
+
+        layout_calls: list[tuple[str, tuple]] = []
+        active_wins: list[int] = []
+        active_tabs: list[int] = []
+
+        class FakeTab:
+            def __init__(self, tid: int, wins: list[object]) -> None:
+                self.id = tid
+                self.windows = wins
+                self.active_window = wins[0] if wins else None
+                self.created_in_session_name = 'devbox:w1'
+                self.title = ''
+
+            def goto_layout(self, _name: str) -> None:
+                pass
+
+            def set_active_window(self, w: object) -> None:
+                self.active_window = w
+                active_wins.append(getattr(w, 'id', -1))
+
+            def layout_action(self, name: str, args: tuple) -> None:
+                layout_calls.append((name, tuple(args)))
+
+            def set_title(self, title: str) -> None:
+                self.title = title
+
+        w1 = types.SimpleNamespace(id=10, os_window_id=1, destroyed=False, user_vars={}, created_in_session_name='devbox:w1')
+        tab1 = FakeTab(100, [w1])
+        w1.tabref = lambda: tab1
+
+        class FakeTM:
+            def __init__(self) -> None:
+                self.os_window_id = 1
+                self.tabs = [tab1]
+                self.active_tab = tab1
+
+            def set_active_tab(self, t: object) -> None:
+                self.active_tab = t
+                active_tabs.append(getattr(t, 'id', -1))
+
+            def mark_tab_bar_dirty(self) -> None:
+                pass
+
+        tm = FakeTM()
+        boss = types.SimpleNamespace(
+            all_tab_managers=[tm],
+            os_window_map={1: tm},
+            window_id_map={10: w1},
+            active_window=w1,
+            active_tab=tab1,
+        )
+
+        captured_launch_args: list[list[str]] = []
+        flushed_saves: list[tuple] = []
+
+        def fake_launch(_boss, launch_args, *, op, target_tab, orig_win, use_os_panel=False, child_death_callback=None):
+            captured_launch_args.append(list(launch_args))
+            if op == 'new_tab':
+                new_tab = FakeTab(200, [])
+                nw = types.SimpleNamespace(id=21, os_window_id=1, destroyed=False, user_vars={}, tabref=lambda: new_tab)
+                new_tab.windows.append(nw)
+                new_tab.active_window = nw
+                tm.tabs.append(new_tab)
+                boss.window_id_map[21] = nw
+                return nw
+            nw = types.SimpleNamespace(id=20, os_window_id=1, destroyed=False, user_vars={}, tabref=lambda: tab1)
+            tab1.windows.append(nw)
+            boss.window_id_map[20] = nw
+            return nw
+
+        with mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=fake_launch), \
+             mock.patch.object(ctl_server, '_flush_workspace_save_from_bg', side_effect=lambda *a: flushed_saves.append(a)), \
+             mock.patch.object(ctl_server.ws_sync, 'schedule_save'), \
+             mock.patch.object(ctl_server.shpool_state, 'sync_tab_bar_filter'):
+            res_split = ctl_server._op_launch(
+                boss,
+                'devbox',
+                'split',
+                {
+                    'caller_session': 'kmux_w1_p1',
+                    'dir': 'down',
+                    'edge': 'bottom',
+                    'bias': 55,
+                    'cwd': '/tmp',
+                    'cmd': ['/usr/bin/nvim', '/tmp/foo.rs'],
+                    'env': {'REVIEW_ID': '42'},
+                },
+            )
+            self.assertTrue(res_split['ok'])
+            self.assertEqual(res_split['session'], 'kmux_w1_p2')
+            self.assertIn(('--exec-cmd=' + ctl_server._build_managed_exec_cmd(['/usr/bin/nvim', '/tmp/foo.rs'], {'REVIEW_ID': '42'})), captured_launch_args[0])
+            self.assertEqual(layout_calls, [('move_to_screen_edge', ('bottom',)), ('bias', ('55',))])
+            ident = registry.get_pane_identity(20)
+            self.assertIsNotNone(ident)
+            self.assertEqual(ident['session'], 'kmux_w1_p2')
+            self.assertIn('exec /usr/bin/nvim', ident['exec_cmd'])
+
+            # 4. _op_launch new_tab activates the newly created tab and creates a managed zmx pane
+            res_tab = ctl_server._op_launch(
+                boss,
+                'devbox',
+                'new_tab',
+                {
+                    'caller_session': 'kmux_w1_p1',
+                    'title': 'foo.rs',
+                    'cwd': '/tmp',
+                    'cmd': ['/usr/bin/nvim', '/tmp/foo.rs'],
+                },
+            )
+            self.assertTrue(res_tab['ok'])
+            self.assertEqual(res_tab['session'], 'kmux_w1_p3')
+            self.assertIn(200, active_tabs)
+            self.assertEqual(tm.active_tab.id, 200)
+
+        # 5. Overlay panel caller_token resolves back to originating window via kmux_caller_wid
+        w_other = types.SimpleNamespace(id=5, os_window_id=1, destroyed=False, user_vars={}, created_in_session_name='devbox:w1')
+        tab_other = FakeTab(99, [w_other])
+        w_other.tabref = lambda: tab_other
+        tm.tabs.insert(0, tab_other)
+        boss.window_id_map[5] = w_other
+        registry.register_pane(5, host='devbox', session='kmux_w1_p9', ws_id='w1', ws_name='dev')
+
+        w_ov = types.SimpleNamespace(
+            id=88, os_window_id=9, destroyed=False,
+            user_vars={'kmux_ephemeral_panel': '1', 'kmux_caller_wid': '10'},
+        )
+        tab_ov = FakeTab(900, [w_ov])
+        w_ov.tabref = lambda: tab_ov
+        tm_ov = types.SimpleNamespace(os_window_id=9, tabs=[tab_ov], active_tab=tab_ov)
+        boss.all_tab_managers.append(tm_ov)
+        boss.window_id_map[88] = w_ov
+        boss.active_window = w_ov
+        registry.register_pane(88, host='devbox', session='', pane_token='ov-tok-88', ctl_host='devbox')
+        ov_ctx = ctl_server._find_caller_context(boss, 'devbox', caller_token='ov-tok-88', allow_fallback=True)
+        self.assertIsNotNone(ov_ctx)
+        self.assertEqual(ov_ctx[2].id, 10)
+
 
 if __name__ == '__main__':
     unittest.main()
