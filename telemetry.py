@@ -14,11 +14,13 @@ import sys
 import threading
 import time
 from typing import Any
+import urllib.parse
 
 from . import config as mux_config
 from . import remote_context
 from . import ssh_util
 from . import state as _ws_state
+from . import zmx
 
 # Telemetry polling intervals (seconds)
 TELEMETRY_POLL_INTERVAL = 4.0
@@ -38,6 +40,7 @@ _CPU_PREV: dict[str, tuple[int, int]] = {}
 _POLL_HOSTS: set[str] = set()
 _TELEMETRY_VERSION = 0
 _POLLER_STARTED = False
+_POLLER_THREAD: threading.Thread | None = None
 _POLL_EVENT = threading.Event()
 _STOP_EVENT = threading.Event()
 
@@ -175,11 +178,12 @@ def get_host_telemetry(host: str | None) -> dict[str, Any] | None:
 
 
 def ensure_poller_started() -> None:
-    global _POLLER_STARTED
+    global _POLLER_STARTED, _POLLER_THREAD
     with _LOCK:
         if not _POLLER_STARTED:
             _POLLER_STARTED = True
             t = threading.Thread(target=_telemetry_loop, name='kitty-mux-telemetry', daemon=True)
+            _POLLER_THREAD = t
             t.start()
 
 
@@ -208,6 +212,265 @@ def clear_telemetry_cache() -> None:
         _TELEMETRY.clear()
         _CPU_PREV.clear()
         _TELEMETRY_VERSION += 1
+
+
+def _parse_zmx_cwd_value(raw: str | None) -> str:
+    """Normalize a `zmx list` `cwd=` field (plain path or `file://host/path` URI)."""
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if s.startswith('file://'):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path or '')
+    return s if s.startswith('/') else ''
+
+
+def _parse_lsof_cwd_output(stdout: str) -> dict[int, str]:
+    """Parse `lsof -n -P -a -p <pids> -d cwd -Fn` output into `{pid: cwd_path}`."""
+    out: dict[int, str] = {}
+    cur_pid: int | None = None
+    in_cwd = False
+    for line in (stdout or '').splitlines():
+        if not line:
+            continue
+        tag = line[0]
+        val = line[1:]
+        if tag == 'p':
+            cur_pid = int(val) if val.isdigit() else None
+            in_cwd = False
+        elif tag == 'f':
+            in_cwd = (val == 'cwd')
+        elif tag == 'n' and cur_pid is not None and in_cwd:
+            if val.startswith('/'):
+                out[cur_pid] = val
+            in_cwd = False
+    return out
+
+
+def _parse_ps_procs_output(stdout: str) -> dict[int, tuple[int, int, int, str]]:
+    """Parse `ps -ax -o pid=,ppid=,pgid=,tpgid=,args=` into `{pid: (ppid, pgid, tpgid, args)}`."""
+    procs: dict[int, tuple[int, int, int, str]] = {}
+    for raw_line in (stdout or '').splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+            tpgid = int(parts[3])
+        except ValueError:
+            continue
+        args_str = parts[4].strip() if len(parts) > 4 else ''
+        procs[pid] = (ppid, pgid, tpgid, args_str)
+    return procs
+
+
+def _resolve_fg_cmds_from_procs(
+    pairs: list[tuple[int, str]],
+    procs: dict[int, tuple[int, int, int, str]],
+) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
+    """Resolve foreground `(comm, args)` and `(comm, argv)` for each `(shell_pid, session)` pair."""
+    session_cmds: dict[str, tuple[str, str]] = {}
+    session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    for spid, sess in pairs:
+        sst = procs.get(spid)
+        if sst is None:
+            continue
+        _ppid, spgrp, tpgid, _args = sst
+        if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
+            session_cmds[sess] = ('', '')
+            continue
+        cands = [pid for pid, (_pp, pg, _tg, _a) in procs.items() if pg == tpgid and pid != spid]
+        if not cands:
+            session_cmds[sess] = ('', '')
+            continue
+        direct = [pid for pid in cands if procs[pid][0] == spid]
+        if direct:
+            fg_pid = min(direct)
+        elif tpgid in cands:
+            fg_pid = tpgid
+        else:
+            fg_pid = min(cands)
+        raw_args = procs[fg_pid][3].strip()
+        if not raw_args:
+            session_cmds[sess] = ('', '')
+            continue
+        try:
+            argv = shlex.split(raw_args)
+        except ValueError:
+            argv = raw_args.split()
+        comm = os.path.basename(argv[0].lstrip('-')) if argv else ''
+        if comm or argv:
+            joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
+            session_cmds[sess] = (comm, joined)
+            if argv:
+                session_cmd_argvs[sess] = (comm, argv)
+        else:
+            session_cmds[sess] = ('', '')
+    return (session_cmds, session_cmd_argvs)
+
+
+def _collect_local_zmx_cmds_linux(
+    pairs: list[tuple[int, str]],
+) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
+    """Collect local foreground commands from Linux `/proc` without spawning subprocesses."""
+    procs: dict[int, tuple[int, int, int]] = {}
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return ({}, {})
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f'/proc/{name}/stat', encoding='utf-8', errors='replace') as f:
+                raw = f.read()
+            rp = raw.rfind(')')
+            if rp < 0:
+                continue
+            fields = raw[rp + 2:].split()
+            if len(fields) < 6:
+                continue
+            procs[int(name)] = (int(fields[1]), int(fields[2]), int(fields[5]))
+        except (OSError, ValueError):
+            continue
+
+    session_cmds: dict[str, tuple[str, str]] = {}
+    session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    for spid, sess in pairs:
+        sst = procs.get(spid)
+        if sst is None:
+            continue
+        _ppid, spgrp, tpgid = sst
+        if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
+            session_cmds[sess] = ('', '')
+            continue
+        cands = [pid for pid, (_pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]
+        if not cands:
+            session_cmds[sess] = ('', '')
+            continue
+        direct = [pid for pid in cands if procs[pid][0] == spid]
+        if direct:
+            fg_pid = min(direct)
+        elif tpgid in cands:
+            fg_pid = tpgid
+        else:
+            fg_pid = min(cands)
+        comm = ''
+        with suppress(OSError):
+            with open(f'/proc/{fg_pid}/comm', encoding='utf-8', errors='replace') as f:
+                comm = f.read().strip()
+        argv: list[str] = []
+        with suppress(OSError):
+            with open(f'/proc/{fg_pid}/cmdline', 'rb') as f:
+                raw_cmd = f.read()
+            argv = [p.decode('utf-8', errors='replace') for p in raw_cmd.split(b'\x00') if p]
+        if not comm and argv:
+            comm = os.path.basename(argv[0].lstrip('-'))
+        if comm or argv:
+            joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
+            session_cmds[sess] = (comm, joined)
+            if argv:
+                session_cmd_argvs[sess] = (comm, argv)
+        else:
+            session_cmds[sess] = ('', '')
+    return (session_cmds, session_cmd_argvs)
+
+
+def _collect_local_zmx_sessions() -> tuple[
+    dict[str, str],
+    dict[str, tuple[str, str]],
+    dict[str, tuple[str, list[str]]],
+]:
+    """Collect live CWDs and foreground commands for local `zmx` sessions (Linux + macOS)."""
+    zmx_bin = zmx.find_local_zmx()
+    if not zmx_bin:
+        return ({}, {}, {})
+    try:
+        res = subprocess.run(
+            [zmx_bin, 'list'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            env=zmx.local_zmx_env(),
+            check=False,
+        )
+    except Exception:
+        return ({}, {}, {})
+    if res.returncode != 0 or not res.stdout.strip():
+        return ({}, {}, {})
+    detailed = zmx.parse_zmx_list_detailed(res.stdout)
+    if not detailed:
+        return ({}, {}, {})
+
+    session_cwds: dict[str, str] = {}
+    pairs: list[tuple[int, str]] = []
+    for sess, info in detailed.items():
+        kv = info.get('kv')
+        if isinstance(kv, dict):
+            fallback_cwd = _parse_zmx_cwd_value(kv.get('cwd'))
+            if fallback_cwd:
+                session_cwds[sess] = fallback_cwd
+        pid = info.get('pid')
+        if isinstance(pid, int) and pid > 0:
+            pairs.append((pid, sess))
+
+    if not pairs:
+        return (session_cwds, {}, {})
+
+    if sys.platform.startswith('linux'):
+        for pid, sess in pairs:
+            with suppress(OSError):
+                d = os.readlink(f'/proc/{pid}/cwd')
+                if d.startswith('/'):
+                    session_cwds[sess] = d
+        session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(pairs)
+        return (session_cwds, session_cmds, session_cmd_argvs)
+
+    lsof_bin = '/usr/sbin/lsof' if os.path.exists('/usr/sbin/lsof') else (shutil.which('lsof') or '')
+    if lsof_bin:
+        try:
+            lres = subprocess.run(
+                [lsof_bin, '-n', '-P', '-a', '-p', ','.join(str(p) for p, _ in pairs), '-d', 'cwd', '-Fn'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if lres.stdout:
+                pid_cwds = _parse_lsof_cwd_output(lres.stdout)
+                for pid, sess in pairs:
+                    if pid in pid_cwds:
+                        session_cwds[sess] = pid_cwds[pid]
+        except Exception:
+            pass
+
+    session_cmds: dict[str, tuple[str, str]] = {}
+    session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    ps_bin = '/bin/ps' if os.path.exists('/bin/ps') else (shutil.which('ps') or '')
+    if ps_bin:
+        try:
+            pres = subprocess.run(
+                [ps_bin, '-ax', '-o', 'pid=,ppid=,pgid=,tpgid=,args='],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if pres.returncode == 0 and pres.stdout:
+                procs = _parse_ps_procs_output(pres.stdout)
+                session_cmds, session_cmd_argvs = _resolve_fg_cmds_from_procs(pairs, procs)
+        except Exception:
+            pass
+
+    return (session_cwds, session_cmds, session_cmd_argvs)
 
 
 def _fetch_local_metrics() -> dict[str, Any]:
@@ -308,11 +571,16 @@ def _fetch_local_metrics() -> dict[str, Any]:
     except OSError:
         pass
 
+    session_cwds, session_cmds, session_cmd_argvs = _collect_local_zmx_sessions()
+
     return {
         'cpu_pct': cpu_pct,
         'ram_pct': ram_pct,
         'disk_pct': disk_pct,
         'load1': load1,
+        'session_cwds': session_cwds,
+        'session_cmds': session_cmds,
+        'session_cmd_argvs': session_cmd_argvs,
         'updated_at': time.monotonic(),
         'ok': True,
     }
@@ -678,6 +946,8 @@ def _telemetry_poll_once(ev_stop: threading.Event | None = None) -> bool:
             metrics = _fetch_host_metrics(host)
         except Exception:
             metrics = None
+        if stop.is_set():
+            break
         with _LOCK:
             prev = _TELEMETRY.get(host)
             if metrics is not None:
@@ -894,10 +1164,6 @@ def effective_agent_status(window: Any) -> str:
     ctx = detect_remote_context(window)
     sb = (mux_config.load_config().get('statusbar') or {})
     agent_cmds = {str(c) for c in (sb.get('agent_commands') or ()) if c}
-    if not ctx['host'] or is_local_host(ctx['host']):
-        if _is_local_agent_running(window, agent_cmds):
-            return st if st in AGENT_STATUS_VALUES else 'idle'
-        return ''
     sess = (ctx.get('session') or '').strip()
     if sess:
         metrics = get_host_telemetry(ctx['host'])
@@ -912,6 +1178,10 @@ def effective_agent_status(window: Any) -> str:
                     if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
                         return st if st in AGENT_STATUS_VALUES else 'idle'
                     return ''
+    if not ctx['host'] or is_local_host(ctx['host']):
+        if _is_local_agent_running(window, agent_cmds):
+            return st if st in AGENT_STATUS_VALUES else 'idle'
+        return ''
     return st if st in AGENT_STATUS_VALUES else ''
 
 

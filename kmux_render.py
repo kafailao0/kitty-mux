@@ -185,7 +185,11 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
             is_active = bool(tab.get('is_active'))
 
             sess_fg = _COLOR_FG.get(color, FG_TEAL)
-            sess_text = 'local' if host == 'local' else (f'{host_disp}:{ws_name}' if ws_name else host_disp)
+            is_unmanaged_local = (
+                host == 'local'
+                and (tab.get('session_name') == '__local__' or not ws_name or ws_name == 'local')
+            )
+            sess_text = 'local' if is_unmanaged_local else (f'{host_disp}:{ws_name}' if ws_name else host_disp)
             win_tag = '' if in_cur else f' [W{win_num}]'
             active_dot = '●' if is_active else ''
             right_plain = f'{sess_text}{active_dot}{win_tag}'

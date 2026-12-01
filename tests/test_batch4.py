@@ -324,12 +324,114 @@ class TestF5TelemetryAndTabBar(unittest.TestCase):
         cfg = {'statusbar': {'agent_commands': ['claude']}}
         with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
              mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value=None), \
              mock.patch.object(telemetry, '_is_local_agent_running', return_value=False):
             self.assertEqual(telemetry.effective_agent_status(w), '')
         with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
              mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value=None), \
              mock.patch.object(telemetry, '_is_local_agent_running', return_value=True):
             self.assertEqual(telemetry.effective_agent_status(w), 'running')
+        # With local zmx telemetry session_cmds populated, detect agent inside detached zmx PTY
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_lw1_p1': ('claude', 'claude -c')}}), \
+             mock.patch.object(telemetry, '_is_local_agent_running', return_value=False):
+            self.assertEqual(telemetry.effective_agent_status(w), 'running')
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_lw1_p1': ('', '')}}), \
+             mock.patch.object(telemetry, '_is_local_agent_running', return_value=True):
+            self.assertEqual(telemetry.effective_agent_status(w), '')
+
+    def test_local_zmx_session_telemetry_parsing_and_collection(self) -> None:
+        self.assertEqual(
+            telemetry._parse_zmx_cwd_value('file://macbook.local/Users/alice/my%20proj'),
+            '/Users/alice/my proj',
+        )
+        self.assertEqual(telemetry._parse_zmx_cwd_value('/tmp/work'), '/tmp/work')
+        self.assertEqual(telemetry._parse_zmx_cwd_value('relative/path'), '')
+
+        lsof_out = 'p101\nfcwd\nn/Users/alice/kitty_mux\np202\nftxt\nn/bin/zsh\nfcwd\nn/Users/alice/my dir\n'
+        self.assertEqual(
+            telemetry._parse_lsof_cwd_output(lsof_out),
+            {101: '/Users/alice/kitty_mux', 202: '/Users/alice/my dir'},
+        )
+
+        ps_out = (
+            '  101   100   101   150 -zsh\n'
+            '  150   101   150   150 claude --resume\n'
+            '  202   200   202   202 -bash\n'
+        )
+        procs = telemetry._parse_ps_procs_output(ps_out)
+        cmds, argvs = telemetry._resolve_fg_cmds_from_procs(
+            [(101, 'kmux_w1_p1'), (202, 'kmux_w1_p2')],
+            procs,
+        )
+        self.assertEqual(cmds['kmux_w1_p1'], ('claude', 'claude --resume'))
+        self.assertEqual(argvs['kmux_w1_p1'], ('claude', ['claude', '--resume']))
+        self.assertEqual(cmds['kmux_w1_p2'], ('', ''))
+        self.assertNotIn('kmux_w1_p2', argvs)
+
+        zmx_out = (
+            '→ name=kmux_w1_p1\tpid=101\tclients=1\tcwd=file://host/Users/alice\tmanaged_by=kmux\n'
+            'name=kmux_w1_p2\tpid=202\tclients=1\tcwd=file://host/Users/alice/fallback\tmanaged_by=kmux\n'
+        )
+        fake_lsof = 'p101\nfcwd\nn/Users/alice/kitty_mux\n'
+
+        def _fake_run(argv: list[str], **_kw: Any) -> Any:
+            if argv[0] == '/opt/homebrew/bin/zmx':
+                return mock.Mock(returncode=0, stdout=zmx_out)
+            if 'lsof' in argv[0]:
+                return mock.Mock(returncode=1, stdout=fake_lsof)
+            if 'ps' in argv[0]:
+                return mock.Mock(returncode=0, stdout=ps_out)
+            return mock.Mock(returncode=1, stdout='')
+
+        with mock.patch.object(telemetry.zmx, 'find_local_zmx', return_value='/opt/homebrew/bin/zmx'), \
+             mock.patch.object(telemetry.sys, 'platform', 'darwin'), \
+             mock.patch.object(telemetry.os.path, 'exists', return_value=True), \
+             mock.patch.object(telemetry.subprocess, 'run', side_effect=_fake_run):
+            cwds, scmds, sargvs = telemetry._collect_local_zmx_sessions()
+        self.assertEqual(cwds['kmux_w1_p1'], '/Users/alice/kitty_mux')
+        self.assertEqual(cwds['kmux_w1_p2'], '/Users/alice/fallback')
+        self.assertEqual(scmds['kmux_w1_p1'], ('claude', 'claude --resume'))
+        self.assertEqual(scmds['kmux_w1_p2'], ('', ''))
+        self.assertEqual(sargvs['kmux_w1_p1'], ('claude', ['claude', '--resume']))
+
+    def test_tab_bar_local_managed_tab_uses_session_cwd_not_local(self) -> None:
+        try:
+            from kitty_mux import tab_bar
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+        w = _FakeWindow(
+            303,
+            user_vars={'shpool_host': 'local', 'shpool_session': 'kmux_lw1_p1', 'shpool_ws_id': 'lw1'},
+        )
+        w.cwd_of_child = '/Users/alice/fallback_dir'
+        fake_tab_obj = types.SimpleNamespace(windows=[w], active_window=w, name='')
+        fake_tbd = types.SimpleNamespace(
+            tab_id=303,
+            title='claude',
+            layout_name='splits',
+            num_windows=1,
+            needs_attention=False,
+        )
+        fake_ctx = {'host': 'local', 'session': 'kmux_lw1_p1', 'cwd': None}
+        with mock.patch.object(tab_bar, '_get_tab_obj', return_value=fake_tab_obj), \
+             mock.patch.object(telemetry, 'detect_remote_context', return_value=fake_ctx), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cwds': {'kmux_lw1_p1': '/Users/alice/kitty_mux'}}), \
+             mock.patch.object(telemetry, 'effective_agent_status', return_value=''):
+            info = tab_bar._tab_summary(fake_tbd)
+        self.assertEqual(info['label'], 'kitty_mux')
+
+        # Before first telemetry poll, falls back to active_win.cwd_of_child instead of 'local'
+        with mock.patch.object(tab_bar, '_get_tab_obj', return_value=fake_tab_obj), \
+             mock.patch.object(telemetry, 'detect_remote_context', return_value=fake_ctx), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cwds': {}}), \
+             mock.patch.object(telemetry, 'effective_agent_status', return_value=''):
+            info2 = tab_bar._tab_summary(fake_tbd)
+        self.assertEqual(info2['label'], 'fallback_dir')
 
     def test_tab_bar_dims_retained_stale_sysstat_metrics(self) -> None:
         try:

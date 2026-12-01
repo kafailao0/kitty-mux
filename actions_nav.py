@@ -390,7 +390,7 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
             if t_title in ('python3', 'python', 'ssh'):
                 t_title = ''
             cwd = ''
-            if host != 'local' and sess:
+            if sess:
                 tmet = telemetry.get_host_telemetry(host)
                 if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
                     cwd = (tmet['session_cwds'].get(sess) or '').strip()

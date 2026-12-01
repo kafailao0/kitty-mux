@@ -461,6 +461,9 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
         remote_cwd = _resolve_remote_session_cwd(ctx['host'], sess) if sess else None
         if not remote_cwd:
             remote_cwd = ctx['cwd']
+        if not remote_cwd and telemetry.is_local_host(ctx['host']) and active_win is not None:
+            with suppress(Exception):
+                remote_cwd = getattr(active_win, 'cwd_of_child', None)
         ws = _workspace_or_dir(remote_cwd)
         uv_active = (getattr(active_win, 'user_vars', None) or {}) if active_win is not None else {}
         is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))

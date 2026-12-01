@@ -27,7 +27,7 @@ from . import ssh_util
 from . import state as shpool_state
 from . import telemetry
 
-# Reload order for reload_config (S-1): dependency order, excluding thread-owning telemetry/session_prefill.
+# Reload order for reload_config (S-1): dependency order (telemetry reloads safely via _reload_telemetry_module; session_prefill is excluded).
 RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.paths',
     'kitty_mux.config',
@@ -89,6 +89,45 @@ def handle_pick(args: list[str], target_window_id: int, boss: Any, window: Any, 
     panel_proto.open_sp_panel(boss, window, panel_mode='tree', pick_host=pick_host, config_dir=_kitty_config_dir())
 
 
+def _reload_telemetry_module() -> None:
+    """Safely stop the old poller thread, reload `kitty_mux.telemetry`, and restore state."""
+    tmod = sys.modules.get('kitty_mux.telemetry')
+    if tmod is None:
+        return
+    saved_hosts: set[str] = set()
+    saved_notifs: dict[int, dict[str, Any]] = {}
+    saved_overrides: dict[int, bool] = {}
+    saved_metrics: dict[str, dict[str, Any]] = {}
+    saved_ver = 0
+    with suppress(Exception):
+        with tmod._LOCK:
+            saved_hosts = set(tmod._POLL_HOSTS)
+            saved_notifs = {k: dict(v) for k, v in tmod._NOTIFICATIONS.items()}
+            saved_overrides = dict(tmod._TAB_BAR_OVERRIDES)
+            saved_metrics = {k: dict(v) for k, v in tmod._TELEMETRY.items()}
+            saved_ver = int(getattr(tmod, '_TELEMETRY_VERSION', 0) or 0)
+        old_stop = getattr(tmod, '_STOP_EVENT', None)
+        old_poll = getattr(tmod, '_POLL_EVENT', None)
+        if old_stop is not None:
+            old_stop.set()
+        if old_poll is not None:
+            old_poll.set()
+        old_thr = getattr(tmod, '_POLLER_THREAD', None)
+        if old_thr is not None and old_thr.is_alive():
+            old_thr.join(timeout=0.3)
+    try:
+        tmod = importlib.reload(tmod)
+        with tmod._LOCK:
+            tmod._NOTIFICATIONS.update(saved_notifs)
+            tmod._TAB_BAR_OVERRIDES.update(saved_overrides)
+            tmod._TELEMETRY.update(saved_metrics)
+            tmod._TELEMETRY_VERSION = saved_ver + 1
+        tmod.register_poll_hosts(saved_hosts)
+        tmod.request_telemetry_poll()
+    except Exception as err:
+        _log_error(f'kitty_mux reload kitty_mux.telemetry failed: {err}')
+
+
 def handle_reload_config(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     with suppress(Exception):
         mux_config.reload_config()
@@ -98,6 +137,8 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
                 importlib.reload(sys.modules[mod_name])
             except Exception as err:
                 _log_error(f'kitty_mux reload {mod_name} failed: {err}')
+        if mod_name == 'kitty_mux.state':
+            _reload_telemetry_module()
     with suppress(Exception):
         ssh_util.clear_ssh_bin_cache()
         telemetry.SSH_BIN = ssh_util.get_ssh_bin(force=True)
@@ -216,7 +257,7 @@ def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window
     host = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or 'local'
     sess = (ctx.get('session') or '').strip()
     cwd = (ctx.get('cwd') or '').strip()
-    if not cwd and sess and host and host != 'local':
+    if not cwd and sess and host:
         with suppress(Exception):
             tmet = telemetry.get_host_telemetry(host)
             if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
