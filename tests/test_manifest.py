@@ -203,6 +203,152 @@ class TestManifestValidation(unittest.TestCase):
         self.assertTrue(resurrect.get('_resurrecting'))
         self.assertEqual(len(resurrect['tabs'][0]['panes']), 3)
 
+    def test_aux_pane_exec_cmd_roundtrip_and_security_boundary(self) -> None:
+        from kitty_mux import remote_context, ssh
+
+        # Reserved aux vars must NOT be writable via kmux-ctl set-var, yet MUST NOT be
+        # stripped by sanitize_reserved_user_var when set via kitty launch `--var=...`.
+        self.assertFalse(registry.is_ctl_writable_var('kmux_aux_pane'))
+        self.assertFalse(registry.is_ctl_writable_var('kmux_aux_role'))
+        w_launch = types.SimpleNamespace(
+            id=999,
+            destroyed=False,
+            child=None,
+            user_vars={'kmux_aux_pane': '1', 'kmux_aux_role': 'drawer_top'},
+        )
+        registry.sanitize_reserved_user_var(w_launch, 'kmux_aux_pane')
+        registry.sanitize_reserved_user_var(w_launch, 'kmux_aux_role')
+        self.assertEqual(w_launch.user_vars.get('kmux_aux_pane'), '1')
+        self.assertEqual(w_launch.user_vars.get('kmux_aux_role'), 'drawer_top')
+        self.assertTrue(registry.is_aux_window(w_launch))
+
+        # Register a regular pane + a trusted aux pane (with exec_cmd/title)
+        registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='work')
+        registry.register_pane(
+            11,
+            host='devbox',
+            session='kmux_w1_p2',
+            ws_id='w1',
+            ws_name='work',
+            aux=True,
+            aux_role='drawer_top',
+            exec_cmd='exec "$HOME/.local/bin/my-drawer" "$PWD"',
+            pane_title='my-drawer',
+        )
+        # Untrusted user_vars on regular pane must NEVER inject aux/exec_cmd
+        w_main = types.SimpleNamespace(
+            id=10,
+            os_window_id=1,
+            created_in_session_name='devbox:w1',
+            user_vars={'remote_cwd': '/srv/app', 'kmux_aux_pane': '1', 'kmux_aux_role': 'spoofed'},
+            destroyed=False,
+            child=None,
+            cmdline=[],
+            last_reported_cwd=None,
+        )
+        w_aux = types.SimpleNamespace(
+            id=11,
+            os_window_id=1,
+            created_in_session_name='devbox:w1',
+            user_vars={'remote_cwd': '/srv/app', 'kmux_aux_pane': '1', 'kmux_aux_role': 'drawer_top'},
+            destroyed=False,
+            child=None,
+            cmdline=[],
+            last_reported_cwd=None,
+        )
+        tab = types.SimpleNamespace(
+            id=100,
+            active_session_name='devbox:w1',
+            created_in_session_name='devbox:w1',
+            windows=[w_main, w_aux],
+            active_window=w_main,
+            current_layout=types.SimpleNamespace(name='splits'),
+            _current_layout_name='splits:split_axis=vertical',
+            enabled_layouts=['splits:split_axis=vertical', 'stack'],
+            name='',
+        )
+        tm = types.SimpleNamespace(os_window_id=1, tabs=[tab], active_tab=tab)
+        ws_meta = {
+            'host': 'devbox',
+            'ws_id': 'w1',
+            'ws_name': 'work',
+            'session_name': 'devbox:w1',
+            'client_id': 'mac-1-abcd',
+            'owner_host': 'mac',
+            'generation': 1,
+            'next_pane_seq': 3,
+        }
+        serialized = mux.serialize_tab_manager_to_workspace(tm, ws_meta, mux_state)
+        self.assertIsNotNone(serialized)
+        panes = serialized['tabs'][0]['panes']
+        self.assertNotIn('aux', panes[0])
+        self.assertNotIn('aux_role', panes[0])
+        self.assertNotIn('exec_cmd', panes[0])
+        self.assertTrue(panes[1]['aux'])
+        self.assertEqual(panes[1]['aux_role'], 'drawer_top')
+        self.assertEqual(panes[1]['title'], 'my-drawer')
+        self.assertEqual(panes[1]['exec_cmd'], 'exec "$HOME/.local/bin/my-drawer" "$PWD"')
+
+        # Session spec builder emits --title, --var=kmux_aux_pane=1, --var=kmux_aux_role=..., --exec-cmd=...
+        spec = manifest.build_kitty_session_spec('devbox', serialized, client_id='mac-1-abcd')
+        aux_argv = spec['tabs'][0]['windows'][1]['argv']
+        self.assertIn('--title=my-drawer', aux_argv)
+        self.assertIn('--var=kmux_aux_pane=1', aux_argv)
+        self.assertIn('--var=kmux_aux_role=drawer_top', aux_argv)
+        self.assertIn('--exec-cmd=exec "$HOME/.local/bin/my-drawer" "$PWD"', aux_argv)
+
+        # remote_context parses --exec-cmd without mistaking it for host
+        py_idx = aux_argv.index(manifest.PYTHON_BIN)
+        parsed = remote_context.extract_identity_from_cmdline(aux_argv[py_idx:])
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['host'], 'devbox')
+        self.assertEqual(parsed['session'], 'kmux_w1_p2')
+        self.assertEqual(parsed['exec_cmd'], 'exec "$HOME/.local/bin/my-drawer" "$PWD"')
+
+        # register_tabs_panes restores aux/aux_role/exec_cmd/pane_title from ws_data
+        registry.unregister_pane(11)
+        w_aux_restored = types.SimpleNamespace(
+            id=211,
+            destroyed=False,
+            child=types.SimpleNamespace(argv=aux_argv[py_idx:]),
+            user_vars={'shpool_session': 'kmux_w1_p2'},
+        )
+        t_restored = types.SimpleNamespace(windows=[w_aux_restored])
+        registry.register_tabs_panes([t_restored], host='devbox', ws_id='w1', ws_name='work', ws_data=spec['ws'])
+        restored_ident = registry.get_pane_identity(211)
+        self.assertIsNotNone(restored_ident)
+        self.assertTrue(restored_ident['aux'])
+        self.assertEqual(restored_ident['aux_role'], 'drawer_top')
+        self.assertEqual(restored_ident['pane_title'], 'my-drawer')
+        self.assertEqual(restored_ident['exec_cmd'], 'exec "$HOME/.local/bin/my-drawer" "$PWD"')
+
+        # transfer_panes_workspace preserves aux metadata
+        registry.transfer_panes_workspace(
+            [w_aux_restored], dst_host='devbox', dst_ws_id='w2', dst_ws_name='work2', dst_session_name='devbox:w2'
+        )
+        moved_ident = registry.get_pane_identity(211)
+        self.assertEqual(moved_ident['ws_id'], 'w2')
+        self.assertTrue(moved_ident['aux'])
+        self.assertEqual(moved_ident['aux_role'], 'drawer_top')
+        self.assertEqual(moved_ident['pane_title'], 'my-drawer')
+        self.assertEqual(moved_ident['exec_cmd'], 'exec "$HOME/.local/bin/my-drawer" "$PWD"')
+
+        # ssh._build_ssh_cmd wires KMUX_EXEC_CMD only when zmx session does not already exist
+        ssh_cmd = ssh._build_ssh_cmd(
+            'ssh', 'devbox', 'kmux_w1_p2', False, '/srv/app', 10,
+            ws_id='w1', exec_cmd='exec "$HOME/.local/bin/my-drawer" "$PWD"',
+        )
+        joined = ' '.join(ssh_cmd)
+        self.assertIn('KMUX_EXEC_CMD=', joined)
+        self.assertIn('eval "$1"', joined)
+        self.assertIn('_ "$KMUX_EXEC_CMD"', joined)
+
+        # Invalid aux_role is stripped by sanitize_aux_role / validate_manifest
+        bad_ws = _sample_ws()
+        bad_ws['tabs'][0]['panes'][0]['aux_role'] = 'bad;role\n'
+        clean_bad = manifest.validate_manifest(bad_ws)
+        self.assertNotIn('aux_role', clean_bad['tabs'][0]['panes'][0])
+
 
 if __name__ == '__main__':
     unittest.main()

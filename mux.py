@@ -586,17 +586,30 @@ def serialize_tab_manager_to_workspace(
             pin_icon = (uv.get('pin_icon') or '').strip()
             if pin_icon and not manifest.has_control_chars(pin_icon):
                 pane_obj['pin_icon'] = pin_icon
-            cmd_info = cached_cmds.get(sess)
-            argv_info = cached_argvs.get(sess)
-            if cmd_info and (cmd_info[0] or cmd_info[1]):
-                lossless_argv = argv_info[1] if argv_info else None
-                res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1], argv=lossless_argv)
-                if res_cmd:
-                    pane_obj['cmd'] = res_cmd
-                else:
-                    pf_cmd = mux_config.resolve_prefill_command(cmd_info[0], cmd_info[1])
-                    if pf_cmd:
-                        pane_obj['prefill_cmd'] = pf_cmd
+            ident = registry.resolve_pane_identity(w, register=False) or {}
+            if ident.get('aux'):
+                pane_obj['aux'] = True
+            aux_role = manifest.sanitize_aux_role(ident.get('aux_role'))
+            if aux_role:
+                pane_obj['aux_role'] = aux_role
+            pane_title = manifest.sanitize_display_str(ident.get('pane_title'), max_len=128, default='')
+            if pane_title:
+                pane_obj['title'] = pane_title
+            exec_cmd = manifest.sanitize_display_str(ident.get('exec_cmd'), max_len=1024, default='')
+            if exec_cmd:
+                pane_obj['exec_cmd'] = exec_cmd
+            else:
+                cmd_info = cached_cmds.get(sess)
+                argv_info = cached_argvs.get(sess)
+                if cmd_info and (cmd_info[0] or cmd_info[1]):
+                    lossless_argv = argv_info[1] if argv_info else None
+                    res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1], argv=lossless_argv)
+                    if res_cmd:
+                        pane_obj['cmd'] = res_cmd
+                    else:
+                        pf_cmd = mux_config.resolve_prefill_command(cmd_info[0], cmd_info[1])
+                        if pf_cmd:
+                            pane_obj['prefill_cmd'] = pf_cmd
             panes.append(pane_obj)
 
         if not panes:
@@ -677,7 +690,7 @@ def open_workspace_in_new_os_window(
     if tm is not None:
         tabs = list(getattr(tm, 'tabs', ()))
         _tag_session_windows(tabs, sname)
-        registry.register_tabs_panes(tabs, host=host, ws_id=ws_id, ws_name=ws_name)
+        registry.register_tabs_panes(tabs, host=host, ws_id=ws_id, ws_name=ws_name, ws_data=clean_ws)
     shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
@@ -835,7 +848,7 @@ def open_workspace_in_os_window(
         tm.add_tabs_from_session(session_obj, session_name=sname)
         new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
         _tag_session_windows(new_tabs, sname)
-        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name)
+        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name, ws_data=clean_ws)
         if new_tabs:
             active_idx = int(clean_ws.get('active_tab_idx') or 0)
             active_idx = max(0, min(active_idx, len(new_tabs) - 1))
@@ -1054,7 +1067,7 @@ def rebuild_workspace_in_os_window(
         tm.add_tabs_from_session(session_obj, session_name=sname)
         new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
         _tag_session_windows(new_tabs, sname)
-        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name)
+        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name, ws_data=clean_ws)
         for old_t in old_tabs:
             with suppress(Exception):
                 boss.close_tab_no_confirm(old_t)

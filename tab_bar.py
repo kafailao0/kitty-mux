@@ -20,6 +20,7 @@ from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb
 
 from . import config as mux_config
 from . import plugins as mux_plugins
+from . import registry
 from . import state as mux_state
 from . import tab_bar_helper as ws_tab_helper
 from . import telemetry
@@ -364,11 +365,11 @@ def _primary_tab_window(tab_obj: Any) -> Any:
     aw = getattr(tab_obj, 'active_window', None)
     if aw is not None and not getattr(aw, 'destroyed', False):
         uv_a = getattr(aw, 'user_vars', None) or {}
-        if uv_a.get('kmux_aux_pane') != '1':
+        if not registry.is_aux_window(aw):
             if uv_a.get('shpool_session'):
                 return aw
             has_managed_sibling = any(
-                (getattr(w, 'user_vars', None) or {}).get('kmux_aux_pane') != '1'
+                not registry.is_aux_window(w)
                 and bool((getattr(w, 'user_vars', None) or {}).get('shpool_session'))
                 for w in live_ws
                 if w is not aw
@@ -377,19 +378,18 @@ def _primary_tab_window(tab_obj: Any) -> Any:
                 return aw
     for w in live_ws:
         uv_w = getattr(w, 'user_vars', None) or {}
-        if uv_w.get('kmux_aux_pane') == '1':
+        if registry.is_aux_window(w):
             continue
         if uv_w.get('shpool_session'):
             return w
     for w in live_ws:
         uv_w = getattr(w, 'user_vars', None) or {}
-        if uv_w.get('kmux_aux_pane') == '1':
+        if registry.is_aux_window(w):
             continue
         if uv_w.get('remote_cwd') or uv_w.get('shpool_ws_id'):
             return w
     for w in live_ws:
-        uv_w = getattr(w, 'user_vars', None) or {}
-        if uv_w.get('kmux_aux_pane') != '1':
+        if not registry.is_aux_window(w):
             return w
     return aw or live_ws[0]
 

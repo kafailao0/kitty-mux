@@ -36,6 +36,7 @@ SSH_PY_VALUE_OPTS = frozenset((
     '--client-id',
     '--resurrect-cmd',
     '--prefill-cmd',
+    '--exec-cmd',
 ))
 SSH_PY_FLAG_OPTS = frozenset((
     '--auto',
@@ -93,11 +94,12 @@ def _find_python_script_index(tokens: Sequence[str]) -> int | None:
 
 
 def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
-    """Parse arguments following `ssh.py` into `{'host', 'session', 'ws_id', 'dir', 'auto'}`."""
+    """Parse arguments following `ssh.py` into `{'host', 'session', 'ws_id', 'dir', 'auto', 'exec_cmd'}`."""
     host: str | None = None
     session: str | None = None
     ws_id: str | None = None
     remote_dir: str | None = None
+    exec_cmd: str | None = None
     auto = False
 
     i = 0
@@ -116,6 +118,8 @@ def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
                 ws_id = val
             elif tok in ('-d', '--dir'):
                 remote_dir = val
+            elif tok == '--exec-cmd':
+                exec_cmd = val
             i += 2
             continue
         if tok in SSH_PY_FLAG_OPTS:
@@ -131,6 +135,8 @@ def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
                 ws_id = val
             elif opt == '--dir':
                 remote_dir = val
+            elif opt == '--exec-cmd':
+                exec_cmd = val
             i += 1
             continue
         if tok.startswith('-'):
@@ -154,6 +160,7 @@ def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
         'ws_id': ws_id,
         'dir': remote_dir,
         'auto': auto,
+        'exec_cmd': exec_cmd,
     }
 
 
@@ -309,6 +316,7 @@ def extract_identity_from_cmdline(cmdline: Sequence[str]) -> dict[str, Any] | No
                 'ws_id': parsed.get('ws_id') or '',
                 'ws_name': '',
                 'is_placeholder': False,
+                'exec_cmd': parsed.get('exec_cmd') or '',
             }
         return None
     if _is_our_reattach_script(tokens[0]):
@@ -326,6 +334,7 @@ def extract_identity_from_cmdline(cmdline: Sequence[str]) -> dict[str, Any] | No
                     'ws_id': parsed.get('ws_id') or '',
                     'ws_name': '',
                     'is_placeholder': False,
+                    'exec_cmd': parsed.get('exec_cmd') or '',
                 }
             return None
         if _is_our_reattach_script(tokens[script_idx]):

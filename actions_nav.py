@@ -13,6 +13,7 @@ from . import config as mux_config
 from . import ctl_server
 from . import mux as shpool_mux
 from . import panel_proto
+from . import registry
 from . import state as shpool_state
 from . import telemetry
 from . import ws_sync
@@ -361,10 +362,10 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
             seq += 1
             aw = getattr(cand_tab, 'active_window', None) or live_ws[0]
             uv_aw = getattr(aw, 'user_vars', None) or {}
-            if uv_aw.get('kmux_aux_pane') == '1' or not uv_aw.get('shpool_session'):
+            if registry.is_aux_window(aw) or not uv_aw.get('shpool_session'):
                 for cand_w in live_ws:
                     uv_c = getattr(cand_w, 'user_vars', None) or {}
-                    if uv_c.get('kmux_aux_pane') != '1' and uv_c.get('shpool_session'):
+                    if not registry.is_aux_window(cand_w) and uv_c.get('shpool_session'):
                         aw = cand_w
                         break
             uv = getattr(aw, 'user_vars', None) or {}

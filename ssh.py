@@ -559,6 +559,7 @@ def _build_ssh_cmd(
     remote_dir: str | None,
     connect_timeout: int,
     ws_id: str | None = None,
+    exec_cmd: str | None = None,
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
     auto_key: str | None = None,
@@ -610,7 +611,9 @@ def _build_ssh_cmd(
         env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
     if remote_dir:
         env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
-    if resurrect_cmd:
+    if exec_cmd:
+        env_parts.append(f'KMUX_EXEC_CMD={shlex.quote(exec_cmd)}')
+    elif resurrect_cmd:
         env_parts.append(f'KMUX_RESURRECT_CMD={shlex.quote(resurrect_cmd)}')
     elif prefill_cmd:
         env_parts.append(f'KMUX_PREFILL_CMD={shlex.quote(prefill_cmd)}')
@@ -722,6 +725,9 @@ def _build_ssh_cmd(
         'if [ -x "$b" ]; then '
         f'{auto_alloc_snip}'
         f'{pane_vars_replay_snip}'
+        'if [ -n "${KMUX_EXEC_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
+        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"\' _ "$KMUX_EXEC_CMD"{attach_suffix}; '
+        'fi; '
         'if [ -n "${KMUX_RESURRECT_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
         f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"; exec "${{SHELL:-/bin/sh}}" -l\' _ "$KMUX_RESURRECT_CMD"{attach_suffix}; '
         'fi; '
@@ -1153,6 +1159,7 @@ def _run_local_loop(
     remote_dir: str | None = None,
     ws_id: str | None = None,
     client_id: str | None = None,
+    exec_cmd: str | None = None,
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
 ) -> int:
@@ -1211,9 +1218,11 @@ def _run_local_loop(
     except Exception:
         already_live = False
     _replay_local_pane_vars(eff_session, already_live)
-    if resurrect_cmd or prefill_cmd:
+    if exec_cmd or resurrect_cmd or prefill_cmd:
         if not already_live:
-            if resurrect_cmd:
+            if exec_cmd:
+                cmd.extend(['/bin/sh', '-c', 'eval "$1"', '_', exec_cmd])
+            elif resurrect_cmd:
                 # E-2: Always execute POSIX shlex-quoted resurrect_cmd under POSIX /bin/sh
                 # (never fish eval, where \' escapes closing single quotes), then exec login shell.
                 cmd.extend(['/bin/sh', '-c', 'eval "$1"; exec "${SHELL:-/bin/sh}" -l', '_', resurrect_cmd])
@@ -1343,6 +1352,7 @@ def run_loop(
     connect_timeout: int = 10,
     ws_id: str | None = None,
     client_id: str | None = None,
+    exec_cmd: str | None = None,
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
 ) -> int:
@@ -1353,6 +1363,7 @@ def run_loop(
             remote_dir=remote_dir,
             ws_id=ws_id,
             client_id=client_id,
+            exec_cmd=exec_cmd,
             resurrect_cmd=resurrect_cmd,
             prefill_cmd=prefill_cmd,
         )
@@ -1430,7 +1441,7 @@ def run_loop(
                     remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
                 cmd = _build_ssh_cmd(
                     ssh_bin, host, session, auto, remote_dir, connect_timeout,
-                    ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
+                    ws_id=ws_id, exec_cmd=exec_cmd, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
                     auto_key=auto_key, remote_ctl_dir=remote_ctl_dir,
                 )
 
@@ -1520,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--connect-timeout', type=int, default=10, help='SSH ConnectTimeout in seconds (default: 10)')
     parser.add_argument('--ws-id', dest='ws_id', default=None, help='Workspace ID for takeover detection')
     parser.add_argument('--client-id', dest='client_id', default=None, help='Client lease ID for takeover detection')
+    parser.add_argument('--exec-cmd', dest='exec_cmd', default=None, help='Command to exec as the zmx session root if session does not exist')
     parser.add_argument('--resurrect-cmd', dest='resurrect_cmd', default=None, help='Command to relaunch if zmx session does not exist')
     parser.add_argument('--prefill-cmd', dest='prefill_cmd', default=None, help='Command to prefill at prompt if zmx session does not exist')
     parser.add_argument('host', help='SSH host alias (e.g. devbox)')
@@ -1545,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
         connect_timeout=ns.connect_timeout,
         ws_id=ns.ws_id,
         client_id=ns.client_id,
+        exec_cmd=ns.exec_cmd,
         resurrect_cmd=ns.resurrect_cmd,
         prefill_cmd=ns.prefill_cmd,
     )

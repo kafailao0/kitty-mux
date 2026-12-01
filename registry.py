@@ -45,7 +45,11 @@ CONTROL_SIGNAL_VARS: frozenset[str] = frozenset((
     'kmux_pane_session',
 ))
 
-FORBIDDEN_USER_VARS: frozenset[str] = RESERVED_IDENTITY_VARS | CONTROL_SIGNAL_VARS | frozenset(('open_url',))
+FORBIDDEN_USER_VARS: frozenset[str] = (
+    RESERVED_IDENTITY_VARS
+    | CONTROL_SIGNAL_VARS
+    | frozenset(('open_url', 'kmux_aux_pane', 'kmux_aux_role'))
+)
 
 ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
     'agent_status',
@@ -328,6 +332,10 @@ def register_pane(
     ctl_host: str = '',
     wait_token: str = '',
     pane_token: str = '',
+    aux: bool = False,
+    aux_role: str = '',
+    exec_cmd: str = '',
+    pane_title: str = '',
 ) -> dict[str, Any]:
     """Register or update trusted identity for Kitty `window_id`."""
     wid = int(window_id)
@@ -347,6 +355,10 @@ def register_pane(
         'ctl_host': ch,
         'wait_token': (wait_token or '').strip(),
         'pane_token': (pane_token or '').strip(),
+        'aux': bool(aux),
+        'aux_role': (aux_role or '').strip(),
+        'exec_cmd': (exec_cmd or '').strip(),
+        'pane_title': (pane_title or '').strip(),
     }
     with _LOCK:
         _STORE.unmanaged_panes.discard(wid)
@@ -453,6 +465,10 @@ def transfer_panes_workspace(
                 eff_ctl_host = prev.get('ctl_host', '')
                 eff_wait_tok = prev.get('wait_token', '')
                 eff_pane_tok = prev.get('pane_token', '')
+                eff_aux = bool(prev.get('aux', ident.get('aux', False) if ident else False))
+                eff_aux_role = str(prev.get('aux_role') or (ident.get('aux_role') if ident else '') or '').strip()
+                eff_exec_cmd = str(prev.get('exec_cmd') or (ident.get('exec_cmd') if ident else '') or '').strip()
+                eff_pane_title = str(prev.get('pane_title') or (ident.get('pane_title') if ident else '') or '').strip()
                 eff_placeholder = bool(prev.get('is_placeholder', ident.get('is_placeholder', False) if ident else False))
                 # Do NOT write empty identity records for plain local windows (C-6)
                 if not (eff_host or eff_sess or eff_ws_id or eff_ctl_host or eff_wait_tok or eff_pane_tok or eff_placeholder):
@@ -470,6 +486,10 @@ def transfer_panes_workspace(
                         'ctl_host': eff_ctl_host,
                         'wait_token': eff_wait_tok,
                         'pane_token': eff_pane_tok,
+                        'aux': eff_aux,
+                        'aux_role': eff_aux_role,
+                        'exec_cmd': eff_exec_cmd,
+                        'pane_title': eff_pane_title,
                     }
 
             uv_w = getattr(w, 'user_vars', None)
@@ -578,6 +598,7 @@ def resolve_pane_identity(window: Any, *, register: bool = True) -> dict[str, An
                 ws_id=derived.get('ws_id') or '',
                 ws_name=derived.get('ws_name') or '',
                 is_placeholder=bool(derived.get('is_placeholder')),
+                exec_cmd=derived.get('exec_cmd') or '',
             )
         return derived
     if can_mutate:
@@ -593,9 +614,21 @@ def register_tabs_panes(
     ws_id: str,
     ws_name: str,
     is_placeholder: bool = False,
+    ws_data: dict[str, Any] | None = None,
 ) -> None:
     """Register all live windows in `tabs` into the trusted pane registry."""
     from . import remote_context
+    pane_meta_by_sess: dict[str, dict[str, Any]] = {}
+    if isinstance(ws_data, dict):
+        for t_rec in ws_data.get('tabs') or ():
+            if not isinstance(t_rec, dict):
+                continue
+            for p_rec in t_rec.get('panes') or ():
+                if not isinstance(p_rec, dict):
+                    continue
+                ps = str(p_rec.get('shpool_session') or '').strip()
+                if ps:
+                    pane_meta_by_sess[ps] = p_rec
     with _LOCK:
         for t in tabs:
             for w in getattr(t, 'windows', ()) or ():
@@ -605,13 +638,16 @@ def register_tabs_panes(
                 if wid is None:
                     continue
                 derived = remote_context.extract_cmdline_identity(w) or {}
+                uv = getattr(w, 'user_vars', None) or {}
                 sess = (derived.get('session') or '').strip()
                 if not sess and not is_placeholder:
-                    uv = getattr(w, 'user_vars', None) or {}
                     sess = (uv.get('shpool_session') or '').strip()
+                pmeta = pane_meta_by_sess.get(sess) or {}
                 iwid = int(wid)
                 _STORE.unmanaged_panes.discard(iwid)
                 _STORE.closed_panes.discard(iwid)
+                aux_flag = bool(pmeta.get('aux'))
+                aux_role = str(pmeta.get('aux_role') or '').strip()
                 _STORE.panes[iwid] = {
                     'window_id': iwid,
                     'host': (host or '').strip(),
@@ -621,13 +657,38 @@ def register_tabs_panes(
                     'is_placeholder': bool(is_placeholder),
                     'ctl_host': '',
                     'wait_token': '',
+                    'pane_token': '',
+                    'aux': aux_flag,
+                    'aux_role': aux_role,
+                    'exec_cmd': str(pmeta.get('exec_cmd') or derived.get('exec_cmd') or '').strip(),
+                    'pane_title': str(pmeta.get('title') or '').strip(),
                 }
+                if isinstance(uv, dict):
+                    if aux_flag:
+                        uv['kmux_aux_pane'] = '1'
+                    if aux_role:
+                        uv['kmux_aux_role'] = aux_role
         _mark_snapshot_dirty_locked()
 
 
 def is_placeholder_window(window: Any) -> bool:
     ident = resolve_pane_identity(window)
     return bool(ident and ident.get('is_placeholder'))
+
+
+def is_aux_window(window: Any) -> bool:
+    """Return True if `window` is marked as an auxiliary split/overlay pane."""
+    if window is None:
+        return False
+    uv = getattr(window, 'user_vars', None) or {}
+    if uv.get('kmux_aux_pane') == '1':
+        return True
+    wid = getattr(window, 'id', None)
+    if wid is not None:
+        ident = get_pane_identity(wid)
+        if ident and ident.get('aux'):
+            return True
+    return False
 
 
 def sanitize_reserved_user_var(window: Any, key: str) -> None:

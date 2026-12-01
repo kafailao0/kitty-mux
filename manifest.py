@@ -44,6 +44,7 @@ PYTHON_BIN = (
 )
 
 WS_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+AUX_ROLE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 LAYOUT_NAME_RE = re.compile(
     r'(splits|stack|tall|fat|grid|horizontal|vertical)(:[A-Za-z0-9_;=-]{1,96})?'
 )
@@ -153,6 +154,13 @@ def sanitize_layout_name(layout_name: Any) -> str:
     s = sanitize_display_str(layout_name, max_len=128, default='')
     if not s or LAYOUT_NAME_RE.fullmatch(s) is None:
         return 'splits:split_axis=vertical'
+    return s
+
+
+def sanitize_aux_role(value: Any) -> str:
+    s = sanitize_display_str(value, max_len=64, default='')
+    if not s or AUX_ROLE_RE.fullmatch(s) is None:
+        return ''
     return s
 
 
@@ -351,11 +359,22 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
             pin_icon = sanitize_display_str(pane.get('pin_icon'), max_len=32, default='')
             if pin_icon:
                 pane_clean['pin_icon'] = pin_icon
+            if pane.get('aux') is True:
+                pane_clean['aux'] = True
+            aux_role = sanitize_aux_role(pane.get('aux_role'))
+            if aux_role:
+                pane_clean['aux_role'] = aux_role
+            pane_title = sanitize_display_str(pane.get('title'), max_len=128, default='')
+            if pane_title:
+                pane_clean['title'] = pane_title
+            exec_cmd = sanitize_display_str(pane.get('exec_cmd'), max_len=1024, default='')
+            if exec_cmd:
+                pane_clean['exec_cmd'] = exec_cmd
             cmd = sanitize_display_str(pane.get('cmd'), max_len=1024, default='')
-            if cmd:
+            if cmd and not exec_cmd:
                 pane_clean['cmd'] = cmd
             prefill_cmd = sanitize_display_str(pane.get('prefill_cmd'), max_len=1024, default='')
-            if prefill_cmd:
+            if prefill_cmd and not exec_cmd:
                 pane_clean['prefill_cmd'] = prefill_cmd
             panes_out.append(pane_clean)
 
@@ -627,6 +646,10 @@ def build_managed_pane_launch_args(
     ws_name: str = '',
     client_id: str = '',
     pin_icon: str = '',
+    aux: bool = False,
+    aux_role: str = '',
+    title: str = '',
+    exec_cmd: str = '',
     resurrect_cmd: str = '',
     prefill_cmd: str = '',
     serialized_id: int | None = None,
@@ -647,7 +670,10 @@ def build_managed_pane_launch_args(
     clean_ws_name = sanitize_display_str(ws_name, max_len=128, default=valid_ws_id) if valid_ws_id else ''
     clean_cwd = sanitize_cwd(cwd)
     clean_pin = sanitize_display_str(pin_icon, max_len=32, default='')
+    clean_aux_role = sanitize_aux_role(aux_role)
+    clean_title = sanitize_display_str(title, max_len=128, default='')
     clean_cid = sanitize_display_str(client_id, max_len=128, default='')
+    clean_exec = sanitize_display_str(exec_cmd, max_len=1024, default='')
     clean_resurrect = sanitize_display_str(resurrect_cmd, max_len=1024, default='')
     clean_prefill = sanitize_display_str(prefill_cmd, max_len=1024, default='')
 
@@ -661,6 +687,8 @@ def build_managed_pane_launch_args(
         argv.append(f'--location={location}')
     if add_to_session:
         argv.append(f'--add-to-session={add_to_session}')
+    if clean_title and not any(str(o).startswith('--title=') for o in (extra_opts or ())):
+        argv.append(f'--title={clean_title}')
     if extra_opts:
         argv.extend(extra_opts)
 
@@ -673,6 +701,10 @@ def build_managed_pane_launch_args(
         argv.append(f'--var=remote_cwd={clean_cwd}')
     if clean_pin:
         argv.append(f'--var=pin_icon={clean_pin}')
+    if aux:
+        argv.append('--var=kmux_aux_pane=1')
+    if clean_aux_role:
+        argv.append(f'--var=kmux_aux_role={clean_aux_role}')
 
     # Single-token `--flag=<value>` prevents Kitty `@selection` argv substitution (C-4)
     argv.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, f'--session={valid_sess}'])
@@ -682,7 +714,9 @@ def build_managed_pane_launch_args(
         argv.append(f'--client-id={clean_cid}')
     if clean_cwd:
         argv.append(f'--dir={clean_cwd}')
-    if clean_resurrect:
+    if clean_exec:
+        argv.append(f'--exec-cmd={clean_exec}')
+    elif clean_resurrect:
         argv.append(f'--resurrect-cmd={clean_resurrect}')
     elif clean_prefill:
         argv.append(f'--prefill-cmd={clean_prefill}')
@@ -721,6 +755,10 @@ def build_kitty_session_spec(
                 ws_name=ws_name,
                 client_id=eff_client_id,
                 pin_icon=pane.get('pin_icon') or '',
+                aux=bool(pane.get('aux')),
+                aux_role=pane.get('aux_role') or '',
+                title=pane.get('title') or '',
+                exec_cmd=pane.get('exec_cmd') or '',
                 resurrect_cmd=(pane.get('cmd') or '') if resurrecting else '',
                 prefill_cmd=(pane.get('prefill_cmd') or '') if (resurrecting and not pane.get('cmd')) else '',
                 serialized_id=pid,
