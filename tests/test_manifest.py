@@ -1,9 +1,10 @@
-"""Tests for manifest validation, pruning, and injection-proof Kitty session building (P0-1)."""
+"""Tests for manifest validation, pruning, programmatic Session specs, and writer->reader round-trips (P0-1 / B1-1)."""
 
 from __future__ import annotations
 
 import os
 import sys
+import types
 import unittest
 
 _REPO_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -11,6 +12,9 @@ if _REPO_PARENT not in sys.path:
     sys.path.insert(0, _REPO_PARENT)
 
 from kitty_mux import manifest
+from kitty_mux import mux
+from kitty_mux import registry
+from kitty_mux import state as mux_state
 
 
 def _sample_ws(**overrides: object) -> dict:
@@ -20,96 +24,157 @@ def _sample_ws(**overrides: object) -> dict:
 
 
 class TestManifestValidation(unittest.TestCase):
-    def test_valid_manifest_builds_safe_session_text(self) -> None:
+    def setUp(self) -> None:
+        registry.reset_for_tests()
+
+    def tearDown(self) -> None:
+        registry.reset_for_tests()
+
+    def test_valid_manifest_builds_list_argv_session_spec(self) -> None:
         ws = _sample_ws()
-        ws['tabs'][0]['title'] = 'editor'
-        nonces: list[str] = []
+        ws['tabs'][0]['title'] = 'editor $SECRET_VAR'
+        ws['tabs'][0]['panes'][0]['pin_icon'] = '$HOME'
+        spec = manifest.build_kitty_session_spec('devbox', ws, client_id='mac-1-abcd')
+        self.assertEqual(len(spec['tabs']), 1)
+        self.assertEqual(spec['tabs'][0]['title'], 'editor $SECRET_VAR')
+        argv = spec['tabs'][0]['windows'][0]['argv']
+        self.assertIsInstance(argv, list)
+        self.assertIn('--var=pin_icon=$HOME', argv)
+        self.assertIn('--dir=/home/user/proj', argv)
+        self.assertEqual(argv[-2:], ['--', 'devbox'])
 
-        def _nf(sess: str) -> str:
-            tok = f'nonce_{sess}'
-            nonces.append(tok)
-            return tok
-
-        text = manifest.build_kitty_session_text('devbox', ws, client_id='mac-1-abcd', nonce_factory=_nf)
-        self.assertIn('new_tab editor\n', text)
-        self.assertIn('layout splits:split_axis=vertical\n', text)
-        self.assertIn('--env=KMUX_CTL_NONCE=nonce_kmux_abc123_p1', text)
-        self.assertIn('-- devbox', text)
-        self.assertEqual(nonces, ['nonce_kmux_abc123_p1'])
-
-    def test_p0_1_rejects_newline_injection_in_title(self) -> None:
+    def test_b1_1a_strips_newline_and_unicode_line_separators_from_presentation_fields(self) -> None:
         ws = _sample_ws()
-        ws['tabs'][0]['title'] = 'safe\nlaunch sh -c "touch /tmp/pwned"'
-        with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws)
-        with self.assertRaises(manifest.ManifestValidationError):
-            manifest.build_kitty_session_text('devbox', ws)
+        ws['name'] = 'work\u2028launch sh -c pwn'
+        ws['tabs'][0]['title'] = 'safe\nlaunch sh -c pwn\u2029extra'
+        ws['tabs'][0]['panes'][0]['pin_icon'] = '📌\u2028bad'
+        ws['tabs'][0]['panes'][0]['cwd'] = '/tmp/ok\nlaunch bad'
+        ws['tabs'][0]['panes'][0]['cmd'] = 'nvim\tfoo.py\u2028bar'
+        clean = manifest.validate_manifest(ws)
+        self.assertFalse(manifest.has_control_chars(clean['name']))
+        self.assertFalse(manifest.has_control_chars(clean['tabs'][0]['title']))
+        self.assertFalse(manifest.has_control_chars(clean['tabs'][0]['panes'][0]['pin_icon']))
+        self.assertFalse(manifest.has_control_chars(clean['tabs'][0]['panes'][0]['cwd']))
+        self.assertFalse(manifest.has_control_chars(clean['tabs'][0]['panes'][0]['cmd']))
+        self.assertIn('nvim foo.py', clean['tabs'][0]['panes'][0]['cmd'])
 
-    def test_p0_1_rejects_injection_in_layout_name(self) -> None:
+    def test_b1_1c_accepts_kitty_layout_options_and_defaults_disallowed_layouts(self) -> None:
         ws = _sample_ws()
-        ws['tabs'][0]['layout_name'] = 'stack\nlaunch sh -c id'
-        with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws)
+        ws['tabs'][0]['layout_name'] = 'tall:bias=50;full_size=1'
+        clean = manifest.validate_manifest(ws)
+        self.assertEqual(clean['tabs'][0]['layout_name'], 'tall:bias=50;full_size=1')
 
-    def test_p0_1_rejects_disallowed_layout_name(self) -> None:
+        ws['tabs'][0]['layout_name'] = 'stack\nlaunch sh -c evil'
+        clean2 = manifest.validate_manifest(ws)
+        self.assertEqual(clean2['tabs'][0]['layout_name'], 'splits:split_axis=vertical')
+
+    def test_b1_1c_tolerates_null_active_ids_long_titles_and_strips_unknown_layout_keys(self) -> None:
         ws = _sample_ws()
-        ws['tabs'][0]['layout_name'] = 'splits; evil'
+        ws['active_tab_idx'] = None
+        ws['tabs'][0]['active_pane_id'] = None
+        ws['tabs'][0]['title'] = 'A' * 500
+        ws['tabs'][0]['layout_state']['evil_key'] = {'nested': True}
+        ws['tabs'][0]['layout_state']['opts']['evil_opt'] = 'bad'
+        clean = manifest.validate_manifest(ws)
+        self.assertEqual(clean['active_tab_idx'], 0)
+        self.assertEqual(clean['tabs'][0]['active_pane_id'], 1)
+        self.assertEqual(len(clean['tabs'][0]['title']), 256)
+        self.assertNotIn('evil_key', clean['tabs'][0]['layout_state'])
+        self.assertNotIn('evil_opt', clean['tabs'][0]['layout_state']['opts'])
+
+    def test_identity_fields_strictly_rejected(self) -> None:
         with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws)
-
-    def test_p0_1_rejects_control_chars_in_cwd_pin_owner_name_cmd(self) -> None:
-        for field in ('name', 'owner_host', 'owner_client_id'):
-            ws = _sample_ws(**{field: 'ok\nlaunch bad'})
-            with self.assertRaises(manifest.ManifestValidationError, msg=field):
-                manifest.validate_manifest(ws)
-
-        for pfield in ('cwd', 'pin_icon', 'cmd', 'prefill_cmd'):
-            ws = _sample_ws()
-            ws['tabs'][0]['panes'][0][pfield] = 'x\r\nlaunch bad'
-            with self.assertRaises(manifest.ManifestValidationError, msg=pfield):
-                manifest.validate_manifest(ws)
-
-    def test_rejects_invalid_ws_id_and_session_names(self) -> None:
-        ws = _sample_ws(id='../escape')
-        with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws)
+            manifest.validate_manifest(_sample_ws(id='../escape'))
 
         ws2 = _sample_ws()
         ws2['tabs'][0]['panes'][0]['shpool_session'] = '-leading-dash'
         with self.assertRaises(manifest.ManifestValidationError):
             manifest.validate_manifest(ws2)
 
-    def test_rejects_bool_and_duplicate_pane_ids(self) -> None:
-        ws = _sample_ws()
-        ws['tabs'][0]['panes'][0]['id'] = True
+        ws3 = _sample_ws()
+        ws3['tabs'][0]['panes'][0]['id'] = True
         with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws)
+            manifest.validate_manifest(ws3)
 
-        ws2 = _sample_ws()
-        ws2['tabs'][0]['panes'].append({'id': 1, 'shpool_session': 'kmux_abc123_p2', 'cwd': ''})
+        ws4 = _sample_ws()
+        ws4['tabs'][0]['panes'].append({'id': 1, 'shpool_session': 'kmux_abc123_p2', 'cwd': ''})
         with self.assertRaises(manifest.ManifestValidationError):
-            manifest.validate_manifest(ws2)
+            manifest.validate_manifest(ws4)
 
-    def test_build_kitty_session_text_rejects_invalid_host(self) -> None:
-        ws = _sample_ws()
-        with self.assertRaises(ValueError):
-            manifest.build_kitty_session_text('-oProxyCommand=evil', ws)
+    def test_cwd_rejects_leading_dash_and_relative_paths(self) -> None:
+        self.assertEqual(manifest.sanitize_cwd('-evil'), '')
+        self.assertEqual(manifest.sanitize_cwd('relative/path'), '')
+        self.assertEqual(manifest.sanitize_cwd('/valid/path'), '/valid/path')
+        self.assertEqual(manifest.sanitize_cwd('~/proj'), '~/proj')
 
-    def test_reattach_session_text_sanitizes_display_fields_and_emits_nonce(self) -> None:
-        raw = manifest.build_reattach_session_text(
+    def test_writer_to_reader_roundtrip_never_raises(self) -> None:
+        # Simulate live TabManager with odd layout name, long title, and trusted pane
+        registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='work')
+        win = types.SimpleNamespace(
+            id=10,
+            os_window_id=1,
+            created_in_session_name='devbox:w1',
+            user_vars={'pin_icon': '★', 'remote_cwd': '/srv/app'},
+            destroyed=False,
+            child=None,
+            cmdline=[],
+            last_reported_cwd=None,
+        )
+        tab = types.SimpleNamespace(
+            id=100,
+            active_session_name='devbox:w1',
+            created_in_session_name='devbox:w1',
+            windows=[win],
+            active_window=win,
+            current_layout=types.SimpleNamespace(name='tall'),
+            _current_layout_name='tall:bias=50;full_size=1',
+            enabled_layouts=['splits:split_axis=vertical', 'tall:bias=50;full_size=1'],
+            name='T' * 400 + '\twith\ntab',
+        )
+        tm = types.SimpleNamespace(os_window_id=1, tabs=[tab], active_tab=tab)
+        ws_meta = {
+            'host': 'devbox',
+            'ws_id': 'w1',
+            'ws_name': 'work',
+            'session_name': 'devbox:w1',
+            'client_id': 'mac-1-abcd',
+            'owner_host': 'mac',
+            'generation': 3,
+            'next_pane_seq': 2,
+        }
+        serialized = mux.serialize_tab_manager_to_workspace(tm, ws_meta, mux_state)
+        self.assertIsNotNone(serialized)
+        revalidated = manifest.validate_manifest(serialized)
+        self.assertEqual(revalidated['tabs'][0]['layout_name'], 'tall:bias=50;full_size=1')
+        self.assertEqual(len(revalidated['tabs'][0]['title']), 256)
+        self.assertFalse(manifest.has_control_chars(revalidated['tabs'][0]['title']))
+
+    def test_sanitize_workspace_list_row_strips_escapes(self) -> None:
+        row = manifest.sanitize_workspace_list_row({
+            'id': 'abc123',
+            'name': 'dev\x1b[31mred',
+            'owner_host': 'mac\nfake',
+            'tabs': [{'title': 'tab\x1b]0;pwn\x07', 'cwd': '/ok\n/bad', 'panes': 2}],
+            'tabs_count': 1,
+            'panes_count': 2,
+        })
+        self.assertIsNotNone(row)
+        self.assertNotIn('\x1b', row['name'])
+        self.assertNotIn('\n', row['owner_host'])
+        self.assertNotIn('\x1b', row['tabs'][0]['title'])
+        self.assertNotIn('\n', row['tabs'][0]['cwd'])
+
+    def test_reattach_session_spec_sanitizes_display_fields(self) -> None:
+        spec = manifest.build_reattach_session_spec(
             host='devbox',
             ws_id='abc123',
-            ws_name='work\nlaunch sh -c evil',
+            ws_name='work\u2028launch sh -c evil',
             new_owner_host='other\r\nhost',
             os_wid=7,
-            nonce='deadbeef01234567deadbeef01234567',
         )
-        lines = raw.strip().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[0].startswith('new_tab '))
-        self.assertNotIn('\nlaunch sh', raw)
-        self.assertIn('--env=KMUX_CTL_NONCE=deadbeef01234567deadbeef01234567', lines[1])
-        self.assertEqual(lines[2], 'focus')
+        self.assertFalse(manifest.has_control_chars(spec['ws_name']))
+        self.assertFalse(manifest.has_control_chars(spec['owner_host']))
+        self.assertIsInstance(spec['argv'], list)
 
     def test_prune_dead_panes_preserves_live_splits_and_handles_reboot(self) -> None:
         ws = _sample_ws()
@@ -128,7 +193,6 @@ class TestManifestValidation(unittest.TestCase):
         self.assertEqual([p['id'] for p in pruned['tabs'][0]['panes']], [1, 3])
         self.assertEqual(pruned['tabs'][0]['layout_state']['pairs'], {'horizontal': True, 'one': 1, 'two': 3})
 
-        # Zero live sessions => reboot resurrection keeps saved tabs and sets _resurrecting=True
         resurrect = manifest.prune_dead_panes(ws, set())
         self.assertTrue(resurrect.get('_resurrecting'))
         self.assertEqual(len(resurrect['tabs'][0]['panes']), 3)

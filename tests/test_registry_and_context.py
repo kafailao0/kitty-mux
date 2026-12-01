@@ -1,4 +1,4 @@
-"""Tests for trusted pane registry, control nonces, workspace resolution (P0-2, P0-3), and cmdline parsers."""
+"""Tests for trusted pane registry, moved-pane re-keying, ctl signal auth, and cmdline parsers (P0-2/P0-3/B1-2/B1-3/B1-6)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ _REPO_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(
 if _REPO_PARENT not in sys.path:
     sys.path.insert(0, _REPO_PARENT)
 
+from kitty_mux import ctl_server
 from kitty_mux import registry
 from kitty_mux import remote_context
 
@@ -51,7 +52,6 @@ class TestRegistryAndContext(unittest.TestCase):
         registry.reset_for_tests()
 
     def test_p0_2b_osc_spoofed_user_vars_cannot_forge_host_or_session(self) -> None:
-        # Local zsh pane where untrusted terminal output emitted OSC 1337 SetUserVar
         win = _fake_window(
             101,
             os_wid=1,
@@ -66,86 +66,171 @@ class TestRegistryAndContext(unittest.TestCase):
         self.assertIsNone(ctx['host'])
         self.assertIsNone(ctx['session'])
 
-        # Sanitizing reserved vars strips the spoofed keys
         for k in ('shpool_host', 'shpool_session', 'shpool_ws_id'):
             registry.sanitize_reserved_user_var(win, k)
         self.assertNotIn('shpool_host', win.user_vars)
         self.assertNotIn('shpool_session', win.user_vars)
         self.assertNotIn('shpool_ws_id', win.user_vars)
 
-    def test_p0_2b_registered_pane_identity_restored_after_osc_tampering(self) -> None:
-        registry.register_pane(202, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='work')
+    def test_sanitize_restores_ctl_host_and_wait_token(self) -> None:
+        registry.register_pane(
+            202,
+            host='devbox',
+            session='kmux_w1_p1',
+            ws_id='w1',
+            ws_name='work',
+            ctl_host='devbox',
+            wait_token='tok-99',
+        )
         win = _fake_window(
             202,
             os_wid=1,
-            user_vars={'shpool_host': 'evil.host', 'shpool_session': 'other'},
+            user_vars={
+                'shpool_host': 'evil.host',
+                'kmux_ctl_host': 'evil.host',
+                'kmux_wait_token': 'tampered',
+                'kmux_reconnect_host': 'evil.host',
+            },
         )
-        ctx = remote_context.detect_remote_context(win)
-        self.assertEqual(ctx['host'], 'devbox')
-        self.assertEqual(ctx['session'], 'kmux_w1_p1')
-
-        registry.sanitize_reserved_user_var(win, 'shpool_host')
+        for k in ('shpool_host', 'kmux_ctl_host', 'kmux_wait_token', 'kmux_reconnect_host'):
+            registry.sanitize_reserved_user_var(win, k)
         self.assertEqual(win.user_vars['shpool_host'], 'devbox')
+        self.assertEqual(win.user_vars['kmux_ctl_host'], 'devbox')
+        self.assertEqual(win.user_vars['kmux_wait_token'], 'tok-99')
+        self.assertNotIn('kmux_reconnect_host', win.user_vars)
 
-    def test_p0_2a_control_nonce_lifecycle(self) -> None:
-        nonce = registry.issue_control_nonce(host='devbox', ws_id='w1', is_placeholder=True)
-        # Wrong format / forged nonce rejected
-        self.assertEqual(registry.verify_control_nonce(50, 'reconnect:1:evil:w1', require_placeholder=True), (None, ''))
-        self.assertEqual(registry.verify_control_nonce(50, '0' * 32 + ':reconnect', require_placeholder=True), (None, ''))
-        # Valid nonce succeeds and binds to window 50
-        rec, payload = registry.verify_control_nonce(50, f'{nonce}:reconnect', require_placeholder=True)
-        self.assertIsNotNone(rec)
-        self.assertEqual(payload, 'reconnect')
-        self.assertEqual(rec['host'], 'devbox')
-        self.assertEqual(rec['ws_id'], 'w1')
-        # Cannot be reused by another window
-        self.assertEqual(registry.verify_control_nonce(51, f'{nonce}:reconnect', require_placeholder=True), (None, ''))
-        # Wrong placeholder expectation rejected
-        self.assertEqual(registry.verify_control_nonce(50, f'{nonce}:reconnect', require_placeholder=False), (None, ''))
-        # Unregistering pane revokes nonce
-        registry.unregister_pane(50)
-        self.assertEqual(registry.verify_control_nonce(50, f'{nonce}:reconnect', require_placeholder=True), (None, ''))
+    def test_b1_2_moved_pane_resolves_to_destination_workspace_and_local_clears_ws(self) -> None:
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='aaa111', ws_name='scratch', client_id='cid', owner_host='mac'
+        )
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='bbb222', ws_name='prod', client_id='cid', owner_host='mac'
+        )
+        win = _fake_window(
+            401,
+            os_wid=1,
+            session_name='devbox:aaa111',
+            cmdline=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session', 'kmux_aaa111_p1', '--ws-id', 'aaa111', 'devbox'],
+        )
+        tab = types.SimpleNamespace(created_in_session_name='devbox:aaa111', windows=[win])
+        # Initially resolves to scratch
+        ws0 = registry.get_workspace_for_window(win)
+        self.assertEqual(ws0['ws_id'], 'aaa111')
+
+        # Transfer to prod -> registry, user_vars, and session name all point to prod
+        registry.transfer_panes_workspace(
+            [win],
+            dst_host='devbox',
+            dst_ws_id='bbb222',
+            dst_ws_name='prod',
+            dst_session_name='devbox:bbb222',
+            tab=tab,
+        )
+        ws1 = registry.get_workspace_for_window(win)
+        self.assertIsNotNone(ws1)
+        self.assertEqual(ws1['ws_id'], 'bbb222')
+        self.assertEqual(win.user_vars['shpool_ws_id'], 'bbb222')
+        self.assertEqual(win.user_vars['shpool_ws_name'], 'prod')
+        self.assertEqual(tab.created_in_session_name, 'devbox:bbb222')
+
+        # Transfer to local -> resolves to None (no snap-back to aaa111!)
+        registry.transfer_panes_workspace(
+            [win],
+            dst_host='',
+            dst_ws_id='',
+            dst_ws_name='',
+            dst_session_name='__local__',
+            tab=tab,
+        )
+        self.assertIsNone(registry.get_workspace_for_window(win))
+        self.assertNotIn('shpool_ws_id', win.user_vars)
+        self.assertEqual(tab.created_in_session_name, '')
+
+    def test_b1_2_register_workspace_never_silently_drops_live_record_in_other_os_window(self) -> None:
+        sn1 = registry.register_os_window_workspace(
+            1, host='devbox', ws_id='w1', ws_name='work', client_id='cid', owner_host='mac'
+        )
+        self.assertEqual(sn1, 'devbox:w1')
+        # Duplicate registration in OS window 2 must be refused, keeping OS window 1 intact
+        sn2 = registry.register_os_window_workspace(
+            2, host='devbox', ws_id='w1', ws_name='work', client_id='cid', owner_host='mac'
+        )
+        self.assertEqual(sn2, '')
+        self.assertEqual(registry.find_workspace('devbox', 'w1'), (1, 'devbox:w1'))
+        # Explicit rekey moves cleanly
+        moved = registry.rekey_workspace_os_window(1, 2, 'devbox:w1')
+        self.assertIsNotNone(moved)
+        self.assertEqual(registry.find_workspace('devbox', 'w1'), (2, 'devbox:w1'))
+
+    def test_b1_3_ctl_signal_local_only_and_pane_session_preserves_ws_name(self) -> None:
+        registry.register_pane(500, host='devbox', session='s1', ws_id='w1', ws_name='prod')
+        win = _fake_window(500, os_wid=1, user_vars={'shpool_session': 's1'})
+        boss = types.SimpleNamespace(window_id_map={500: win}, all_tab_managers=[])
+
+        # Rejected on remote bound_host
+        res_remote = ctl_server._handle_request_on_main(
+            boss, 'devbox', {'op': 'signal', 'window_id': 500, 'kind': 'pane_session', 'payload': 's2'}
+        )
+        self.assertFalse(res_remote['ok'])
+
+        # Accepted on local bound_host and preserves ws_name
+        res_local = ctl_server._handle_request_on_main(
+            boss, 'local', {'op': 'signal', 'window_id': 500, 'kind': 'pane_session', 'payload': 's2'}
+        )
+        self.assertTrue(res_local['ok'])
+        ident = registry.get_pane_identity(500)
+        self.assertEqual(ident['session'], 's2')
+        self.assertEqual(ident['ws_name'], 'prod')
+        self.assertEqual(ident['ws_id'], 'w1')
+
+    def test_b1_8_set_var_policy_includes_notify_keys_and_blocks_reserved(self) -> None:
+        for allowed in ('agent_status', 'notify_priority', 'notify_suppress', 'tab_badge', 'pin_icon', 'remote_cwd'):
+            self.assertTrue(registry.is_ctl_writable_var(allowed), msg=allowed)
+        for blocked in ('shpool_host', 'shpool_session', 'shpool_ws_id', 'kmux_ctl_host', 'shpool_reattach', 'open_url'):
+            self.assertFalse(registry.is_ctl_writable_var(blocked), msg=blocked)
 
     def test_p0_3_non_workspace_pane_on_host_b_never_resolves_to_workspace_on_host_a(self) -> None:
-        # OS window 1 hosts workspace W on hostA
         registry.register_os_window_workspace(
-            1,
-            host='hostA',
-            ws_id='wsA',
-            ws_name='WorkA',
-            client_id='cid-1',
-            owner_host='mac',
+            1, host='hostA', ws_id='wsA', ws_name='WorkA', client_id='cid-1', owner_host='mac'
         )
-        # Another pane in OS window 1 is a standalone remote zmx pane on hostB
         win_b = _fake_window(
             301,
             os_wid=1,
             session_name='',
             user_vars={'shpool_host': 'hostB', 'shpool_session': 's1'},
-            cmdline=['/usr/bin/python3', '/Users/u/.config/kitty/kitty_mux/ssh.py', '--session', 's1', 'hostB'],
+            cmdline=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session', 's1', 'hostB'],
         )
-        # Must NOT fall back to workspace W@hostA!
         self.assertIsNone(registry.get_workspace_for_window(win_b))
 
-        # Meanwhile a real pane of W@hostA resolves cleanly
         win_a = _fake_window(
             302,
             os_wid=1,
             session_name='hostA:wsA',
-            cmdline=['/usr/bin/python3', '/Users/u/.config/kitty/kitty_mux/ssh.py', '--session', 'kmux_wsA_p1', '--ws-id', 'wsA', 'hostA'],
+            cmdline=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session', 'kmux_wsA_p1', '--ws-id', 'wsA', 'hostA'],
         )
         ws = registry.get_workspace_for_window(win_a)
         self.assertIsNotNone(ws)
         self.assertEqual(ws['host'], 'hostA')
         self.assertEqual(ws['ws_id'], 'wsA')
 
-    def test_parse_ssh_py_argv_all_options(self) -> None:
+    def test_b1_6_direct_ssh_and_cmdline_parser_edge_cases(self) -> None:
+        # Must NOT misparse non-ssh commands containing 'ssh' as an argument
+        self.assertEqual(remote_context.extract_host_from_cmdline(['rsync', '-e', 'ssh', 'notes.txt', 'devbox:']), (None, None))
+        self.assertEqual(remote_context.extract_host_from_cmdline(['man', 'ssh', 'config']), (None, None))
+        # Must handle bundled short flags like `-vp 22 devbox`
+        self.assertEqual(remote_context.extract_host_from_cmdline(['ssh', '-vp', '22', 'devbox']), ('devbox', None))
+        self.assertEqual(remote_context.extract_host_from_cmdline(['ssh', '-oBatchMode=yes', 'user@devbox']), ('devbox', None))
+        # Must handle `kitten ssh --kitten env=SHPOOL_SESSION=s2 devbox`
+        self.assertEqual(
+            remote_context.extract_host_from_cmdline(['kitten', 'ssh', '--kitten', 'env=SHPOOL_SESSION=s2', 'devbox']),
+            ('devbox', 's2'),
+        )
+        # Must handle ssh.py with all options + default session 'main' when not --auto
         parsed = remote_context.parse_ssh_py_argv([
-            '--session', 'kmux_w1_p3',
             '--ws-id', 'w1',
             '--client-id', 'mac-1-ab',
             '--connect-timeout', '15',
-            '--dir', '/srv/app',
+            '--dir=/srv/app',
             '--resurrect-cmd', 'nvim main.py',
             '--prefill-cmd', 'pytest -q',
             '--once',
@@ -153,9 +238,28 @@ class TestRegistryAndContext(unittest.TestCase):
             'devbox.example.com',
         ])
         self.assertEqual(parsed['host'], 'devbox.example.com')
-        self.assertEqual(parsed['session'], 'kmux_w1_p3')
+        self.assertEqual(parsed['session'], 'main')
         self.assertEqual(parsed['ws_id'], 'w1')
         self.assertEqual(parsed['dir'], '/srv/app')
+
+    def test_negative_cache_avoids_repeated_cmdline_inspection(self) -> None:
+        calls = 0
+
+        class CountingWindow:
+            id = 999
+            destroyed = False
+            @property
+            def child(self):
+                nonlocal calls
+                calls += 1
+                return types.SimpleNamespace(cmdline=['/bin/zsh'])
+            cmdline = ['/bin/zsh']
+
+        w = CountingWindow()
+        self.assertIsNone(registry.resolve_pane_identity(w))
+        first_calls = calls
+        self.assertIsNone(registry.resolve_pane_identity(w))
+        self.assertEqual(calls, first_calls)
 
     def test_canonical_session_key_maps_non_workspace_sessions_to_local(self) -> None:
         ws_set = {'devbox:abc123'}

@@ -1,22 +1,21 @@
-"""Single source of truth for Kitty-side workspace, pane identity, and control-nonce registries.
+"""Single source of truth for Kitty-side workspace and pane identity registries.
 
 Security model (P0-2 / P0-3):
   - Terminal output can set arbitrary user vars via OSC 1337 SetUserVar.
-  - Therefore `shpool_host`, `shpool_session`, `shpool_ws_id`, `shpool_ws_name`,
-    `shpool_reattach_placeholder`, `kmux_ctl_host`, and `kmux_wait_token` are
-    NEVER trusted as authority when mutated via OSC or untrusted `set_var`.
-  - Trusted pane identity lives here, keyed by Kitty `window.id`, populated only
-    at Kitty launch time or derived from Kitty's immutable `child.cmdline` /
-    `window.cmdline`.
-  - Control signals emitted by kitty-mux's own helpers (`ssh.py`, `reattach.py`)
-    are authenticated by a per-window secret `KMUX_CTL_NONCE` passed via launch
-    env and stripped by the helper before spawning `ssh`/`zmx`.
+  - Therefore `RESERVED_IDENTITY_VARS` and `CONTROL_SIGNAL_VARS` are NEVER
+    trusted when mutated via OSC or untrusted `set_var`.
+  - Trusted pane identity lives here, keyed by Kitty `window.id`, populated at
+    Kitty launch time or derived once from Kitty's immutable `child.cmdline` /
+    `window.cmdline` (with a negative cache for unmanaged local windows).
+  - Helper control signals (`ssh.py`, `reattach.py`) authenticate out of band
+    over Kitty's local 0600 `ctl_server` socket (`op: "signal"`).
+  - Kitty atomically persists a lightweight registry snapshot so out-of-process
+    TUIs (`kmux.py`) read authoritative workspace & moved-pane membership.
 """
 
 from __future__ import annotations
 
 from contextlib import suppress
-import hmac
 import os
 import re
 import secrets
@@ -30,8 +29,7 @@ from . import ssh_util
 
 LOCAL_SESSION_KEY = '__local__'
 
-# User-var keys that carry identity/control semantics and must NOT be writable by
-# terminal output (OSC 1337) or remote `kmux-ctl set-var`.
+# User-var keys carrying identity/lifecycle metadata (never writable by OSC / set_var).
 RESERVED_IDENTITY_VARS: frozenset[str] = frozenset((
     'shpool_host',
     'shpool_session',
@@ -42,6 +40,17 @@ RESERVED_IDENTITY_VARS: frozenset[str] = frozenset((
     'kmux_wait_token',
 ))
 
+# Transient control-signal user-var keys (ignored/stripped if emitted via OSC).
+CONTROL_SIGNAL_VARS: frozenset[str] = frozenset((
+    'kmux_reconnect_host',
+    'shpool_reattach',
+    'shpool_taken_over',
+    'kmux_pane_session',
+))
+
+# Keys forbidden from remote `kmux-ctl set-var` (reserved identity + control + open_url).
+FORBIDDEN_USER_VARS: frozenset[str] = RESERVED_IDENTITY_VARS | CONTROL_SIGNAL_VARS | frozenset(('open_url',))
+
 # Allow-list of user-var keys that remote `kmux-ctl set-var` is permitted to mutate.
 ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
     'agent_status',
@@ -49,13 +58,16 @@ ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
     'pin_badge',
     'pin_icon',
     'notify_msg',
+    'notify_priority',
+    'notify_suppress',
     'tab_name',
     'remote_cwd',
 ))
 
-OPEN_WORKSPACES_FILE = os.path.expanduser('~/.local/state/kitty/open-workspaces.json')
-SESSION_COLORS_FILE = os.path.expanduser('~/.local/state/kitty/session-colors.json')
-SESSION_ORDERS_FILE = os.path.expanduser('~/.local/state/kitty/session-orders.json')
+STATE_DIR = os.path.expanduser('~/.local/state/kitty')
+OPEN_WORKSPACES_FILE = os.path.join(STATE_DIR, 'open-workspaces.json')
+SESSION_COLORS_FILE = os.path.join(STATE_DIR, 'session-colors.json')
+SESSION_ORDERS_FILE = os.path.join(STATE_DIR, 'session-orders.json')
 
 SESSION_COLOR_POOL: tuple[str, ...] = (
     'blue',
@@ -66,6 +78,12 @@ SESSION_COLOR_POOL: tuple[str, ...] = (
     'lavender',
     'maroon',
 )
+
+
+def is_ctl_writable_var(key: str) -> bool:
+    """Unified policy: return True iff `key` may be mutated by `kmux-ctl set-var`."""
+    k = (key or '').strip()
+    return bool(k and k in ALLOWED_CTL_SET_VAR_KEYS and k not in FORBIDDEN_USER_VARS)
 
 
 class _RegistryStore:
@@ -81,10 +99,8 @@ class _RegistryStore:
         self.workspaces: dict[tuple[int, str], dict[str, Any]] = {}
         # window_id -> trusted PaneIdentity dict
         self.panes: dict[int, dict[str, Any]] = {}
-        # nonce -> {'host', 'ws_id', 'session', 'is_placeholder', 'window_id', 'created_at'}
-        self.nonces: dict[str, dict[str, Any]] = {}
-        # window_id -> nonce
-        self.window_nonces: dict[int, str] = {}
+        # Negative cache: window_ids already inspected and found to have no remote launch cmdline
+        self.unmanaged_panes: set[int] = set()
         # host -> (owners_dict, monotonic_ts)
         self.ws_owners_cache: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
         self.ws_owners_version: int = 0
@@ -98,6 +114,8 @@ class _RegistryStore:
         self.session_orders_loaded: bool = False
         # In-flight attach guard: set of (host, ws_id) currently attaching
         self.attaching: set[tuple[str, str]] = set()
+        # Snapshot write toggle (disabled in unit tests unless configured)
+        self.snapshot_enabled: bool = True
 
 
 _STORE: _RegistryStore = globals().get('_STORE') or _RegistryStore()
@@ -109,6 +127,70 @@ def get_client_identity() -> tuple[str, str]:
     return (_STORE.client_id, _STORE.client_host)
 
 
+# --- Registry snapshot for out-of-process TUIs (kmux.py) ---
+
+def get_registry_snapshot_path(kitty_pid: int | None = None) -> str:
+    pid = int(kitty_pid) if kitty_pid is not None else os.getpid()
+    return os.path.join(STATE_DIR, f'registry-{pid}.json')
+
+
+def write_registry_snapshot(kitty_pid: int | None = None) -> bool:
+    """Atomically write Kitty's authoritative workspace & pane registry for `kmux.py`."""
+    if not _STORE.snapshot_enabled:
+        return False
+    with _LOCK:
+        ws_rows = [
+            {
+                'os_wid': int(m['os_wid']),
+                'session_name': str(m.get('session_name') or ''),
+                'host': str(m.get('host') or ''),
+                'ws_id': str(m.get('ws_id') or ''),
+                'ws_name': str(m.get('ws_name') or m.get('ws_id') or ''),
+                'detached': bool(m.get('detached')),
+                'taken_over_by': str(m.get('taken_over_by') or ''),
+            }
+            for m in _STORE.workspaces.values()
+        ]
+        pane_rows = {
+            str(wid): {
+                'host': str(p.get('host') or ''),
+                'session': str(p.get('session') or ''),
+                'ws_id': str(p.get('ws_id') or ''),
+                'ws_name': str(p.get('ws_name') or ''),
+                'is_placeholder': bool(p.get('is_placeholder')),
+                'ctl_host': str(p.get('ctl_host') or ''),
+            }
+            for wid, p in _STORE.panes.items()
+        }
+    payload = {
+        'version': 1,
+        'kitty_pid': int(kitty_pid) if kitty_pid is not None else os.getpid(),
+        'updated_at': time.time(),
+        'workspaces': ws_rows,
+        'panes': pane_rows,
+    }
+    return json_store.atomic_write_json(
+        get_registry_snapshot_path(kitty_pid),
+        payload,
+        separators=(',', ':'),
+    )
+
+
+def read_registry_snapshot(kitty_pid: int) -> dict[str, Any] | None:
+    """Read Kitty's registry snapshot for `kitty_pid`, or None if unavailable."""
+    data = json_store.read_json(get_registry_snapshot_path(kitty_pid))
+    if isinstance(data, dict) and data.get('kitty_pid') == int(kitty_pid):
+        return data
+    return None
+
+
+def cleanup_registry_snapshot(kitty_pid: int | None = None) -> None:
+    with suppress(OSError):
+        p = get_registry_snapshot_path(kitty_pid)
+        if os.path.exists(p):
+            os.unlink(p)
+
+
 # --- Session naming & key helpers ---
 
 def make_kitty_session_name(host: str, ws_id: str) -> str:
@@ -116,12 +198,11 @@ def make_kitty_session_name(host: str, ws_id: str) -> str:
     return f'{(host or "").strip()}:{(ws_id or "").strip()}'
 
 
-def canonical_session_key(session_name: str | None, workspace_sessions: set[str] | frozenset[str] | None = None) -> str:
-    """Map any Kitty session name to either its workspace session name or `LOCAL_SESSION_KEY`.
-
-    Any non-workspace session name (including `''`, `'last'`, or a startup session
-    name) maps uniformly to `LOCAL_SESSION_KEY` (`'__local__'`).
-    """
+def canonical_session_key(
+    session_name: str | None,
+    workspace_sessions: set[str] | frozenset[str] | None = None,
+) -> str:
+    """Map any Kitty session name to either its workspace session name or `LOCAL_SESSION_KEY`."""
     sn = (session_name or '').strip()
     if not sn or sn == LOCAL_SESSION_KEY:
         return LOCAL_SESSION_KEY
@@ -158,99 +239,6 @@ def os_window_id_for_window(window: Any) -> int | None:
     return None
 
 
-# --- Control nonces (authenticates OSC control signals from ssh.py / reattach.py) ---
-
-def issue_control_nonce(
-    *,
-    host: str = '',
-    ws_id: str = '',
-    session: str = '',
-    is_placeholder: bool = False,
-    window_id: int | None = None,
-) -> str:
-    """Issue a per-window cryptographic nonce passed via `--env=KMUX_CTL_NONCE=...`."""
-    nonce = secrets.token_hex(16)
-    rec = {
-        'host': (host or '').strip(),
-        'ws_id': (ws_id or '').strip(),
-        'session': (session or '').strip(),
-        'is_placeholder': bool(is_placeholder),
-        'window_id': int(window_id) if window_id is not None else None,
-        'created_at': time.monotonic(),
-    }
-    with _LOCK:
-        _STORE.nonces[nonce] = rec
-        if window_id is not None:
-            old = _STORE.window_nonces.get(int(window_id))
-            if old and old != nonce:
-                _STORE.nonces.pop(old, None)
-            _STORE.window_nonces[int(window_id)] = nonce
-        # Cap orphaned nonces (e.g. if a launch failed before binding)
-        if len(_STORE.nonces) > 2048:
-            cutoff = time.monotonic() - 3600.0
-            stale = [
-                k for k, v in _STORE.nonces.items()
-                if v.get('window_id') is None and float(v.get('created_at') or 0.0) < cutoff
-            ]
-            for k in stale:
-                _STORE.nonces.pop(k, None)
-    return nonce
-
-
-def bind_nonce_to_window(nonce: str, window_id: int) -> None:
-    """Bind a pre-issued launch nonce to its created Kitty `window.id`."""
-    if not nonce or window_id is None:
-        return
-    wid = int(window_id)
-    with _LOCK:
-        rec = _STORE.nonces.get(nonce)
-        if rec is None:
-            return
-        old = _STORE.window_nonces.get(wid)
-        if old and old != nonce:
-            _STORE.nonces.pop(old, None)
-        rec['window_id'] = wid
-        _STORE.window_nonces[wid] = nonce
-
-
-def verify_control_nonce(
-    window_id: int | None,
-    raw_value: str,
-    *,
-    require_placeholder: bool | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """Verify a `<nonce>:<payload>` control signal emitted by `window_id`.
-
-    Returns `(nonce_record_copy, payload)` on success, or `(None, '')` if invalid.
-    """
-    if window_id is None or not isinstance(raw_value, str) or ':' not in raw_value:
-        return (None, '')
-    provided_nonce, payload = raw_value.split(':', 1)
-    provided_nonce = provided_nonce.strip()
-    if len(provided_nonce) < 16:
-        return (None, '')
-    wid = int(window_id)
-    with _LOCK:
-        bound_nonce = _STORE.window_nonces.get(wid)
-        if bound_nonce is not None:
-            if not hmac.compare_digest(provided_nonce, bound_nonce):
-                return (None, '')
-            rec = _STORE.nonces.get(bound_nonce)
-        else:
-            # First signal from a window launched with a pre-issued nonce before
-            # explicit window_id binding (e.g. via session text); claim it once.
-            rec = _STORE.nonces.get(provided_nonce)
-            if rec is None or rec.get('window_id') is not None:
-                return (None, '')
-            rec['window_id'] = wid
-            _STORE.window_nonces[wid] = provided_nonce
-        if rec is None:
-            return (None, '')
-        if require_placeholder is not None and bool(rec.get('is_placeholder')) != bool(require_placeholder):
-            return (None, '')
-        return (dict(rec), payload)
-
-
 # --- Trusted pane identity registry ---
 
 def register_pane(
@@ -261,13 +249,17 @@ def register_pane(
     ws_id: str = '',
     ws_name: str = '',
     is_placeholder: bool = False,
-    nonce: str = '',
+    ctl_host: str = '',
+    wait_token: str = '',
 ) -> dict[str, Any]:
     """Register or update trusted identity for Kitty `window_id`."""
     wid = int(window_id)
     h = (host or '').strip()
     if h and not ssh_util.is_local_host(h) and not ssh_util.is_valid_host(h):
         h = ''
+    ch = (ctl_host or '').strip()
+    if ch and not ssh_util.is_local_host(ch) and not ssh_util.is_valid_host(ch):
+        ch = ''
     rec = {
         'window_id': wid,
         'host': h,
@@ -275,12 +267,31 @@ def register_pane(
         'ws_id': (ws_id or '').strip(),
         'ws_name': (ws_name or '').strip(),
         'is_placeholder': bool(is_placeholder),
+        'ctl_host': ch,
+        'wait_token': (wait_token or '').strip(),
     }
     with _LOCK:
+        _STORE.unmanaged_panes.discard(wid)
         _STORE.panes[wid] = rec
-        if nonce:
-            bind_nonce_to_window(nonce, wid)
-        return dict(rec)
+        out = dict(rec)
+    write_registry_snapshot()
+    return out
+
+
+def update_pane_session(window_id: int, session: str) -> dict[str, Any] | None:
+    """Update only the zmx session name on an existing registered pane (preserving ws_id/ws_name)."""
+    wid = int(window_id)
+    sess = (session or '').strip()
+    if not sess:
+        return None
+    with _LOCK:
+        rec = _STORE.panes.get(wid)
+        if rec is None:
+            return None
+        rec['session'] = sess
+        out = dict(rec)
+    write_registry_snapshot()
+    return out
 
 
 def update_pane_workspace(
@@ -291,9 +302,10 @@ def update_pane_workspace(
     host: str | None = None,
     session: str | None = None,
 ) -> None:
-    """Update a registered pane's workspace membership (e.g. after tab transfer)."""
+    """Update a registered pane's workspace membership (preserving unspecified fields)."""
     wid = int(window_id)
     with _LOCK:
+        _STORE.unmanaged_panes.discard(wid)
         rec = _STORE.panes.get(wid)
         if rec is None:
             rec = {
@@ -303,6 +315,8 @@ def update_pane_workspace(
                 'ws_id': (ws_id or '').strip(),
                 'ws_name': (ws_name or '').strip(),
                 'is_placeholder': False,
+                'ctl_host': '',
+                'wait_token': '',
             }
             _STORE.panes[wid] = rec
         else:
@@ -312,14 +326,66 @@ def update_pane_workspace(
                 rec['host'] = host.strip()
             if session is not None:
                 rec['session'] = session.strip()
-        # Keep bound nonce metadata in sync with updated workspace membership
-        nonce = _STORE.window_nonces.get(wid)
-        if nonce and nonce in _STORE.nonces:
-            _STORE.nonces[nonce]['ws_id'] = rec['ws_id']
-            if host is not None:
-                _STORE.nonces[nonce]['host'] = rec['host']
-            if session is not None:
-                _STORE.nonces[nonce]['session'] = rec['session']
+    write_registry_snapshot()
+
+
+def transfer_panes_workspace(
+    windows: list[Any],
+    *,
+    dst_host: str = '',
+    dst_ws_id: str = '',
+    dst_ws_name: str = '',
+    dst_session_name: str = '',
+    tab: Any = None,
+) -> None:
+    """Atomically re-key moved panes' registry identity, Kitty session names, and user_vars.
+
+    Used by every tab/pane move path so Kitty's registry, tab/window session
+    names, `user_vars`, and `kmux.py`'s snapshot stay 100% consistent (B1-2).
+    """
+    new_sn = '' if dst_session_name == LOCAL_SESSION_KEY else (dst_session_name or '').strip()
+    if tab is not None:
+        if (getattr(tab, 'created_in_session_name', None) or '') != new_sn:
+            with suppress(Exception):
+                tab.created_in_session_name = new_sn
+
+    with _LOCK:
+        for w in windows:
+            if getattr(w, 'destroyed', False):
+                continue
+            wid = getattr(w, 'id', None)
+            if (getattr(w, 'created_in_session_name', None) or '') != new_sn:
+                with suppress(Exception):
+                    w.created_in_session_name = new_sn
+
+            ident = resolve_pane_identity(w) if wid is not None else None
+            eff_host = (dst_host or (ident.get('host') if ident else '') or '').strip()
+            eff_sess = ((ident.get('session') if ident else '') or '').strip()
+            if wid is not None:
+                _STORE.unmanaged_panes.discard(int(wid))
+                prev = _STORE.panes.get(int(wid)) or {}
+                _STORE.panes[int(wid)] = {
+                    'window_id': int(wid),
+                    'host': eff_host,
+                    'session': eff_sess,
+                    'ws_id': (dst_ws_id or '').strip(),
+                    'ws_name': (dst_ws_name or dst_ws_id or '').strip() if dst_ws_id else '',
+                    'is_placeholder': False,
+                    'ctl_host': prev.get('ctl_host', ''),
+                    'wait_token': prev.get('wait_token', ''),
+                }
+
+            uv_w = getattr(w, 'user_vars', None)
+            if isinstance(uv_w, dict):
+                if eff_host:
+                    uv_w['shpool_host'] = eff_host
+                if dst_ws_id:
+                    uv_w['shpool_ws_id'] = dst_ws_id
+                    uv_w['shpool_ws_name'] = dst_ws_name or dst_ws_id
+                else:
+                    uv_w.pop('shpool_ws_id', None)
+                    uv_w.pop('shpool_ws_name', None)
+    write_registry_snapshot()
 
 
 def get_pane_identity(window_id: int | None) -> dict[str, Any] | None:
@@ -332,36 +398,43 @@ def get_pane_identity(window_id: int | None) -> dict[str, Any] | None:
 
 
 def unregister_pane(window_id: int | None) -> None:
-    """Remove pane identity and revoke its control nonce on window close."""
+    """Remove pane identity and negative cache entry on window close."""
     if window_id is None:
         return
     wid = int(window_id)
+    removed = False
     with _LOCK:
-        _STORE.panes.pop(wid, None)
-        nonce = _STORE.window_nonces.pop(wid, None)
-        if nonce:
-            _STORE.nonces.pop(nonce, None)
+        _STORE.unmanaged_panes.discard(wid)
+        removed = _STORE.panes.pop(wid, None) is not None
+    if removed:
+        write_registry_snapshot()
 
 
 def resolve_pane_identity(window: Any) -> dict[str, Any] | None:
     """Resolve trusted pane identity for `window` from registry or immutable cmdline.
 
+    Uses a per-window negative cache for unmanaged local windows so repeated
+    calls (e.g. during redraws) do not re-inspect `child.cmdline`.
     NEVER trusts mutable OSC-writable `window.user_vars` as identity authority.
     """
     if window is None:
         return None
     wid = getattr(window, 'id', None)
     if wid is not None:
-        existing = get_pane_identity(wid)
-        if existing is not None:
-            return existing
+        iwid = int(wid)
+        with _LOCK:
+            existing = _STORE.panes.get(iwid)
+            if existing is not None:
+                return dict(existing)
+            if iwid in _STORE.unmanaged_panes:
+                return None
 
     from . import remote_context
     derived = remote_context.extract_cmdline_identity(window)
     if derived is not None:
         if wid is not None:
             return register_pane(
-                wid,
+                int(wid),
                 host=derived.get('host') or '',
                 session=derived.get('session') or '',
                 ws_id=derived.get('ws_id') or '',
@@ -369,6 +442,9 @@ def resolve_pane_identity(window: Any) -> dict[str, Any] | None:
                 is_placeholder=bool(derived.get('is_placeholder')),
             )
         return derived
+    if wid is not None:
+        with _LOCK:
+            _STORE.unmanaged_panes.add(int(wid))
     return None
 
 
@@ -379,34 +455,35 @@ def register_tabs_panes(
     ws_id: str,
     ws_name: str,
     is_placeholder: bool = False,
-    nonce_by_session: dict[str, str] | None = None,
-    placeholder_nonce: str = '',
 ) -> None:
     """Register all live windows in `tabs` into the trusted pane registry."""
     from . import remote_context
-    for t in tabs:
-        for w in getattr(t, 'windows', ()) or ():
-            if getattr(w, 'destroyed', False):
-                continue
-            wid = getattr(w, 'id', None)
-            if wid is None:
-                continue
-            derived = remote_context.extract_cmdline_identity(w) or {}
-            sess = (derived.get('session') or '').strip()
-            if not sess and not is_placeholder:
-                # Launch-time --var is safe immediately upon creation inside Kitty
-                uv = getattr(w, 'user_vars', None) or {}
-                sess = (uv.get('shpool_session') or '').strip()
-            nonce = placeholder_nonce if is_placeholder else (nonce_by_session or {}).get(sess, '')
-            register_pane(
-                wid,
-                host=host,
-                session=sess,
-                ws_id=ws_id,
-                ws_name=ws_name,
-                is_placeholder=is_placeholder,
-                nonce=nonce,
-            )
+    with _LOCK:
+        for t in tabs:
+            for w in getattr(t, 'windows', ()) or ():
+                if getattr(w, 'destroyed', False):
+                    continue
+                wid = getattr(w, 'id', None)
+                if wid is None:
+                    continue
+                derived = remote_context.extract_cmdline_identity(w) or {}
+                sess = (derived.get('session') or '').strip()
+                if not sess and not is_placeholder:
+                    uv = getattr(w, 'user_vars', None) or {}
+                    sess = (uv.get('shpool_session') or '').strip()
+                iwid = int(wid)
+                _STORE.unmanaged_panes.discard(iwid)
+                _STORE.panes[iwid] = {
+                    'window_id': iwid,
+                    'host': (host or '').strip(),
+                    'session': sess,
+                    'ws_id': (ws_id or '').strip(),
+                    'ws_name': (ws_name or ws_id or '').strip(),
+                    'is_placeholder': bool(is_placeholder),
+                    'ctl_host': '',
+                    'wait_token': '',
+                }
+    write_registry_snapshot()
 
 
 def is_placeholder_window(window: Any) -> bool:
@@ -416,11 +493,14 @@ def is_placeholder_window(window: Any) -> bool:
 
 
 def sanitize_reserved_user_var(window: Any, key: str) -> None:
-    """Restore or strip a reserved identity user_var after an untrusted OSC SetUserVar."""
-    if window is None or key not in RESERVED_IDENTITY_VARS:
+    """Restore or strip a reserved identity / control user_var after an untrusted OSC SetUserVar."""
+    if window is None or (key not in RESERVED_IDENTITY_VARS and key not in CONTROL_SIGNAL_VARS):
         return
     uv = getattr(window, 'user_vars', None)
     if not isinstance(uv, dict):
+        return
+    if key in CONTROL_SIGNAL_VARS:
+        uv.pop(key, None)
         return
     ident = resolve_pane_identity(window)
     expected: str | None = None
@@ -435,6 +515,10 @@ def sanitize_reserved_user_var(window: Any, key: str) -> None:
             expected = ident.get('ws_name') or None
         elif key == 'shpool_reattach_placeholder':
             expected = '1' if ident.get('is_placeholder') else None
+        elif key == 'kmux_ctl_host':
+            expected = ident.get('ctl_host') or None
+        elif key == 'kmux_wait_token':
+            expected = ident.get('wait_token') or None
     if expected:
         uv[key] = expected
     else:
@@ -520,12 +604,18 @@ def register_os_window_workspace(
     taken_over_by: str = '',
     session_name: str | None = None,
 ) -> str:
+    """Register `(host, ws_id)` in `os_wid`.
+
+    Enforces the one-record-per-(host, ws_id) invariant WITHOUT silently dropping
+    a live record in a different OS window: returns `''` if `(host, ws_id)` is
+    already registered in another OS window (callers moving a workspace must use
+    `rekey_workspace_os_window` or unregister first).
+    """
     sname = (session_name or '').strip() or make_kitty_session_name(host, ws_id)
     with _LOCK:
-        # Enforce invariant: at most one Workspace record per (host, ws_id)
-        for existing_key, existing_meta in list(_STORE.workspaces.items()):
+        for existing_key, existing_meta in _STORE.workspaces.items():
             if existing_key != (os_wid, sname) and existing_meta.get('host') == host and existing_meta.get('ws_id') == ws_id:
-                _STORE.workspaces.pop(existing_key, None)
+                return ''
 
         entry = {
             'os_wid': os_wid,
@@ -555,6 +645,7 @@ def register_os_window_workspace(
                     'generation': int(generation),
                 }
                 _STORE.ws_owners_cache[host] = (prev_map, time.monotonic())
+    write_registry_snapshot()
     return sname
 
 
@@ -572,8 +663,7 @@ def get_os_window_workspace(os_wid: int | None, session_name: str | None = None)
 def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
     """Resolve the workspace entry for `window` strictly via session & trusted identity.
 
-    Never uses a heuristic fallback to "the only workspace in the OS window",
-    preventing cross-host pane kills or cross-workspace tab opens (P0-3).
+    Never uses a heuristic fallback to "the only workspace in the OS window" (P0-3).
     """
     if window is None:
         return None
@@ -586,7 +676,6 @@ def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
     ident_ws_id = (ident.get('ws_id') or '').strip() if ident else ''
 
     with _LOCK:
-        # 1. Exact (os_wid, session_name) lookup — verify no conflicting trusted host
         if sname:
             meta = _STORE.workspaces.get((os_wid, sname))
             if meta is not None:
@@ -596,7 +685,6 @@ def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
                     return None
                 return dict(meta)
 
-        # 2. Exact trusted (host, ws_id) match within this OS window
         if ident_host and ident_ws_id:
             for (ow, _sn), meta in _STORE.workspaces.items():
                 if ow == os_wid and meta.get('host') == ident_host and meta.get('ws_id') == ident_ws_id:
@@ -605,7 +693,7 @@ def get_workspace_for_window(window: Any) -> dict[str, Any] | None:
 
 
 def get_active_workspace_for_os_window(boss: Any, os_wid: int | None) -> dict[str, Any] | None:
-    """Resolve the currently active workspace session in an OS window."""
+    """Resolve the currently active workspace session in an OS window (None on local tabs)."""
     if os_wid is None:
         return None
     tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid) if boss is not None else None
@@ -622,8 +710,6 @@ def get_active_workspace_for_os_window(boss: Any, os_wid: int | None) -> dict[st
                 found = get_workspace_for_window(active_win)
                 if found is not None:
                     return found
-            # Active tab is explicitly a non-workspace (e.g. local) tab: do NOT
-            # fall back to another workspace in the same OS window.
             return None
     return get_os_window_workspace(os_wid)
 
@@ -649,7 +735,6 @@ def find_workspace(host: str, ws_id: str) -> tuple[int, str] | None:
 
 
 def mark_attaching(host: str, ws_id: str) -> bool:
-    """Atomically claim an in-flight attach slot for `(host, ws_id)`. Returns False if already attaching."""
     key = ((host or '').strip(), (ws_id or '').strip())
     if not key[0] or not key[1]:
         return False
@@ -680,13 +765,19 @@ def update_os_window_workspace_name(
     clean = (new_name or '').strip()
     if not clean:
         return False
+    changed = False
     with _LOCK:
         key = _resolve_key_locked(os_wid, session_name)
         meta = _STORE.workspaces.get(key) if key is not None else None
         if meta and meta.get('ws_name') != clean:
             meta['ws_name'] = clean
-            return True
-    return False
+            changed = True
+            for p in _STORE.panes.values():
+                if p.get('host') == meta.get('host') and p.get('ws_id') == meta.get('ws_id'):
+                    p['ws_name'] = clean
+    if changed:
+        write_registry_snapshot()
+    return changed
 
 
 def allocate_next_pane_seq(os_wid: int, session_name: str | None = None) -> int:
@@ -712,6 +803,7 @@ def mark_os_window_detached(
             meta['detached'] = True
             meta['detaching'] = False
             meta['taken_over_by'] = new_owner_host
+    write_registry_snapshot()
 
 
 def set_os_window_detaching(
@@ -743,6 +835,7 @@ def unregister_os_window_workspace(os_wid: int, session_name: str | None = None)
         else:
             for k in [k for k in _STORE.workspaces if k[0] == os_wid]:
                 _STORE.workspaces.pop(k, None)
+    write_registry_snapshot()
 
 
 def rekey_workspace_os_window(old_os_wid: int, new_os_wid: int, session_name: str) -> dict[str, Any] | None:
@@ -753,7 +846,9 @@ def rekey_workspace_os_window(old_os_wid: int, new_os_wid: int, session_name: st
             return None
         meta['os_wid'] = new_os_wid
         _STORE.workspaces[(new_os_wid, session_name)] = meta
-        return dict(meta)
+        out = dict(meta)
+    write_registry_snapshot()
+    return out
 
 
 # --- Last active tab per session ---
@@ -967,13 +1062,12 @@ def reorder_session_in_os_window(
     return ordered
 
 
-def reset_for_tests() -> None:
+def reset_for_tests(*, disable_snapshots: bool = True) -> None:
     """Clear mutable registry state for hermetic unit tests."""
     with _LOCK:
         _STORE.workspaces.clear()
         _STORE.panes.clear()
-        _STORE.nonces.clear()
-        _STORE.window_nonces.clear()
+        _STORE.unmanaged_panes.clear()
         _STORE.ws_owners_cache.clear()
         _STORE.ws_owners_version = 0
         _STORE.last_active_tab.clear()
@@ -982,3 +1076,4 @@ def reset_for_tests() -> None:
         _STORE.session_orders.clear()
         _STORE.session_orders_loaded = False
         _STORE.attaching.clear()
+        _STORE.snapshot_enabled = not disable_snapshots

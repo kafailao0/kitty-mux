@@ -5,7 +5,10 @@ Background worker threads MUST NEVER access Kitty UI objects (`boss`, `tab`,
   - Main-thread callers invoke `run_async(worker, on_done)`.
   - `worker()` runs on a daemon thread doing only subprocess / I/O work.
   - Results/errors are queued and delivered to `on_done(result, err)` on Kitty's
-    main thread via a single shared timer (auto-stopped when idle).
+    main thread via a single shared timer preserved across module reloads.
+  - Long-lived background subsystems (e.g. `ctl_server`) can hold a keepalive
+    ref via `acquire_keepalive()` / `release_keepalive()` so `call_on_main()`
+    deliveries run within 30ms instead of waiting for the 2s periodic tick.
 """
 
 from __future__ import annotations
@@ -18,11 +21,22 @@ from typing import Any, Callable, TypeVar
 
 T = TypeVar('T')
 
-_LOCK = threading.Lock()
-_QUEUE: deque[tuple[Callable[[Any, BaseException | None], None], Any, BaseException | None]] = deque()
-_INFLIGHT = 0
-_TIMER_ID: int | None = None
-_POLL_INTERVAL = 0.05
+_POLL_INTERVAL = 0.03
+
+
+class _MainThreadStore:
+    """Process-lifetime dispatcher state preserved across `importlib.reload`."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.queue: deque[tuple[Callable[[Any, BaseException | None], None], Any, BaseException | None]] = deque()
+        self.inflight: int = 0
+        self.keepalive: int = 0
+        self.timer_id: int | None = None
+
+
+_STORE: _MainThreadStore = globals().get('_STORE') or _MainThreadStore()
+_LOCK = _STORE.lock
 
 
 def _log_error(msg: str) -> None:
@@ -43,11 +57,10 @@ def _get_kitty_loop_hooks() -> tuple[Any, Any, Any]:
 
 def drain() -> int:
     """Execute all queued main-thread callbacks. Must be called on the main thread."""
-    global _TIMER_ID
     items: list[tuple[Callable[[Any, BaseException | None], None], Any, BaseException | None]] = []
     with _LOCK:
-        while _QUEUE:
-            items.append(_QUEUE.popleft())
+        while _STORE.queue:
+            items.append(_STORE.queue.popleft())
 
     for cb, res, err in items:
         try:
@@ -55,12 +68,12 @@ def drain() -> int:
         except Exception as cb_err:
             _log_error(f'kitty_mux.mainthread callback error: {cb_err}')
 
-    # Stop the polling timer when nothing is in flight or queued.
+    # Stop the polling timer when nothing is in flight, queued, or keeping it alive.
     timer_to_stop: int | None = None
     with _LOCK:
-        if _INFLIGHT <= 0 and not _QUEUE and _TIMER_ID is not None:
-            timer_to_stop = _TIMER_ID
-            _TIMER_ID = None
+        if _STORE.inflight <= 0 and _STORE.keepalive <= 0 and not _STORE.queue and _STORE.timer_id is not None:
+            timer_to_stop = _STORE.timer_id
+            _STORE.timer_id = None
     if timer_to_stop is not None:
         _, remove_timer, _ = _get_kitty_loop_hooks()
         if remove_timer is not None:
@@ -74,25 +87,44 @@ def _timer_callback(_tid: int) -> None:
 
 
 def _ensure_timer_on_main_thread() -> None:
-    global _TIMER_ID
     if threading.current_thread() is not threading.main_thread():
         return
     with _LOCK:
-        if _TIMER_ID is not None:
+        if _STORE.timer_id is not None:
             return
-    add_timer, _, _ = _get_kitty_loop_hooks()
+    add_timer, remove_timer, _ = _get_kitty_loop_hooks()
     if add_timer is None:
         return
     tid = add_timer(_timer_callback, _POLL_INTERVAL, True)
     with _LOCK:
-        if _TIMER_ID is None:
-            _TIMER_ID = tid
+        if _STORE.timer_id is None:
+            _STORE.timer_id = tid
         else:
-            # Another caller raced (impossible on main thread, guard anyway)
-            _, remove_timer, _ = _get_kitty_loop_hooks()
             if remove_timer is not None:
                 with suppress(Exception):
                     remove_timer(tid)
+
+
+def acquire_keepalive() -> None:
+    """Keep the main-thread drain timer active for background `call_on_main` producers."""
+    with _LOCK:
+        _STORE.keepalive += 1
+    _ensure_timer_on_main_thread()
+
+
+def release_keepalive() -> None:
+    """Release a previously acquired keepalive reference."""
+    timer_to_stop: int | None = None
+    with _LOCK:
+        _STORE.keepalive = max(0, _STORE.keepalive - 1)
+        if _STORE.inflight <= 0 and _STORE.keepalive <= 0 and not _STORE.queue and _STORE.timer_id is not None:
+            timer_to_stop = _STORE.timer_id
+            _STORE.timer_id = None
+    if timer_to_stop is not None and threading.current_thread() is threading.main_thread():
+        _, remove_timer, _ = _get_kitty_loop_hooks()
+        if remove_timer is not None:
+            with suppress(Exception):
+                remove_timer(timer_to_stop)
 
 
 def call_on_main(fn: Callable[[], None]) -> None:
@@ -101,7 +133,7 @@ def call_on_main(fn: Callable[[], None]) -> None:
         fn()
         return
     with _LOCK:
-        _QUEUE.append((lambda _r, _e: fn(), None, None))
+        _STORE.queue.append((lambda _r, _e: fn(), None, None))
     _, _, wakeup_main_loop = _get_kitty_loop_hooks()
     if wakeup_main_loop is not None:
         with suppress(Exception):
@@ -118,13 +150,11 @@ def run_async(
 
     Must be called from Kitty's main thread so the drain timer can be armed safely.
     """
-    global _INFLIGHT
     with _LOCK:
-        _INFLIGHT += 1
+        _STORE.inflight += 1
     _ensure_timer_on_main_thread()
 
     def _runner() -> None:
-        global _INFLIGHT
         res: Any = None
         err: BaseException | None = None
         try:
@@ -133,28 +163,38 @@ def run_async(
             err = exc
         finally:
             with _LOCK:
-                _INFLIGHT = max(0, _INFLIGHT - 1)
-                _QUEUE.append((on_done, res, err))
+                _STORE.inflight = max(0, _STORE.inflight - 1)
+                _STORE.queue.append((on_done, res, err))
             _, _, wakeup_main_loop = _get_kitty_loop_hooks()
             if wakeup_main_loop is not None:
                 with suppress(Exception):
                     wakeup_main_loop()
 
     t = threading.Thread(target=_runner, name=name, daemon=True)
-    t.start()
+    try:
+        t.start()
+    except Exception:
+        with _LOCK:
+            _STORE.inflight = max(0, _STORE.inflight - 1)
+        raise
     return t
 
 
 def pending_count() -> int:
     """Return number of in-flight workers + queued callbacks (for diagnostics/tests)."""
     with _LOCK:
-        return _INFLIGHT + len(_QUEUE)
+        return _STORE.inflight + len(_STORE.queue)
+
+
+def active_timer_id() -> int | None:
+    with _LOCK:
+        return _STORE.timer_id
 
 
 def reset_for_tests() -> None:
     """Clear internal state for unit tests."""
-    global _INFLIGHT, _TIMER_ID
     with _LOCK:
-        _QUEUE.clear()
-        _INFLIGHT = 0
-        _TIMER_ID = None
+        _STORE.queue.clear()
+        _STORE.inflight = 0
+        _STORE.keepalive = 0
+        _STORE.timer_id = None

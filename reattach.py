@@ -19,6 +19,12 @@ import sys
 import termios
 import tty
 
+_PKG_PARENT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _PKG_PARENT not in sys.path:
+    sys.path.insert(0, _PKG_PARENT)
+
+from kitty_mux import ctl_server
+
 
 def _fg(r: int, g: int, b: int) -> str:
     return f'\033[38;2;{r};{g};{b}m'
@@ -124,7 +130,6 @@ def _render(
 
 
 def main() -> int:
-    ctl_nonce = os.environ.pop('KMUX_CTL_NONCE', '').strip()
     host = sys.argv[1] if len(sys.argv) > 1 else 'remote'
     ws_id = sys.argv[2] if len(sys.argv) > 2 else ''
     ws_name = sys.argv[3] if len(sys.argv) > 3 else ws_id or 'workspace'
@@ -183,8 +188,11 @@ def main() -> int:
                 reconnecting = True
                 status = f'Reconnecting to {host}:{ws_name}…'
                 need_render = True
-                if ctl_nonce:
-                    _emit_user_var('shpool_reattach', f'{ctl_nonce}:reconnect')
+                ok, err = ctl_server.send_local_signal('reattach')
+                if not ok:
+                    reconnecting = False
+                    status = f'Reconnect failed: {err or "Kitty unreachable"}'
+                    need_render = True
     finally:
         with suppress(Exception):
             termios.tcsetattr(fd, termios.TCSANOW, orig)

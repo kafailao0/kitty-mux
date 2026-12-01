@@ -36,7 +36,7 @@ _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = manifest.SHPOOL_SSH_SCRIPT
 REATTACH_SCRIPT = manifest.REATTACH_SCRIPT
 PYTHON_BIN = manifest.PYTHON_BIN
-SSH_BIN = ssh_util.SSH_BIN
+SSH_BIN = ssh_util.get_ssh_bin()
 
 is_local_host = ssh_util.is_local_host
 find_local_zmx = zmx.find_local_zmx
@@ -218,6 +218,38 @@ elif op == 'claim':
         sys.exit(0)
     with open(p, encoding='utf-8') as f:
         d = json.load(f)
+    # Validate identity fields BEFORE mutating owner/generation on disk (B1-1c)
+    _id_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
+    _sess_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
+    _err = ''
+    if not isinstance(d, dict) or not isinstance(d.get('id'), str) or not _id_re.match(d['id']):
+        _err = 'invalid workspace id'
+    elif not isinstance(d.get('tabs'), list):
+        _err = 'tabs must be a list'
+    else:
+        for _t in d['tabs']:
+            if not isinstance(_t, dict) or not isinstance(_t.get('panes'), list):
+                _err = 'invalid tab entry'
+                break
+            _seen_p = set()
+            for _pn in _t['panes']:
+                if not isinstance(_pn, dict):
+                    _err = 'invalid pane entry'
+                    break
+                _pid = _pn.get('id')
+                _ps = _pn.get('shpool_session')
+                if isinstance(_pid, bool) or not isinstance(_pid, int) or _pid < 1 or _pid in _seen_p:
+                    _err = 'invalid pane id'
+                    break
+                _seen_p.add(_pid)
+                if not isinstance(_ps, str) or not _sess_re.match(_ps):
+                    _err = 'invalid pane session'
+                    break
+            if _err:
+                break
+    if _err:
+        print(json.dumps({'ok': False, 'error': 'invalid_manifest: ' + _err}))
+        sys.exit(0)
     d['owner_client_id'] = client_id
     d['owner_host'] = owner_host
     d['generation'] = int(d.get('generation') or 0) + 1
@@ -456,17 +488,9 @@ def list_workspaces(host: str, timeout: float = 12.0) -> tuple[list[dict[str, An
         return ([], err or 'failed to list workspaces')
     out: list[dict[str, Any]] = []
     for item in (data.get('workspaces') or []):
-        if not isinstance(item, dict):
-            continue
-        try:
-            manifest.validate_ws_id(item.get('id'))
-            if manifest.has_control_chars(str(item.get('name') or '')):
-                continue
-            if manifest.has_control_chars(str(item.get('owner_host') or '')):
-                continue
-        except manifest.ManifestValidationError:
-            continue
-        out.append(item)
+        clean = manifest.sanitize_workspace_list_row(item)
+        if clean is not None:
+            out.append(clean)
     return (out, None)
 
 
@@ -478,12 +502,17 @@ def create_workspace(
     initial_cwd: str = '',
 ) -> tuple[dict[str, Any] | None, str | None]:
     cid, ohost = get_client_identity()
-    ws = make_initial_workspace(
-        name=name,
-        client_id=client_id or cid,
-        owner_host=owner_host or ohost,
-        initial_cwd=initial_cwd,
-    )
+    try:
+        ws = manifest.validate_manifest(
+            make_initial_workspace(
+                name=name,
+                client_id=client_id or cid,
+                owner_host=owner_host or ohost,
+                initial_cwd=initial_cwd,
+            )
+        )
+    except manifest.ManifestValidationError as verr:
+        return (None, f'invalid workspace manifest: {verr}')
     ok, data, err = _run_remote_mux(host, ['create'], stdin_payload=ws, timeout=6.0)
     if not ok:
         return (None, err or 'failed to create workspace')
@@ -531,20 +560,31 @@ def save_workspace(
     expected_client_id: str,
     timeout: float = 4.0,
 ) -> tuple[bool, dict[str, Any], str]:
+    force_name = bool(ws_data.get('_force_name')) if isinstance(ws_data, dict) else False
+    try:
+        clean = manifest.validate_manifest(ws_data)
+    except manifest.ManifestValidationError as verr:
+        return (False, {}, f'invalid workspace manifest: {verr}')
+    if force_name:
+        clean['_force_name'] = True
     return _run_remote_mux(
         host,
         ['save', expected_client_id],
-        stdin_payload=ws_data,
+        stdin_payload=clean,
         timeout=timeout,
         batch_mode=True,
     )
 
 
 def rename_workspace(host: str, ws_id: str, new_name: str) -> tuple[bool, str]:
-    clean = new_name.strip()
+    clean = manifest.sanitize_display_str(new_name, max_len=128, default='')
     if not clean:
         return (False, 'workspace name cannot be empty')
-    ok, _data, err = _run_remote_mux(host, ['rename', ws_id, clean], timeout=5.0)
+    try:
+        valid_ws_id = manifest.validate_ws_id(ws_id)
+    except manifest.ManifestValidationError as verr:
+        return (False, str(verr))
+    ok, _data, err = _run_remote_mux(host, ['rename', valid_ws_id, clean], timeout=5.0)
     return (ok, '' if ok else (err or 'rename failed'))
 
 
@@ -754,7 +794,7 @@ def serialize_tab_manager_to_workspace(
         return None
 
     ws_meta['next_pane_seq'] = max_seq
-    return {
+    return manifest.validate_manifest({
         'version': 1,
         'id': ws_id,
         'name': ws_meta.get('ws_name') or ws_id,
@@ -765,30 +805,7 @@ def serialize_tab_manager_to_workspace(
         'next_pane_seq': max_seq,
         'active_tab_idx': max(0, min(active_tab_idx, len(tabs_out) - 1)),
         'tabs': tabs_out,
-    }
-
-
-def build_kitty_session_text(host: str, ws_data: dict[str, Any], client_id: str = '') -> str:
-    """Build an injection-proof Kitty session script that recreates all tabs, splits, and zmx PTYs."""
-    return manifest.build_kitty_session_text(host, ws_data, client_id=client_id)
-
-
-def _build_validated_session(
-    host: str,
-    ws_data: dict[str, Any],
-    eff_cid: str,
-) -> tuple[dict[str, Any], str, dict[str, str]]:
-    clean_ws = manifest.validate_manifest(ws_data)
-    ws_id = clean_ws['id']
-    nonces: dict[str, str] = {}
-
-    def _issue(sess: str) -> str:
-        n = registry.issue_control_nonce(host=host, ws_id=ws_id, session=sess, is_placeholder=False)
-        nonces[sess] = n
-        return n
-
-    raw = manifest.build_kitty_session_text(host, clean_ws, client_id=eff_cid, nonce_factory=_issue)
-    return (clean_ws, raw, nonces)
+    })
 
 
 def open_workspace_in_new_os_window(
@@ -799,33 +816,31 @@ def open_workspace_in_new_os_window(
     client_id: str | None = None,
     owner_host: str | None = None,
 ) -> int | None:
-    """Open a claimed remote workspace in a new dedicated Kitty OS window (tagged as a native session)."""
+    """Open a claimed remote workspace in a new dedicated Kitty OS window (programmatic Session)."""
     from kitty.fast_data_types import focus_os_window, get_options
-    from kitty.session import append_to_session_history, parse_session
+    from kitty.session import append_to_session_history
 
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
     try:
-        clean_ws, raw, nonces = _build_validated_session(host, ws_data, eff_cid)
-        sessions = list(parse_session(raw, get_options()))
+        clean_ws = manifest.validate_manifest(ws_data)
+        ws_id = clean_ws['id']
+        ws_name = clean_ws['name']
+        sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+        session_obj, clean_ws = manifest.build_kitty_session(
+            host, clean_ws, get_options(), client_id=eff_cid, session_name=sname
+        )
     except (manifest.ManifestValidationError, ValueError):
         return None
-    if not sessions:
-        return None
-    ws_id = clean_ws['id']
-    ws_name = clean_ws['name']
-    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
     with suppress(Exception):
         from . import ctl_server
         ctl_server.ensure_host_server(boss, host)
-    with suppress(Exception):
-        sessions[0].session_name = sname
-    os_wid = boss.add_os_window(startup_session=sessions[0])
+    os_wid = boss.add_os_window(startup_session=session_obj)
     tm = boss.os_window_map.get(os_wid)
     if tm is not None:
         tabs = list(getattr(tm, 'tabs', ()))
         _tag_session_windows(tabs, sname)
-        registry.register_tabs_panes(tabs, host=host, ws_id=ws_id, ws_name=ws_name, nonce_by_session=nonces)
+        registry.register_tabs_panes(tabs, host=host, ws_id=ws_id, ws_name=ws_name)
     shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
@@ -917,7 +932,7 @@ def open_workspace_in_os_window(
     Kitty displays only the newly focused session's tabs for instant switching.
     """
     from kitty.fast_data_types import focus_os_window, get_options
-    from kitty.session import append_to_session_history, parse_session
+    from kitty.session import append_to_session_history
 
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
@@ -928,22 +943,19 @@ def open_workspace_in_os_window(
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
     try:
-        clean_ws, raw, nonces = _build_validated_session(host, ws_data, eff_cid)
-        sessions = list(parse_session(raw, get_options()))
+        clean_ws = manifest.validate_manifest(ws_data)
+        ws_id = clean_ws['id']
+        ws_name = clean_ws['name']
+        sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+        session_obj, clean_ws = manifest.build_kitty_session(
+            host, clean_ws, get_options(), client_id=eff_cid, session_name=sname
+        )
     except (manifest.ManifestValidationError, ValueError):
         return False
-    if not sessions:
-        return False
-    ws_id = clean_ws['id']
-    ws_name = clean_ws['name']
-    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
 
     with suppress(Exception):
         from . import ctl_server
         ctl_server.ensure_host_server(boss, host)
-
-    with suppress(Exception):
-        sessions[0].session_name = sname
 
     prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
     for prev_t in getattr(tm, 'tabs', ()):
@@ -955,7 +967,7 @@ def open_workspace_in_os_window(
                 if p_sname:
                     with suppress(Exception):
                         prev_w.created_in_session_name = p_sname
-    shpool_state_mod.register_os_window_workspace(
+    reg_sn = shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
         ws_id=ws_id,
@@ -968,11 +980,13 @@ def open_workspace_in_os_window(
         detaching=True,
         session_name=sname,
     )
+    if not reg_sn:
+        return False
     try:
-        tm.add_tabs_from_session(sessions[0], session_name=sname)
+        tm.add_tabs_from_session(session_obj, session_name=sname)
         new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
         _tag_session_windows(new_tabs, sname)
-        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name, nonce_by_session=nonces)
+        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name)
         if new_tabs:
             active_idx = int(clean_ws.get('active_tab_idx') or 0)
             active_idx = max(0, min(active_idx, len(new_tabs) - 1))
@@ -1034,7 +1048,7 @@ def rebuild_workspace_in_os_window(
 ) -> bool:
     """Rebuild tabs & splits for a single workspace session inside an existing Kitty OS window."""
     from kitty.fast_data_types import focus_os_window, get_options
-    from kitty.session import append_to_session_history, parse_session
+    from kitty.session import append_to_session_history
 
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
@@ -1045,15 +1059,15 @@ def rebuild_workspace_in_os_window(
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
     try:
-        clean_ws, raw, nonces = _build_validated_session(host, ws_data, eff_cid)
-        sessions = list(parse_session(raw, get_options()))
+        clean_ws = manifest.validate_manifest(ws_data)
+        ws_id = clean_ws['id']
+        ws_name = clean_ws['name']
+        sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+        session_obj, clean_ws = manifest.build_kitty_session(
+            host, clean_ws, get_options(), client_id=eff_cid, session_name=sname
+        )
     except (manifest.ManifestValidationError, ValueError):
         return False
-    if not sessions:
-        return False
-    ws_id = clean_ws['id']
-    ws_name = clean_ws['name']
-    sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
 
     with suppress(Exception):
         from . import ctl_server
@@ -1063,11 +1077,9 @@ def rebuild_workspace_in_os_window(
         t for t in getattr(tm, 'tabs', ())
         if _tab_belongs_to_session(t, sname, host, ws_id, shpool_state_mod)
     ]
-    with suppress(Exception):
-        sessions[0].session_name = sname
 
     prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
-    shpool_state_mod.register_os_window_workspace(
+    reg_sn = shpool_state_mod.register_os_window_workspace(
         os_wid,
         host=host,
         ws_id=ws_id,
@@ -1080,11 +1092,13 @@ def rebuild_workspace_in_os_window(
         detaching=True,
         session_name=sname,
     )
+    if not reg_sn:
+        return False
     try:
-        tm.add_tabs_from_session(sessions[0], session_name=sname)
+        tm.add_tabs_from_session(session_obj, session_name=sname)
         new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
         _tag_session_windows(new_tabs, sname)
-        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name, nonce_by_session=nonces)
+        registry.register_tabs_panes(new_tabs, host=host, ws_id=ws_id, ws_name=ws_name)
         for old_t in old_tabs:
             with suppress(Exception):
                 boss.close_tab_no_confirm(old_t)
@@ -1115,7 +1129,6 @@ def transition_os_window_to_taken_over(
 ) -> bool:
     """Replace an evicted workspace session's tabs with the Catppuccin 'Taken over' reconnect screen."""
     from kitty.fast_data_types import get_options
-    from kitty.session import parse_session
 
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
@@ -1125,42 +1138,35 @@ def transition_os_window_to_taken_over(
     if meta and meta.get('detached'):
         return True
 
-    # Build and parse the safe reattach session BEFORE mutating workspace state (P0-1)
-    nonce = registry.issue_control_nonce(host=host, ws_id=ws_id, is_placeholder=True)
+    # Build the programmatic reattach Session BEFORE mutating workspace state (P0-1)
     try:
-        raw = manifest.build_reattach_session_text(
+        session_obj, spec = manifest.build_reattach_session(
             host=host,
             ws_id=ws_id,
             ws_name=ws_name,
             new_owner_host=new_owner_host,
             os_wid=os_wid,
-            nonce=nonce,
+            opts=get_options(),
+            session_name=sname,
         )
-        sessions = list(parse_session(raw, get_options()))
     except (manifest.ManifestValidationError, ValueError):
         return False
-    if not sessions:
-        return False
 
-    clean_owner = ''.join(ch for ch in (new_owner_host or '') if not manifest.has_control_chars(ch)).strip()
-    shpool_state_mod.mark_os_window_detached(os_wid, new_owner_host=clean_owner, session_name=sname)
+    shpool_state_mod.mark_os_window_detached(os_wid, new_owner_host=spec['owner_host'], session_name=sname)
     old_tabs = [
         t for t in getattr(tm, 'tabs', ())
         if _tab_belongs_to_session(t, sname, host, ws_id, shpool_state_mod)
     ]
     prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
-    with suppress(Exception):
-        sessions[0].session_name = sname
-    tm.add_tabs_from_session(sessions[0], session_name=sname)
+    tm.add_tabs_from_session(session_obj, session_name=sname)
     new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
     _tag_session_windows(new_tabs, sname)
     registry.register_tabs_panes(
         new_tabs,
         host=host,
         ws_id=ws_id,
-        ws_name=ws_name or ws_id,
+        ws_name=spec['ws_name'],
         is_placeholder=True,
-        placeholder_nonce=nonce,
     )
     for old_t in old_tabs:
         with suppress(Exception):
@@ -1168,3 +1174,46 @@ def transition_os_window_to_taken_over(
     with suppress(Exception):
         tm.mark_tab_bar_dirty()
     return True
+
+
+def reattach_workspace_in_place(
+    boss: Any,
+    os_wid: int,
+    host: str,
+    ws_id: str,
+    shpool_state_mod: Any,
+) -> tuple[bool, str]:
+    """Async claim + rebuild of a detached workspace in `os_wid` (safe to call from main thread)."""
+    from . import mainthread
+    from . import plugins as mux_plugins
+
+    if not registry.mark_attaching(host, ws_id):
+        return (False, 'reattach already in progress')
+    cid, ohost = get_client_identity()
+
+    def _on_done(res: Any, exc: BaseException | None) -> None:
+        registry.clear_attaching(host, ws_id)
+        ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
+        if ws_data is not None:
+            ok = rebuild_workspace_in_os_window(
+                boss,
+                os_wid,
+                host,
+                ws_data,
+                shpool_state_mod,
+                client_id=cid,
+                owner_host=ohost,
+            )
+            if ok:
+                mux_plugins.mark_tab_bars_dirty(boss)
+            else:
+                mux_plugins.notify(boss, f'Reconnect failed ({host})', 'Failed to rebuild workspace session')
+        elif err:
+            mux_plugins.notify(boss, f'Reconnect failed ({host})', str(err))
+
+    mainthread.run_async(
+        lambda: claim_workspace(host, ws_id, client_id=cid, owner_host=ohost),
+        _on_done,
+        name=f'kitty-mux-ws-reattach-{ws_id}',
+    )
+    return (True, '')

@@ -1,7 +1,8 @@
-"""Tests for zmx parser, json_store atomicity, mainthread dispatcher, and plugins reconnect (P0-8)."""
+"""Tests for zmx parser, json_store atomicity, mainthread production timer/reload, and plugins reconnect (P0-8/B1-5/B1-10)."""
 
 from __future__ import annotations
 
+import importlib
 import os
 import stat
 import sys
@@ -59,7 +60,6 @@ class TestJsonStore(unittest.TestCase):
             self.assertEqual(json_store.read_json(path), {'k': [1, 2, 3]})
             mode = stat.S_IMODE(os.stat(path).st_mode)
             self.assertEqual(mode, 0o600)
-            # No leftover temp files
             self.assertEqual(os.listdir(os.path.dirname(path)), ['state.json'])
 
     def test_read_corrupt_or_missing_returns_default(self) -> None:
@@ -79,31 +79,55 @@ class TestMainthreadAndPlugins(unittest.TestCase):
     def tearDown(self) -> None:
         mainthread.reset_for_tests()
 
-    def test_run_async_executes_worker_off_main_and_callback_on_drain(self) -> None:
-        worker_threads: list[threading.Thread] = []
-        callback_threads: list[threading.Thread] = []
+    def test_production_timer_lifecycle_and_reload_preservation(self) -> None:
+        timers: dict[int, object] = {}
+        next_tid = [10]
+        wakeups = [0]
+
+        def fake_add_timer(cb, interval, repeats):
+            tid = next_tid[0]
+            next_tid[0] += 1
+            timers[tid] = cb
+            return tid
+
+        def fake_remove_timer(tid):
+            timers.pop(tid, None)
+
+        def fake_wakeup():
+            wakeups[0] += 1
+
         results: list[tuple] = []
-        finished = threading.Event()
+        with mock.patch.object(
+            mainthread, '_get_kitty_loop_hooks', return_value=(fake_add_timer, fake_remove_timer, fake_wakeup)
+        ):
+            t = mainthread.run_async(lambda: 'val', lambda r, e: results.append((r, e)), name='test-timer')
+            self.assertEqual(len(timers), 1)
+            tid_before = mainthread.active_timer_id()
+            self.assertIsNotNone(tid_before)
 
-        def worker() -> str:
-            worker_threads.append(threading.current_thread())
-            return 'ok-val'
+            # Reloading mainthread must preserve the active timer_id in _STORE
+            importlib.reload(mainthread)
+            self.assertEqual(mainthread.active_timer_id(), tid_before)
 
-        def on_done(res, err) -> None:
-            callback_threads.append(threading.current_thread())
-            results.append((res, err))
-            finished.set()
+            t.join(timeout=2.0)
+            # Re-patch after reload and trigger the registered timer callback directly
+            with mock.patch.object(
+                mainthread, '_get_kitty_loop_hooks', return_value=(fake_add_timer, fake_remove_timer, fake_wakeup)
+            ):
+                cb = timers[tid_before]
+                cb(tid_before)
+                self.assertEqual(results, [('val', None)])
+                # Idle timer auto-removed
+                self.assertIsNone(mainthread.active_timer_id())
+                self.assertEqual(timers, {})
 
-        t = mainthread.run_async(worker, on_done, name='test-async')
-        t.join(timeout=2.0)
-        self.assertFalse(finished.is_set())
-        drained = mainthread.drain()
-        self.assertEqual(drained, 1)
-        self.assertTrue(finished.is_set())
-        self.assertIsNot(worker_threads[0], threading.main_thread())
-        self.assertIs(callback_threads[0], threading.main_thread())
-        self.assertEqual(results, [('ok-val', None)])
-        self.assertEqual(mainthread.pending_count(), 0)
+                # Keepalive keeps timer alive across idle drains until released
+                mainthread.acquire_keepalive()
+                self.assertEqual(len(timers), 1)
+                mainthread.drain()
+                self.assertEqual(len(timers), 1)
+                mainthread.release_keepalive()
+                self.assertEqual(timers, {})
 
     def test_p0_8_trigger_reconnect_host_wakes_on_main_thread_even_after_reset_error(self) -> None:
         wake_threads: list[threading.Thread] = []
@@ -124,7 +148,6 @@ class TestMainthreadAndPlugins(unittest.TestCase):
             with mock.patch('kitty_mux.telemetry.reset_ssh_control_masters', side_effect=fake_reset):
                 with mock.patch.object(plugins, 'wake_host_panes', side_effect=fake_wake):
                     plugins.trigger_reconnect_host(fake_boss, 'devbox')
-                    # Wait for background worker to enqueue callback
                     deadline = time.monotonic() + 2.0
                     while time.monotonic() < deadline and not wake_threads:
                         mainthread.drain()

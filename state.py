@@ -20,7 +20,7 @@ from . import remote_context
 from . import ssh_util
 from . import zmx
 
-SSH_BIN = ssh_util.SSH_BIN
+SSH_BIN = ssh_util.get_ssh_bin()
 LOCAL_HOST_ALIAS = ssh_util.LOCAL_HOST_ALIAS
 
 OPEN_WORKSPACES_FILE = registry.OPEN_WORKSPACES_FILE

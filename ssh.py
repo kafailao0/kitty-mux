@@ -38,11 +38,9 @@ _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
+from kitty_mux import ctl_server
 from kitty_mux import ssh_util
 from kitty_mux import zmx
-
-# Pop per-window control nonce from environment immediately so child ssh/zmx/shells never inherit it.
-_CTL_NONCE = os.environ.pop('KMUX_CTL_NONCE', '').strip()
 
 # Backoff schedule (seconds); resets to 1s whenever a session stays up >= STABLE_UPTIME_SECS
 BACKOFF_SECS = (1, 2, 3, 5, 8, 10)
@@ -142,15 +140,14 @@ def _emit_kitty_user_var(key: str, val: str) -> None:
         sys.stdout.flush()
 
 
-def _emit_ctl_signal(key: str, payload: str) -> None:
-    """Emit an authenticated control signal to Kitty's watcher using the stripped env nonce."""
-    if _CTL_NONCE:
-        _emit_kitty_user_var(key, f'{_CTL_NONCE}:{payload}')
+def _emit_ctl_signal(kind: str, payload: str = '') -> tuple[bool, str]:
+    """Send an authenticated out-of-band helper signal over Kitty's local 0600 ctl socket (B1-3)."""
+    return ctl_server.send_local_signal(kind, payload)
 
 
 def _tag_kitty_remote(host: str, session: str | None) -> None:
-    if session:
-        _emit_ctl_signal('kmux_pane_session', session)
+    if session and os.environ.get('KITTY_WINDOW_ID'):
+        _emit_ctl_signal('pane_session', session)
 
 
 def _clear_kitty_remote() -> None:
@@ -697,26 +694,36 @@ def _wait_for_retry(
                     f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}Reconnecting all panes for {FG_TEXT}{host}{FG_SUBTEXT0}…{RST}'
                 )
                 sys.stdout.flush()
-                triggered_rc = False
-                listen_on = os.environ.get('KITTY_LISTEN_ON', '').strip()
-                if listen_on:
-                    with suppress(Exception):
-                        res_rc = subprocess.run(
-                            [
-                                _find_kitten(), '@', '--to', listen_on,
-                                'action', 'kitten', 'kitty_mux/kitten.py', 'reconnect_host', host,
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=2.0,
-                            check=False,
-                        )
-                        triggered_rc = (res_rc.returncode == 0)
-                if not triggered_rc:
-                    _emit_ctl_signal('kmux_reconnect_host', host)
-                # Stay in wait loop so SIGUSR2 wakes this pane (and user can still press Enter/q)
-                deadline = None
+                triggered = False
+                ok_sig, sig_err = _emit_ctl_signal('reconnect_host', host)
+                if ok_sig:
+                    triggered = True
+                else:
+                    listen_on = os.environ.get('KITTY_LISTEN_ON', '').strip()
+                    if listen_on:
+                        with suppress(Exception):
+                            res_rc = subprocess.run(
+                                [
+                                    _find_kitten(), '@', '--to', listen_on,
+                                    'action', 'kitten', 'kitty_mux/kitten.py', 'reconnect_host', host,
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                                check=False,
+                            )
+                            triggered = (res_rc.returncode == 0)
+                if triggered:
+                    # Stay in wait loop so SIGUSR2 wakes this pane (and user can still press Enter/q)
+                    deadline = None
+                else:
+                    # Never park forever if Kitty could not be reached (B1-3)
+                    sys.stdout.write(
+                        f'\r\033[K{FG_RED}✖{RST} {FG_SUBTEXT0}Host reconnect failed ({sig_err or "Kitty unreachable"}); retrying locally…{RST}\n'
+                    )
+                    sys.stdout.flush()
+                    return 'reset'
                 continue
             if can_wake and raw in (b'w', b'W'):
                 sys.stdout.write('\r\033[K')
@@ -890,7 +897,7 @@ def _run_local_loop(
             srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
             if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
                 owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                _emit_ctl_signal('shpool_taken_over', owner_h)
+                _emit_ctl_signal('taken_over', owner_h)
                 for _ in range(50):
                     if terminated[0]:
                         break
@@ -1039,7 +1046,7 @@ def run_loop(
                         srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
                         if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
                             owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                            _emit_ctl_signal('shpool_taken_over', owner_h)
+                            _emit_ctl_signal('taken_over', owner_h)
                             # Keep this pane alive briefly so Kitty's watcher replaces the OS window
                             # with the 'Taken over' screen instead of closing the OS window.
                             for _ in range(50):
@@ -1137,6 +1144,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--prefill-cmd', dest='prefill_cmd', default=None, help='Command to prefill at prompt if zmx session does not exist')
     parser.add_argument('host', help='SSH host alias (e.g. devbox)')
     ns = parser.parse_args(argv)
+
+    if not ssh_util.is_local_host(ns.host):
+        try:
+            ns.host = ssh_util.validate_host(ns.host)
+        except ValueError as err:
+            sys.stderr.write(f'kitty_mux ssh.py: {err}\n')
+            return 2
 
     session = ns.session
     if not session and not ns.auto:

@@ -426,6 +426,9 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                 grp['windows'].append(w)
 
         for (found_host, found_ws_id), grp in groups.items():
+            # Never duplicate or overwrite a workspace already registered in ANY OS window (B1-2)
+            if shpool_state.find_workspace(found_host, found_ws_id) is not None:
+                continue
             sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
             for w in grp['windows']:
                 if not (getattr(w, 'created_in_session_name', None) or '').strip():
@@ -433,7 +436,7 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                         w.created_in_session_name = sname
             if shpool_state.get_os_window_workspace(os_wid, sname) is not None:
                 continue
-            shpool_state.register_os_window_workspace(
+            reg_sn = shpool_state.register_os_window_workspace(
                 os_wid,
                 host=found_host,
                 ws_id=found_ws_id,
@@ -445,7 +448,8 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                 detached=bool(grp['is_placeholder']),
                 session_name=sname,
             )
-            recovered = True
+            if reg_sn:
+                recovered = True
     return recovered
 
 
@@ -566,6 +570,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
         mux_open_url.install_open_url_hook(boss)
     with suppress(Exception):
         ctl_server.sync_servers_for_boss(boss)
+    with suppress(Exception):
+        mainthread.acquire_keepalive()
     mux_plugins.load_plugins(force=False)
     mux_plugins.dispatch_lifecycle('on_load', boss, data)
 
@@ -591,6 +597,7 @@ def on_quit(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         return
     mux_plugins.dispatch_lifecycle('on_quit', boss, window, data)
     _cleanup_floating_panels()
+    registry.cleanup_registry_snapshot()
 
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
@@ -632,10 +639,10 @@ def on_cmd_startstop(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     key = data.get('key')
     val = data.get('value')
-    uv_w = getattr(window, 'user_vars', None)
 
-    # P0-2b: Never allow terminal output (OSC 1337) to overwrite reserved identity vars.
-    if key in registry.RESERVED_IDENTITY_VARS:
+    # P0-2a/b: Never allow terminal output (OSC 1337) to spoof reserved identity
+    # or privileged control signals (helpers authenticate out of band via local ctl socket).
+    if key in registry.RESERVED_IDENTITY_VARS or key in registry.CONTROL_SIGNAL_VARS:
         registry.sanitize_reserved_user_var(window, key)
         return
 
@@ -643,83 +650,11 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         mux_open_url.on_set_user_var(boss, window, data)
         return
 
-    # P0-2a: Privileged helper control signals require per-window KMUX_CTL_NONCE.
-    if key == 'kmux_reconnect_host':
-        if isinstance(uv_w, dict):
-            uv_w.pop('kmux_reconnect_host', None)
-        if isinstance(val, str):
-            rec, payload = registry.verify_control_nonce(getattr(window, 'id', None), val, require_placeholder=False)
-            if rec is not None:
-                target_host = (rec.get('host') or payload or '').strip()
-                if target_host and (ssh_util.is_local_host(target_host) or ssh_util.is_valid_host(target_host)):
-                    mux_plugins.trigger_reconnect_host(boss, target_host, window)
-        return
-
-    if key == 'kmux_pane_session':
-        if isinstance(uv_w, dict):
-            uv_w.pop('kmux_pane_session', None)
-        if isinstance(val, str):
-            rec, payload = registry.verify_control_nonce(getattr(window, 'id', None), val, require_placeholder=False)
-            if rec is not None and payload and zmx.is_valid_session_name(payload):
-                wid = getattr(window, 'id', None)
-                if wid is not None:
-                    registry.update_pane_workspace(
-                        wid,
-                        ws_id=rec.get('ws_id') or '',
-                        host=rec.get('host') or '',
-                        session=payload.strip(),
-                    )
-                    if isinstance(uv_w, dict):
-                        uv_w['shpool_session'] = payload.strip()
-                    _mark_all_tab_bars_dirty(boss)
-        return
-
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
             mux_session_prefill.on_set_user_var(boss, window, data)
 
     if mux_config.feature_enabled('workspaces', True):
-        if key == 'shpool_reattach':
-            if isinstance(uv_w, dict):
-                uv_w.pop('shpool_reattach', None)
-            if isinstance(val, str):
-                rec, payload = registry.verify_control_nonce(
-                    getattr(window, 'id', None), val, require_placeholder=True
-                )
-                if rec is not None and payload == 'reconnect':
-                    os_wid = _os_window_id_for_window(window) or 0
-                    host = (rec.get('host') or '').strip()
-                    ws_id = (rec.get('ws_id') or '').strip()
-                    if os_wid and host and ws_id:
-                        _reattach_workspace_in_place(boss, os_wid, host, ws_id)
-            return
-
-        if key == 'shpool_taken_over':
-            if isinstance(uv_w, dict):
-                uv_w.pop('shpool_taken_over', None)
-            if isinstance(val, str):
-                rec, payload = registry.verify_control_nonce(
-                    getattr(window, 'id', None), val, require_placeholder=False
-                )
-                if rec is not None and payload.strip():
-                    os_wid = _os_window_id_for_window(window)
-                    meta = shpool_state.get_workspace_for_window(window)
-                    if os_wid is not None and meta and not meta.get('detached'):
-                        clean_owner = ''.join(
-                            ch for ch in payload.strip() if not manifest.has_control_chars(ch)
-                        ) or 'another client'
-                        shpool_mux.transition_os_window_to_taken_over(
-                            boss,
-                            os_wid,
-                            meta['host'],
-                            meta['ws_id'],
-                            meta.get('ws_name') or meta['ws_id'],
-                            clean_owner,
-                            shpool_state,
-                        )
-                        _mark_all_tab_bars_dirty(boss)
-            return
-
         if key in ('remote_cwd', 'tab_name', 'pin_icon'):
             schedule_workspace_save(boss, _os_window_id_for_window(window), shpool_state.window_session_name(window) or None)
             _mark_all_tab_bars_dirty(boss)

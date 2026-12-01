@@ -41,11 +41,6 @@ __kitty_report_mux_context() {
   if [ -n "$__kitty_remote_os" ]; then
     __kitty_set_user_var remote_os "$__kitty_remote_os"
   fi
-  if [ -n "${SHPOOL_SESSION_NAME:-}" ]; then
-    local host_alias="${KITTY_SSH_HOST:-$(hostname -s)}"
-    __kitty_set_user_var shpool_host "$host_alias"
-    __kitty_set_user_var shpool_session "$SHPOOL_SESSION_NAME"
-  fi
 }
 
 __kitty_prompt_hook() {

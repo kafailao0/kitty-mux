@@ -61,11 +61,11 @@ def _find_kitten() -> str:
 
 
 from kitty_mux import manifest as mux_manifest
+from kitty_mux import registry as mux_registry
 from kitty_mux import remote_context as mux_remote_ctx
 from kitty_mux import ssh_util as mux_ssh_util
 from kitty_mux import zmx as mux_zmx
 
-SSH_BIN = mux_ssh_util.SSH_BIN
 KITTEN_BIN = _find_kitten()
 
 RESERVED_SUBCOMMANDS = frozenset({
@@ -666,6 +666,22 @@ def query_host_tree(
     except Exception as exc:
         return ([], f'parse ls failed: {exc}')
 
+    # Load Kitty's authoritative workspace & pane registry snapshot when available (B1-2)
+    reg_panes: dict[str, dict[str, Any]] = {}
+    reg_ws_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    kpid_str = os.environ.get('KITTY_PID', '').strip()
+    if not kpid_str.isdigit() and listen_on:
+        m_kpid = re.search(r'kitty-(\d+)$', listen_on)
+        kpid_str = m_kpid.group(1) if m_kpid else ''
+    if kpid_str.isdigit():
+        snap = mux_registry.read_registry_snapshot(int(kpid_str))
+        if isinstance(snap, dict):
+            if isinstance(snap.get('panes'), dict):
+                reg_panes = snap['panes']
+            for wsr in (snap.get('workspaces') or []):
+                if isinstance(wsr, dict) and wsr.get('host') and wsr.get('ws_id'):
+                    reg_ws_by_key[(str(wsr['host']), str(wsr['ws_id']))] = wsr
+
     # host -> list of session dicts
     by_host: dict[str, list[dict[str, Any]]] = {}
     host_os: dict[str, str] = dict(remote_os_by_host or {})
@@ -703,15 +719,24 @@ def query_host_tree(
             is_placeholder = False
             for w in t_wins:
                 uv = w.get('user_vars') or {}
-                ident = mux_remote_ctx.extract_identity_from_cmdline(w.get('cmdline') or []) or {}
-                h = (ident.get('host') or '').strip()
+                w_id_key = str(w.get('id')) if w.get('id') is not None else ''
+                reg_ident = reg_panes.get(w_id_key) if w_id_key else None
+                if isinstance(reg_ident, dict):
+                    ident = reg_ident
+                else:
+                    ident = mux_remote_ctx.extract_identity_from_cmdline(w.get('cmdline') or []) or {}
+                h = (ident.get('host') or ident.get('ctl_host') or '').strip()
                 wid = (ident.get('ws_id') or '').strip()
                 wname = (ident.get('ws_name') or '').strip()
+                if wid and not wname:
+                    ws_rec = reg_ws_by_key.get((h, wid))
+                    if ws_rec and ws_rec.get('ws_name'):
+                        wname = str(ws_rec['ws_name']).strip()
                 if not wname and wid:
                     cand_wname = (uv.get('shpool_ws_name') or '').strip()
                     if cand_wname and not mux_manifest.has_control_chars(cand_wname):
                         wname = cand_wname
-                if wid and not mux_manifest.WS_ID_RE.match(wid):
+                if wid and mux_manifest.WS_ID_RE.fullmatch(wid) is None:
                     wid = ''
                 if h and not mux_ssh_util.is_local_host(h) and not mux_ssh_util.is_valid_host(h):
                     h = ''
@@ -1119,8 +1144,11 @@ def cmd_status(host: str) -> None:
     except ValueError as err:
         print(f'Invalid host {host!r}: {err}', file=sys.stderr)
         sys.exit(1)
-    cm = subprocess.run(cm_argv, capture_output=True, text=True, timeout=4.0, check=False)
-    cm_msg = (cm.stderr or cm.stdout).strip() or ('running' if cm.returncode == 0 else 'not running')
+    try:
+        cm = subprocess.run(cm_argv, capture_output=True, text=True, timeout=4.0, check=False)
+        cm_msg = (cm.stderr or cm.stdout).strip() or ('running' if cm.returncode == 0 else 'not running')
+    except (subprocess.TimeoutExpired, OSError) as err:
+        cm_msg = f'check failed ({err})'
     print(f'SSH ControlMaster ({host}): {cm_msg}')
     cmd_ls(host)
 

@@ -32,14 +32,6 @@ if status is-interactive
         if test -n "$__kitty_remote_os"
             __kitty_set_user_var remote_os "$__kitty_remote_os"
         end
-        if set -q SHPOOL_SESSION_NAME; and test -n "$SHPOOL_SESSION_NAME"
-            set -l host_alias "$KITTY_SSH_HOST"
-            if test -z "$host_alias"
-                set host_alias (hostname -s)
-            end
-            __kitty_set_user_var shpool_host "$host_alias"
-            __kitty_set_user_var shpool_session "$SHPOOL_SESSION_NAME"
-        end
     end
 
     function __kitty_on_preexec --on-event fish_preexec

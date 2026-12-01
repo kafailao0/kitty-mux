@@ -64,3 +64,8 @@ fallback = "hints"
 # Optional extra hotkey descriptions for custom bindings or plugins:
 # "kitten kitty_mux/kitten.py my_action" = ["tools", "My custom plugin action", 25]
 [hotkeys.descriptions]
+
+[ssh]
+# Optional explicit path to the ssh executable (or set KITTY_MUX_SSH_BIN).
+# On macOS, defaults to /usr/local/bin/ssh when present, else PATH lookup.
+# ssh_bin = "/usr/local/bin/ssh"

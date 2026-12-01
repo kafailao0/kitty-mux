@@ -78,8 +78,13 @@ def _window_host(window: Any) -> str:
     from . import registry
     from . import remote_context
     ident = registry.resolve_pane_identity(window)
-    if ident and ident.get('host'):
-        return str(ident['host']).strip()
+    if ident:
+        ch = (ident.get('ctl_host') or '').strip()
+        if ch:
+            return ch
+        h = (ident.get('host') or '').strip()
+        if h:
+            return h
     ctx = remote_context.detect_remote_context(window)
     return (ctx.get('host') or '').strip()
 
@@ -87,7 +92,16 @@ def _window_host(window: Any) -> str:
 def _host_matches(win_host: str, bound_host: str) -> bool:
     if bound_host == 'local':
         return (not win_host) or shpool_state.is_local_host(win_host)
-    return bool(win_host) and win_host == bound_host
+    if not win_host:
+        return False
+    if win_host == bound_host:
+        return True
+    # Match user@host against host alias when both resolve to the same remote host
+    if '@' in bound_host and win_host == bound_host.split('@', 1)[1]:
+        return True
+    if '@' in win_host and bound_host == win_host.split('@', 1)[1]:
+        return True
+    return False
 
 
 def _find_host_windows(boss: Any, bound_host: str) -> list[tuple[Any, Any, Any]]:
@@ -110,20 +124,20 @@ def _find_caller_context(
     caller_ws_id: str = '',
 ) -> tuple[Any, Any, Any] | None:
     """Locate the (tm, tab, window) on `bound_host` that originated a `kmux-ctl` call."""
+    from . import registry
     candidates = _find_host_windows(boss, bound_host)
     if not candidates:
         return None
     if caller_session:
         for tm, t, w in candidates:
-            uv = getattr(w, 'user_vars', None) or {}
-            if (uv.get('shpool_session') or '').strip() == caller_session:
+            ident = registry.resolve_pane_identity(w) or {}
+            if (ident.get('session') or '').strip() == caller_session:
                 return (tm, t, w)
     if caller_ws_id:
         for tm, t, w in candidates:
-            uv = getattr(w, 'user_vars', None) or {}
-            if (uv.get('shpool_ws_id') or '').strip() == caller_ws_id:
+            ident = registry.resolve_pane_identity(w) or {}
+            if (ident.get('ws_id') or '').strip() == caller_ws_id:
                 return (tm, t, w)
-    # Prefer currently focused window on bound_host
     active_win = getattr(boss, 'active_window', None)
     for tm, t, w in candidates:
         if w is active_win:
@@ -248,7 +262,87 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
             'sessions': sessions,
         }
 
+    if op == 'signal':
+        # Out-of-band helper control channel (B1-3): strictly local 0600 socket only
+        if bound_host != 'local':
+            return {'ok': False, 'error': 'signal op is only accepted on the local ctl socket'}
+        from . import manifest
+        from . import plugins as mux_plugins
+        from . import registry
+        from . import remote_context
+        from . import ssh_util
+        from . import zmx
+
+        raw_wid = req.get('window_id')
+        if isinstance(raw_wid, bool) or not isinstance(raw_wid, int):
+            return {'ok': False, 'error': 'missing or invalid window_id'}
+        w = (getattr(boss, 'window_id_map', None) or {}).get(raw_wid)
+        if w is None or getattr(w, 'destroyed', False):
+            return {'ok': False, 'error': f'window {raw_wid} not found'}
+        kind = str(req.get('kind') or '').strip().lower()
+        payload = str(req.get('payload') or '').strip()
+        ident = registry.resolve_pane_identity(w) or {}
+
+        if kind == 'reconnect_host':
+            ctx = remote_context.detect_remote_context(w)
+            ws_meta = registry.get_workspace_for_window(w)
+            target_host = (
+                (ws_meta.get('host') if ws_meta else '')
+                or ident.get('host')
+                or ctx.get('host')
+                or ''
+            ).strip()
+            if not target_host or ssh_util.is_local_host(target_host) or not ssh_util.is_valid_host(target_host):
+                return {'ok': False, 'error': 'window has no valid remote host'}
+            mux_plugins.trigger_reconnect_host(boss, target_host, w)
+            return {'ok': True, 'host': target_host}
+
+        if kind == 'taken_over':
+            os_wid = registry.os_window_id_for_window(w)
+            meta = registry.get_workspace_for_window(w)
+            if os_wid is None or not meta:
+                return {'ok': False, 'error': 'window does not belong to an attached workspace'}
+            if not meta.get('detached'):
+                clean_owner = manifest.sanitize_display_str(payload, max_len=128, default='another client')
+                shpool_mux.transition_os_window_to_taken_over(
+                    boss,
+                    os_wid,
+                    meta['host'],
+                    meta['ws_id'],
+                    meta.get('ws_name') or meta['ws_id'],
+                    clean_owner,
+                    shpool_state,
+                )
+                mux_plugins.mark_tab_bars_dirty(boss)
+            return {'ok': True}
+
+        if kind == 'reattach':
+            if not registry.is_placeholder_window(w):
+                return {'ok': False, 'error': 'window is not a reattach placeholder'}
+            os_wid = registry.os_window_id_for_window(w)
+            host = (ident.get('host') or '').strip()
+            ws_id = (ident.get('ws_id') or '').strip()
+            if not (os_wid and host and ws_id):
+                return {'ok': False, 'error': 'placeholder missing workspace identity'}
+            ok, err = shpool_mux.reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state)
+            return {'ok': ok, 'error': err} if not ok else {'ok': True}
+
+        if kind == 'pane_session':
+            if not payload or not zmx.is_valid_session_name(payload):
+                return {'ok': False, 'error': 'invalid session name'}
+            if not ident.get('host'):
+                return {'ok': False, 'error': 'window is not a managed pane'}
+            registry.update_pane_session(raw_wid, payload)
+            uv_w = getattr(w, 'user_vars', None)
+            if isinstance(uv_w, dict):
+                uv_w['shpool_session'] = payload
+            mux_plugins.mark_tab_bars_dirty(boss)
+            return {'ok': True, 'session': payload}
+
+        return {'ok': False, 'error': f'unknown signal kind {kind!r}'}
+
     if op == 'focus':
+        from . import registry
         target = str(req.get('target') or '').strip()
         if not target:
             return {'ok': False, 'error': 'missing target'}
@@ -256,10 +350,10 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
 
         wins = _find_host_windows(boss, bound_host)
         for tm, t, w in wins:
-            uv = getattr(w, 'user_vars', None) or {}
-            ws_id = (uv.get('shpool_ws_id') or '').strip()
-            ws_name = (uv.get('shpool_ws_name') or '').strip()
-            sess = (uv.get('shpool_session') or '').strip()
+            ident = registry.resolve_pane_identity(w) or {}
+            ws_id = (ident.get('ws_id') or '').strip()
+            ws_name = (ident.get('ws_name') or '').strip()
+            sess = (ident.get('session') or '').strip()
             if target in (sess, ws_id, ws_name, str(w.id), str(t.id)):
                 ow_id = getattr(tm, 'os_window_id', None)
                 with suppress(Exception):
@@ -277,13 +371,14 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
 
     if op == 'close':
+        from . import registry
         target = str(req.get('target') or caller_sess or '').strip()
         wins = _find_host_windows(boss, bound_host)
         matched = None
         if target:
             for _tm, _t, w in wins:
-                uv = getattr(w, 'user_vars', None) or {}
-                if target in ((uv.get('shpool_session') or '').strip(), str(w.id)):
+                ident = registry.resolve_pane_identity(w) or {}
+                if target in ((ident.get('session') or '').strip(), str(w.id)):
                     matched = w
                     break
         elif wins:
@@ -302,7 +397,7 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         target = str(req.get('target') or caller_sess or '').strip()
         if not key:
             return {'ok': False, 'error': 'missing key'}
-        if key not in registry.ALLOWED_CTL_SET_VAR_KEYS:
+        if not registry.is_ctl_writable_var(key):
             return {'ok': False, 'error': f'key {key!r} is not writable via set_var'}
         if not target:
             return {'ok': False, 'error': 'missing target session or window id'}
@@ -382,36 +477,24 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
             launch_args.append(f'--var=kmux_wait_token={wait_token}')
 
         new_sess_name = ''
+        from . import manifest
+        from . import registry
         if not ephemeral and ws_meta and os_wid is not None:
-            # Managed zmx pane inside the caller's workspace
+            # Managed zmx pane inside the caller's workspace (shared builder, B1-3)
             ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
                 ws_meta['host'], ws_meta['ws_id']
             )
             seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
             new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-            launch_args.extend([
-                f'--var=shpool_host={ws_meta["host"]}',
-                f'--var=shpool_session={new_sess_name}',
-                f'--var=shpool_ws_id={ws_meta["ws_id"]}',
-                f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
-            ])
-            if cwd:
-                launch_args.append(f'--var=remote_cwd={cwd}')
-            shpool_script = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ssh.py')
-            py_bin = sys.executable or '/usr/bin/python3'
-            if not os.path.exists(py_bin) or 'kitty' in os.path.basename(py_bin).lower():
-                py_bin = '/usr/bin/python3'
-            launch_args.extend([
-                py_bin,
-                shpool_script,
-                '--session', new_sess_name,
-                '--ws-id', ws_meta['ws_id'],
-            ])
-            if ws_meta.get('client_id'):
-                launch_args.extend(['--client-id', ws_meta['client_id']])
-            if cwd:
-                launch_args.extend(['--dir', cwd])
-            launch_args.append(ws_meta['host'])
+            launch_args = manifest.build_managed_pane_launch_args(
+                ws_meta['host'],
+                new_sess_name,
+                cwd=cwd,
+                ws_id=ws_meta['ws_id'],
+                ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
+                client_id=ws_meta.get('client_id') or '',
+                extra_opts=launch_args,
+            )
         else:
             if ws_meta and op in ('new_tab', 'split'):
                 launch_args.extend([
@@ -429,6 +512,19 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
                 if (getattr(w, 'user_vars', None) or {}).get('kmux_wait_token') == wait_token:
                     new_win = w
                     break
+        if new_win is not None:
+            n_wid = getattr(new_win, 'id', None)
+            if n_wid is not None:
+                registry.register_pane(
+                    n_wid,
+                    host=(ws_meta['host'] if ws_meta else bound_host),
+                    session=new_sess_name,
+                    ws_id=(ws_meta['ws_id'] if (ws_meta and op in ('new_tab', 'split')) else ''),
+                    ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and op in ('new_tab', 'split')) else ''),
+                    is_placeholder=False,
+                    ctl_host=bound_host,
+                    wait_token=wait_token,
+                )
         if wait_token:
             if new_win is not None:
                 with _LOCK:
@@ -664,3 +760,51 @@ def stop_all_servers() -> None:
         _WAITERS.clear()
     for srv in items:
         srv.stop()
+
+
+def send_local_signal(kind: str, payload: str = '', timeout: float = 3.0) -> tuple[bool, str]:
+    """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3).
+
+    Used by `ssh.py` and `reattach.py` instead of OSC 1337 user vars.
+    """
+    raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()
+    if not raw_wid.isdigit():
+        return (False, 'not running inside a Kitty window')
+    kpid = os.environ.get('KITTY_PID', '').strip()
+    if not kpid.isdigit():
+        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+        m = re.search(r'kitty-(\d+)$', listen_on)
+        kpid = m.group(1) if m else ''
+    if not kpid.isdigit():
+        return (False, 'cannot determine Kitty PID for local ctl socket')
+
+    sock_path = os.path.join(CTL_SOCK_DIR, f'kmux-ctl-{kpid}-local.sock')
+    if not os.path.exists(sock_path):
+        return (False, f'local ctl socket not found ({sock_path})')
+
+    req = {
+        'op': 'signal',
+        'window_id': int(raw_wid),
+        'kind': kind,
+        'payload': payload,
+    }
+    raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock_path)
+            s.sendall(raw)
+            buf = b''
+            while b'\n' not in buf and len(buf) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        if not buf:
+            return (False, 'empty response from Kitty ctl socket')
+        resp = json.loads(buf.split(b'\n', 1)[0].decode('utf-8', errors='replace'))
+        if isinstance(resp, dict) and resp.get('ok'):
+            return (True, '')
+        return (False, str(resp.get('error') or 'signal rejected') if isinstance(resp, dict) else 'invalid reply')
+    except Exception as err:
+        return (False, str(err))

@@ -236,6 +236,7 @@ See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all
 - `[resurrect]`: `enabled`, `prefill_unlisted` (prefill non-allowlisted foreground commands at the prompt on post-reboot recovery), `commands` allowlist, and `[resurrect.overrides]` (exact name or `re:<pattern>` -> relaunch command).
 - `[link_picker]`: `fallback` (`"hints"` or `"none"`) and `[link_picker.hosts]` (exact host, alias, or glob -> command template with `{session}`, `{cwd}`, `{host}`).
 - `[open_url]`: `default`, `[open_url.hosts]`, and `[open_url.url_patterns]` to route HTTP(S) URLs to different browser profiles/openers per host or domain.
+- `[ssh]`: optional `ssh_bin` path override (or `KITTY_MUX_SSH_BIN` env var); on macOS defaults to `/usr/local/bin/ssh` when present, else `PATH` lookup.
 - `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup.
 
 ### 2. External Python Plugins: `~/.config/kitty/kitty_mux.d/*.py`

@@ -2,8 +2,8 @@
 
 All subprocess invocations of `ssh` in kitty-mux MUST go through `ssh_argv()` so
 that:
-  1. Hostnames are validated against `HOST_RE` (no leading `-`, no control chars,
-     no whitespace, no option injection).
+  1. Hostnames are validated against `HOST_RE` via `fullmatch` (no leading `-`,
+     no control chars, no whitespace, no option injection).
   2. `--` is always emitted immediately before the destination host.
 """
 
@@ -18,13 +18,19 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
+import threading
 from typing import Sequence
 
 LOCAL_HOST_ALIAS = 'local'
 
 # Strictly allow safe SSH host aliases / user@host / IPv6 literals without
 # leading '-', whitespace, slashes, or control characters.
-HOST_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.@:%+-]{0,254}$')
+HOST_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@:%+-]{0,254}')
+
+_SSH_BIN_LOCK = threading.Lock()
+_SSH_BIN_CACHE_KEY: tuple[str, str, float] | None = None
+_SSH_BIN_CACHE_VAL: str = ''
 
 
 def is_local_host(host: str | None) -> bool:
@@ -32,14 +38,23 @@ def is_local_host(host: str | None) -> bool:
     return bool(host and host.strip().lower() == LOCAL_HOST_ALIAS)
 
 
+def _has_control_or_line_break(text: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in ('\u2028', '\u2029')
+        for ch in text
+    )
+
+
 def validate_host(host: str | None) -> str:
     """Validate and return a normalized SSH host string, or raise `ValueError`."""
     if not isinstance(host, str):
         raise ValueError('host must be a string')
+    if _has_control_or_line_break(host):
+        raise ValueError(f'invalid SSH host (control char): {host!r}')
     h = host.strip()
     if not h:
         raise ValueError('host must not be empty')
-    if not HOST_RE.match(h):
+    if HOST_RE.fullmatch(h) is None:
         raise ValueError(f'invalid SSH host: {h!r}')
     if '..' in h:
         raise ValueError(f'invalid SSH host (path traversal): {h!r}')
@@ -55,17 +70,57 @@ def is_valid_host(host: str | None) -> bool:
         return False
 
 
-def get_ssh_bin() -> str:
-    """Resolve the `ssh` executable (env override -> config `[ssh].ssh_bin` -> PATH)."""
+def get_ssh_bin(force: bool = False) -> str:
+    """Resolve and cache the `ssh` executable.
+
+    Precedence:
+      1. `KITTY_MUX_SSH_BIN` environment variable
+      2. `[ssh].ssh_bin` in `~/.config/kitty/kitty_mux.toml`
+      3. On macOS, `/usr/local/bin/ssh` if present and executable (GUI Kitty often
+         launches with minimal PATH lacking `/usr/local/bin`)
+      4. `shutil.which('ssh') or 'ssh'`
+    """
+    global _SSH_BIN_CACHE_KEY, _SSH_BIN_CACHE_VAL
     env_bin = os.environ.get('KITTY_MUX_SSH_BIN', '').strip()
-    if env_bin:
-        return os.path.expanduser(env_bin)
+    cfg_path = ''
+    cfg_mtime = -1.0
     with suppress(Exception):
         from . import config as mux_config
-        cfg_bin = str(((mux_config.load_config().get('ssh') or {}).get('ssh_bin') or '')).strip()
-        if cfg_bin:
-            return os.path.expanduser(cfg_bin)
-    return shutil.which('ssh') or 'ssh'
+        cfg_path = mux_config.get_config_path()
+        with suppress(OSError):
+            cfg_mtime = os.path.getmtime(cfg_path)
+
+    cache_key = (env_bin, cfg_path, cfg_mtime)
+    with _SSH_BIN_LOCK:
+        if not force and _SSH_BIN_CACHE_KEY == cache_key and _SSH_BIN_CACHE_VAL:
+            return _SSH_BIN_CACHE_VAL
+
+    resolved = ''
+    if env_bin:
+        resolved = os.path.expanduser(env_bin)
+    else:
+        with suppress(Exception):
+            from . import config as mux_config
+            cfg_bin = str(((mux_config.load_config().get('ssh') or {}).get('ssh_bin') or '')).strip()
+            if cfg_bin:
+                resolved = os.path.expanduser(cfg_bin)
+    if not resolved:
+        if sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh') and os.access('/usr/local/bin/ssh', os.X_OK):
+            resolved = '/usr/local/bin/ssh'
+        else:
+            resolved = shutil.which('ssh') or 'ssh'
+
+    with _SSH_BIN_LOCK:
+        _SSH_BIN_CACHE_KEY = cache_key
+        _SSH_BIN_CACHE_VAL = resolved
+    return resolved
+
+
+def clear_ssh_bin_cache() -> None:
+    global _SSH_BIN_CACHE_KEY, _SSH_BIN_CACHE_VAL
+    with _SSH_BIN_LOCK:
+        _SSH_BIN_CACHE_KEY = None
+        _SSH_BIN_CACHE_VAL = ''
 
 
 SSH_BIN = get_ssh_bin()
@@ -185,8 +240,8 @@ def is_control_master_alive(host: str, timeout: float = 1.0, ssh_bin: str | None
 def unlink_dead_cm_sockets(ssh_dir: str | None = None) -> list[str]:
     """Remove only confirmed-dead Unix domain sockets matching `~/.ssh/cm-*`.
 
-    Verifies `S_ISSOCK` before probing and unlinks ONLY on `ECONNREFUSED` (never
-    on timeout or unrelated errors so busy live ControlMasters are never dropped).
+    Verifies `S_ISSOCK` before probing and unlinks ONLY on `ECONNREFUSED`/`ENOENT`
+    (never on timeout so busy live ControlMasters are never dropped).
     """
     target_dir = ssh_dir or os.path.expanduser('~/.ssh')
     removed: list[str] = []
@@ -225,12 +280,7 @@ def reset_ssh_control_masters(
     include_all_config_hosts: bool = False,
     ssh_bin: str | None = None,
 ) -> list[str]:
-    """Close SSH ControlMaster sockets for `hosts` (or all configured hosts when requested).
-
-    When an explicit `hosts` set is given and `include_all_config_hosts` is False,
-    ONLY those hosts are exited so healthy ControlMasters for other hosts remain
-    untouched.
-    """
+    """Close SSH ControlMaster sockets for `hosts` (or all configured hosts when requested)."""
     if hosts is None or include_all_config_hosts:
         targets = set(hosts or ()) | parse_ssh_config_hosts()
     else:

@@ -27,7 +27,7 @@ TELEMETRY_POLL_INTERVAL = 4.0
 TELEMETRY_STALE_AFTER = 45.0
 LOCAL_HOST_KEY = '__local__'
 
-SSH_BIN = ssh_util.SSH_BIN
+SSH_BIN = ssh_util.get_ssh_bin()
 LOCAL_HOST_ALIAS = ssh_util.LOCAL_HOST_ALIAS
 is_local_host = ssh_util.is_local_host
 is_control_master_alive = ssh_util.is_control_master_alive
