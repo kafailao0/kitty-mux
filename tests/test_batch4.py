@@ -595,6 +595,20 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
             os.utime(pid_f, (2500.0, 2500.0))
             self.assertFalse(panel_proto.is_panel_stale(pid_f, td))
 
+            # Scoped staleness check ignores unrelated modules
+            f_kmux = os.path.join(td, 'kmux.py')
+            f_other = os.path.join(td, 'ssh.py')
+            with open(f_kmux, 'w', encoding='utf-8') as f:
+                f.write('# kmux\n')
+            with open(f_other, 'w', encoding='utf-8') as f:
+                f.write('# ssh\n')
+            os.utime(f_kmux, (1000.0, 1000.0))
+            os.utime(pid_f, (1500.0, 1500.0))
+            os.utime(f_other, (3000.0, 3000.0))
+            self.assertFalse(panel_proto.is_panel_stale(pid_f, td, files=('kmux.py',)))
+            os.utime(f_kmux, (3500.0, 3500.0))
+            self.assertTrue(panel_proto.is_panel_stale(pid_f, td, files=('kmux.py',)))
+
         # Socket probe in short /tmp path (macOS AF_UNIX 104-byte limit)
         with tempfile.TemporaryDirectory(dir='/tmp', prefix='kmuxs_') as sock_td:
             sock_p = os.path.join(sock_td, 'rc.sock')
@@ -620,6 +634,72 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
                 panel_proto.close_panel_if_live('sp', 1234)
             m_kill.assert_not_called()
             self.assertFalse(os.path.exists(pid_f))
+
+    def test_toggle_existing_panel_signals_before_show_and_caches_geometry(self) -> None:
+        panel_proto._LAST_PANEL_GEOMETRY.clear()
+        events: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            vis = os.path.join(td, 'vis')
+            rc_sock = os.path.join(td, 'rc.sock')
+            placement = {'edge': 'none', 'margin_left': 100, 'margin_top': 200, 'output_name': ''}
+
+            def _fake_rc(_sock: str, cmd: str, payload: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+                events.append(f'rc:{cmd}:{(payload or {}).get("action")}')
+                return {'ok': True}
+
+            def _fake_kill(pid: int, sig: int) -> None:
+                events.append(f'kill:{pid}:{sig}')
+
+            boss = _FakeBoss([])
+            with mock.patch.object(panel_proto, 'send_panel_rc', side_effect=_fake_rc), \
+                 mock.patch.object(panel_proto.os, 'kill', side_effect=_fake_kill), \
+                 mock.patch.object(panel_proto, 'start_focus_watcher'):
+                ok1 = panel_proto._toggle_or_show_existing_panel(
+                    boss, panel_pid=4242, rc_sock=rc_sock, visible_flag=vis, vis_token='1:tabs',
+                    placement=placement, panel_lines=16, panel_cols=76, os_wid=1,
+                    watcher_attr='_sp_focus_timer_id', handle_opened_token=True,
+                    on_before_show=lambda: events.append('payload'),
+                )
+                self.assertTrue(ok1)
+                self.assertEqual(
+                    events,
+                    ['payload', f'kill:4242:{int(panel_proto.signal.SIGUSR1)}', 'rc:resize-os-window:os-panel', 'rc:resize-os-window:show'],
+                )
+                # Second open with identical geometry skips redundant os-panel resize RPC
+                events.clear()
+                os.unlink(vis)
+                ok2 = panel_proto._toggle_or_show_existing_panel(
+                    boss, panel_pid=4242, rc_sock=rc_sock, visible_flag=vis, vis_token='1:tabs',
+                    placement=placement, panel_lines=16, panel_cols=76, os_wid=1,
+                    watcher_attr='_sp_focus_timer_id', handle_opened_token=True,
+                    on_before_show=lambda: events.append('payload'),
+                )
+                self.assertTrue(ok2)
+                self.assertEqual(
+                    events,
+                    ['payload', f'kill:4242:{int(panel_proto.signal.SIGUSR1)}', 'rc:resize-os-window:show'],
+                )
+
+    def test_kitty_action_uses_direct_unix_socket_fast_path(self) -> None:
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='kmuxa_') as td:
+            sock_p = os.path.join(td, 'kitty.sock')
+            with open(sock_p, 'w', encoding='utf-8') as f:
+                f.write('')
+            seen: list[tuple[str, str, dict[str, Any]]] = []
+
+            def _fake_rc(sp: str, cmd: str, payload: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+                seen.append((sp, cmd, dict(payload or {})))
+                return {'ok': True}
+
+            with mock.patch.dict(os.environ, {'KMUX_KITTY_TO': f'unix:{sock_p}'}), \
+                 mock.patch.object(kmux.panel_proto, 'send_panel_rc', side_effect=_fake_rc), \
+                 mock.patch.object(kmux.subprocess, 'run', side_effect=AssertionError('subprocess should not run')):
+                ok, err = kmux._kitty_action(['switch_session', '1', '__local__', '31'])
+            self.assertTrue(ok, err)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], sock_p)
+            self.assertEqual(seen[0][1], 'action')
+            self.assertEqual(seen[0][2]['action'], 'kitten kitty_mux/kitten.py switch_session 1 __local__ 31')
 
 
 class TestP16KmuxTreeAndController(unittest.TestCase):

@@ -37,6 +37,7 @@ from kitty_mux import ctl_server
 from kitty_mux import mainthread
 from kitty_mux import mux as shpool_mux
 from kitty_mux import open_url as mux_open_url
+from kitty_mux import panel_proto
 from kitty_mux import paths
 from kitty_mux import plugins as mux_plugins
 from kitty_mux import registry
@@ -584,6 +585,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
         add_timer(lambda _tid: _periodic_tick(boss), _REFRESH_INTERVAL_SECONDS, True)
         if mux_config.feature_enabled('workspaces', True):
             add_timer(lambda _tid: ws_sync.begin_startup_auto_reattach(boss), 1.0, False)
+        if sys.platform == 'darwin':
+            add_timer(lambda _tid: panel_proto.prewarm_sp_panel(boss, config_dir=config_dir), 1.5, False)
 
 
 def on_quit(boss: Boss, window: Window, data: dict[str, Any]) -> None:

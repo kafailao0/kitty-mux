@@ -109,10 +109,17 @@ def reset_control_master(host: str) -> str:
 
 # --- Kitty workspace dispatch helpers ---
 
-def _activate_macos_pid(pid: int) -> bool:
-    """Explicitly return macOS focus to parent Kitty after closing the floating popup."""
-    if sys.platform != 'darwin' or pid <= 1:
-        return False
+_OBJC_ACTIVATE_CACHE: tuple[Any, Any, Any, Any, Any] | None = None
+_OBJC_ACTIVATE_INIT = False
+
+
+def _get_objc_activate_handles() -> tuple[Any, Any, Any, Any, Any] | None:
+    global _OBJC_ACTIVATE_CACHE, _OBJC_ACTIVATE_INIT
+    if _OBJC_ACTIVATE_INIT:
+        return _OBJC_ACTIVATE_CACHE
+    _OBJC_ACTIVATE_INIT = True
+    if sys.platform != 'darwin':
+        return None
     try:
         objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
         with suppress(OSError):
@@ -127,9 +134,24 @@ def _activate_macos_pid(pid: int) -> bool:
         sel_pid = objc.sel_registerName(b'runningApplicationWithProcessIdentifier:')
         sel_act = objc.sel_registerName(b'activateWithOptions:')
         if cls:
-            app = msg_pid(cls, sel_pid, int(pid))
-            if app:
-                return bool(msg_act(app, sel_act, 2))
+            _OBJC_ACTIVATE_CACHE = (cls, sel_pid, sel_act, msg_pid, msg_act)
+    except Exception:
+        _OBJC_ACTIVATE_CACHE = None
+    return _OBJC_ACTIVATE_CACHE
+
+
+def _activate_macos_pid(pid: int) -> bool:
+    """Explicitly return macOS focus to parent Kitty after closing the floating popup."""
+    if sys.platform != 'darwin' or pid <= 1:
+        return False
+    handles = _get_objc_activate_handles()
+    if handles is None:
+        return False
+    cls, sel_pid, sel_act, msg_pid, msg_act = handles
+    try:
+        app = msg_pid(cls, sel_pid, int(pid))
+        if app:
+            return bool(msg_act(app, sel_act, 2))
     except Exception:
         pass
     return False
@@ -139,15 +161,37 @@ def _send_panel_rc(rc_sock: str, cmd: str, payload: dict[str, Any] | None = None
     return panel_proto.send_panel_rc(rc_sock, cmd, payload=payload, no_response=no_response) is not None
 
 
+def _direct_kitty_unix_sock(target_to: str) -> str:
+    if target_to.startswith('unix:'):
+        p = target_to[5:]
+        if p and os.path.exists(p):
+            return p
+    return ''
+
+
 def _kitty_action(action_args: list[str], *, timeout: float = 8.0) -> tuple[bool, str]:
     target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
     if not target_to and not os.environ.get('KITTY_WINDOW_ID'):
         return (False, 'Not running inside Kitty')
+    # E-1: quote every arg so empty strings, spaces, and apostrophes round-trip.
+    quoted_args = [shlex.quote(str(a)) for a in action_args]
+
+    # Fast path: direct Unix socket RC (~0.5ms) avoids spawning a `kitten @` subprocess (~40ms).
+    unix_sock = _direct_kitty_unix_sock(target_to)
+    if unix_sock:
+        action_str = ' '.join(['kitten', 'kitty_mux/kitten.py', *quoted_args])
+        res_rc = panel_proto.send_panel_rc(
+            unix_sock, 'action', {'action': action_str}, timeout=timeout
+        )
+        if isinstance(res_rc, dict):
+            if res_rc.get('ok'):
+                return (True, '')
+            err_rc = str(res_rc.get('error') or 'kitty action failed').strip()
+            return (False, err_rc.splitlines()[0] if err_rc else 'kitty action failed')
+
     cmd = [KITTEN_BIN, '@']
     if target_to:
         cmd.extend(['--to', target_to])
-    # E-1: quote every arg so empty strings, spaces, and apostrophes round-trip.
-    quoted_args = [shlex.quote(str(a)) for a in action_args]
     cmd.extend(['action', 'kitten', 'kitty_mux/kitten.py', *quoted_args])
     pass_fds: tuple[int, ...] = ()
     listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
@@ -172,6 +216,11 @@ def _check_kitty_rc() -> tuple[bool, str]:
     listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
     if not listen_on and not os.environ.get('KITTY_WINDOW_ID'):
         return (False, 'Not running inside Kitty (or Kitty remote control not active)')
+    unix_sock = _direct_kitty_unix_sock(target_to)
+    if unix_sock:
+        res_rc = panel_proto.send_panel_rc(unix_sock, 'ls', timeout=2.0)
+        if isinstance(res_rc, dict) and res_rc.get('ok'):
+            return (True, '')
     cmd = [KITTEN_BIN, '@']
     if target_to:
         cmd.extend(['--to', target_to])
@@ -1015,11 +1064,21 @@ class _TuiController:
                 sname = chosen.get('session_name') or '__local__'
                 tid = chosen.get('tab_id')
                 label = chosen.get('label') or chosen.get('title') or 'tab'
-                self.start_action(
-                    f'Jumping to {label}…',
-                    lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
-                    exit_on_ok=True,
-                )
+                target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
+                if self.persistent and _direct_kitty_unix_sock(target_to):
+                    ok_sw, err_sw = switch_session_in_kitty(ow_id, sname, tab_id=tid)
+                    if ok_sw:
+                        if not self.dismiss_popup(opened=True):
+                            self.st.should_exit = True
+                            self.running = False
+                        return False
+                    st.set_toast(err_sw or f'Failed to jump to {label}', 'err')
+                else:
+                    self.start_action(
+                        f'Jumping to {label}…',
+                        lambda ow=ow_id, sn=sname, ti=tid: switch_session_in_kitty(ow, sn, tab_id=ti),
+                        exit_on_ok=True,
+                    )
         elif ev.startswith('CHAR:'):
             st.tabs_query += ev[5:]
             st.tabs_idx, st.tabs_scroll = 0, 0
@@ -1584,6 +1643,7 @@ class _TuiController:
                         with open(self.pid_file, encoding='utf-8') as f:
                             if f.read().strip() == str(os.getpid()):
                                 os.unlink(self.pid_file)
+            was_visible = bool(self.visible_flag and os.path.exists(self.visible_flag))
             if self.visible_flag:
                 if self.st.should_exit:
                     with suppress(OSError):
@@ -1591,7 +1651,7 @@ class _TuiController:
                             f.write('opened')
                 else:
                     panel_proto.cleanup_panel_files([self.visible_flag])
-            if self.parent_kitty_pid > 1:
+            if self.parent_kitty_pid > 1 and (not self.should_terminate or was_visible):
                 _activate_macos_pid(self.parent_kitty_pid)
 
 

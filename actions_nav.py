@@ -340,6 +340,10 @@ def handle_cycle_or_prev_workspace(args: list[str], target_window_id: int, boss:
 
 def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
     tbmod = sys.modules.get('kitty_mux.tab_bar')
+    host_aliases = (mux_config.load_config().get('statusbar') or {}).get('host_aliases') or {}
+    if not isinstance(host_aliases, dict):
+        host_aliases = {}
+    telemetry_by_host: dict[str, dict[str, Any] | None] = {}
     tabs_snapshot: list[dict[str, Any]] = []
     seq = 0
     for win_num, cand_tm in enumerate(boss.all_tab_managers, start=1):
@@ -367,7 +371,7 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
             w_ctx = shpool_state.detect_remote_context(aw)
             ws_meta_t = shpool_state.get_workspace_for_window(aw)
             host = (ws_meta_t.get('host') if ws_meta_t else None) or (w_ctx.get('host') or 'local')
-            host_disp = mux_config.display_host_alias(host) if host != 'local' else 'local'
+            host_disp = str(host_aliases.get(host, host)) if host != 'local' else 'local'
             sess = (w_ctx.get('session') or '').strip()
             raw_sn = shpool_state.tab_session_name(cand_tab) or '__local__'
             t_sn = raw_sn if raw_sn in ws_snames_ow else '__local__'
@@ -391,7 +395,9 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
                 t_title = ''
             cwd = ''
             if sess:
-                tmet = telemetry.get_host_telemetry(host)
+                if host not in telemetry_by_host:
+                    telemetry_by_host[host] = telemetry.get_host_telemetry(host)
+                tmet = telemetry_by_host[host]
                 if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
                     cwd = (tmet['session_cwds'].get(sess) or '').strip()
             if not cwd:

@@ -188,6 +188,11 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
         registry.flush_registry_snapshot(force=True)
     with suppress(Exception):
         ctl_server.sync_servers_for_boss(boss)
+    if sys.platform == 'darwin':
+        with suppress(Exception):
+            from kitty.fast_data_types import add_timer
+            cfg_d = _kitty_config_dir()
+            add_timer(lambda _tid: panel_proto.prewarm_sp_panel(boss, config_dir=cfg_d, replace_stale=True), 0.25, False)
 
 
 def handle_save_session(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:

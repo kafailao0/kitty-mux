@@ -37,6 +37,37 @@ SP_PANEL_COLUMNS = 82
 TAB_FINDER_LINES = 16
 TAB_FINDER_COLUMNS = 76
 
+_SP_PANEL_FILES: tuple[str, ...] = (
+    'kmux.py',
+    'kmux_render.py',
+    'kmux_tree.py',
+    'panel_proto.py',
+    'tui_term.py',
+    'mux.py',
+    'state.py',
+    'registry.py',
+    'remote_context.py',
+    'manifest.py',
+    'config.py',
+    'json_store.py',
+    'paths.py',
+    'ssh_util.py',
+    'zmx.py',
+)
+_HOTKEYS_PANEL_FILES: tuple[str, ...] = (
+    'hotkeys_panel.py',
+    'panel_proto.py',
+    'tui_term.py',
+    'config.py',
+    'paths.py',
+)
+
+# Cached last applied os-panel geometry per rc_sock so repeated opens on the same
+# OS window/mode skip redundant AppKit resize RPCs + SIGWINCH reflows.
+_LAST_PANEL_GEOMETRY: dict[str, tuple[str, ...]] = {}
+_CG_LIB_CACHE: Any = None
+_CG_LIB_INIT = False
+
 
 def find_kitten() -> str:
     found = shutil.which('kitten')
@@ -67,11 +98,12 @@ def resolve_popup_conf(config_dir: str = '') -> str:
     return os.path.join(_PKG_DIR, 'popup.conf')
 
 
-def package_mtime_token(pkg_dir: str | None = None) -> float:
-    """Return max mtime across all ``*.py`` files in ``kitty_mux`` (P1-6)."""
+def package_mtime_token(pkg_dir: str | None = None, *, files: tuple[str, ...] | None = None) -> float:
+    """Return max mtime across ``files`` (or all ``*.py`` files) in ``kitty_mux`` (P1-6)."""
     root = pkg_dir or _PKG_DIR
     best = 0.0
-    for path in glob.glob(os.path.join(root, '*.py')):
+    targets = [os.path.join(root, name) for name in files] if files else glob.glob(os.path.join(root, '*.py'))
+    for path in targets:
         with suppress(OSError):
             mt = os.path.getmtime(path)
             if mt > best:
@@ -79,13 +111,13 @@ def package_mtime_token(pkg_dir: str | None = None) -> float:
     return best
 
 
-def is_panel_stale(pid_file: str, pkg_dir: str | None = None) -> bool:
-    """Return True if any ``kitty_mux/*.py`` file is newer than ``pid_file``."""
+def is_panel_stale(pid_file: str, pkg_dir: str | None = None, *, files: tuple[str, ...] | None = None) -> bool:
+    """Return True if any relevant ``kitty_mux/*.py`` file is newer than ``pid_file``."""
     try:
         pid_mt = os.path.getmtime(pid_file)
     except OSError:
         return True
-    return package_mtime_token(pkg_dir) > pid_mt
+    return package_mtime_token(pkg_dir, files=files) > pid_mt
 
 
 def probe_rc_sock(rc_sock: str, timeout: float = 0.25) -> bool:
@@ -172,6 +204,7 @@ def _read_verified_panel_pid(pid_file: str, rc_sock: str, *, use_persistent: boo
         # P1-6: Never trust PID alone on persistent panels — verify ownership via rc_sock connect!
         if not probe_rc_sock(rc_sock):
             cleanup_panel_files([pid_file, rc_sock])
+            _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
             return None
         return cand_pid
     try:
@@ -204,6 +237,7 @@ def _close_verified_panel(panel_pid: int, pid_file: str, rc_sock: str, *, use_pe
                 break
         time.sleep(0.03)
     cleanup_panel_files([pid_file, rc_sock])
+    _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
 
 
 def close_panel_if_live(kind: str, kitty_pid: int) -> None:
@@ -232,7 +266,11 @@ class _CGRect(ctypes.Structure):
     _fields_ = [('origin', _CGPoint), ('size', _CGSize)]
 
 
-def _get_display_info_for_point(cx: float, cy: float) -> tuple[float, float, float, float, float, str] | None:
+def _get_cg_lib() -> Any:
+    global _CG_LIB_CACHE, _CG_LIB_INIT
+    if _CG_LIB_INIT:
+        return _CG_LIB_CACHE
+    _CG_LIB_INIT = True
     if sys.platform != 'darwin':
         return None
     try:
@@ -247,6 +285,17 @@ def _get_display_info_for_point(cx: float, cy: float) -> tuple[float, float, flo
         cg.CGDisplayBounds.restype = _CGRect
         cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
         cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+        _CG_LIB_CACHE = cg
+    except Exception:
+        _CG_LIB_CACHE = None
+    return _CG_LIB_CACHE
+
+
+def _get_display_info_for_point(cx: float, cy: float) -> tuple[float, float, float, float, float, str] | None:
+    cg = _get_cg_lib()
+    if cg is None:
+        return None
+    try:
         displays = (ctypes.c_uint32 * 16)()
         count = ctypes.c_uint32(0)
         if cg.CGGetOnlineDisplayList(16, displays, ctypes.byref(count)) != 0 or count.value == 0:
@@ -494,6 +543,11 @@ def _toggle_or_show_existing_panel(
     if callable(on_before_show):
         on_before_show()
 
+    # Wake the already-verified panel process BEFORE showing so it loads the fresh payload
+    # and writes its new frame into the PTY in parallel with Kitty unhiding the window.
+    with suppress(OSError):
+        os.kill(panel_pid, signal.SIGUSR1)
+
     os_panel_opts = [
         f"edge={placement.get('edge', 'none')}",
         'layer=overlay',
@@ -511,22 +565,146 @@ def _toggle_or_show_existing_panel(
         if placement.get('output_name'):
             os_panel_opts.append(f"output-name={placement['output_name']}")
 
-    r1 = send_panel_rc(
-        rc_sock,
-        'resize-os-window',
-        {'action': 'os-panel', 'incremental': True, 'os_panel': os_panel_opts},
-    )
-    r2 = send_panel_rc(rc_sock, 'resize-os-window', {'action': 'show'})
-    if r1 and r1.get('ok') and r2 and r2.get('ok'):
+    geom_key = tuple(os_panel_opts)
+    r1_ok = True
+    if _LAST_PANEL_GEOMETRY.get(rc_sock) != geom_key:
+        r1 = send_panel_rc(
+            rc_sock,
+            'resize-os-window',
+            {'action': 'os-panel', 'incremental': True, 'os_panel': os_panel_opts},
+        )
+        r1_ok = bool(r1 and r1.get('ok'))
+        if r1_ok:
+            _LAST_PANEL_GEOMETRY[rc_sock] = geom_key
+
+    r2 = send_panel_rc(rc_sock, 'resize-os-window', {'action': 'show'}) if r1_ok else None
+    if r1_ok and r2 and r2.get('ok'):
         with suppress(OSError):
             with open(visible_flag, 'w', encoding='utf-8') as f:
                 f.write(vis_token)
         start_focus_watcher(boss, watcher_attr, visible_flag, os_wid, handle_opened_token=handle_opened_token)
-        # Only signal SIGUSR1 after rc_sock responded OK (proving panel_pid is our live panel!)
-        with suppress(OSError):
-            os.kill(panel_pid, signal.SIGUSR1)
         return True
+    _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
     return False
+
+
+def _resolve_kitty_listen_sock(boss: Any, kpid: int) -> str:
+    kitty_sock = getattr(boss, 'listening_on', '') or ''
+    if kitty_sock:
+        return kitty_sock
+    xdg_rt = os.environ.get('XDG_RUNTIME_DIR', '')
+    candidates = [f'/tmp/kitty-{kpid}']
+    if xdg_rt:
+        candidates.extend([f'{xdg_rt}/kitty-{kpid}', f'{xdg_rt}/kitty'])
+    for cand_sock in candidates:
+        if os.path.exists(cand_sock):
+            return f'unix:{cand_sock}'
+    return ''
+
+
+def prewarm_sp_panel(
+    boss: Any,
+    *,
+    config_dir: str = '',
+    replace_stale: bool = False,
+) -> bool:
+    """Pre-warm the persistent macOS kmux floating panel hidden so first Cmd+F / Cmd+S is instant."""
+    if sys.platform != 'darwin' or boss is None:
+        return False
+    from . import registry
+
+    kpid = os.getpid()
+    kitty_sock = _resolve_kitty_listen_sock(boss, kpid)
+    if not kitty_sock:
+        return False
+    paths.ensure_state_dir()
+    sp_paths = paths.panel_paths('sp', kpid)
+    pid_file = sp_paths['pid']
+    rc_sock = sp_paths['rc_sock']
+    visible_flag = sp_paths['visible']
+    host_file = sp_paths['host']
+    tabs_file = sp_paths['tabs']
+
+    panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=True)
+    if panel_pid is not None:
+        if not replace_stale or not is_panel_stale(pid_file, files=_SP_PANEL_FILES):
+            return True
+        if os.path.exists(visible_flag):
+            return True
+        _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=True)
+
+    registry_file = ''
+    registry_token = ''
+    with suppress(Exception):
+        registry_file = registry.get_registry_snapshot_path()
+        registry_token = registry.get_session_token()
+
+    popup_conf = resolve_popup_conf(config_dir)
+    kmux_script = os.path.join(_PKG_DIR, 'kmux.py')
+    python_bin = find_python()
+    panel_group = f'kitty-sp-panel-{kpid}'
+    panel_cols = TAB_FINDER_COLUMNS
+    panel_lines = TAB_FINDER_LINES
+    _os_wid, placement = compute_centered_panel_placement(boss, panel_cols, panel_lines)
+
+    cleanup_panel_files([rc_sock, visible_flag])
+    json_store.atomic_write_json(tabs_file, [])
+    with suppress(OSError):
+        with open(host_file, 'w', encoding='utf-8') as f:
+            f.write('__TABS__')
+
+    cmd = _build_panel_base_cmd(
+        panel_group=panel_group,
+        placement=placement,
+        panel_lines=panel_lines,
+        panel_cols=panel_cols,
+        rc_sock=rc_sock,
+        popup_conf=popup_conf,
+        use_persistent=True,
+    )
+    cmd.append('--start-as-hidden')
+    cmd.extend([
+        python_bin,
+        kmux_script,
+        '--os-window',
+        '--kitty-to', kitty_sock,
+        '--parent-kitty-pid', str(kpid),
+        '--pid-file', pid_file,
+        '--visible-flag', visible_flag,
+        '--rc-sock', rc_sock,
+        '--host-file', host_file,
+        '--tabs-file', tabs_file,
+        '--registry-file', registry_file,
+        '--registry-token', registry_token,
+    ])
+    os_panel_opts = [
+        f"edge={placement.get('edge', 'none')}",
+        'layer=overlay',
+        'focus-policy=exclusive',
+        f'lines={panel_lines}',
+        f'columns={panel_cols}',
+    ]
+    if placement.get('edge') == 'none':
+        os_panel_opts.extend([
+            f"margin-left={int(placement.get('margin_left', 0))}",
+            f"margin-top={int(placement.get('margin_top', 0))}",
+            'margin-right=0',
+            'margin-bottom=0',
+        ])
+        if placement.get('output_name'):
+            os_panel_opts.append(f"output-name={placement['output_name']}")
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _LAST_PANEL_GEOMETRY[rc_sock] = tuple(os_panel_opts)
+        return True
+    except Exception:
+        return False
 
 
 def open_sp_panel(
@@ -545,7 +723,9 @@ def open_sp_panel(
     registry_file = ''
     registry_token = ''
     with suppress(Exception):
-        registry.flush_registry_snapshot(force=True)
+        # Tabs mode (Cmd+F) renders strictly from tabs_snapshot; skip synchronous registry disk flush.
+        if not is_tabs:
+            registry.flush_registry_snapshot(force=True)
         registry_file = registry.get_registry_snapshot_path()
         registry_token = registry.get_session_token()
 
@@ -554,16 +734,7 @@ def open_sp_panel(
     python_bin = find_python()
     kpid = os.getpid()
 
-    kitty_sock = getattr(boss, 'listening_on', '') or ''
-    if not kitty_sock:
-        xdg_rt = os.environ.get('XDG_RUNTIME_DIR', '')
-        candidates = [f'/tmp/kitty-{kpid}']
-        if xdg_rt:
-            candidates.extend([f'{xdg_rt}/kitty-{kpid}', f'{xdg_rt}/kitty'])
-        for cand_sock in candidates:
-            if os.path.exists(cand_sock):
-                kitty_sock = f'unix:{cand_sock}'
-                break
+    kitty_sock = _resolve_kitty_listen_sock(boss, kpid)
 
     if kitty_sock:
         paths.ensure_state_dir()
@@ -577,7 +748,7 @@ def open_sp_panel(
         use_persistent = sys.platform == 'darwin'
 
         panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=use_persistent)
-        if panel_pid is not None and is_panel_stale(pid_file):
+        if panel_pid is not None and is_panel_stale(pid_file, files=_SP_PANEL_FILES):
             _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
             panel_pid = None
 
@@ -708,7 +879,7 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
     use_persistent = sys.platform == 'darwin'
 
     panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=use_persistent)
-    if panel_pid is not None and is_panel_stale(pid_file):
+    if panel_pid is not None and is_panel_stale(pid_file, files=_HOTKEYS_PANEL_FILES):
         _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
         panel_pid = None
 
