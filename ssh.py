@@ -469,7 +469,7 @@ def _cached_remote_ctl_dir(host: str) -> str:
         return ''
 
 
-def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> str:
+def _ensure_remote_ctl_dir(ssh_bin: str, host: str, *, mux_only: bool = False) -> str:
     """Ensure remote 0700 ctl/auto dirs exist and return the absolute remote ctl dir path (F-4b).
 
     OpenSSH ``sshd`` requires an absolute path for ``-R <remote_sock>:<local_sock>`` (its cwd is
@@ -498,6 +498,7 @@ def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> str:
             stdin_null=True,
             disable_tty=True,
             batch_mode=True,
+            mux_only=mux_only,
             connect_timeout=2,
         )
         res = subprocess.run(
@@ -564,6 +565,7 @@ def _build_ssh_cmd(
     prefill_cmd: str | None = None,
     auto_key: str | None = None,
     remote_ctl_dir: str | None = None,
+    mux_only: bool = False,
 ) -> list[str]:
     extra_opts: list[str] = []
 
@@ -587,6 +589,7 @@ def _build_ssh_cmd(
         host,
         ssh_bin=ssh_bin,
         force_tty=True,
+        mux_only=mux_only,
         connect_timeout=connect_timeout if connect_timeout > 0 else None,
         options=extra_opts,
     )
@@ -1343,6 +1346,36 @@ def _run_child_wait(
         signal.signal(signal.SIGINT, prev_int)
 
 
+def _self_code_mtime() -> float:
+    best = 0.0
+    for p in (__file__, getattr(ssh_util, '__file__', '')):
+        if not p:
+            continue
+        with suppress(OSError):
+            mt = os.path.getmtime(p)
+            if mt > best:
+                best = mt
+    return best
+
+
+def _maybe_self_reexec(start_mtime: float, tty_fd: int, saved_termios: list[Any] | None) -> None:
+    """Re-exec `ssh.py` on reconnect if `ssh.py` / `ssh_util.py` was upgraded on disk."""
+    if start_mtime <= 0.0 or not sys.argv:
+        return
+    try:
+        if os.path.realpath(sys.argv[0]) != os.path.realpath(__file__):
+            return
+    except OSError:
+        return
+    if _self_code_mtime() <= start_mtime:
+        return
+    _restore_tty_state(tty_fd, saved_termios, emit_cleanup=False)
+    with suppress(OSError):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 def run_loop(
     host: str,
     session: str | None = 'main',
@@ -1415,6 +1448,7 @@ def run_loop(
     prefill_pending = bool(prefill_cmd)
     force_bootstrap = False
     auto_key = f'{os.getpid()}_{secrets.token_hex(4)}' if (auto and not session) else None
+    start_code_mtime = _self_code_mtime()
 
     try:
         while not terminated[0]:
@@ -1437,12 +1471,16 @@ def run_loop(
             if not cm_ok:
                 rc = cm_rc
             else:
+                # When ControlMaster is enabled for this host, attach strictly over the
+                # already-established ControlMaster (`mux_only=True`) so a TOCTOU drop on
+                # laptop wake can NEVER trigger concurrent standalone security-key taps.
+                use_mux_only = bool(_CM_CFG_CACHE.get((ssh_bin, host), {}).get('enabled'))
                 if not remote_ctl_dir and _resolve_local_ctl_sock(host)[0]:
-                    remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
+                    remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host, mux_only=use_mux_only)
                 cmd = _build_ssh_cmd(
                     ssh_bin, host, session, auto, remote_dir, connect_timeout,
                     ws_id=ws_id, exec_cmd=exec_cmd, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
-                    auto_key=auto_key, remote_ctl_dir=remote_ctl_dir,
+                    auto_key=auto_key, remote_ctl_dir=remote_ctl_dir, mux_only=use_mux_only,
                 )
 
                 if attempt > 1 and sys.stdout.isatty():
@@ -1512,6 +1550,8 @@ def run_loop(
                     _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
                 force_bootstrap = True
                 backoff_idx, attempt, disconnect_since = 0, 1, None
+            if not once and not terminated[0]:
+                _maybe_self_reexec(start_code_mtime, tty_fd, saved_termios)
     except KeyboardInterrupt:
         _clear_kitty_remote()
         return 130

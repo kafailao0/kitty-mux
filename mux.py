@@ -117,6 +117,7 @@ def _run_remote_mux(
     timeout: float = 5.0,
     batch_mode: bool = False,
     allow_wake: bool = True,
+    mux_only: bool | None = None,
 ) -> tuple[bool, dict[str, Any], str]:
     inp = json.dumps(stdin_payload) if stdin_payload is not None else ''
     if is_local_host(host):
@@ -144,8 +145,21 @@ def _run_remote_mux(
         except Exception as err:
             return (False, {}, f'invalid json: {err}')
 
-    if allow_wake and not batch_mode:
+    eff_mux_only = batch_mode if mux_only is None else bool(mux_only)
+    if allow_wake and not batch_mode and not eff_mux_only:
         maybe_wake_host(host, quiet=True)
+    use_mux_only = False
+    cm_cfg = ssh_util.get_control_master_config_cached(host)
+    if cm_cfg.get('enabled'):
+        if eff_mux_only:
+            if not ssh_util.is_control_master_alive(host):
+                return (False, {}, 'control master offline')
+            use_mux_only = True
+        else:
+            cm_ok, _cm_rc = ssh_util.ensure_control_master(host, connect_timeout=4)
+            if not cm_ok:
+                return (False, {}, 'control master bootstrap failed')
+            use_mux_only = True
     helper_src = _load_remote_helper_src()
     quoted_args = ' '.join(shlex.quote(a) for a in op_args)
     remote_cmd = f'python3 -c {shlex.quote(helper_src)} {quoted_args}'
@@ -155,6 +169,7 @@ def _run_remote_mux(
             remote_cmd,
             disable_tty=True,
             batch_mode=batch_mode,
+            mux_only=use_mux_only,
             connect_timeout=4,
         )
     except ValueError as err:
@@ -183,8 +198,8 @@ def _run_remote_mux(
         return (False, {}, f'invalid json: {err}')
 
 
-def list_workspaces(host: str, timeout: float = 12.0) -> tuple[list[dict[str, Any]], str | None]:
-    ok, data, err = _run_remote_mux(host, ['list'], timeout=timeout)
+def list_workspaces(host: str, timeout: float = 12.0, *, mux_only: bool = False) -> tuple[list[dict[str, Any]], str | None]:
+    ok, data, err = _run_remote_mux(host, ['list'], timeout=timeout, batch_mode=mux_only, mux_only=mux_only)
     if not ok:
         return ([], err or 'failed to list workspaces')
     out: list[dict[str, Any]] = []

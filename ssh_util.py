@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import errno
+import fcntl
 import glob
 import os
 import re
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Sequence
 
 LOCAL_HOST_ALIAS = 'local'
@@ -132,6 +134,21 @@ def host_slug(host: str) -> str:
     return re.sub(r'[^A-Za-z0-9._-]+', '_', h) or 'host'
 
 
+_FALSE_BIN_CACHE: str = ''
+
+
+def _find_false_bin() -> str:
+    global _FALSE_BIN_CACHE
+    if _FALSE_BIN_CACHE:
+        return _FALSE_BIN_CACHE
+    for cand in ('/usr/bin/false', '/bin/false'):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            _FALSE_BIN_CACHE = cand
+            return cand
+    _FALSE_BIN_CACHE = shutil.which('false') or '/usr/bin/false'
+    return _FALSE_BIN_CACHE
+
+
 def ssh_argv(
     host: str,
     *remote_args: str,
@@ -140,11 +157,17 @@ def ssh_argv(
     batch_mode: bool = False,
     connect_timeout: int | None = None,
     control_master_no: bool = False,
+    mux_only: bool = False,
     stdin_null: bool = False,
     disable_tty: bool = False,
     force_tty: bool = False,
 ) -> list[str]:
-    """Build a safe `ssh` argv list with host validation and `--` separator."""
+    """Build a safe `ssh` argv list with host validation and `--` separator.
+
+    When ``mux_only=True``, emits ``-o ControlMaster=no -o ProxyCommand=/usr/bin/false``
+    so OpenSSH strictly reuses an already-live ControlMaster socket and fails fast
+    without network I/O or security-key prompts if the master dies in a TOCTOU race.
+    """
     valid_host = validate_host(host)
     if is_local_host(valid_host):
         raise ValueError('ssh_argv() cannot target local host alias')
@@ -155,7 +178,9 @@ def ssh_argv(
         argv.append('-T')
     elif force_tty:
         argv.append('-t')
-    if control_master_no:
+    if mux_only:
+        argv.extend(['-o', 'ControlMaster=no', '-o', f'ProxyCommand={_find_false_bin()}'])
+    elif control_master_no:
         argv.extend(['-o', 'ControlMaster=no'])
     if batch_mode:
         argv.extend(['-o', 'BatchMode=yes'])
@@ -381,3 +406,170 @@ def reset_ssh_control_masters(
     if hosts is None or include_all_config_hosts:
         closed.extend(unlink_dead_cm_sockets())
     return closed
+
+
+_CM_CFG_CACHE: dict[tuple[str, str], dict[str, object]] = {}
+_CM_CFG_LOCK = threading.Lock()
+
+
+def get_control_master_config_cached(
+    host: str,
+    *,
+    ssh_bin: str | None = None,
+) -> dict[str, object]:
+    """Cached wrapper around `get_control_master_config` (caches only `ok=True` results)."""
+    eff_ssh = ssh_bin or get_ssh_bin()
+    key = (eff_ssh, host)
+    with _CM_CFG_LOCK:
+        cached = _CM_CFG_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
+    cfg = get_control_master_config(host, ssh_bin=eff_ssh)
+    if cfg.get('ok'):
+        with _CM_CFG_LOCK:
+            _CM_CFG_CACHE[key] = dict(cfg)
+    return cfg
+
+
+def ensure_control_master(
+    host: str,
+    *,
+    ssh_bin: str | None = None,
+    connect_timeout: int = 10,
+    wait_timeout: float = 30.0,
+    fail_cooldown: float = 2.5,
+    default_persist: str = '10m',
+    label: str = 'mux',
+) -> tuple[bool, int]:
+    """Serialize cold ControlMaster bootstrap across processes/threads via per-host flock.
+
+    Shares `paths.ssh_connect_paths(host)` with `ssh.py` so concurrent startup workspace
+    claims and pane attaches trigger at most ONE cold SSH handshake / security-key tap.
+    Returns `(True, 0)` if ControlMaster is disabled, already alive, or just established.
+    """
+    if not host or is_local_host(host) or not is_valid_host(host):
+        return (True, 0)
+    eff_ssh = ssh_bin or get_ssh_bin()
+    cm_cfg = get_control_master_config_cached(host, ssh_bin=eff_ssh)
+    if not cm_cfg.get('enabled'):
+        return (True, 0)
+    if is_control_master_alive(host, ssh_bin=eff_ssh):
+        return (True, 0)
+
+    from . import paths
+    paths.ensure_state_dir()
+    lock_path, fail_path = paths.ssh_connect_paths(host)
+
+    def _read_fail() -> tuple[float, int] | None:
+        try:
+            with open(fail_path, encoding='utf-8') as f:
+                parts = f.read().strip().split()
+            if not parts:
+                return None
+            return (float(parts[0]), int(parts[1]) if len(parts) >= 2 else 255)
+        except (OSError, ValueError):
+            return None
+
+    def _write_fail(ts: float, rc_v: int = 255) -> None:
+        tmp = f'{fail_path}.{os.getpid()}.tmp'
+        with suppress(OSError):
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(f'{ts:.3f} {int(rc_v)}\n')
+            os.replace(tmp, fail_path)
+
+    wait_started = time.time()
+    recent = _read_fail()
+    if recent is not None and (wait_started - recent[0]) < fail_cooldown:
+        return (False, recent[1] or 255)
+
+    try:
+        lf = open(lock_path, 'a+', encoding='utf-8')
+    except OSError:
+        return (True, 0)
+
+    locked = False
+    waited = False
+    try:
+        deadline = time.monotonic() + max(2.0, wait_timeout)
+        last_check = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EINTR):
+                    return (True, 0)
+            waited = True
+            now_m = time.monotonic()
+            if now_m - last_check >= 0.3:
+                last_check = now_m
+                if is_control_master_alive(host, ssh_bin=eff_ssh):
+                    return (True, 0)
+            if now_m >= deadline:
+                return (False, 255)
+            time.sleep(0.1)
+
+        if is_control_master_alive(host, ssh_bin=eff_ssh):
+            return (True, 0)
+
+        recent2 = _read_fail()
+        if recent2 is not None:
+            age = time.time() - recent2[0]
+            if (waited and recent2[0] >= wait_started - 0.5 and age < fail_cooldown) or age < fail_cooldown:
+                return (False, recent2[1] or 255)
+
+        with suppress(OSError):
+            lf.seek(0)
+            lf.truncate()
+            lf.write(f'{label}\n{os.getpid()}\n')
+            lf.flush()
+        with suppress(OSError):
+            if os.path.exists(fail_path):
+                os.unlink(fail_path)
+
+        unlink_dead_cm_sockets()
+        cpath = str(cm_cfg.get('control_path') or '').strip()
+        if cpath:
+            unlink_dead_unix_socket(cpath)
+
+        extra_opts: list[str] = []
+        if not cm_cfg.get('has_persist'):
+            extra_opts.extend(['-o', f'ControlPersist={default_persist}'])
+        boot_cmd = ssh_argv(
+            host,
+            'true',
+            ssh_bin=eff_ssh,
+            stdin_null=True,
+            disable_tty=True,
+            connect_timeout=connect_timeout if connect_timeout > 0 else None,
+            options=extra_opts,
+        )
+        try:
+            res = subprocess.run(
+                boot_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(float(connect_timeout) + 15.0, 20.0),
+                check=False,
+            )
+            rc = res.returncode
+        except Exception:
+            rc = 255
+        if is_control_master_alive(host, ssh_bin=eff_ssh) or rc == 0:
+            return (True, 0)
+        _write_fail(time.time(), 255)
+        return (False, rc or 255)
+    finally:
+        if locked:
+            with suppress(OSError):
+                lf.seek(0)
+                lf.truncate()
+                lf.flush()
+            with suppress(OSError):
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        with suppress(OSError):
+            lf.close()

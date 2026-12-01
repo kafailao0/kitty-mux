@@ -860,7 +860,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
             _build_metrics_probe_cmd(),
             stdin_null=True,
             disable_tty=True,
-            control_master_no=True,
+            mux_only=True,
             batch_mode=True,
             connect_timeout=2,
         )

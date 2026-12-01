@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -312,6 +313,83 @@ sys.exit(0)
             with open(log_file, encoding='utf-8') as f:
                 handshakes_after = [ln.strip() for ln in f if ln.strip()]
             self.assertEqual(len(handshakes_after), 2)
+
+    def test_mux_only_argv_and_remote_mux_guards(self) -> None:
+        from kitty_mux import mux, ssh
+
+        argv = ssh_util.ssh_argv('devbox', 'true', ssh_bin='/usr/bin/ssh', mux_only=True, batch_mode=True)
+        self.assertIn('ControlMaster=no', argv)
+        self.assertTrue(any(tok.startswith('ProxyCommand=') and tok.endswith('false') for tok in argv), argv)
+
+        cmd = ssh._build_ssh_cmd('/usr/bin/ssh', 'devbox', 'kmux_w1_p1', False, None, 5, mux_only=True)
+        self.assertIn('ControlMaster=no', cmd)
+        self.assertTrue(any(tok.startswith('ProxyCommand=') and tok.endswith('false') for tok in cmd), cmd)
+
+        cm_enabled = {
+            'ok': True, 'enabled': True, 'control_master': 'auto',
+            'control_path': '/tmp/cm-devbox', 'control_persist': '600', 'has_persist': True,
+        }
+        # batch_mode=True / mux_only=True MUST fail fast without invoking ssh when ControlMaster is dead
+        with mock.patch.object(ssh_util, 'get_control_master_config_cached', return_value=cm_enabled), \
+             mock.patch.object(ssh_util, 'is_control_master_alive', return_value=False), \
+             mock.patch.object(mux.subprocess, 'run', side_effect=AssertionError('ssh must not spawn')):
+            ok_b, _d_b, err_b = mux._run_remote_mux('devbox', ['save', 'cid'], stdin_payload={}, batch_mode=True)
+            self.assertFalse(ok_b)
+            self.assertIn('control master offline', err_b)
+            rows, err_l = mux.list_workspaces('devbox', mux_only=True)
+            self.assertEqual(rows, [])
+            self.assertIn('control master offline', str(err_l))
+
+        # Foreground claim/list with ControlMaster enabled serializes via ensure_control_master + attaches mux_only
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd_arg: list[str], **_kw: object) -> object:
+            seen_cmds.append(list(cmd_arg))
+            return types.SimpleNamespace(returncode=0, stdout='{"ok": true, "workspaces": []}\n', stderr='')
+
+        with mock.patch.object(ssh_util, 'get_control_master_config_cached', return_value=cm_enabled), \
+             mock.patch.object(ssh_util, 'ensure_control_master', return_value=(True, 0)) as m_boot, \
+             mock.patch.object(mux, 'maybe_wake_host'), \
+             mock.patch.object(mux.subprocess, 'run', side_effect=_fake_run):
+            rows2, err2 = mux.list_workspaces('devbox', mux_only=False)
+        self.assertIsNone(err2)
+        self.assertEqual(rows2, [])
+        m_boot.assert_called_once()
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn('ControlMaster=no', seen_cmds[0])
+        self.assertTrue(any(tok.startswith('ProxyCommand=') and tok.endswith('false') for tok in seen_cmds[0]))
+
+    def test_ssh_util_ensure_control_master_serializes_concurrent_mux_callers(self) -> None:
+        pkg_parent = os.path.dirname(os.path.dirname(_TESTS_DIR))
+        with tempfile.TemporaryDirectory() as td:
+            fake_ssh, _alive, log_file = self._write_fake_ssh(td, succeed=True)
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env['PYTHONPATH'] = pkg_parent
+            worker_code = (
+                'import sys; '
+                f'sys.path.insert(0, {pkg_parent!r}); '
+                'from kitty_mux import ssh_util; '
+                f'ok, rc = ssh_util.ensure_control_master("muxhost", ssh_bin={fake_ssh!r}, connect_timeout=5); '
+                'print(f"{ok}:{rc}")'
+            )
+            procs = [
+                subprocess.Popen(
+                    [_PY_BIN, '-c', worker_code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                for _ in range(4)
+            ]
+            outs = [p.communicate(timeout=10.0) for p in procs]
+            for (stdout, stderr), p in zip(outs, procs):
+                self.assertEqual(p.returncode, 0, stderr)
+                self.assertEqual(stdout.strip(), 'True:0', stderr)
+            with open(log_file, encoding='utf-8') as f:
+                handshakes = [ln.strip() for ln in f if ln.strip()]
+            self.assertEqual(len(handshakes), 1, f'expected exactly 1 handshake, got {handshakes}')
 
 
 if __name__ == '__main__':

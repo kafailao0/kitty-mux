@@ -207,7 +207,7 @@ def _fallback_poll_host_owners(host: str) -> None:
         try:
             if not shpool_state.is_control_master_alive(host):
                 return
-            rows, err = shpool_mux.list_workspaces(host)
+            rows, err = shpool_mux.list_workspaces(host, mux_only=True)
             if err is None and isinstance(rows, list):
                 owners = {
                     r['id']: {

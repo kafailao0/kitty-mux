@@ -202,7 +202,7 @@ def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str
             remote_cmd,
             stdin_null=True,
             disable_tty=True,
-            control_master_no=True,
+            mux_only=True,
             batch_mode=True,
             connect_timeout=1,
         )
