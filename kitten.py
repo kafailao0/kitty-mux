@@ -2298,6 +2298,155 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     wmod.schedule_workspace_save(boss, os_wid_cur, sname or None)
         return
 
+    if action == 'goto_last_tab':
+        tm = boss.active_tab_manager
+        if tm is None:
+            return
+        cur_tab = getattr(tm, 'active_tab', None)
+        ow_id = getattr(tm, 'os_window_id', None)
+        all_tabs = [t for t in getattr(tm, 'tabs', ()) if any(not getattr(w, 'destroyed', False) for w in getattr(t, 'windows', ()))]
+        if not all_tabs:
+            return
+        ws_snames = {
+            m['session_name']
+            for m in (shpool_state.get_workspaces_in_os_window(ow_id) if ow_id is not None else ())
+            if m.get('session_name')
+        }
+        cur_sn = shpool_state.tab_session_name(cur_tab) if cur_tab is not None else ''
+        if cur_sn and cur_sn in ws_snames:
+            vis_tabs = [t for t in all_tabs if shpool_state.tab_session_name(t) == cur_sn]
+        else:
+            vis_tabs = [t for t in all_tabs if shpool_state.tab_session_name(t) not in ws_snames]
+        target = (vis_tabs or all_tabs)[-1]
+        if target is not cur_tab:
+            with suppress(Exception):
+                tm.set_active_tab(target)
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+        return
+
+    if action == 'close_tab':
+        cur_tab = (window.tabref() if (window is not None and hasattr(window, 'tabref')) else None) or tab
+        if cur_tab is None:
+            return
+        live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        if not live_ws:
+            return
+        # Single-pane detached/reattach placeholder tab closes immediately
+        if all(
+            ((getattr(w, 'user_vars', None) or {}).get('shpool_reattach_placeholder') == '1')
+            for w in live_ws
+        ):
+            with suppress(Exception):
+                if hasattr(boss, 'close_windows_no_confirm'):
+                    boss.close_windows_no_confirm(live_ws)
+                else:
+                    for w in live_ws:
+                        boss.close_window_no_confirm(w)
+            return
+
+        os_wid_cur = (
+            shpool_state.os_window_id_for_window(live_ws[0])
+            or getattr(boss.active_tab_manager, 'os_window_id', None)
+        )
+        ws_meta = None
+        pin_icon = ''
+        remote_by_host: dict[str, list[str]] = {}
+        for w in live_ws:
+            uv_w = getattr(w, 'user_vars', None) or {}
+            if not pin_icon:
+                pin_icon = (uv_w.get('pin_icon') or '').strip()
+            if ws_meta is None:
+                ws_meta = shpool_state.get_workspace_for_window(w)
+            w_ctx = shpool_state.detect_remote_context(w)
+            p_host = ((ws_meta.get('host') if ws_meta else None) or w_ctx.get('host') or '').strip()
+            p_sess = (w_ctx.get('session') or uv_w.get('shpool_session') or '').strip()
+            if p_host and p_sess:
+                remote_by_host.setdefault(p_host, [])
+                if p_sess not in remote_by_host[p_host]:
+                    remote_by_host[p_host].append(p_sess)
+
+        pane_count = len(live_ws)
+        pane_word = 'pane' if pane_count == 1 else 'panes'
+        pin_prefix = f'PINNED ({pin_icon}) — ' if pin_icon else ''
+        win_ids = [w.id for w in live_ws]
+
+        if ws_meta and remote_by_host:
+            sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+            tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+            ws_tabs_count = 0
+            if tm_cur is not None:
+                for t_cand in getattr(tm_cur, 'tabs', ()):
+                    if any(
+                        not getattr(w, 'destroyed', False) and shpool_state.window_session_name(w) == sname
+                        for w in getattr(t_cand, 'windows', ())
+                    ):
+                        ws_tabs_count += 1
+            ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
+            host_disp = mux_config.display_host_alias(ws_meta['host'])
+            if ws_tabs_count <= 1:
+                msg = f"{pin_prefix}Close final tab ({pane_count} {pane_word}) and DELETE workspace '{ws_label}' on {host_disp}?"
+            else:
+                msg = f"{pin_prefix}Close tab ({pane_count} {pane_word}) and kill remote shell(s) in '{ws_label}' ({host_disp})?"
+            confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Workspace Tab'
+        else:
+            t_label = (getattr(cur_tab, 'name', '') or getattr(cur_tab, 'title', '') or 'tab').strip()
+            msg = f"{pin_prefix}Close tab '{t_label}' ({pane_count} {pane_word})?"
+            confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Tab'
+
+        def _on_confirm_tab(confirmed: bool) -> None:
+            if not confirmed:
+                return
+            if not remote_by_host:
+                targets = [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map]
+                if targets:
+                    with suppress(Exception):
+                        if hasattr(boss, 'close_windows_no_confirm'):
+                            boss.close_windows_no_confirm(targets)
+                        else:
+                            for w_t in targets:
+                                boss.close_window_no_confirm(w_t)
+                return
+
+            done = threading.Event()
+            err_box: list[str] = []
+
+            def _worker() -> None:
+                try:
+                    for h, sess_list in remote_by_host.items():
+                        ok, err = shpool_state.kill_remote_sessions(h, sess_list)
+                        if not ok and err:
+                            err_box.append(f'{h}: {err}')
+                except Exception as exc:
+                    err_box.append(str(exc))
+                finally:
+                    done.set()
+                    with suppress(Exception):
+                        wakeup_main_loop()
+
+            def _poll_done(tid: int | None) -> None:
+                if not done.is_set():
+                    return
+                if tid is not None:
+                    with suppress(Exception):
+                        remove_timer(tid)
+                targets = [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map]
+                if targets:
+                    with suppress(Exception):
+                        if hasattr(boss, 'close_windows_no_confirm'):
+                            boss.close_windows_no_confirm(targets)
+                        else:
+                            for w_t in targets:
+                                boss.close_window_no_confirm(w_t)
+                if err_box:
+                    _notify(boss, target_window_id, 'Close tab warning', '; '.join(err_box))
+
+            add_timer(_poll_done, 0.05, True)
+            threading.Thread(target=_worker, name='kitty-mux-kill-tab', daemon=True).start()
+
+        boss.confirm(msg, _on_confirm_tab, window=window, title=confirm_title)
+        return
+
     if action == 'close_pane':
         if window is None:
             return
