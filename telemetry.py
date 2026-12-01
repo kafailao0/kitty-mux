@@ -25,6 +25,7 @@ from . import zmx
 # Telemetry polling intervals (seconds)
 TELEMETRY_POLL_INTERVAL = 4.0
 TELEMETRY_STALE_AFTER = 45.0
+REMOTE_POLL_WAIT_SECS = 4.0
 LOCAL_HOST_KEY = '__local__'
 
 SSH_BIN = ssh_util.get_ssh_bin()
@@ -38,6 +39,7 @@ _TELEMETRY: dict[str, dict[str, Any]] = {}
 # host -> (prev_total, prev_idle) for exact Linux /proc/stat CPU% deltas
 _CPU_PREV: dict[str, tuple[int, int]] = {}
 _POLL_HOSTS: set[str] = set()
+_REMOTE_INFLIGHT: set[str] = set()
 _TELEMETRY_VERSION = 0
 _POLLER_STARTED = False
 _POLLER_THREAD: threading.Thread | None = None
@@ -913,11 +915,42 @@ def _metrics_sig(m: dict[str, Any] | None) -> tuple[Any, ...] | None:
     )
 
 
-def _telemetry_poll_once(ev_stop: threading.Event | None = None) -> bool:
-    """Run one poll cycle (local + active remote hosts). Returns True if any state changed."""
+def _apply_remote_host_result(host: str, metrics: dict[str, Any] | None) -> bool:
+    """Commit one remote host's telemetry result under lock and bump version on change."""
+    global _TELEMETRY_VERSION
+    now = time.monotonic()
+    host_changed = False
+    with _LOCK:
+        prev = _TELEMETRY.get(host)
+        if metrics is not None:
+            _TELEMETRY[host] = metrics
+            if _metrics_sig(prev) != _metrics_sig(metrics):
+                host_changed = True
+        elif isinstance(prev, dict):
+            # P1-3: Retain last-good metrics with ok=False on transient failure until TELEMETRY_STALE_AFTER.
+            age = now - float(prev.get('updated_at') or 0.0)
+            if age > TELEMETRY_STALE_AFTER:
+                del _TELEMETRY[host]
+                host_changed = True
+            elif prev.get('ok', True):
+                updated = dict(prev)
+                updated['ok'] = False
+                _TELEMETRY[host] = updated
+                host_changed = True
+        if host_changed:
+            _TELEMETRY_VERSION += 1
+    return host_changed
+
+
+def _telemetry_poll_once(
+    ev_stop: threading.Event | None = None,
+    *,
+    remote_timeout: float = REMOTE_POLL_WAIT_SECS,
+) -> bool:
+    """Run one poll cycle (local first, then remote hosts concurrently with bounded wait)."""
     global _TELEMETRY_VERSION
     stop = ev_stop or _STOP_EVENT
-    changed = False
+    local_changed = False
 
     try:
         local_metrics = _fetch_local_metrics()
@@ -934,42 +967,63 @@ def _telemetry_poll_once(ev_stop: threading.Event | None = None) -> bool:
                         local_metrics[k] = prev_local[k]
             _TELEMETRY[LOCAL_HOST_KEY] = local_metrics
             if _metrics_sig(prev_local) != _metrics_sig(local_metrics):
-                changed = True
+                local_changed = True
+                _TELEMETRY_VERSION += 1
 
     with _LOCK:
         hosts = sorted(_POLL_HOSTS)
-    now = time.monotonic()
-    for host in hosts:
-        if stop.is_set():
-            break
-        try:
-            metrics = _fetch_host_metrics(host)
-        except Exception:
-            metrics = None
-        if stop.is_set():
-            break
-        with _LOCK:
-            prev = _TELEMETRY.get(host)
-            if metrics is not None:
-                _TELEMETRY[host] = metrics
-                if _metrics_sig(prev) != _metrics_sig(metrics):
-                    changed = True
-            elif isinstance(prev, dict):
-                # P1-3: Retain last-good metrics with ok=False on transient failure until TELEMETRY_STALE_AFTER.
-                age = now - float(prev.get('updated_at') or 0.0)
-                if age > TELEMETRY_STALE_AFTER:
-                    del _TELEMETRY[host]
-                    changed = True
-                elif prev.get('ok', True):
-                    updated = dict(prev)
-                    updated['ok'] = False
-                    _TELEMETRY[host] = updated
-                    changed = True
+        hosts_to_poll = [h for h in hosts if h not in _REMOTE_INFLIGHT]
+        for h in hosts_to_poll:
+            _REMOTE_INFLIGHT.add(h)
 
-    if changed:
+    remote_changed = False
+    if hosts_to_poll and not stop.is_set():
+        done_ev = threading.Event()
+        remaining = [len(hosts_to_poll)]
+        batch_lock = threading.Lock()
+        batch_changed = [False]
+
+        def _poll_one_remote(h: str) -> None:
+            try:
+                try:
+                    metrics = _fetch_host_metrics(h)
+                except Exception:
+                    metrics = None
+                if not stop.is_set():
+                    if _apply_remote_host_result(h, metrics):
+                        with batch_lock:
+                            batch_changed[0] = True
+            finally:
+                with _LOCK:
+                    _REMOTE_INFLIGHT.discard(h)
+                with batch_lock:
+                    remaining[0] -= 1
+                    if remaining[0] <= 0:
+                        done_ev.set()
+
+        for h in hosts_to_poll:
+            threading.Thread(
+                target=_poll_one_remote,
+                args=(h,),
+                name=f'kitty-mux-telem-{h}',
+                daemon=True,
+            ).start()
+
+        deadline = time.monotonic() + max(0.05, float(remote_timeout))
+        while not done_ev.is_set() and not stop.is_set():
+            wait_left = deadline - time.monotonic()
+            if wait_left <= 0.0:
+                break
+            done_ev.wait(timeout=min(0.25, wait_left))
+
+        with batch_lock:
+            remote_changed = batch_changed[0]
+    elif hosts_to_poll and stop.is_set():
         with _LOCK:
-            _TELEMETRY_VERSION += 1
-    return changed
+            for h in hosts_to_poll:
+                _REMOTE_INFLIGHT.discard(h)
+
+    return local_changed or remote_changed
 
 
 def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:

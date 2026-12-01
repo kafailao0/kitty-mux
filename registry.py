@@ -92,6 +92,7 @@ class _RegistryStore:
         self.workspaces: dict[tuple[int, str], dict[str, Any]] = {}
         self.panes: dict[int, dict[str, Any]] = {}
         self.unmanaged_panes: set[int] = set()
+        self.closed_panes: set[int] = set()
         self.ws_owners_cache: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
         self.ws_owners_version: int = 0
         self.last_active_tab: dict[tuple[int, str], int] = {}
@@ -349,6 +350,7 @@ def register_pane(
     }
     with _LOCK:
         _STORE.unmanaged_panes.discard(wid)
+        _STORE.closed_panes.discard(wid)
         _STORE.panes[wid] = rec
         _mark_snapshot_dirty_locked()
         return dict(rec)
@@ -392,6 +394,7 @@ def update_pane_workspace(
     wid = int(window_id)
     with _LOCK:
         _STORE.unmanaged_panes.discard(wid)
+        _STORE.closed_panes.discard(wid)
         rec = _STORE.panes.get(wid)
         if rec is None:
             rec = {
@@ -456,6 +459,7 @@ def transfer_panes_workspace(
                     _STORE.panes.pop(iwid, None)
                 else:
                     _STORE.unmanaged_panes.discard(iwid)
+                    _STORE.closed_panes.discard(iwid)
                     _STORE.panes[iwid] = {
                         'window_id': iwid,
                         'host': eff_host,
@@ -495,19 +499,59 @@ def unregister_pane(window_id: int | None) -> None:
     wid = int(window_id)
     with _LOCK:
         _STORE.unmanaged_panes.discard(wid)
+        if len(_STORE.closed_panes) > 1024:
+            _STORE.closed_panes.clear()
+        _STORE.closed_panes.add(wid)
         if _STORE.panes.pop(wid, None) is not None:
             _mark_snapshot_dirty_locked()
 
 
-def resolve_pane_identity(window: Any) -> dict[str, Any] | None:
+def prune_dead_panes(boss: Any) -> int:
+    """Remove stale pane records whose window no longer exists in `boss`."""
+    if boss is None:
+        return 0
+    wmap = getattr(boss, 'window_id_map', None)
+    live_ids: set[int] = set()
+    if isinstance(wmap, dict):
+        for wid, w in list(wmap.items()):
+            if w is not None and not getattr(w, 'destroyed', False):
+                live_ids.add(int(wid))
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        for t in getattr(tm, 'tabs', ()) or ():
+            for w in getattr(t, 'windows', ()) or ():
+                wid = getattr(w, 'id', None)
+                if wid is not None and not getattr(w, 'destroyed', False):
+                    if not isinstance(wmap, dict) or int(wid) in wmap:
+                        live_ids.add(int(wid))
+    removed = 0
+    with _LOCK:
+        stale_panes = [wid for wid in _STORE.panes if wid not in live_ids]
+        for wid in stale_panes:
+            _STORE.panes.pop(wid, None)
+            _STORE.closed_panes.add(wid)
+            removed += 1
+        stale_unmanaged = [wid for wid in _STORE.unmanaged_panes if wid not in live_ids]
+        for wid in stale_unmanaged:
+            _STORE.unmanaged_panes.discard(wid)
+        if len(_STORE.closed_panes) > 1024:
+            _STORE.closed_panes.clear()
+        if removed:
+            _mark_snapshot_dirty_locked()
+    return removed
+
+
+def resolve_pane_identity(window: Any, *, register: bool = True) -> dict[str, Any] | None:
     """Resolve trusted pane identity for `window` from registry or immutable `child.argv`.
 
     Negative-caches ONLY when `get_window_launch_argv(window)` returned a
     non-empty argv (never negative-caches pre-exec / unpopulated children, C-1).
+    Never mutates `_STORE.panes` / `_STORE.unmanaged_panes` when `register=False`,
+    when `window.destroyed` is True, or after `unregister_pane(window.id)`.
     """
     if window is None:
         return None
     wid = getattr(window, 'id', None)
+    is_closed = False
     if wid is not None:
         iwid = int(wid)
         with _LOCK:
@@ -516,15 +560,17 @@ def resolve_pane_identity(window: Any) -> dict[str, Any] | None:
                 return dict(existing)
             if iwid in _STORE.unmanaged_panes:
                 return None
+            is_closed = iwid in _STORE.closed_panes
 
     from . import remote_context
     launch_argv = remote_context.get_window_launch_argv(window)
     if not launch_argv:
         # Child argv not populated yet; do NOT negative-cache
         return None
+    can_mutate = register and (wid is not None) and (not getattr(window, 'destroyed', False)) and (not is_closed)
     derived = remote_context.extract_identity_from_cmdline(launch_argv)
     if derived is not None:
-        if wid is not None:
+        if can_mutate:
             return register_pane(
                 int(wid),
                 host=derived.get('host') or '',
@@ -534,7 +580,7 @@ def resolve_pane_identity(window: Any) -> dict[str, Any] | None:
                 is_placeholder=bool(derived.get('is_placeholder')),
             )
         return derived
-    if wid is not None:
+    if can_mutate:
         with _LOCK:
             _STORE.unmanaged_panes.add(int(wid))
     return None
@@ -565,6 +611,7 @@ def register_tabs_panes(
                     sess = (uv.get('shpool_session') or '').strip()
                 iwid = int(wid)
                 _STORE.unmanaged_panes.discard(iwid)
+                _STORE.closed_panes.discard(iwid)
                 _STORE.panes[iwid] = {
                     'window_id': iwid,
                     'host': (host or '').strip(),
@@ -1167,6 +1214,7 @@ def reset_for_tests(*, disable_snapshots: bool = True) -> None:
         _STORE.workspaces.clear()
         _STORE.panes.clear()
         _STORE.unmanaged_panes.clear()
+        _STORE.closed_panes.clear()
         _STORE.ws_owners_cache.clear()
         _STORE.ws_owners_version = 0
         _STORE.last_active_tab.clear()

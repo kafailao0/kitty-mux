@@ -42,6 +42,14 @@ def workspaces_dir() -> str:
     return os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 
 
+def pane_vars_dir() -> str:
+    """Return the local persisted pane-vars directory."""
+    override = (os.environ.get('KITTY_MUX_PANE_VARS_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
+
+
 def safe_host_slug(host: str) -> str:
     """Return a filesystem-safe, bounded slug for a host string."""
     h = (host or '').strip()

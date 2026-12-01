@@ -53,6 +53,27 @@ def _ws_dir() -> str:
     return d
 
 
+def _pane_vars_dir() -> str:
+    override = (os.environ.get('KITTY_MUX_PANE_VARS_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
+
+
+def _cleanup_pane_vars(sessions) -> None:
+    """Unlink persisted `pane-vars/<session>.json` files for killed/deleted sessions."""
+    if not sessions:
+        return
+    pv_dir = _pane_vars_dir()
+    if not os.path.isdir(pv_dir):
+        return
+    for sess in sessions:
+        s = _coerce_str(sess).strip()
+        if s and _SESS_RE.match(s):
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(pv_dir, f'{s}.json'))
+
+
 def _coerce_int(val, default=0, minimum=0, maximum=None):
     if isinstance(val, bool) or val is None:
         return default
@@ -653,6 +674,7 @@ def dispatch(argv, stdin_text=''):
         ok_k, err_k = _zmx_kill(allowed_sessions)
         if not ok_k:
             return {'ok': False, 'killed': [], 'error': err_k}
+        _cleanup_pane_vars(allowed_sessions)
         return {'ok': True, 'killed': allowed_sessions}
 
     if op == 'rename':
@@ -693,6 +715,7 @@ def dispatch(argv, stdin_text=''):
             ok_k, err_k = _zmx_kill(sessions)
             if not ok_k:
                 return {'ok': False, 'killed': [], 'error': err_k}
+            _cleanup_pane_vars(sessions)
         return {'ok': True, 'killed': sessions}
 
     if op == 'prune':
@@ -721,7 +744,7 @@ def dispatch(argv, stdin_text=''):
             if not ok_k:
                 return {'ok': False, 'pruned': [], 'error': err_k}
         # Also clean up stale server-side pane-vars files for dead zmx sessions.
-        pv_dir = os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
+        pv_dir = _pane_vars_dir()
         if os.path.isdir(pv_dir):
             alive_after = set(live_map.keys()) - set(orphans)
             for pv_path in glob.glob(os.path.join(pv_dir, '*.json')):
@@ -756,6 +779,7 @@ def dispatch(argv, stdin_text=''):
             # Fail CLOSED: never delete a workspace manifest when zmx list failed (P0-6)
             return {'ok': False, 'deleted': False, 'error': 'zmx_unavailable'}
 
+        deleted_sessions = []
         with _workspaces_lock(ws_dir, exclusive=True):
             if not os.path.exists(p):
                 return {'ok': True, 'deleted': False}
@@ -778,8 +802,10 @@ def dispatch(argv, stdin_text=''):
                 for pn in (t.get('panes') if isinstance(t.get('panes'), list) else []):
                     if isinstance(pn, dict):
                         s = _coerce_str(pn.get('shpool_session'))
-                        if s and s in live_map:
-                            live_for_ws.append(s)
+                        if s:
+                            deleted_sessions.append(s)
+                            if s in live_map:
+                                live_for_ws.append(s)
             if live_for_ws:
                 return {'ok': True, 'deleted': False, 'reason': 'live_sessions', 'live_count': len(live_for_ws)}
             try:
@@ -788,7 +814,8 @@ def dispatch(argv, stdin_text=''):
                 return {'ok': True, 'deleted': False}
             except OSError as exc:
                 return {'ok': False, 'deleted': False, 'error': str(exc)}
-            return {'ok': True, 'deleted': True}
+        _cleanup_pane_vars(deleted_sessions)
+        return {'ok': True, 'deleted': True}
 
     if op == 'owner':
         ws_id = argv[2]

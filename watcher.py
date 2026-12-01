@@ -512,6 +512,7 @@ def _periodic_tick(boss: Boss) -> None:
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     _tick_step('mainthread', mainthread.drain)
     _tick_step('ctl_waiters', lambda: ctl_server.reap_closed_waiters(boss))
+    _tick_step('prune_dead_panes', lambda: registry.prune_dead_panes(boss))
     _tick_step('registry_snapshot', registry.flush_registry_snapshot)
     _tick_step('tab_bar_filter', lambda: shpool_state.sync_tab_bar_filter(boss))
     _tick_step('ctl_servers', lambda: ctl_server.sync_servers_for_boss(boss))
@@ -722,12 +723,10 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    # Capture workspace metadata BEFORE unregistering pane identity
+    # Capture workspace metadata and run close hooks BEFORE unregistering pane identity
     os_wid = _os_window_id_for_window(window)
     meta = shpool_state.get_workspace_for_window(window) if mux_config.feature_enabled('workspaces', True) else None
     was_placeholder = registry.is_placeholder_window(window)
-    registry.unregister_pane(getattr(window, 'id', None))
-
     with suppress(Exception):
         ctl_server.notify_window_closed(window)
     if telemetry.clear_notification(window.id):
@@ -740,6 +739,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             mux_session_prefill.on_close(boss, window, data)
 
     mux_plugins.dispatch_lifecycle('on_close', boss, window, data)
+    registry.unregister_pane(getattr(window, 'id', None))
 
     if not mux_config.feature_enabled('workspaces', True):
         return

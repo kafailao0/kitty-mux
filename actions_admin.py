@@ -27,7 +27,7 @@ from . import ssh_util
 from . import state as shpool_state
 from . import telemetry
 
-# Reload order for reload_config (S-1): dependency order (telemetry reloads safely via _reload_telemetry_module; session_prefill is excluded).
+# Reload order for reload_config (S-1): dependency order (telemetry reloads safely via _reload_telemetry_module).
 RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.paths',
     'kitty_mux.config',
@@ -40,6 +40,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.remote_context',
     'kitty_mux.manifest',
     'kitty_mux.state',
+    'kitty_mux.session_prefill',
     'kitty_mux.open_url',
     'kitty_mux.plugins',
     'kitty_mux.ws_sync',
@@ -140,6 +141,8 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
         if mod_name == 'kitty_mux.state':
             _reload_telemetry_module()
     with suppress(Exception):
+        mainthread.rebind_timer_on_main()
+    with suppress(Exception):
         ssh_util.clear_ssh_bin_cache()
         telemetry.SSH_BIN = ssh_util.get_ssh_bin(force=True)
     try:
@@ -180,6 +183,9 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
             tm.mark_tab_bar_dirty()
     with suppress(Exception):
         shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        registry.prune_dead_panes(boss)
+        registry.flush_registry_snapshot(force=True)
     with suppress(Exception):
         ctl_server.sync_servers_for_boss(boss)
 

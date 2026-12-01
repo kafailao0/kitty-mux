@@ -27,11 +27,13 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
 from typing import Any
+import urllib.parse
 
 KMUX_CTL_VERSION = '2'
 
@@ -66,7 +68,7 @@ def _persist_pane_var(session: str, key: str, value: str) -> None:
     """Atomically record a durable pane var in `~/.local/state/kitty-mux/pane-vars/<session>.json`."""
     sess = (session or '').strip()
     k = (key or '').strip()
-    if not sess or k not in PERSISTED_PANE_VARS or not _SESS_NAME_RE.match(sess):
+    if not sess or sess.isdigit() or k not in PERSISTED_PANE_VARS or not _SESS_NAME_RE.match(sess):
         return
     val = str(value or '')
     pdir = _pane_vars_dir()
@@ -278,6 +280,74 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
     return {'ok': False, 'error': last_err}
 
 
+def _parse_zmx_cwd_value(raw: str | None) -> str:
+    """Normalize a `zmx list` `cwd=` field (plain path or `file://host/path` URI)."""
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if s.startswith('file://'):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path or '')
+    return s if s.startswith('/') else ''
+
+
+def _parse_lsof_cwd_output(stdout: str) -> dict[int, str]:
+    """Parse `lsof -n -P -a -p <pids> -d cwd -Fn` output into `{pid: cwd_path}`."""
+    out: dict[int, str] = {}
+    cur_pid: int | None = None
+    in_cwd = False
+    for line in (stdout or '').splitlines():
+        if not line:
+            continue
+        tag = line[0]
+        val = line[1:]
+        if tag == 'p':
+            cur_pid = int(val) if val.isdigit() else None
+            in_cwd = False
+        elif tag == 'f':
+            in_cwd = (val == 'cwd')
+        elif tag == 'n' and cur_pid is not None and in_cwd:
+            if val.startswith('/'):
+                out[cur_pid] = val
+            in_cwd = False
+    return out
+
+
+def _parse_ps_procs_output(stdout: str) -> dict[int, tuple[int, int, int, str]]:
+    """Parse `ps -ax -o pid=,ppid=,pgid=,tpgid=,args=` into `{pid: (ppid, pgid, tpgid, args)}`."""
+    procs: dict[int, tuple[int, int, int, str]] = {}
+    for raw_line in (stdout or '').splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+            tpgid = int(parts[3])
+        except ValueError:
+            continue
+        args_str = parts[4].strip() if len(parts) > 4 else ''
+        procs[pid] = (ppid, pgid, tpgid, args_str)
+    return procs
+
+
+def _comm_from_ps_args(raw_args: str) -> str:
+    s = (raw_args or '').strip()
+    if not s:
+        return ''
+    try:
+        argv = shlex.split(s)
+    except ValueError:
+        argv = s.split()
+    if not argv:
+        return ''
+    return os.path.basename(argv[0].lstrip('-'))
+
+
 def _zmx_list_map() -> dict[str, dict[str, Any]]:
     try:
         res = subprocess.run(
@@ -296,11 +366,14 @@ def _zmx_list_map() -> dict[str, dict[str, Any]]:
             if not s or s.startswith('no sessions found'):
                 continue
             kv: dict[str, str] = {}
-            for tok in s.split():
+            tokens = s.split('\t') if '\t' in s else s.split()
+            for tok in tokens:
                 if '=' in tok:
-                    k, v = tok.split('=', 1)
-                    kv[k] = v
-            name = kv.get('name', '').strip()
+                    raw_k, v = tok.split('=', 1)
+                    k_parts = raw_k.split()
+                    if k_parts:
+                        kv[k_parts[-1]] = v.strip()
+            name = (kv.get('name') or kv.get('session_name') or '').strip()
             if not name:
                 continue
             try:
@@ -312,16 +385,108 @@ def _zmx_list_map() -> dict[str, dict[str, Any]]:
                 'attached': clients > 0,
                 'pid': kv.get('pid', ''),
                 'cmd': kv.get('cmd', ''),
+                'cwd': _parse_zmx_cwd_value(kv.get('cwd')),
             }
         return out
     except Exception:
         return {}
 
 
-def _proc_session_info() -> dict[str, dict[str, Any]]:
-    """Best-effort Linux `/proc` scan mapping ZMX_SESSION -> {pid, cwd, cmd}."""
+def _proc_session_info_macos(live: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Best-effort macOS/BSD process scan using `ps` + `lsof` for live zmx sessions."""
+    by_sess: dict[str, dict[str, Any]] = {}
+    pairs: list[tuple[int, str]] = []
+    for sess, info in (live or {}).items():
+        fallback_cwd = str(info.get('cwd') or '')
+        if fallback_cwd:
+            by_sess[sess] = {'pid': 0, 'cwd': fallback_cwd, 'cmd': ''}
+        try:
+            spid = int(info.get('pid') or 0)
+        except (TypeError, ValueError):
+            spid = 0
+        if spid > 0:
+            pairs.append((spid, sess))
+    if not pairs:
+        return by_sess
+
+    procs: dict[int, tuple[int, int, int, str]] = {}
+    ps_bin = '/bin/ps' if os.path.exists('/bin/ps') else (shutil.which('ps') or '')
+    if ps_bin:
+        try:
+            pres = subprocess.run(
+                [ps_bin, '-ax', '-o', 'pid=,ppid=,pgid=,tpgid=,args='],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if pres.returncode == 0 and pres.stdout:
+                procs = _parse_ps_procs_output(pres.stdout)
+        except Exception:
+            pass
+
+    resolved_fg: dict[str, tuple[int, str]] = {}
+    lsof_pids: list[int] = []
+    seen_pids: set[int] = set()
+
+    def _add_lsof_pid(p: int) -> None:
+        if p > 0 and p not in seen_pids:
+            seen_pids.add(p)
+            lsof_pids.append(p)
+
+    for spid, sess in pairs:
+        _add_lsof_pid(spid)
+        sst = procs.get(spid)
+        if sst is None:
+            resolved_fg[sess] = (spid, '')
+            continue
+        _ppid, spgrp, tpgid, s_args = sst
+        fg_pid = spid
+        fg_args = s_args
+        if tpgid > 0 and tpgid != spgrp and tpgid != spid:
+            cands = [pid for pid, (_pp, pg, _tg, _a) in procs.items() if pg == tpgid and pid != spid]
+            if cands:
+                direct = [pid for pid in cands if procs[pid][0] == spid]
+                if direct:
+                    fg_pid = min(direct)
+                elif tpgid in cands:
+                    fg_pid = tpgid
+                else:
+                    fg_pid = min(cands)
+                fg_args = procs[fg_pid][3]
+        _add_lsof_pid(fg_pid)
+        resolved_fg[sess] = (fg_pid, _comm_from_ps_args(fg_args))
+
+    pid_cwds: dict[int, str] = {}
+    lsof_bin = '/usr/sbin/lsof' if os.path.exists('/usr/sbin/lsof') else (shutil.which('lsof') or '')
+    if lsof_bin and lsof_pids:
+        try:
+            lres = subprocess.run(
+                [lsof_bin, '-n', '-P', '-a', '-p', ','.join(str(p) for p in lsof_pids), '-d', 'cwd', '-Fn'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if lres.stdout:
+                pid_cwds = _parse_lsof_cwd_output(lres.stdout)
+        except Exception:
+            pass
+
+    for spid, sess in pairs:
+        fg_pid, fg_cmd = resolved_fg.get(sess, (spid, ''))
+        fallback_cwd = str((live.get(sess) or {}).get('cwd') or '')
+        cwd = pid_cwds.get(fg_pid) or pid_cwds.get(spid) or fallback_cwd
+        by_sess[sess] = {'pid': fg_pid, 'cwd': cwd, 'cmd': fg_cmd}
+    return by_sess
+
+
+def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Best-effort scan mapping ZMX_SESSION -> {pid, cwd, cmd} (Linux `/proc` + macOS `ps`/`lsof`)."""
     if not os.path.isdir('/proc'):
-        return {}
+        return _proc_session_info_macos(live if live is not None else _zmx_list_map())
     uid = os.getuid()
     by_sess: dict[str, dict[str, Any]] = {}
     for entry in os.listdir('/proc'):
@@ -365,7 +530,7 @@ def _proc_session_info() -> dict[str, dict[str, Any]]:
 
 def cmd_ls(args: argparse.Namespace) -> int:
     live = _zmx_list_map()
-    proc_info = _proc_session_info()
+    proc_info = _proc_session_info(live)
     cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
     cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
     if not cur_ws and cur_sess.startswith('kmux_'):
@@ -406,7 +571,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
                         'tab_title': str(tab.get('title') or ''),
                         'pane_id': pn.get('id'),
                         'session': sess,
-                        'cwd': pinfo.get('cwd') or str(pn.get('cwd') or ''),
+                        'cwd': pinfo.get('cwd') or str(linfo.get('cwd') or '') or str(pn.get('cwd') or ''),
                         'shell_pid': shell_pid,
                         'fg_cmd': pinfo.get('cmd') or str(linfo.get('cmd') or ''),
                         'fg_pid': pinfo.get('pid') or 0,
@@ -572,16 +737,23 @@ def cmd_close(args: argparse.Namespace) -> int:
 
 
 def cmd_set_var(args: argparse.Namespace) -> int:
+    raw_target = (args.target or '').strip()
     eff_target = (
-        args.target
+        raw_target
         or os.environ.get('ZMX_SESSION')
         or os.environ.get('KMUX_SESSION')
         or os.environ.get('SHPOOL_SESSION')
         or ''
     ).strip()
-    _persist_pane_var(eff_target, args.key, args.value)
-    req = {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': args.target or ''}
-    return _print_rpc_result(_rpc_call(req), args.json)
+    if eff_target and not eff_target.isdigit():
+        _persist_pane_var(eff_target, args.key, args.value)
+    req = {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': raw_target}
+    res = _rpc_call(req)
+    if res.get('ok'):
+        resolved_sess = str(res.get('session') or '').strip()
+        if resolved_sess and resolved_sess != eff_target:
+            _persist_pane_var(resolved_sess, args.key, args.value)
+    return _print_rpc_result(res, args.json)
 
 
 def main(argv: list[str] | None = None) -> int:

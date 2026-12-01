@@ -54,12 +54,17 @@ AUTOSAVE_STARTUP_GRACE_SECONDS = 10.0
 AUTOSAVE_DEBOUNCE_SECONDS = 3.0
 AUTOSAVE_INTERVAL_SECONDS = 60.0
 
-_RESTORE_MODE: str | None = None
-_SCHEDULED_WINDOWS: set[int] = set()
-_LOADED_AT: float = time.monotonic()
-_AUTOSAVE_PERIODIC_STARTED: bool = False
-_AUTOSAVE_DEBOUNCE_TIMER_ID: int | None = None
-_LAST_SAVED_SNAPSHOT: tuple[str, tuple[tuple[str, str], ...]] | None = None
+_RESTORE_MODE: str | None = globals().get('_RESTORE_MODE', None)
+_SCHEDULED_WINDOWS: set[int] = (
+    globals().get('_SCHEDULED_WINDOWS')
+    if isinstance(globals().get('_SCHEDULED_WINDOWS'), set)
+    else set()
+)
+_LOADED_AT: float = float(globals().get('_LOADED_AT', time.monotonic()))
+_AUTOSAVE_PERIODIC_STARTED: bool = bool(globals().get('_AUTOSAVE_PERIODIC_STARTED', False))
+_AUTOSAVE_DEBOUNCE_TIMER_ID: int | None = globals().get('_AUTOSAVE_DEBOUNCE_TIMER_ID', None)
+_AUTOSAVE_DEBOUNCE_GEN: int = int(globals().get('_AUTOSAVE_DEBOUNCE_GEN', 0))
+_LAST_SAVED_SNAPSHOT: tuple[str, tuple[tuple[str, str], ...]] | None = globals().get('_LAST_SAVED_SNAPSHOT', None)
 
 
 def _resume_commands_map() -> dict[str, str]:
@@ -162,7 +167,7 @@ def _is_workspace_window(window: Any) -> bool:
         return False
     if ws_state.get_workspace_for_window(window) is not None:
         return True
-    ident = registry.resolve_pane_identity(window)
+    ident = registry.resolve_pane_identity(window, register=False)
     if ident and (ident.get('ws_id') or ident.get('is_placeholder')):
         return True
     sname = ws_state.window_session_name(window)
@@ -351,27 +356,46 @@ def _run_autosave(boss: Boss) -> None:
         log_error(f'kitty_mux session_prefill: autosave failed: {err}')
 
 
-_AUTOSAVE_DEBOUNCE_GEN: int = 0
-
-
 def _cancel_autosave_debounce() -> None:
-    global _AUTOSAVE_DEBOUNCE_GEN
+    global _AUTOSAVE_DEBOUNCE_GEN, _AUTOSAVE_DEBOUNCE_TIMER_ID
     _AUTOSAVE_DEBOUNCE_GEN += 1
+    tid = _AUTOSAVE_DEBOUNCE_TIMER_ID
+    _AUTOSAVE_DEBOUNCE_TIMER_ID = None
+    if tid is not None:
+        with suppress(Exception):
+            remove_timer(tid)
+
+
+def _should_autosave_for_window(window: Any) -> bool:
+    """Managed workspace panes and ephemeral panels are never saved into `last.kitty-session`."""
+    return not (_is_workspace_window(window) or _is_ephemeral_panel_window(window))
 
 
 def _schedule_autosave(boss: Boss) -> None:
-    global _AUTOSAVE_DEBOUNCE_GEN
+    global _AUTOSAVE_DEBOUNCE_GEN, _AUTOSAVE_DEBOUNCE_TIMER_ID
     if is_logout_in_progress() or _launched_with_explicit_session_or_cmd(boss):
         return
     _AUTOSAVE_DEBOUNCE_GEN += 1
     gen = _AUTOSAVE_DEBOUNCE_GEN
+    prev_tid = _AUTOSAVE_DEBOUNCE_TIMER_ID
+    _AUTOSAVE_DEBOUNCE_TIMER_ID = None
+    if prev_tid is not None:
+        with suppress(Exception):
+            remove_timer(prev_tid)
 
-    def _fire(_timer_id: int | None) -> None:
+    def _fire(timer_id: int | None) -> None:
+        global _AUTOSAVE_DEBOUNCE_TIMER_ID
+        if _AUTOSAVE_DEBOUNCE_TIMER_ID == timer_id:
+            _AUTOSAVE_DEBOUNCE_TIMER_ID = None
         if _AUTOSAVE_DEBOUNCE_GEN != gen:
             return
         _run_autosave(boss)
 
-    add_timer(_fire, AUTOSAVE_DEBOUNCE_SECONDS, False)
+    try:
+        _AUTOSAVE_DEBOUNCE_TIMER_ID = add_timer(_fire, AUTOSAVE_DEBOUNCE_SECONDS, False)
+    except Exception as err:
+        _AUTOSAVE_DEBOUNCE_TIMER_ID = None
+        log_error(f'kitty_mux session_prefill: failed scheduling autosave timer: {err}')
 
 
 def _cleanup_logout_prefill(_timer_id: int | None = None) -> None:
@@ -503,7 +527,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
 
 
 def on_resize(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    _schedule_autosave(boss)
+    if _should_autosave_for_window(window):
+        _schedule_autosave(boss)
     old_geom = data.get('old_geometry')
     if old_geom is None or old_geom.xnum != 0 or old_geom.ynum != 0:
         return
@@ -519,19 +544,22 @@ def on_resize(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     _SCHEDULED_WINDOWS.discard(window.id)
-    _schedule_autosave(boss)
+    if _should_autosave_for_window(window):
+        _schedule_autosave(boss)
 
 
 def on_title_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    _schedule_autosave(boss)
+    if _should_autosave_for_window(window):
+        _schedule_autosave(boss)
 
 
 def on_cmd_startstop(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    _schedule_autosave(boss)
+    if _should_autosave_for_window(window):
+        _schedule_autosave(boss)
 
 
 def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    if data.get('key') in ('shpool_host', 'shpool_session', 'remote_cwd', 'tab_name'):
+    if data.get('key') in ('shpool_host', 'shpool_session', 'remote_cwd', 'tab_name') and _should_autosave_for_window(window):
         _schedule_autosave(boss)
 
 

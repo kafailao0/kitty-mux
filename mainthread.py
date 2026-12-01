@@ -24,6 +24,7 @@ T = TypeVar('T')
 
 _POLL_INTERVAL = 0.03
 _STALE_TIMER_SECS = 1.5
+_GIL_YIELD_SECS = 0.0005
 
 
 class _SyncEntry:
@@ -155,13 +156,47 @@ def drain() -> int:
     return executed
 
 
+def _on_timer_tick() -> None:
+    with _LOCK:
+        _STORE.last_timer_tick = time.monotonic()
+        has_work = _has_active_work_locked()
+    executed = drain()
+    if has_work or executed:
+        # Kitty's C main_loop holds the Python GIL while idle in glfwWaitEvents.
+        # Briefly yielding the GIL lets background threads (ctl_server, telemetry,
+        # run_async workers, plugins) run without waiting for 2s periodic file I/O.
+        time.sleep(_GIL_YIELD_SECS)
+        if drain() > 0:
+            time.sleep(_GIL_YIELD_SECS)
+
+
 def _timer_callback(_tid: int) -> None:
     try:
-        with _LOCK:
-            _STORE.last_timer_tick = time.monotonic()
-        drain()
+        _on_timer_tick()
     except Exception as exc:
         _log_error(f'kitty_mux.mainthread timer error: {exc}')
+
+
+def rebind_timer_on_main() -> None:
+    """Re-register the active repeating timer with the current module's `_timer_callback`."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    add_timer, remove_timer, _ = _get_kitty_loop_hooks()
+    if add_timer is None:
+        return
+    old_tid: int | None = None
+    need_new = False
+    with _LOCK:
+        old_tid = _STORE.timer_id
+        _STORE.timer_id = None
+        _STORE.timer_started_at = 0.0
+        _STORE.last_timer_tick = 0.0
+        need_new = _has_active_work_locked()
+    if old_tid is not None and remove_timer is not None:
+        with suppress(Exception):
+            remove_timer(old_tid)
+    if need_new:
+        _ensure_timer_on_main_thread()
 
 
 def _ensure_timer_on_main_thread() -> None:
