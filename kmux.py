@@ -642,6 +642,9 @@ def query_host_tree(
     current_os_wid: int | None = None,
     remote_ws_by_host: dict[str, list[dict[str, Any]]] | None = None,
     remote_os_by_host: dict[str, str] | None = None,
+    *,
+    registry_file: str = '',
+    parent_kitty_pid: int = 0,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Build Group-by-Host tree combining live Kitty windows, local zmx workspaces, and cached/remote workspaces."""
     target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
@@ -666,21 +669,34 @@ def query_host_tree(
     except Exception as exc:
         return ([], f'parse ls failed: {exc}')
 
-    # Load Kitty's authoritative workspace & pane registry snapshot when available (B1-2)
+    # Load Kitty's authoritative workspace & pane registry snapshot (C-2).
+    # NEVER key on $KITTY_PID inside `kitten panel` (that is the panel's own PID!).
     reg_panes: dict[str, dict[str, Any]] = {}
     reg_ws_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    kpid_str = os.environ.get('KITTY_PID', '').strip()
-    if not kpid_str.isdigit() and listen_on:
+    snap_pid: int | None = parent_kitty_pid if parent_kitty_pid > 1 else None
+    if snap_pid is None and listen_on:
         m_kpid = re.search(r'kitty-(\d+)$', listen_on)
-        kpid_str = m_kpid.group(1) if m_kpid else ''
-    if kpid_str.isdigit():
-        snap = mux_registry.read_registry_snapshot(int(kpid_str))
-        if isinstance(snap, dict):
-            if isinstance(snap.get('panes'), dict):
-                reg_panes = snap['panes']
-            for wsr in (snap.get('workspaces') or []):
-                if isinstance(wsr, dict) and wsr.get('host') and wsr.get('ws_id'):
-                    reg_ws_by_key[(str(wsr['host']), str(wsr['ws_id']))] = wsr
+        if m_kpid:
+            snap_pid = int(m_kpid.group(1))
+    if snap_pid is None and not target_to:
+        kpid_env = os.environ.get('KITTY_PID', '').strip()
+        if kpid_env.isdigit():
+            snap_pid = int(kpid_env)
+
+    snap = mux_registry.read_registry_snapshot(
+        kitty_pid=snap_pid,
+        path=(registry_file or None),
+    )
+    snapshot_verified = isinstance(snap, dict)
+    tree_warning: str | None = None
+    if snapshot_verified:
+        if isinstance(snap.get('panes'), dict):
+            reg_panes = snap['panes']
+        for wsr in (snap.get('workspaces') or []):
+            if isinstance(wsr, dict) and wsr.get('host') and wsr.get('ws_id'):
+                reg_ws_by_key[(str(wsr['host']), str(wsr['ws_id']))] = wsr
+    else:
+        tree_warning = 'Kitty registry snapshot unavailable or stale (destructive actions disabled)'
 
     # host -> list of session dicts
     by_host: dict[str, list[dict[str, Any]]] = {}
@@ -766,6 +782,7 @@ def query_host_tree(
                         'win_num': win_num,
                         'in_current_win': is_current,
                         'attached_here': True,
+                        'snapshot_verified': snapshot_verified,
                         'is_shpool': True,
                         'host': found_host,
                         'ws_id': found_ws_id,
@@ -976,7 +993,7 @@ def query_host_tree(
             'os_icon': _os_icon_for_host(h, host_os.get(h, '')),
             'sessions': s_list,
         })
-    return (groups, None)
+    return (groups, tree_warning)
 
 
 query_live_tree = query_host_tree
@@ -2120,6 +2137,7 @@ def run_tui(
     rc_sock: str = '',
     host_file: str = '',
     tabs_file: str = '',
+    registry_file: str = '',
 ) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print('kmux: interactive TUI requires a terminal (TTY).', file=sys.stderr)
@@ -2175,6 +2193,8 @@ def run_tui(
             current_os_wid=cur_wid,
             remote_ws_by_host=cache_snap,
             remote_os_by_host=os_snap,
+            registry_file=registry_file,
+            parent_kitty_pid=parent_kitty_pid,
         )
         with st.lock:
             st.host_groups = groups
@@ -2952,7 +2972,9 @@ def run_tui(
                             st.set_toast('Expand a session and select a tab to move', 'info')
                     elif ev == 'CHAR:w':
                         if cur_item and cur_item.get('kind') in ('session', 'tab'):
-                            if not cur_item.get('is_shpool') or not cur_item.get('ws_id'):
+                            if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                            elif not cur_item.get('is_shpool') or not cur_item.get('ws_id'):
                                 st.set_toast('Local unmanaged tabs cannot be moved here', 'info')
                             else:
                                 st.target_host = cur_item['host']
@@ -2977,7 +2999,9 @@ def run_tui(
                             st.set_toast('Select the session row to change color', 'info')
                     elif ev == 'CHAR:d':
                         if cur_item and cur_item.get('kind') == 'session':
-                            if not cur_item.get('is_shpool'):
+                            if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                            elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be detached', 'info')
                             elif not cur_item.get('attached_here'):
                                 st.set_toast('Session is not attached in Kitty', 'info')
@@ -2998,7 +3022,9 @@ def run_tui(
                             st.set_toast('Select the session row to detach', 'info')
                     elif ev == 'CHAR:e':
                         if cur_item and cur_item.get('kind') == 'session':
-                            if not cur_item.get('is_shpool'):
+                            if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                            elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be renamed', 'info')
                             else:
                                 st.target_host = cur_item['host']
@@ -3010,7 +3036,9 @@ def run_tui(
                             st.set_toast('Select the session row to rename', 'info')
                     elif ev in ('CHAR:x', 'DELETE'):
                         if cur_item and cur_item.get('kind') == 'session':
-                            if not cur_item.get('is_shpool'):
+                            if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'error')
+                            elif not cur_item.get('is_shpool'):
                                 st.set_toast('Local unmanaged tabs cannot be killed here', 'info')
                             else:
                                 st.target_host = cur_item['host']
@@ -3259,6 +3287,7 @@ def main() -> None:
     parser.add_argument('--rc-sock', dest='rc_sock', default='', help=argparse.SUPPRESS)
     parser.add_argument('--host-file', dest='host_file', default='', help=argparse.SUPPRESS)
     parser.add_argument('--tabs-file', dest='tabs_file', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--registry-file', dest='registry_file', default='', help=argparse.SUPPRESS)
     parser.add_argument('args', nargs='*', help='[host] [workspace | ls | new [name] | attach <name> | rename <old> <new> | kill <name...|--all> | status | reset]')
     ns, unknown = parser.parse_known_args()
 
@@ -3285,6 +3314,7 @@ def main() -> None:
             rc_sock=ns.rc_sock,
             host_file=ns.host_file,
             tabs_file=ns.tabs_file,
+            registry_file=ns.registry_file,
         )
         return
 
@@ -3305,6 +3335,7 @@ def main() -> None:
             rc_sock=ns.rc_sock,
             host_file=ns.host_file,
             tabs_file=ns.tabs_file,
+            registry_file=ns.registry_file,
         )
         return
 

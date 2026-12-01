@@ -129,11 +129,58 @@ def _render(
     return ''.join(out)
 
 
+def _parse_args(argv: list[str]) -> tuple[str, str, str, str]:
+    """Parse named `--host=`/`--ws-id=`/`--ws-name=`/`--owner=` args (with positional fallback)."""
+    host = ''
+    ws_id = ''
+    ws_name = ''
+    owner = ''
+    pos: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok.startswith('--host='):
+            host = tok.split('=', 1)[1]
+        elif tok.startswith('--ws-id='):
+            ws_id = tok.split('=', 1)[1]
+        elif tok.startswith('--ws-name='):
+            ws_name = tok.split('=', 1)[1]
+        elif tok.startswith('--owner='):
+            owner = tok.split('=', 1)[1]
+        elif tok.startswith('--os-wid='):
+            pass
+        elif tok in ('--host', '--ws-id', '--ws-name', '--owner', '--os-wid') and i + 1 < n:
+            val = argv[i + 1]
+            if tok == '--host':
+                host = val
+            elif tok == '--ws-id':
+                ws_id = val
+            elif tok == '--ws-name':
+                ws_name = val
+            elif tok == '--owner':
+                owner = val
+            i += 2
+            continue
+        elif tok == '--':
+            pos.extend(argv[i + 1:])
+            break
+        elif not tok.startswith('-'):
+            pos.append(tok)
+        i += 1
+    if not host and len(pos) > 0:
+        host = pos[0]
+    if not ws_id and len(pos) > 1:
+        ws_id = pos[1]
+    if not ws_name and len(pos) > 2:
+        ws_name = pos[2]
+    if not owner and len(pos) > 3:
+        owner = pos[3]
+    return (host or 'remote', ws_id, ws_name or ws_id or 'workspace', owner or 'another client')
+
+
 def main() -> int:
-    host = sys.argv[1] if len(sys.argv) > 1 else 'remote'
-    ws_id = sys.argv[2] if len(sys.argv) > 2 else ''
-    ws_name = sys.argv[3] if len(sys.argv) > 3 else ws_id or 'workspace'
-    owner = sys.argv[4] if len(sys.argv) > 4 else 'another client'
+    host, ws_id, ws_name, owner = _parse_args(sys.argv[1:])
 
     fd = sys.stdin.fileno()
     orig = termios.tcgetattr(fd)

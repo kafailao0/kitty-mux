@@ -1,15 +1,18 @@
-"""Host-scoped local Unix socket JSON-RPC server for `kmux-ctl` inside Kitty.
+"""Host-scoped local Unix socket JSON-RPC server for `kmux-ctl` and helper signals inside Kitty.
 
-Each connected remote host gets its own local Unix domain socket:
-    ~/.local/state/kitty/kmux-ctl-<kitty_pid>-<safe_host>.sock
-
-SSH RemoteForward maps `/run/user/$UID/kmux-ctl-<client_id>.sock` on host `H`
-directly to `kmux-ctl-<kitty_pid>-<safe_host>.sock`, so Kitty intrinsically knows
-which host originated every request (zero tokens, unforgeable, takeover-safe).
-
-All UI mutations are dispatched onto Kitty's main thread via `add_timer` +
-`wakeup_main_loop()` and strictly scoped to windows/tabs belonging to `bound_host`
-(across any session on that host, never local tabs or other hosts).
+Lifecycle & concurrency model (P0-7 / P1-5 / C-7):
+  - All process-lifetime state lives in `_CtlStore` (migrated safely across
+    `importlib.reload`), storing a single repeating drain timer id so reloads
+    and restarts NEVER accumulate extra timers.
+  - Pending main-thread requests carry a `cancelled` flag set on timeout so
+    timed-out ops never execute late.
+  - Each `--wait` call owns a single `_Waiter` record cleaned up in one
+    `finally:` block and reports the real `window.child_exit_code`.
+  - Window launches use `kitty.launch.launch(..., target_tab=..., rc_from_window=...)`
+    directly (returning the real `Window` object on Kitty 0.51 and targeting the
+    caller's OS window/tab without stealing focus).
+  - Requests are fully validated before any UI or pane-seq side effects.
+  - `op == 'signal'` is strictly restricted to the local 0600 socket (`bound_host == 'local'`).
 """
 
 from __future__ import annotations
@@ -17,28 +20,67 @@ from __future__ import annotations
 from contextlib import suppress
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import socket
-import sys
 import threading
 import time
 import uuid
 from typing import Any
 
+from . import manifest
 from . import mux as shpool_mux
+from . import registry
+from . import remote_context
+from . import ssh_util
 from . import state as shpool_state
 
 STATE_DIR = os.path.expanduser('~/.local/state/kitty')
-_LOCK = threading.Lock()
-_SERVERS: dict[str, '_HostCtlServer'] = {}  # host -> server
-_WAITERS: dict[str, threading.Event] = {}    # wait_token -> Event (set when overlay/pane closes)
-_WAIT_WINDOWS: dict[str, int] = {}           # wait_token -> window_id (fallback poll for overlay close)
-_WAIT_RESULTS: dict[str, int] = {}
-_BOSS_REF: list[Any] = [None]
-_PENDING: list[tuple[Any, threading.Event, list[Any]]] = []
-_DRAIN_TIMER_STARTED = False
+MAX_REQUEST_BYTES = 65536
+MAIN_THREAD_TIMEOUT_SECS = 8.0
+MAX_WAIT_TIMEOUT_SECS = 3600.0
+_VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
+_VALID_EDGES = frozenset(('top', 'bottom', 'left', 'right', ''))
+
+
+class _Waiter:
+    """Single lifecycle record for a `--wait` caller (cleaned up in one place)."""
+
+    __slots__ = ('token', 'event', 'window_id', 'exit_code', 'done')
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.event = threading.Event()
+        self.window_id: int | None = None
+        self.exit_code: int | None = None
+        self.done: bool = False
+
+
+class _CtlStore:
+    """Process-lifetime ctl_server state preserved and migrated across `importlib.reload`."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.servers: dict[str, '_HostCtlServer'] = {}
+        self.waiters: dict[str, _Waiter] = {}
+        self.pending: list[dict[str, Any]] = []
+        self.boss_ref: list[Any] = [None]
+        self.timer_id: int | None = None
+
+
+def _migrate_store(prev: Any) -> _CtlStore:
+    fresh = _CtlStore()
+    if prev is not None and hasattr(prev, '__dict__'):
+        for k in list(fresh.__dict__.keys()):
+            if k in prev.__dict__:
+                setattr(fresh, k, prev.__dict__[k])
+    return fresh
+
+
+_STORE: _CtlStore = _migrate_store(globals().get('_STORE'))
+_LOCK = _STORE.lock
 
 
 def safe_host_slug(host: str) -> str:
@@ -57,26 +99,47 @@ def local_ctl_sock_path(host: str, kitty_pid: int | None = None) -> str:
     return os.path.join(STATE_DIR, f'kmux-ctl-{pid}-{safe_host_slug(host)}.sock')
 
 
+def _get_kitty_loop_hooks() -> tuple[Any, Any, Any]:
+    try:
+        from kitty.fast_data_types import add_timer, get_boss, remove_timer, wakeup_main_loop
+        if get_boss() is None:
+            return (None, None, None)
+        return (add_timer, remove_timer, wakeup_main_loop)
+    except Exception:
+        return (None, None, None)
+
+
+def _complete_waiter(waiter: _Waiter, exit_code: int) -> None:
+    waiter.exit_code = int(exit_code)
+    waiter.done = True
+    waiter.event.set()
+
+
 def notify_window_closed(window: Any) -> None:
-    """Called from watcher `on_close` to unblock any `kmux-ctl ... --wait` caller."""
+    """Called from `watcher.on_close` to wake any `--wait` caller with real exit status."""
     if window is None:
         return
-    uv = getattr(window, 'user_vars', None) or {}
-    token = (uv.get('kmux_wait_token') or '').strip()
-    if not token:
-        return
+    wid = getattr(window, 'id', None)
+    raw_code = getattr(window, 'child_exit_code', None)
+    exit_code = int(raw_code) if (isinstance(raw_code, int) and not isinstance(raw_code, bool)) else 0
+    ident = registry.get_pane_identity(wid) if wid is not None else None
+    tok_hint = (ident.get('wait_token') or '').strip() if ident else ''
+
+    to_wake: list[_Waiter] = []
     with _LOCK:
-        ev = _WAITERS.get(token)
-        _WAIT_RESULTS[token] = 0
-    if ev is not None:
-        ev.set()
+        if tok_hint and tok_hint in _STORE.waiters:
+            to_wake.append(_STORE.waiters[tok_hint])
+        if wid is not None:
+            for w in _STORE.waiters.values():
+                if w.window_id == int(wid) and w not in to_wake:
+                    to_wake.append(w)
+    for w in to_wake:
+        _complete_waiter(w, exit_code)
 
 
 def _window_host(window: Any) -> str:
     if window is None or getattr(window, 'destroyed', False):
         return ''
-    from . import registry
-    from . import remote_context
     ident = registry.resolve_pane_identity(window)
     if ident:
         ch = (ident.get('ctl_host') or '').strip()
@@ -90,22 +153,13 @@ def _window_host(window: Any) -> str:
 
 
 def _host_matches(win_host: str, bound_host: str) -> bool:
+    """Strict host scoping: exact match only (never equates `user@host` with `host`, C-7)."""
     if bound_host == 'local':
-        return (not win_host) or shpool_state.is_local_host(win_host)
-    if not win_host:
-        return False
-    if win_host == bound_host:
-        return True
-    # Match user@host against host alias when both resolve to the same remote host
-    if '@' in bound_host and win_host == bound_host.split('@', 1)[1]:
-        return True
-    if '@' in win_host and bound_host == win_host.split('@', 1)[1]:
-        return True
-    return False
+        return (not win_host) or ssh_util.is_local_host(win_host)
+    return bool(win_host) and win_host == bound_host
 
 
 def _find_host_windows(boss: Any, bound_host: str) -> list[tuple[Any, Any, Any]]:
-    """Return [(tab_manager, tab, window), ...] for all live windows belonging to `bound_host`."""
     out: list[tuple[Any, Any, Any]] = []
     for tm in getattr(boss, 'all_tab_managers', ()) or ():
         for t in getattr(tm, 'tabs', ()) or ():
@@ -117,17 +171,51 @@ def _find_host_windows(boss: Any, bound_host: str) -> list[tuple[Any, Any, Any]]
     return out
 
 
+def _resolve_target_window(
+    boss: Any,
+    bound_host: str,
+    target: str,
+    *,
+    include_workspace_names: bool = False,
+) -> tuple[Any, Any, Any] | None:
+    """Single shared target matcher for `focus`, `close`, and `set_var`."""
+    if not target:
+        return None
+    for tm, t, w in _find_host_windows(boss, bound_host):
+        ident = registry.resolve_pane_identity(w) or {}
+        sess = (ident.get('session') or '').strip()
+        keys = [sess, str(w.id)]
+        if include_workspace_names:
+            ws_meta = registry.get_workspace_for_window(w)
+            live_ws_name = (ws_meta.get('ws_name') or '').strip() if ws_meta else ''
+            keys.extend([
+                (ident.get('ws_id') or '').strip(),
+                (ident.get('ws_name') or '').strip(),
+                live_ws_name,
+                str(t.id),
+            ])
+        if target in keys:
+            return (tm, t, w)
+    return None
+
+
 def _find_caller_context(
     boss: Any,
     bound_host: str,
+    *,
+    caller_wid: int | None = None,
     caller_session: str = '',
     caller_ws_id: str = '',
+    allow_fallback: bool = True,
 ) -> tuple[Any, Any, Any] | None:
-    """Locate the (tm, tab, window) on `bound_host` that originated a `kmux-ctl` call."""
-    from . import registry
+    """Locate the `(tm, tab, window)` on `bound_host` that originated a `kmux-ctl` call."""
     candidates = _find_host_windows(boss, bound_host)
     if not candidates:
         return None
+    if caller_wid is not None:
+        for tm, t, w in candidates:
+            if getattr(w, 'id', None) == caller_wid:
+                return (tm, t, w)
     if caller_session:
         for tm, t, w in candidates:
             ident = registry.resolve_pane_identity(w) or {}
@@ -138,6 +226,8 @@ def _find_caller_context(
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('ws_id') or '').strip() == caller_ws_id:
                 return (tm, t, w)
+    if not allow_fallback:
+        return None
     active_win = getattr(boss, 'active_window', None)
     for tm, t, w in candidates:
         if w is active_win:
@@ -145,71 +235,104 @@ def _find_caller_context(
     return candidates[0]
 
 
-def _drain_pending(_tid: int | None = None) -> None:
-    boss = _BOSS_REF[0]
-    if _WAIT_WINDOWS and boss is not None:
+def _drain_pending(_tid: int | None = None) -> int:
+    """Drain pending main-thread RPCs and check closed `--wait` windows (main thread only)."""
+    boss = _STORE.boss_ref[0]
+    if boss is not None:
         wmap = getattr(boss, 'window_id_map', None) or {}
-        finished_tokens: list[str] = []
+        finished: list[tuple[_Waiter, int]] = []
         with _LOCK:
-            for tok, wid in list(_WAIT_WINDOWS.items()):
-                w = wmap.get(wid)
+            for waiter in list(_STORE.waiters.values()):
+                if waiter.done or waiter.window_id is None:
+                    continue
+                w = wmap.get(waiter.window_id)
                 if w is None or getattr(w, 'destroyed', False):
-                    finished_tokens.append(tok)
-                    _WAIT_WINDOWS.pop(tok, None)
-                    _WAIT_RESULTS[tok] = 0
-        for tok in finished_tokens:
-            with _LOCK:
-                ev = _WAITERS.get(tok)
-            if ev is not None:
-                ev.set()
+                    raw_code = getattr(w, 'child_exit_code', None) if w is not None else None
+                    code = int(raw_code) if (isinstance(raw_code, int) and not isinstance(raw_code, bool)) else 0
+                    finished.append((waiter, code))
+        for waiter, code in finished:
+            _complete_waiter(waiter, code)
 
-    if not _PENDING:
-        return
     with _LOCK:
-        batch = list(_PENDING)
-        _PENDING.clear()
-    for fn, done, box in batch:
+        if not _STORE.pending:
+            return 0
+        batch = list(_STORE.pending)
+        _STORE.pending.clear()
+
+    executed = 0
+    for entry in batch:
+        with _LOCK:
+            if entry['cancelled']:
+                continue
         try:
-            box[1] = fn(boss)
-            box[0] = True
+            entry['box'][1] = entry['fn'](boss)
+            entry['box'][0] = True
         except Exception as err:
-            box[0] = False
-            box[1] = str(err)
+            entry['box'][0] = False
+            entry['box'][1] = str(err)
         finally:
-            done.set()
+            entry['done'].set()
+            executed += 1
+    return executed
 
 
 def _ensure_drain_timer() -> None:
-    global _DRAIN_TIMER_STARTED
-    if _DRAIN_TIMER_STARTED or threading.current_thread() is not threading.main_thread():
+    if threading.current_thread() is not threading.main_thread():
         return
-    try:
-        from kitty.fast_data_types import add_timer
-        add_timer(_drain_pending, 0.03, True)
-        _DRAIN_TIMER_STARTED = True
-    except Exception:
-        pass
+    with _LOCK:
+        if _STORE.timer_id is not None:
+            return
+    add_timer, remove_timer, _ = _get_kitty_loop_hooks()
+    if add_timer is None:
+        return
+    tid = add_timer(_drain_pending, 0.03, True)
+    with _LOCK:
+        if _STORE.timer_id is None:
+            _STORE.timer_id = tid
+        elif remove_timer is not None:
+            with suppress(Exception):
+                remove_timer(tid)
 
 
-def _run_on_main_thread(boss: Any, fn: Any, timeout: float = 8.0) -> tuple[bool, Any]:
-    """Execute `fn(boss)` synchronously on Kitty's main thread and return `(ok, result_or_err)`."""
+def _stop_drain_timer() -> None:
+    tid: int | None = None
+    with _LOCK:
+        if _STORE.timer_id is not None:
+            tid = _STORE.timer_id
+            _STORE.timer_id = None
+    if tid is not None and threading.current_thread() is threading.main_thread():
+        _, remove_timer, _ = _get_kitty_loop_hooks()
+        if remove_timer is not None:
+            with suppress(Exception):
+                remove_timer(tid)
+
+
+def _run_on_main_thread(boss: Any, fn: Any, timeout: float = MAIN_THREAD_TIMEOUT_SECS) -> tuple[bool, Any]:
+    """Execute `fn(boss)` synchronously on Kitty's main thread, cancelling on timeout (P0-7)."""
     if threading.current_thread() is threading.main_thread():
         try:
             return (True, fn(boss))
         except Exception as err:
             return (False, str(err))
 
-    done = threading.Event()
-    box: list[Any] = [False, 'timeout']
+    entry: dict[str, Any] = {
+        'fn': fn,
+        'done': threading.Event(),
+        'box': [False, 'timeout'],
+        'cancelled': False,
+    }
     with _LOCK:
-        _PENDING.append((fn, done, box))
-    with suppress(Exception):
-        from kitty.fast_data_types import wakeup_main_loop
-        wakeup_main_loop()
+        _STORE.pending.append(entry)
+    _, _, wakeup_main_loop = _get_kitty_loop_hooks()
+    if wakeup_main_loop is not None:
+        with suppress(Exception):
+            wakeup_main_loop()
 
-    if not done.wait(timeout=timeout):
+    if not entry['done'].wait(timeout=timeout):
+        with _LOCK:
+            entry['cancelled'] = True
         return (False, 'Kitty main thread timed out')
-    return (bool(box[0]), box[1])
+    return (bool(entry['box'][0]), entry['box'][1])
 
 
 def _build_remote_exec_cmd(
@@ -217,9 +340,13 @@ def _build_remote_exec_cmd(
     cwd: str,
     cmd_args: list[str],
     env_map: dict[str, str],
+    *,
+    caller_wid: int | None = None,
 ) -> list[str]:
-    """Build SSH command to run an ephemeral remote command (overlay or ephemeral split)."""
+    """Build SSH/local command to run an ephemeral command (overlay or ephemeral split)."""
     parts: list[str] = ['export KMUX_MANAGED=1']
+    if caller_wid is not None:
+        parts.append(f'export KMUX_CALLER_WID={int(caller_wid)}')
     if cwd:
         parts.append(f'cd {shlex.quote(cwd)} 2>/dev/null || true')
     for k, v in (env_map or {}).items():
@@ -231,9 +358,8 @@ def _build_remote_exec_cmd(
     else:
         parts.append('exec "${SHELL:-/bin/sh}" -l')
     script = '; '.join(parts)
-    if shpool_state.is_local_host(host):
+    if ssh_util.is_local_host(host):
         return ['bash', '-lc', script]
-    from . import ssh_util
     return ssh_util.ssh_argv(
         host,
         f'bash -lc {shlex.quote(script)}',
@@ -242,300 +368,392 @@ def _build_remote_exec_cmd(
     )
 
 
-def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
-    op = str(req.get('op') or '').strip().lower()
+def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Validate ALL launch request fields before any UI or pane-seq side effect (P0-7)."""
+    raw_cmd = req.get('cmd')
+    if raw_cmd is None:
+        cmd_args: list[str] = []
+    elif isinstance(raw_cmd, list) and all(isinstance(x, str) for x in raw_cmd):
+        cmd_args = list(raw_cmd)
+    else:
+        return (None, 'cmd must be a list of strings')
+
+    raw_env = req.get('env')
+    if raw_env is None:
+        env_map: dict[str, str] = {}
+    elif isinstance(raw_env, dict):
+        env_map = {str(k): str(v) for k, v in raw_env.items()}
+    else:
+        return (None, 'env must be an object')
+
+    direction = str(req.get('dir') or req.get('direction') or '').strip().lower()
+    if direction not in _VALID_DIRECTIONS:
+        return (None, f'invalid dir {direction!r}')
+
+    edge = str(req.get('edge') or '').strip().lower()
+    if edge not in _VALID_EDGES:
+        return (None, f'invalid edge {edge!r}')
+
+    raw_bias = req.get('bias')
+    bias_val: float | None = None
+    if raw_bias is not None and raw_bias != '':
+        if isinstance(raw_bias, bool):
+            return (None, 'bias must be a number in (0, 100)')
+        try:
+            bf = float(raw_bias)
+        except (ValueError, TypeError):
+            return (None, f'invalid bias {raw_bias!r}')
+        if not math.isfinite(bf) or not (0.0 < bf < 100.0):
+            return (None, f'bias must be in (0, 100), got {raw_bias!r}')
+        bias_val = bf
+
+    cwd = manifest.sanitize_cwd(req.get('cwd'))
+    title = manifest.sanitize_display_str(req.get('title'), max_len=256, default='')
+    dont_take_focus = bool(req.get('dont_take_focus'))
+    ephemeral = bool(req.get('ephemeral')) or (op == 'overlay') or bool(cmd_args)
+    return ({
+        'cmd_args': cmd_args,
+        'env_map': env_map,
+        'direction': direction,
+        'edge': edge,
+        'bias': bias_val,
+        'cwd': cwd,
+        'title': title,
+        'dont_take_focus': dont_take_focus,
+        'ephemeral': ephemeral,
+    }, '')
+
+
+def _parse_caller_wid(req: dict[str, Any]) -> int | None:
+    raw = req.get('caller_wid')
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+# --- Per-op main-thread handlers ---
+
+def _op_ping(boss: Any, bound_host: str) -> dict[str, Any]:
+    wins = _find_host_windows(boss, bound_host)
+    sessions: list[str] = []
+    for _tm, _t, w in wins:
+        sn = shpool_state.window_session_name(w)
+        if sn and sn not in sessions:
+            sessions.append(sn)
+    return {
+        'ok': True,
+        'host': bound_host,
+        'kitty_pid': os.getpid(),
+        'windows': len(wins),
+        'sessions': sessions,
+    }
+
+
+def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+    if bound_host != 'local':
+        return {'ok': False, 'error': 'signal op is only accepted on the local ctl socket'}
+    from . import plugins as mux_plugins
+    from . import zmx
+
+    raw_wid = req.get('window_id')
+    if isinstance(raw_wid, bool) or not isinstance(raw_wid, int):
+        return {'ok': False, 'error': 'missing or invalid window_id'}
+    w = (getattr(boss, 'window_id_map', None) or {}).get(raw_wid)
+    if w is None or getattr(w, 'destroyed', False):
+        return {'ok': False, 'error': f'window {raw_wid} not found'}
+    kind = str(req.get('kind') or '').strip().lower()
+    payload = str(req.get('payload') or '').strip()
+    ident = registry.resolve_pane_identity(w) or {}
+
+    if kind == 'reconnect_host':
+        ctx = remote_context.detect_remote_context(w)
+        ws_meta = registry.get_workspace_for_window(w)
+        target_host = (
+            (ws_meta.get('host') if ws_meta else '')
+            or ident.get('host')
+            or ctx.get('host')
+            or ''
+        ).strip()
+        if not target_host or ssh_util.is_local_host(target_host) or not ssh_util.is_valid_host(target_host):
+            return {'ok': False, 'error': 'window has no valid remote host'}
+        mux_plugins.trigger_reconnect_host(boss, target_host, w)
+        return {'ok': True, 'host': target_host}
+
+    if kind == 'taken_over':
+        os_wid = registry.os_window_id_for_window(w)
+        meta = registry.get_workspace_for_window(w)
+        if os_wid is None or not meta:
+            return {'ok': False, 'error': 'window does not belong to an attached workspace'}
+        if not meta.get('detached'):
+            clean_owner = manifest.sanitize_display_str(payload, max_len=128, default='another client')
+            shpool_mux.transition_os_window_to_taken_over(
+                boss,
+                os_wid,
+                meta['host'],
+                meta['ws_id'],
+                meta.get('ws_name') or meta['ws_id'],
+                clean_owner,
+                shpool_state,
+            )
+            mux_plugins.mark_tab_bars_dirty(boss)
+        return {'ok': True}
+
+    if kind == 'reattach':
+        if not registry.is_placeholder_window(w):
+            return {'ok': False, 'error': 'window is not a reattach placeholder'}
+        os_wid = registry.os_window_id_for_window(w)
+        host = (ident.get('host') or '').strip()
+        ws_id = (ident.get('ws_id') or '').strip()
+        if not (os_wid and host and ws_id):
+            return {'ok': False, 'error': 'placeholder missing workspace identity'}
+        ok, err = shpool_mux.reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state)
+        return {'ok': ok, 'error': err} if not ok else {'ok': True}
+
+    if kind == 'pane_session':
+        if not payload or not zmx.is_valid_session_name(payload):
+            return {'ok': False, 'error': 'invalid session name'}
+        if not ident.get('host'):
+            return {'ok': False, 'error': 'window is not a managed pane'}
+        registry.update_pane_session(raw_wid, payload)
+        uv_w = getattr(w, 'user_vars', None)
+        if isinstance(uv_w, dict):
+            uv_w['shpool_session'] = payload
+        mux_plugins.mark_tab_bars_dirty(boss)
+        return {'ok': True, 'session': payload}
+
+    return {'ok': False, 'error': f'unknown signal kind {kind!r}'}
+
+
+def _op_focus(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+    target = str(req.get('target') or '').strip()
+    if not target:
+        return {'ok': False, 'error': 'missing target'}
+    found = _resolve_target_window(boss, bound_host, target, include_workspace_names=True)
+    if found is None:
+        return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
+    tm, t, w = found
+    from kitty.fast_data_types import focus_os_window
+    ow_id = getattr(tm, 'os_window_id', None)
+    with suppress(Exception):
+        tm.set_active_tab(t)
+    with suppress(Exception):
+        t.set_active_window(w)
+    if ow_id is not None:
+        with suppress(Exception):
+            focus_os_window(ow_id)
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        tm.mark_tab_bar_dirty()
+    ident = registry.resolve_pane_identity(w) or {}
+    return {'ok': True, 'window_id': w.id, 'tab_id': t.id, 'session': ident.get('session') or ''}
+
+
+def _op_close(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+    caller_wid = _parse_caller_wid(req)
     caller_sess = str(req.get('caller_session') or req.get('session') or '').strip()
     caller_ws_id = str(req.get('caller_ws_id') or req.get('ws_id') or '').strip()
+    target = str(req.get('target') or '').strip()
 
-    if op == 'ping':
-        wins = _find_host_windows(boss, bound_host)
-        sessions: list[str] = []
-        for _tm, _t, w in wins:
-            sn = shpool_state.window_session_name(w)
-            if sn and sn not in sessions:
-                sessions.append(sn)
-        return {
-            'ok': True,
-            'host': bound_host,
-            'kitty_pid': os.getpid(),
-            'windows': len(wins),
-            'sessions': sessions,
-        }
-
-    if op == 'signal':
-        # Out-of-band helper control channel (B1-3): strictly local 0600 socket only
-        if bound_host != 'local':
-            return {'ok': False, 'error': 'signal op is only accepted on the local ctl socket'}
-        from . import manifest
-        from . import plugins as mux_plugins
-        from . import registry
-        from . import remote_context
-        from . import ssh_util
-        from . import zmx
-
-        raw_wid = req.get('window_id')
-        if isinstance(raw_wid, bool) or not isinstance(raw_wid, int):
-            return {'ok': False, 'error': 'missing or invalid window_id'}
-        w = (getattr(boss, 'window_id_map', None) or {}).get(raw_wid)
-        if w is None or getattr(w, 'destroyed', False):
-            return {'ok': False, 'error': f'window {raw_wid} not found'}
-        kind = str(req.get('kind') or '').strip().lower()
-        payload = str(req.get('payload') or '').strip()
-        ident = registry.resolve_pane_identity(w) or {}
-
-        if kind == 'reconnect_host':
-            ctx = remote_context.detect_remote_context(w)
-            ws_meta = registry.get_workspace_for_window(w)
-            target_host = (
-                (ws_meta.get('host') if ws_meta else '')
-                or ident.get('host')
-                or ctx.get('host')
-                or ''
-            ).strip()
-            if not target_host or ssh_util.is_local_host(target_host) or not ssh_util.is_valid_host(target_host):
-                return {'ok': False, 'error': 'window has no valid remote host'}
-            mux_plugins.trigger_reconnect_host(boss, target_host, w)
-            return {'ok': True, 'host': target_host}
-
-        if kind == 'taken_over':
-            os_wid = registry.os_window_id_for_window(w)
-            meta = registry.get_workspace_for_window(w)
-            if os_wid is None or not meta:
-                return {'ok': False, 'error': 'window does not belong to an attached workspace'}
-            if not meta.get('detached'):
-                clean_owner = manifest.sanitize_display_str(payload, max_len=128, default='another client')
-                shpool_mux.transition_os_window_to_taken_over(
-                    boss,
-                    os_wid,
-                    meta['host'],
-                    meta['ws_id'],
-                    meta.get('ws_name') or meta['ws_id'],
-                    clean_owner,
-                    shpool_state,
-                )
-                mux_plugins.mark_tab_bars_dirty(boss)
-            return {'ok': True}
-
-        if kind == 'reattach':
-            if not registry.is_placeholder_window(w):
-                return {'ok': False, 'error': 'window is not a reattach placeholder'}
-            os_wid = registry.os_window_id_for_window(w)
-            host = (ident.get('host') or '').strip()
-            ws_id = (ident.get('ws_id') or '').strip()
-            if not (os_wid and host and ws_id):
-                return {'ok': False, 'error': 'placeholder missing workspace identity'}
-            ok, err = shpool_mux.reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state)
-            return {'ok': ok, 'error': err} if not ok else {'ok': True}
-
-        if kind == 'pane_session':
-            if not payload or not zmx.is_valid_session_name(payload):
-                return {'ok': False, 'error': 'invalid session name'}
-            if not ident.get('host'):
-                return {'ok': False, 'error': 'window is not a managed pane'}
-            registry.update_pane_session(raw_wid, payload)
-            uv_w = getattr(w, 'user_vars', None)
-            if isinstance(uv_w, dict):
-                uv_w['shpool_session'] = payload
-            mux_plugins.mark_tab_bars_dirty(boss)
-            return {'ok': True, 'session': payload}
-
-        return {'ok': False, 'error': f'unknown signal kind {kind!r}'}
-
-    if op == 'focus':
-        from . import registry
-        target = str(req.get('target') or '').strip()
-        if not target:
-            return {'ok': False, 'error': 'missing target'}
-        from kitty.fast_data_types import focus_os_window
-
-        wins = _find_host_windows(boss, bound_host)
-        for tm, t, w in wins:
-            ident = registry.resolve_pane_identity(w) or {}
-            ws_id = (ident.get('ws_id') or '').strip()
-            ws_name = (ident.get('ws_name') or '').strip()
-            sess = (ident.get('session') or '').strip()
-            if target in (sess, ws_id, ws_name, str(w.id), str(t.id)):
-                ow_id = getattr(tm, 'os_window_id', None)
-                with suppress(Exception):
-                    tm.set_active_tab(t)
-                with suppress(Exception):
-                    t.set_active_window(w)
-                if ow_id is not None:
-                    with suppress(Exception):
-                        focus_os_window(ow_id)
-                with suppress(Exception):
-                    shpool_state.sync_tab_bar_filter(boss)
-                with suppress(Exception):
-                    tm.mark_tab_bar_dirty()
-                return {'ok': True, 'window_id': w.id, 'tab_id': t.id, 'session': sess}
-        return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
-
-    if op == 'close':
-        from . import registry
-        target = str(req.get('target') or caller_sess or '').strip()
-        wins = _find_host_windows(boss, bound_host)
-        matched = None
-        if target:
-            for _tm, _t, w in wins:
-                ident = registry.resolve_pane_identity(w) or {}
-                if target in ((ident.get('session') or '').strip(), str(w.id)):
-                    matched = w
-                    break
-        elif wins:
-            ctx = _find_caller_context(boss, bound_host, caller_sess, caller_ws_id)
-            matched = ctx[2] if ctx else None
+    matched = None
+    if target:
+        found = _resolve_target_window(boss, bound_host, target, include_workspace_names=False)
+        matched = found[2] if found else None
+    else:
+        # P1-5: Never fall back to candidates[0]/focused window for destructive close
+        ctx = _find_caller_context(
+            boss,
+            bound_host,
+            caller_wid=caller_wid,
+            caller_session=caller_sess,
+            caller_ws_id=caller_ws_id,
+            allow_fallback=False,
+        )
+        matched = ctx[2] if ctx else None
         if matched is None:
-            return {'ok': False, 'error': f'pane {target!r} not found on host {bound_host}'}
-        wid = matched.id
-        boss.close_windows_no_confirm([matched])
-        return {'ok': True, 'closed_window_id': wid}
+            return {'ok': False, 'error': 'refusing close without explicit target or resolved caller window'}
+    if matched is None:
+        return {'ok': False, 'error': f'pane {target!r} not found on host {bound_host}'}
+    wid = matched.id
+    boss.close_windows_no_confirm([matched])
+    return {'ok': True, 'closed_window_id': wid}
 
-    if op == 'set_var':
-        from . import registry
-        key = str(req.get('key') or '').strip()
-        val = str(req.get('value') or '')
-        target = str(req.get('target') or caller_sess or '').strip()
-        if not key:
-            return {'ok': False, 'error': 'missing key'}
-        if not registry.is_ctl_writable_var(key):
-            return {'ok': False, 'error': f'key {key!r} is not writable via set_var'}
-        if not target:
-            return {'ok': False, 'error': 'missing target session or window id'}
-        ctx = None
-        for cand_tm, cand_t, cand_w in _find_host_windows(boss, bound_host):
-            ident_c = registry.resolve_pane_identity(cand_w) or {}
-            if target in ((ident_c.get('session') or '').strip(), str(cand_w.id)):
-                ctx = (cand_tm, cand_t, cand_w)
-                break
-        if ctx is None:
-            return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
-        tm, _t, w = ctx
-        if key == 'agent_status' and val == 'done' and getattr(w, 'is_focused', False):
-            val = 'idle'
-        uv = getattr(w, 'user_vars', None)
-        if isinstance(uv, dict):
-            if val:
-                uv[key] = val
-            else:
-                uv.pop(key, None)
+
+def _op_set_var(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+    caller_sess = str(req.get('caller_session') or req.get('session') or '').strip()
+    key = str(req.get('key') or '').strip()
+    val = str(req.get('value') or '')
+    target = str(req.get('target') or caller_sess or '').strip()
+    if not key:
+        return {'ok': False, 'error': 'missing key'}
+    if not registry.is_ctl_writable_var(key):
+        return {'ok': False, 'error': f'key {key!r} is not writable via set_var'}
+    if not target:
+        return {'ok': False, 'error': 'missing target session or window id'}
+    found = _resolve_target_window(boss, bound_host, target, include_workspace_names=False)
+    if found is None:
+        return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
+    tm, _t, w = found
+    if key == 'agent_status' and val == 'done' and getattr(w, 'is_focused', False):
+        val = 'idle'
+    uv = getattr(w, 'user_vars', None)
+    if isinstance(uv, dict):
+        if val:
+            uv[key] = val
+        else:
+            uv.pop(key, None)
+    with suppress(Exception):
+        tm.mark_tab_bar_dirty()
+    return {'ok': True, 'window_id': w.id, 'key': key}
+
+
+def _invoke_kitty_launch(
+    boss: Any,
+    launch_args: list[str],
+    *,
+    op: str,
+    target_tab: Any,
+    orig_win: Any,
+) -> Any:
+    """Launch via `kitty.launch.launch()` directly so Kitty 0.51 returns the Window object."""
+    try:
+        from kitty.launch import launch as kitty_launch, parse_launch_args
+    except ImportError:
+        return boss.launch(*launch_args)
+    spec = parse_launch_args(launch_args)
+    return kitty_launch(
+        boss,
+        spec.opts,
+        spec.args,
+        target_tab=(target_tab if op in ('split', 'overlay') else None),
+        force_target_tab=(op in ('split', 'overlay')),
+        rc_from_window=orig_win,
+    )
+
+
+def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
+    validated, err = _validate_launch_request(op, req)
+    if validated is None:
+        return {'ok': False, 'error': err}
+
+    caller_wid = _parse_caller_wid(req)
+    caller_sess = str(req.get('caller_session') or req.get('session') or '').strip()
+    caller_ws_id = str(req.get('caller_ws_id') or req.get('ws_id') or '').strip()
+    ctx = _find_caller_context(
+        boss,
+        bound_host,
+        caller_wid=caller_wid,
+        caller_session=caller_sess,
+        caller_ws_id=caller_ws_id,
+        allow_fallback=True,
+    )
+    if ctx is None:
+        return {'ok': False, 'error': f'no open Kitty window for host {bound_host}'}
+    tm, tab, orig_win = ctx
+
+    cwd = validated['cwd']
+    title = validated['title']
+    cmd_args = validated['cmd_args']
+    env_map = validated['env_map']
+    direction = validated['direction'] or 'down'
+    edge = validated['edge']
+    bias = validated['bias']
+    dont_take_focus = validated['dont_take_focus']
+    ephemeral = validated['ephemeral']
+
+    os_wid = getattr(tm, 'os_window_id', None)
+    ws_meta = shpool_state.get_workspace_for_window(orig_win)
+    tab_session = shpool_state.tab_session_name(tab)
+    prev_tab = getattr(tm, 'active_tab', None)
+
+    launch_args: list[str] = []
+    if op == 'overlay':
+        launch_args.append('--type=overlay')
+    elif op == 'new_tab':
+        launch_args.append('--type=tab')
+        if getattr(orig_win, 'id', None) is not None:
+            launch_args.append(f'--next-to=id:{orig_win.id}')
+    else:
+        axis = 'vsplit' if direction in ('left', 'right', 'vsplit') else 'hsplit'
+        launch_args.append(f'--location={axis}')
+        if bias is not None:
+            launch_args.append(f'--bias={bias:g}')
         with suppress(Exception):
-            tm.mark_tab_bar_dirty()
-        return {'ok': True, 'window_id': w.id, 'key': key}
+            tab.goto_layout('splits')
 
-    if op in ('new_tab', 'split', 'overlay'):
-        ctx = _find_caller_context(boss, bound_host, caller_sess, caller_ws_id)
-        if ctx is None:
-            return {'ok': False, 'error': f'no open Kitty window for host {bound_host}'}
-        tm, tab, orig_win = ctx
-        cwd = str(req.get('cwd') or '').strip()
-        title = str(req.get('title') or '').strip()
-        cmd_args = [str(x) for x in (req.get('cmd') or [])]
-        env_map = req.get('env') if isinstance(req.get('env'), dict) else {}
-        dont_take_focus = bool(req.get('dont_take_focus'))
-        ephemeral = bool(req.get('ephemeral')) or (op == 'overlay') or bool(cmd_args)
-        wait_token = str(req.get('wait_token') or '').strip()
+    if tab_session and op in ('new_tab', 'split'):
+        launch_args.append(f'--add-to-session={tab_session}')
+    if title:
+        launch_args.append(f'--title={title}')
+        if op == 'new_tab':
+            launch_args.append(f'--tab-title={title}')
+            launch_args.append(f'--var=tab_name={title}')
+    if dont_take_focus:
+        launch_args.append('--keep-focus')
+    launch_args.append(f'--var=kmux_ctl_host={bound_host}')
+    if wait_token:
+        launch_args.append(f'--var=kmux_wait_token={wait_token}')
 
-        os_wid = getattr(tm, 'os_window_id', None)
-        ws_meta = shpool_state.get_workspace_for_window(orig_win)
-        tab_session = shpool_state.tab_session_name(tab)
+    new_sess_name = ''
+    if not ephemeral and ws_meta and os_wid is not None:
+        ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
+            ws_meta['host'], ws_meta['ws_id']
+        )
+        seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
+        new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        launch_args = manifest.build_managed_pane_launch_args(
+            ws_meta['host'],
+            new_sess_name,
+            cwd=cwd,
+            ws_id=ws_meta['ws_id'],
+            ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
+            client_id=ws_meta.get('client_id') or '',
+            extra_opts=launch_args,
+        )
+    else:
+        if ws_meta and op in ('new_tab', 'split'):
+            launch_args.extend([
+                f'--var=shpool_host={ws_meta["host"]}',
+                f'--var=shpool_ws_id={ws_meta["ws_id"]}',
+                f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
+            ])
+            if cwd:
+                launch_args.append(f'--var=remote_cwd={cwd}')
+        launch_args.extend(
+            _build_remote_exec_cmd(bound_host, cwd, cmd_args, env_map, caller_wid=getattr(orig_win, 'id', None))
+        )
 
-        # Ensure target tab (and caller pane for splits) is active for boss.launch
-        prev_tab = getattr(tm, 'active_tab', None)
-        if prev_tab is not tab:
-            with suppress(Exception):
-                tm.set_active_tab(tab)
-        if op == 'split':
-            with suppress(Exception):
-                tab.set_active_window(orig_win)
+    if op == 'split':
+        with suppress(Exception):
+            tab.set_active_window(orig_win)
 
-        launch_args: list[str] = []
-        if op == 'overlay':
-            launch_args.append('--type=overlay')
-        elif op == 'new_tab':
-            launch_args.append('--type=tab')
-        else:
-            direction = str(req.get('dir') or req.get('direction') or 'down').strip().lower()
-            axis = 'vsplit' if direction in ('left', 'right', 'vsplit') else 'hsplit'
-            launch_args.append(f'--location={axis}')
-            bias = req.get('bias')
-            if bias is not None:
-                launch_args.append(f'--bias={bias}')
-            with suppress(Exception):
-                tab.goto_layout('splits')
+    new_win = _invoke_kitty_launch(boss, launch_args, op=op, target_tab=tab, orig_win=orig_win)
 
-        if tab_session and op in ('new_tab', 'split'):
-            launch_args.append(f'--add-to-session={tab_session}')
-        if title:
-            launch_args.append(f'--title={title}')
-            if op == 'new_tab':
-                launch_args.append(f'--tab-title={title}')
-                launch_args.append(f'--var=tab_name={title}')
-        if dont_take_focus and op != 'split':
-            launch_args.append('--keep-focus')
-        launch_args.append(f'--var=kmux_ctl_host={bound_host}')
-        if wait_token:
-            launch_args.append(f'--var=kmux_wait_token={wait_token}')
+    if wait_token:
+        with _LOCK:
+            waiter = _STORE.waiters.get(wait_token)
+            if waiter is not None:
+                if new_win is not None and getattr(new_win, 'id', None) is not None:
+                    waiter.window_id = int(new_win.id)
+                else:
+                    _complete_waiter(waiter, -1)
 
-        new_sess_name = ''
-        from . import manifest
-        from . import registry
-        if not ephemeral and ws_meta and os_wid is not None:
-            # Managed zmx pane inside the caller's workspace (shared builder, B1-3)
-            ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
-                ws_meta['host'], ws_meta['ws_id']
+    if new_win is not None:
+        n_wid = getattr(new_win, 'id', None)
+        if n_wid is not None:
+            registry.register_pane(
+                n_wid,
+                host=(ws_meta['host'] if ws_meta else bound_host),
+                session=new_sess_name,
+                ws_id=(ws_meta['ws_id'] if (ws_meta and op in ('new_tab', 'split')) else ''),
+                ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and op in ('new_tab', 'split')) else ''),
+                is_placeholder=False,
+                ctl_host=bound_host,
+                wait_token=wait_token,
             )
-            seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
-            new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-            launch_args = manifest.build_managed_pane_launch_args(
-                ws_meta['host'],
-                new_sess_name,
-                cwd=cwd,
-                ws_id=ws_meta['ws_id'],
-                ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
-                client_id=ws_meta.get('client_id') or '',
-                extra_opts=launch_args,
-            )
-        else:
-            if ws_meta and op in ('new_tab', 'split'):
-                launch_args.extend([
-                    f'--var=shpool_host={ws_meta["host"]}',
-                    f'--var=shpool_ws_id={ws_meta["ws_id"]}',
-                    f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
-                ])
-                if cwd:
-                    launch_args.append(f'--var=remote_cwd={cwd}')
-            launch_args.extend(_build_remote_exec_cmd(bound_host, cwd, cmd_args, env_map))
-
-        new_win = boss.launch(*launch_args)
-        if new_win is None and wait_token:
-            for w in getattr(tab, 'windows', ()) or ():
-                if (getattr(w, 'user_vars', None) or {}).get('kmux_wait_token') == wait_token:
-                    new_win = w
-                    break
-        if new_win is not None:
-            n_wid = getattr(new_win, 'id', None)
-            if n_wid is not None:
-                registry.register_pane(
-                    n_wid,
-                    host=(ws_meta['host'] if ws_meta else bound_host),
-                    session=new_sess_name,
-                    ws_id=(ws_meta['ws_id'] if (ws_meta and op in ('new_tab', 'split')) else ''),
-                    ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and op in ('new_tab', 'split')) else ''),
-                    is_placeholder=False,
-                    ctl_host=bound_host,
-                    wait_token=wait_token,
-                )
-        if wait_token:
-            if new_win is not None:
-                with _LOCK:
-                    _WAIT_WINDOWS[wait_token] = new_win.id
-            else:
-                # Already closed or failed to spawn; never hang caller
-                with _LOCK:
-                    ev = _WAITERS.get(wait_token)
-                if ev is not None:
-                    ev.set()
-        if new_win is not None and tab_session:
+        if tab_session:
             with suppress(Exception):
                 new_win.created_in_session_name = tab_session
             if op == 'new_tab':
@@ -544,77 +762,91 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
                     new_tab_s = tref() if callable(tref) else None
                     if new_tab_s is not None:
                         new_tab_s.created_in_session_name = tab_session
-        if op == 'new_tab' and title and new_win is not None:
+        if op == 'new_tab' and title:
             with suppress(Exception):
                 tref = getattr(new_win, 'tabref', None)
                 new_tab = tref() if callable(tref) else getattr(tm, 'active_tab', None)
                 if new_tab is not None and new_tab is not tab:
                     new_tab.set_title(title)
 
-        if op == 'split' and new_win is not None:
-            edge = str(req.get('edge') or '').strip().lower()
-            direction = str(req.get('dir') or req.get('direction') or '').strip().lower()
-            with suppress(Exception):
-                tab.set_active_window(new_win)
-            if edge in ('top', 'bottom', 'left', 'right'):
-                with suppress(Exception):
-                    tab.layout_action('move_to_screen_edge', (edge,))
-            elif direction in ('left', 'up'):
-                with suppress(Exception):
-                    tab.layout_action('rotate', ('180',))
-            if dont_take_focus:
-                with suppress(Exception):
-                    tab.set_active_window(orig_win)
-        elif dont_take_focus and prev_tab is not None and prev_tab is not tab:
-            with suppress(Exception):
-                tm.set_active_tab(prev_tab)
-
+    if op == 'split' and new_win is not None:
         with suppress(Exception):
-            shpool_state.sync_tab_bar_filter(boss)
+            tab.set_active_window(new_win)
+        if edge in ('top', 'bottom', 'left', 'right'):
+            with suppress(Exception):
+                tab.layout_action('move_to_screen_edge', (edge,))
+        elif direction in ('left', 'up'):
+            with suppress(Exception):
+                tab.layout_action('rotate', ('180',))
+        if dont_take_focus:
+            with suppress(Exception):
+                tab.set_active_window(orig_win)
+    if dont_take_focus and prev_tab is not None and getattr(tm, 'active_tab', None) is not prev_tab:
         with suppress(Exception):
-            tm.mark_tab_bar_dirty()
+            tm.set_active_tab(prev_tab)
 
-        return {
-            'ok': True,
-            'window_id': getattr(new_win, 'id', None),
-            'session': new_sess_name,
-            'wait_token': wait_token,
-        }
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        tm.mark_tab_bar_dirty()
 
-    return {'ok': False, 'error': f'unknown op: {op!r}'}
+    return {
+        'ok': True,
+        'window_id': getattr(new_win, 'id', None),
+        'session': new_sess_name,
+        'wait_token': wait_token,
+    }
+
+
+def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
+    op = str(req.get('op') or '').strip().lower()
+    if op == 'ping':
+        return _op_ping(boss, bound_host)
+    if op == 'signal':
+        return _op_signal(boss, bound_host, req)
+    if op == 'focus':
+        return _op_focus(boss, bound_host, req)
+    if op == 'close':
+        return _op_close(boss, bound_host, req)
+    if op == 'set_var':
+        return _op_set_var(boss, bound_host, req)
+    if op in ('new_tab', 'split', 'overlay'):
+        return _op_launch(boss, bound_host, op, req, wait_token=wait_token)
+    return {'ok': False, 'error': f'unknown op {op!r}'}
 
 
 class _HostCtlServer:
-    def __init__(self, host: str, sock_path: str) -> None:
-        self.host = host
+    """One host-scoped Unix domain socket server running in a daemon accept thread."""
+
+    def __init__(self, bound_host: str, sock_path: str) -> None:
+        self.bound_host = bound_host
         self.sock_path = sock_path
-        self._stop = threading.Event()
         self._sock: socket.socket | None = None
+        self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> bool:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        with suppress(OSError):
-            if os.path.exists(self.sock_path):
-                os.unlink(self.sock_path)
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            srv.bind(self.sock_path)
-            os.chmod(self.sock_path, 0o600)
-            srv.listen(16)
-            srv.settimeout(0.5)
-        except OSError:
+            os.makedirs(os.path.dirname(self.sock_path), mode=0o700, exist_ok=True)
             with suppress(OSError):
-                srv.close()
+                if os.path.exists(self.sock_path):
+                    os.unlink(self.sock_path)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(self.sock_path)
+            with suppress(OSError):
+                os.chmod(self.sock_path, 0o600)
+            s.listen(16)
+            s.settimeout(1.0)
+            self._sock = s
+            self._thread = threading.Thread(
+                target=self._serve_loop,
+                name=f'kitty-mux-ctl-{safe_host_slug(self.bound_host)}',
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+        except OSError:
             return False
-        self._sock = srv
-        self._thread = threading.Thread(
-            target=self._accept_loop,
-            name=f'kitty-mux-ctl-{safe_host_slug(self.host)}',
-            daemon=True,
-        )
-        self._thread.start()
-        return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -626,13 +858,13 @@ class _HostCtlServer:
             if os.path.exists(self.sock_path):
                 os.unlink(self.sock_path)
 
-    def _accept_loop(self) -> None:
+    def _serve_loop(self) -> None:
         while not self._stop.is_set():
-            srv = self._sock
-            if srv is None:
+            s = self._sock
+            if s is None:
                 break
             try:
-                conn, _ = srv.accept()
+                conn, _ = s.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -640,72 +872,93 @@ class _HostCtlServer:
             threading.Thread(
                 target=self._handle_conn,
                 args=(conn,),
-                name=f'kitty-mux-ctl-req-{safe_host_slug(self.host)}',
+                name='kitty-mux-ctl-req',
                 daemon=True,
             ).start()
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        wait_token = ''
+        waiter: _Waiter | None = None
         try:
             conn.settimeout(5.0)
             buf = b''
-            while b'\n' not in buf and len(buf) < 65536:
+            too_large = False
+            while b'\n' not in buf:
                 chunk = conn.recv(4096)
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > MAX_REQUEST_BYTES:
+                    too_large = True
+                    break
+            if too_large:
+                self._send_json(conn, {'ok': False, 'error': 'request too large'})
+                return
             line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
             if not line:
+                self._send_json(conn, {'ok': False, 'error': 'empty request'})
                 return
             try:
                 req = json.loads(line)
-            except Exception as err:
-                self._send_json(conn, {'ok': False, 'error': f'invalid json: {err}'})
+            except Exception:
+                self._send_json(conn, {'ok': False, 'error': 'invalid json'})
                 return
             if not isinstance(req, dict):
                 self._send_json(conn, {'ok': False, 'error': 'request must be a JSON object'})
                 return
 
-            boss = _BOSS_REF[0]
+            op = str(req.get('op') or '').strip().lower()
+            want_wait = bool(req.get('wait')) and op in ('new_tab', 'split', 'overlay')
+            wait_timeout = MAX_WAIT_TIMEOUT_SECS
+            if want_wait:
+                raw_wt = req.get('wait_timeout', MAX_WAIT_TIMEOUT_SECS)
+                if isinstance(raw_wt, bool):
+                    self._send_json(conn, {'ok': False, 'error': 'invalid wait_timeout'})
+                    return
+                try:
+                    wt_f = float(raw_wt)
+                except (ValueError, TypeError):
+                    self._send_json(conn, {'ok': False, 'error': 'invalid wait_timeout'})
+                    return
+                if not math.isfinite(wt_f) or wt_f <= 0:
+                    self._send_json(conn, {'ok': False, 'error': 'invalid wait_timeout'})
+                    return
+                wait_timeout = min(MAX_WAIT_TIMEOUT_SECS, wt_f)
+                wait_token = uuid.uuid4().hex[:12]
+                waiter = _Waiter(wait_token)
+                with _LOCK:
+                    _STORE.waiters[wait_token] = waiter
+
+            boss = _STORE.boss_ref[0]
             if boss is None:
                 self._send_json(conn, {'ok': False, 'error': 'Kitty boss not ready'})
                 return
 
-            want_wait = bool(req.get('wait'))
-            wait_token = ''
-            wait_ev: threading.Event | None = None
-            if want_wait and str(req.get('op') or '').strip().lower() in ('overlay', 'split', 'new_tab'):
-                wait_token = uuid.uuid4().hex[:12]
-                req['wait_token'] = wait_token
-                wait_ev = threading.Event()
-                with _LOCK:
-                    _WAITERS[wait_token] = wait_ev
-
             ok, res = _run_on_main_thread(
                 boss,
-                lambda b: _handle_request_on_main(b, self.host, req),
-                timeout=8.0,
+                lambda b: _handle_request_on_main(b, self.bound_host, req, wait_token=wait_token),
+                timeout=MAIN_THREAD_TIMEOUT_SECS,
             )
             if not ok:
-                if wait_token:
-                    with _LOCK:
-                        _WAITERS.pop(wait_token, None)
                 self._send_json(conn, {'ok': False, 'error': str(res)})
                 return
 
-            if wait_ev is not None and isinstance(res, dict) and res.get('ok'):
-                wait_timeout = float(req.get('wait_timeout') or 3600.0)
-                finished = wait_ev.wait(timeout=wait_timeout)
-                with _LOCK:
-                    _WAITERS.pop(wait_token, None)
-                    exit_code = _WAIT_RESULTS.pop(wait_token, 0)
-                res['waited'] = finished
-                res['exit_code'] = exit_code
+            if waiter is not None and isinstance(res, dict) and res.get('ok'):
+                finished = waiter.event.wait(timeout=wait_timeout)
+                res['waited'] = bool(finished)
+                res['exit_code'] = waiter.exit_code if finished else None
+                if not finished:
+                    res['ok'] = False
+                    res['error'] = 'wait timed out'
 
             self._send_json(conn, res if isinstance(res, dict) else {'ok': True, 'result': res})
         except Exception as err:
             with suppress(OSError):
                 self._send_json(conn, {'ok': False, 'error': str(err)})
         finally:
+            if wait_token:
+                with _LOCK:
+                    _STORE.waiters.pop(wait_token, None)
             with suppress(OSError):
                 conn.close()
 
@@ -718,25 +971,34 @@ class _HostCtlServer:
 def ensure_host_server(boss: Any, host: str) -> str:
     """Ensure a local host-scoped ctl Unix socket is listening for `host`; return its path."""
     if boss is not None:
-        _BOSS_REF[0] = boss
+        _STORE.boss_ref[0] = boss
+    _ensure_drain_timer()
     h = (host or 'local').strip() or 'local'
+    stale: _HostCtlServer | None = None
     with _LOCK:
-        existing = _SERVERS.get(h)
-        if existing is not None and os.path.exists(existing.sock_path):
-            return existing.sock_path
-        path = local_ctl_sock_path(h)
-        srv = _HostCtlServer(h, path)
-        if srv.start():
-            _SERVERS[h] = srv
-            return path
-        return ''
+        existing = _STORE.servers.get(h)
+        if existing is not None:
+            if os.path.exists(existing.sock_path):
+                return existing.sock_path
+            # Socket vanished from disk: stop old accept thread cleanly before replacing (P0-7)
+            stale = _STORE.servers.pop(h, None)
+    if stale is not None:
+        stale.stop()
+
+    path = local_ctl_sock_path(h)
+    srv = _HostCtlServer(h, path)
+    if srv.start():
+        with _LOCK:
+            _STORE.servers[h] = srv
+        return path
+    return ''
 
 
 def sync_servers_for_boss(boss: Any) -> None:
     """Ensure local ctl servers exist for `local` and all currently open remote hosts."""
     if boss is None:
         return
-    _BOSS_REF[0] = boss
+    _STORE.boss_ref[0] = boss
     _ensure_drain_timer()
     hosts: set[str] = {'local'}
     for tm in getattr(boss, 'all_tab_managers', ()) or ():
@@ -745,28 +1007,51 @@ def sync_servers_for_boss(boss: Any) -> None:
                 if getattr(w, 'destroyed', False):
                     continue
                 h = _window_host(w)
-                if h and not shpool_state.is_local_host(h):
+                if h and not ssh_util.is_local_host(h):
                     hosts.add(h)
     for h in hosts:
         ensure_host_server(boss, h)
 
 
-def stop_all_servers() -> None:
+def restart_servers(boss: Any) -> None:
+    """Explicit server restart that preserves in-flight `--wait` callers and timer count (P0-7)."""
     with _LOCK:
-        items = list(_SERVERS.values())
-        _SERVERS.clear()
-        for ev in _WAITERS.values():
-            ev.set()
-        _WAITERS.clear()
+        items = list(_STORE.servers.values())
+        _STORE.servers.clear()
     for srv in items:
         srv.stop()
+    sync_servers_for_boss(boss)
 
 
-def send_local_signal(kind: str, payload: str = '', timeout: float = 3.0) -> tuple[bool, str]:
-    """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3).
+def stop_all_servers() -> None:
+    """Stop all ctl servers and unlink sockets cleanly on Kitty quit."""
+    with _LOCK:
+        items = list(_STORE.servers.values())
+        _STORE.servers.clear()
+        waiters = list(_STORE.waiters.values())
+        _STORE.waiters.clear()
+    for w in waiters:
+        _complete_waiter(w, -1)
+    for srv in items:
+        srv.stop()
+    _stop_drain_timer()
 
-    Used by `ssh.py` and `reattach.py` instead of OSC 1337 user vars.
-    """
+
+def active_timer_id() -> int | None:
+    with _LOCK:
+        return _STORE.timer_id
+
+
+def reset_for_tests() -> None:
+    stop_all_servers()
+    with _LOCK:
+        _STORE.pending.clear()
+        _STORE.boss_ref[0] = None
+        _STORE.timer_id = None
+
+
+def send_local_signal(kind: str, payload: str = '', timeout: float = 9.0) -> tuple[bool, str]:
+    """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3 / C-7)."""
     try:
         raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()
         if not raw_wid.isdigit():
@@ -795,7 +1080,7 @@ def send_local_signal(kind: str, payload: str = '', timeout: float = 3.0) -> tup
             s.connect(sock_path)
             s.sendall(raw)
             buf = b''
-            while b'\n' not in buf and len(buf) < 65536:
+            while b'\n' not in buf and len(buf) < MAX_REQUEST_BYTES:
                 chunk = s.recv(4096)
                 if not chunk:
                     break

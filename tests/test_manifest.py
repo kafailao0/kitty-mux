@@ -7,9 +7,10 @@ import sys
 import types
 import unittest
 
-_REPO_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-if _REPO_PARENT not in sys.path:
-    sys.path.insert(0, _REPO_PARENT)
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _bootstrap  # noqa: E402,F401
 
 from kitty_mux import manifest
 from kitty_mux import mux
@@ -104,8 +105,8 @@ class TestManifestValidation(unittest.TestCase):
     def test_cwd_rejects_leading_dash_and_relative_paths(self) -> None:
         self.assertEqual(manifest.sanitize_cwd('-evil'), '')
         self.assertEqual(manifest.sanitize_cwd('relative/path'), '')
+        self.assertEqual(manifest.sanitize_cwd('~/proj'), '')
         self.assertEqual(manifest.sanitize_cwd('/valid/path'), '/valid/path')
-        self.assertEqual(manifest.sanitize_cwd('~/proj'), '~/proj')
 
     def test_writer_to_reader_roundtrip_never_raises(self) -> None:
         # Simulate live TabManager with odd layout name, long title, and trusted pane
@@ -149,20 +150,25 @@ class TestManifestValidation(unittest.TestCase):
         self.assertEqual(len(revalidated['tabs'][0]['title']), 256)
         self.assertFalse(manifest.has_control_chars(revalidated['tabs'][0]['title']))
 
-    def test_sanitize_workspace_list_row_strips_escapes(self) -> None:
+    def test_sanitize_workspace_list_row_strips_escapes_and_preserves_helper_schema(self) -> None:
         row = manifest.sanitize_workspace_list_row({
             'id': 'abc123',
             'name': 'dev\x1b[31mred',
             'owner_host': 'mac\nfake',
-            'tabs': [{'title': 'tab\x1b]0;pwn\x07', 'cwd': '/ok\n/bad', 'panes': 2}],
+            'tabs': [{'idx': 0, 'title': 'tab\x1b]0;pwn\x07', 'cwd': '/ok\n/bad', 'panes_count': 3}],
             'tabs_count': 1,
-            'panes_count': 2,
+            'panes_count': 3,
+            'live_panes': 2,
+            'attached_panes': 1,
         })
         self.assertIsNotNone(row)
         self.assertNotIn('\x1b', row['name'])
         self.assertNotIn('\n', row['owner_host'])
         self.assertNotIn('\x1b', row['tabs'][0]['title'])
         self.assertNotIn('\n', row['tabs'][0]['cwd'])
+        self.assertEqual(row['tabs'][0]['idx'], 0)
+        self.assertEqual(row['tabs'][0]['panes_count'], 3)
+        self.assertEqual(row['attached_panes'], 1)
 
     def test_reattach_session_spec_sanitizes_display_fields(self) -> None:
         spec = manifest.build_reattach_session_spec(

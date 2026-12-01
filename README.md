@@ -128,7 +128,7 @@ Host devbox
 
 ## Shell Integration
 
-Source the companion script for your shell (on both local and remote hosts) to report `OSC 7` CWDs, remote OS icons, `shpool` context, `KITTY_TTY`, and helper commands (`kitty-notify`, `kitty-open-url`, `spls`, `spkill`, `spdetach`):
+Source the companion script for your shell (on both local and remote hosts) to report `OSC 7` CWDs, remote OS icons, `KITTY_TTY`, and helper commands (`kitty-notify`, `kitty-open-url`):
 
 - **Fish**: symlink or source `~/.config/kitty/kitty_mux/shell/kitty_mux.fish` in `~/.config/fish/conf.d/`
 - **Zsh** (`~/.zshrc`):

@@ -52,30 +52,71 @@ def _find_zmx() -> str:
 
 def _zmx_env() -> dict[str, str]:
     env = dict(os.environ)
-    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    env['ZMX_NO_DETACH_KEY'] = '1'
+    if sys.platform.startswith('linux'):
+        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     return env
 
 
-def _default_ctl_sock() -> str:
+def _candidate_ctl_socks() -> list[str]:
+    """Return candidate ctl socket paths ordered best-first (newest mtime + int PID, never string-sorted)."""
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if p and p not in seen and os.path.exists(p):
+            seen.add(p)
+            cands.append(p)
+
     env_sock = (os.environ.get('KMUX_CTL_SOCK') or '').strip()
-    if env_sock and os.path.exists(env_sock):
+    if env_sock:
+        _add(env_sock)
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or (f'/run/user/{os.getuid()}' if sys.platform.startswith('linux') else '')
+    if runtime_dir:
+        _add(os.path.join(runtime_dir, 'kmux-ctl.sock'))
+
+    # Local Kitty fallback: prefer exact KITTY_PID / KITTY_LISTEN_ON, then newest-first by (mtime, int_pid)
+    kitty_state = os.path.expanduser('~/.local/state/kitty')
+    kpid = (os.environ.get('KITTY_PID') or '').strip()
+    if not kpid.isdigit():
+        import re as _re
+        m = _re.search(r'kitty-(\d+)$', os.environ.get('KITTY_LISTEN_ON', ''))
+        kpid = m.group(1) if m else ''
+    if kpid.isdigit():
+        _add(os.path.join(kitty_state, f'kmux-ctl-{kpid}-local.sock'))
+
+    local_socks = glob.glob(os.path.join(kitty_state, 'kmux-ctl-*-local.sock'))
+    def _sort_key(p: str) -> tuple[float, int]:
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = 0.0
+        base = os.path.basename(p)
+        # kmux-ctl-<pid>-local.sock
+        parts = base.split('-')
+        pid_num = int(parts[2]) if len(parts) >= 4 and parts[2].isdigit() else 0
+        return (mt, pid_num)
+
+    for p in sorted(local_socks, key=_sort_key, reverse=True):
+        _add(p)
+    return cands
+
+
+def _default_ctl_sock() -> str:
+    cands = _candidate_ctl_socks()
+    if cands:
+        return cands[0]
+    env_sock = (os.environ.get('KMUX_CTL_SOCK') or '').strip()
+    if env_sock:
         return env_sock
     runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
-    cand = os.path.join(runtime_dir, 'kmux-ctl.sock')
-    if os.path.exists(cand):
-        return cand
-    # Local macOS/Linux Kitty fallback
-    kitty_state = os.path.expanduser('~/.local/state/kitty')
-    local_socks = sorted(glob.glob(os.path.join(kitty_state, 'kmux-ctl-*-local.sock')))
-    if local_socks:
-        return local_socks[-1]
-    return env_sock or cand
+    return os.path.join(runtime_dir, 'kmux-ctl.sock')
 
 
 def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -> dict[str, Any]:
-    path = sock_path or _default_ctl_sock()
-    if not path or not os.path.exists(path):
-        return {'ok': False, 'error': f'kmux-ctl socket not found ({path or "unset"})'}
+    paths = [sock_path] if sock_path else _candidate_ctl_socks()
+    if not paths:
+        return {'ok': False, 'error': f'kmux-ctl socket not found ({_default_ctl_sock()})'}
     req = dict(req)
     if 'caller_session' not in req:
         cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
@@ -85,25 +126,37 @@ def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -
         cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
         if cur_ws:
             req['caller_ws_id'] = cur_ws
+    if 'caller_wid' not in req:
+        cwid = (os.environ.get('KMUX_CALLER_WID') or os.environ.get('KITTY_WINDOW_ID') or '').strip()
+        if cwid.isdigit():
+            req['caller_wid'] = int(cwid)
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(path)
-            s.sendall(raw)
-            buf = b''
-            while b'\n' not in buf and len(buf) < 1048576:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-        line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
-        if not line:
-            return {'ok': False, 'error': 'empty response from Kitty'}
-        data = json.loads(line)
-        return data if isinstance(data, dict) else {'ok': True, 'result': data}
-    except Exception as err:
-        return {'ok': False, 'error': str(err)}
+    last_err = 'no reachable kmux-ctl socket'
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(path)
+                s.sendall(raw)
+                buf = b''
+                while b'\n' not in buf and len(buf) < 1048576:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
+            if not line:
+                return {'ok': False, 'error': 'empty response from Kitty'}
+            data = json.loads(line)
+            return data if isinstance(data, dict) else {'ok': True, 'result': data}
+        except OSError as err:
+            last_err = f'{path}: {err}'
+            continue
+        except Exception as err:
+            return {'ok': False, 'error': str(err)}
+    return {'ok': False, 'error': last_err}
 
 
 def _zmx_list_map() -> dict[str, dict[str, Any]]:
@@ -316,7 +369,15 @@ def _print_rpc_result(res: dict[str, Any], as_json: bool) -> int:
         print(json.dumps(res))
     elif not res.get('ok'):
         sys.stderr.write(f"kmux-ctl: {res.get('error', 'unknown error')}\n")
-    return 0 if res.get('ok') else 1
+    if not res.get('ok'):
+        return 1
+    if 'waited' in res:
+        if not res.get('waited'):
+            return 1
+        code = res.get('exit_code')
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return 0
 
 
 def cmd_ping(args: argparse.Namespace) -> int:

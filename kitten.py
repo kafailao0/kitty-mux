@@ -371,8 +371,8 @@ def _launch_remote_shpool(
     except ImportError:
         new_win = boss.launch(*launch_args)
     else:
-        l_opts, l_args = parse_launch_args(launch_args)
-        new_win = kitty_launch(boss, l_opts, l_args)
+        spec = parse_launch_args(launch_args)
+        new_win = kitty_launch(boss, spec.opts, spec.args)
     if new_win is not None:
         wid = getattr(new_win, 'id', None)
         if wid is not None:
@@ -414,9 +414,11 @@ def _open_sp_panel(
     Shared by `pick` (`Cmd+S`, panel_mode='tree') and `find_tab` (`Cmd+P`, panel_mode='tabs').
     """
     is_tabs = panel_mode == 'tabs'
+    registry_file = ''
     with suppress(Exception):
         from kitty_mux import registry
-        registry.write_registry_snapshot()
+        registry.flush_registry_snapshot(force=True)
+        registry_file = registry.get_registry_snapshot_path()
     popup_conf = _resolve_popup_conf()
 
     kpid = os.getpid()
@@ -657,6 +659,8 @@ def _open_sp_panel(
             host_file,
             '--tabs-file',
             tabs_file,
+            '--registry-file',
+            registry_file,
         ])
         if not is_tabs and pick_host:
             cmd.append(pick_host)
@@ -857,8 +861,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
     if action == 'reload_config':
         with suppress(Exception):
             mux_config.reload_config()
-        # Reload modules in dependency order with per-module error logging (B1-5).
-        # State containers in registry/mainthread persist across importlib.reload.
+        # Reload modules in dependency order with per-module error logging (B1-5 / C-3).
+        # State containers in registry/mainthread migrate across importlib.reload.
+        # Do NOT reload telemetry or session_prefill (they own background threads/state).
         for _mod_name in (
             'kitty_mux.config',
             'kitty_mux.json_store',
@@ -870,8 +875,6 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             'kitty_mux.manifest',
             'kitty_mux.state',
             'kitty_mux.mux',
-            'kitty_mux.telemetry',
-            'kitty_mux.session_prefill',
             'kitty_mux.open_url',
             'kitty_mux.plugins',
             'kitty_mux.tab_bar_helper',
@@ -882,6 +885,10 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     importlib.reload(sys.modules[_mod_name])
                 except Exception as err:
                     log_error(f'kitty_mux reload {_mod_name} failed: {err}')
+        with suppress(Exception):
+            from kitty_mux import ssh_util as _su
+            _su.clear_ssh_bin_cache()
+            telemetry.SSH_BIN = _su.get_ssh_bin(force=True)
         try:
             from kitty_mux import open_url as mux_open_url
             mux_open_url.install_open_url_hook(boss)
@@ -1343,10 +1350,6 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             shpool_state.sync_tab_bar_filter(boss)
         with suppress(Exception):
             from kitty_mux import ctl_server
-            ctl_server.stop_all_servers()
-            ctl_server = importlib.reload(ctl_server)
-            if 'kitty_mux.watcher' in sys.modules:
-                sys.modules['kitty_mux.watcher'].ctl_server = ctl_server
             ctl_server.sync_servers_for_boss(boss)
         return
 
@@ -1659,9 +1662,12 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     target_os_window_id=os_wid_cur,
                     new_tab_location='neighbor',
                 )
-                if sname and (getattr(window, 'created_in_session_name', None) or '') != sname:
-                    with suppress(Exception):
-                        window.created_in_session_name = sname
+                if sname:
+                    new_t_bp = window.tabref() if hasattr(window, 'tabref') else None
+                    shpool_state.set_tab_session_name(new_t_bp, sname)
+                    if (getattr(window, 'created_in_session_name', None) or '') != sname:
+                        with suppress(Exception):
+                            window.created_in_session_name = sname
             finally:
                 if ws_meta and os_wid_cur is not None:
                     shpool_state.set_os_window_detaching(os_wid_cur, False, session_name=sname or None)
@@ -1847,7 +1853,12 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                         boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                     ) is not None
                 if not ok:
-                    _notify(boss, target_window_id, f'Attach failed ({ws_host})', 'Failed to open workspace session')
+                    reason = (
+                        'Workspace is already open in another window'
+                        if shpool_state.find_workspace(ws_host, ws_id) is not None
+                        else 'Failed to open workspace session'
+                    )
+                    _notify(boss, target_window_id, f'Attach failed ({ws_host})', reason)
             elif claim_err:
                 _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
 

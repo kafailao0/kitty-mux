@@ -12,9 +12,10 @@ import time
 import unittest
 from unittest import mock
 
-_REPO_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-if _REPO_PARENT not in sys.path:
-    sys.path.insert(0, _REPO_PARENT)
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _bootstrap  # noqa: E402,F401
 
 from kitty_mux import json_store
 from kitty_mux import mainthread

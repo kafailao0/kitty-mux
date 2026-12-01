@@ -1,11 +1,15 @@
 """Single source of truth for parsing `ssh.py` / `reattach.py` / `ssh` cmdlines and resolving remote context.
 
-Replaces the duplicated hand-rolled parsers in `state.py` and `telemetry.py`:
-  - Matches our own `ssh.py` / `reattach.py` scripts by resolved realpath (works
-    even for symlinked checkouts in arbitrary directories).
-  - Parses direct `ssh` ONLY when `argv[0]` is `ssh` or `kitten`/`kitty` with
-    an `ssh` subcommand (never misidentifying `rsync -e ssh ...` or `man ssh`).
-  - Handles bundled short SSH flags like `-vp 22 devbox` and `--kitten` args.
+Identity model (C-1):
+  - A Kitty window's OWN identity is derived strictly from `window.child.argv`
+    (Kitty's immutable launch argv, available immediately before exec and never
+    rewritten when macOS `/usr/bin/python3` re-execs `Python.framework/.../Python`).
+  - Live `child.cmdline` / `child.foreground_processes` is used ONLY for
+    foreground interactive `ssh` detection.
+  - Script matching compares resolved realpaths against our own `ssh.py` /
+    `reattach.py` (handling arbitrary Python interpreter paths and symlinked checkouts).
+  - Direct `ssh` matching checks ONLY `argv[0] == 'ssh'` or `kitten`/`kitty`
+    `ssh` subcommands (never misidentifying `rsync -e ssh ...` or `man ssh`).
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ _REATTACH_SCRIPT_REALPATH = os.path.realpath(os.path.join(_PKG_DIR, 'reattach.py
 # Options that take a following value argument in OpenSSH `ssh` CLI
 _SSH_VALUE_OPTS = frozenset('BbcDEeFIiJLlmOopQRSWw')
 
-# Options accepted by `kitty_mux/ssh.py` (kept in lockstep with `ssh.py` argparse)
+# Options accepted by `kitty_mux/ssh.py`
 SSH_PY_VALUE_OPTS = frozenset((
     '-s', '--session',
     '-d', '--dir',
@@ -36,6 +40,14 @@ SSH_PY_FLAG_OPTS = frozenset((
     '--auto',
     '-1', '--once',
 ))
+
+# Python interpreter options that consume a following argument (e.g. `-W ignore`, `-X utf8`)
+_PY_VALUE_OPTS = frozenset(('-W', '-X', '--check-hash-based-pycs'))
+
+
+def _is_python_executable(arg0: str) -> bool:
+    base = os.path.basename(arg0).lower()
+    return base.startswith('python')
 
 
 def _is_our_ssh_script(arg: str) -> bool:
@@ -61,6 +73,28 @@ def _is_our_reattach_script(arg: str) -> bool:
         return os.path.realpath(arg) == _REATTACH_SCRIPT_REALPATH
     except OSError:
         return False
+
+
+def _find_python_script_index(tokens: Sequence[str]) -> int | None:
+    """Return index of the script argument after a Python interpreter and its flags, or None."""
+    if len(tokens) < 2 or not _is_python_executable(tokens[0]):
+        return None
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == '--':
+            return (i + 1) if (i + 1) < n else None
+        if tok in ('-c', '-m'):
+            return None
+        if tok in _PY_VALUE_OPTS:
+            i += 2
+            continue
+        if tok.startswith('-'):
+            i += 1
+            continue
+        return i
+    return None
 
 
 def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
@@ -125,12 +159,46 @@ def parse_ssh_py_argv(args: Sequence[str]) -> dict[str, Any]:
 
 
 def parse_reattach_argv(args: Sequence[str]) -> dict[str, Any] | None:
-    """Parse positional arguments following `reattach.py` (`host ws_id ws_name owner os_wid`)."""
-    if len(args) < 2:
-        return None
-    host = str(args[0]).strip()
-    ws_id = str(args[1]).strip()
-    ws_name = str(args[2]).strip() if len(args) > 2 else ws_id
+    """Parse arguments following `reattach.py` (named `--host=`/`--ws-id=`/... or legacy positionals)."""
+    host = ''
+    ws_id = ''
+    ws_name = ''
+    pos: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i])
+        if tok.startswith('--host='):
+            host = tok.split('=', 1)[1].strip()
+        elif tok.startswith('--ws-id='):
+            ws_id = tok.split('=', 1)[1].strip()
+        elif tok.startswith('--ws-name='):
+            ws_name = tok.split('=', 1)[1].strip()
+        elif tok.startswith(('--owner=', '--os-wid=')):
+            pass
+        elif tok in ('--host', '--ws-id', '--ws-name', '--owner', '--os-wid') and i + 1 < n:
+            val = str(args[i + 1]).strip()
+            if tok == '--host':
+                host = val
+            elif tok == '--ws-id':
+                ws_id = val
+            elif tok == '--ws-name':
+                ws_name = val
+            i += 2
+            continue
+        elif tok == '--':
+            pos.extend(str(x).strip() for x in args[i + 1:])
+            break
+        elif not tok.startswith('-'):
+            pos.append(tok.strip())
+        i += 1
+
+    if not host and len(pos) >= 1:
+        host = pos[0]
+    if not ws_id and len(pos) >= 2:
+        ws_id = pos[1]
+    if not ws_name and len(pos) >= 3:
+        ws_name = pos[2]
     if not host or not ws_id:
         return None
     if not ssh_util.is_local_host(host) and not ssh_util.is_valid_host(host):
@@ -139,7 +207,7 @@ def parse_reattach_argv(args: Sequence[str]) -> dict[str, Any] | None:
         'host': host,
         'session': '',
         'ws_id': ws_id,
-        'ws_name': ws_name,
+        'ws_name': ws_name or ws_id,
         'is_placeholder': True,
     }
 
@@ -173,13 +241,11 @@ def parse_direct_ssh_argv(args: Sequence[str], *, allow_kitten_opts: bool = Fals
             i += 1
             continue
         if tok.startswith('-') and len(tok) > 1:
-            # Handle bundled short flags like `-vp 22` or `-p22` or `-oBatchMode=yes`
             consumed_next = False
             for j, ch in enumerate(tok[1:]):
                 if ch in _SSH_VALUE_OPTS:
                     if j == len(tok) - 2:
                         consumed_next = True
-                    # Either way, remaining characters (if any) belong to this option's value
                     break
             i += 2 if consumed_next else 1
             continue
@@ -226,13 +292,13 @@ def _parse_kmux_cli_argv(args: Sequence[str]) -> tuple[str | None, str | None]:
 
 
 def extract_identity_from_cmdline(cmdline: Sequence[str]) -> dict[str, Any] | None:
-    """Parse a Kitty window's launch cmdline into a trusted pane identity dict."""
+    """Parse a Kitty window's launch argv into a trusted pane identity dict."""
     if not cmdline:
         return None
     tokens = [str(t) for t in cmdline]
     base0 = os.path.basename(tokens[0]) if tokens else ''
 
-    # 1. kitty_mux/ssh.py (direct or invoked via python3)
+    # 1. Direct script execution (`ssh.py` or `reattach.py`)
     if _is_our_ssh_script(tokens[0]):
         parsed = parse_ssh_py_argv(tokens[1:])
         if parsed.get('host'):
@@ -244,29 +310,25 @@ def extract_identity_from_cmdline(cmdline: Sequence[str]) -> dict[str, Any] | No
                 'is_placeholder': False,
             }
         return None
-    if base0.startswith('python') and len(tokens) >= 2:
-        # Handle `python3 [-u|-B|...] /path/to/ssh.py ...`
-        script_idx = 1
-        while script_idx < len(tokens) and tokens[script_idx].startswith('-'):
-            script_idx += 1
-        if script_idx < len(tokens):
-            if _is_our_ssh_script(tokens[script_idx]):
-                parsed = parse_ssh_py_argv(tokens[script_idx + 1:])
-                if parsed.get('host'):
-                    return {
-                        'host': parsed['host'],
-                        'session': parsed.get('session') or '',
-                        'ws_id': parsed.get('ws_id') or '',
-                        'ws_name': '',
-                        'is_placeholder': False,
-                    }
-                return None
-            if _is_our_reattach_script(tokens[script_idx]):
-                return parse_reattach_argv(tokens[script_idx + 1:])
-
-    # 2. Direct reattach.py
     if _is_our_reattach_script(tokens[0]):
         return parse_reattach_argv(tokens[1:])
+
+    # 2. Interpreter-launched script (handles python3, macOS Python.framework/.../Python, flags)
+    script_idx = _find_python_script_index(tokens)
+    if script_idx is not None:
+        if _is_our_ssh_script(tokens[script_idx]):
+            parsed = parse_ssh_py_argv(tokens[script_idx + 1:])
+            if parsed.get('host'):
+                return {
+                    'host': parsed['host'],
+                    'session': parsed.get('session') or '',
+                    'ws_id': parsed.get('ws_id') or '',
+                    'ws_name': '',
+                    'is_placeholder': False,
+                }
+            return None
+        if _is_our_reattach_script(tokens[script_idx]):
+            return parse_reattach_argv(tokens[script_idx + 1:])
 
     # 3. Direct `ssh` or `kitten ssh` / `kitty +kitten ssh` ONLY (never `rsync -e ssh` or `man ssh`)
     if base0 == 'ssh':
@@ -282,7 +344,6 @@ def extract_identity_from_cmdline(cmdline: Sequence[str]) -> dict[str, Any] | No
         return None
 
     if base0 in ('kitten', 'kitty') and len(tokens) >= 2:
-        # e.g. `kitten ssh ...` or `kitty +kitten ssh ...`
         ssh_pos = -1
         if tokens[1] == 'ssh':
             ssh_pos = 1
@@ -323,23 +384,37 @@ def extract_host_from_cmdline(cmdline: Sequence[str]) -> tuple[str | None, str |
     return (ident.get('host') or None, ident.get('session') or None)
 
 
-def extract_cmdline_identity(window: Any) -> dict[str, Any] | None:
-    """Inspect a Kitty window's immutable launch cmdline (NOT user_vars) for trusted identity."""
+def get_window_launch_argv(window: Any) -> list[str] | None:
+    """Return a Kitty window's immutable launch argv (`child.argv` preferred; `window.cmdline` fallback).
+
+    Returns `None` if no launch argv is available yet (e.g. child not populated),
+    signaling callers NOT to negative-cache this window yet (C-1).
+    """
     if window is None:
         return None
     child = getattr(window, 'child', None)
     if child is not None:
-        cl = getattr(child, 'cmdline', None)
-        if cl:
-            ident = extract_identity_from_cmdline(list(cl))
-            if ident:
-                return ident
+        argv = getattr(child, 'argv', None)
+        if argv:
+            return [str(x) for x in argv]
+        # Fallback only if child has no `.argv` attribute (e.g. unit-test stubs)
+        if not hasattr(child, 'argv'):
+            cl = getattr(child, 'cmdline', None)
+            if cl:
+                return [str(x) for x in cl]
+        return None
     cl = getattr(window, 'cmdline', None)
     if cl:
-        ident = extract_identity_from_cmdline(list(cl))
-        if ident:
-            return ident
+        return [str(x) for x in cl]
     return None
+
+
+def extract_cmdline_identity(window: Any) -> dict[str, Any] | None:
+    """Inspect a Kitty window's immutable launch argv (NOT user_vars or live pre-exec cmdline)."""
+    argv = get_window_launch_argv(window)
+    if not argv:
+        return None
+    return extract_identity_from_cmdline(argv)
 
 
 def _extract_foreground_ssh_context(window: Any) -> tuple[str | None, str | None]:
@@ -364,16 +439,16 @@ def _extract_foreground_ssh_context(window: Any) -> tuple[str | None, str | None
 
 
 def sanitize_cwd(raw: Any) -> str | None:
-    """Validate an OSC/reported CWD: must be an absolute `/` or `~` path with no control chars."""
+    """Validate an OSC/reported CWD: must be an absolute `/` path with no control/surrogate chars."""
     if not isinstance(raw, str):
         return None
     s = raw.strip()
-    if not s or len(s) > 4096:
+    if not s or len(s) > 4096 or not s.startswith('/'):
         return None
-    if not (s.startswith('/') or s.startswith('~')):
-        return None
-    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in ('\u2028', '\u2029') for ch in s):
-        return None
+    for ch in s:
+        o = ord(ch)
+        if o < 0x20 or (0x7F <= o <= 0x9F) or (0xD800 <= o <= 0xDFFF) or ch in ('\u2028', '\u2029'):
+            return None
     return s
 
 
@@ -381,7 +456,8 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
     """Return `{'host': str|None, 'session': str|None, 'cwd': str|None}` for a Kitty window.
 
     Identity (`host`, `session`) is resolved ONLY from the trusted Kitty-side pane
-    registry and process cmdlines — NEVER from untrusted OSC-writable user vars.
+    registry and immutable launch argv (plus foreground process detection) — NEVER
+    from untrusted OSC-writable user vars.
     """
     if window is None:
         return {'host': None, 'session': None, 'cwd': None}

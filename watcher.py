@@ -281,7 +281,7 @@ def _reattach_workspace_in_place(boss: Boss, os_wid: int, host: str, ws_id: str)
         ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
         if ws_data is not None:
             _WS_LAST_SAVED_SIG.pop((os_wid, sname), None)
-            shpool_mux.rebuild_workspace_in_os_window(
+            ok_rb = shpool_mux.rebuild_workspace_in_os_window(
                 boss,
                 os_wid,
                 host,
@@ -290,16 +290,11 @@ def _reattach_workspace_in_place(boss: Boss, os_wid: int, host: str, ws_id: str)
                 client_id=cid,
                 owner_host=ohost,
             )
+            if not ok_rb:
+                mux_plugins.notify(boss, f'Reconnect failed ({host})', 'Failed to rebuild workspace session')
             _mark_all_tab_bars_dirty(boss)
         elif err:
-            target = boss.active_window
-            if target is not None:
-                with suppress(Exception):
-                    nc = boss.notification_manager.create_notification_cmd()
-                    nc.title = f'Reconnect failed ({host})'
-                    nc.body = str(err)
-                    nc.only_when = OnlyWhen.always
-                    boss.notification_manager.notify_with_command(nc, target.id)
+            mux_plugins.notify(boss, f'Reconnect failed ({host})', str(err))
 
     mainthread.run_async(
         lambda: shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost),
@@ -345,16 +340,21 @@ def _auto_reattach_saved_workspaces(boss: Boss) -> None:
                     return
                 target_wid = group_to_os_wid.get(gkey) if gkey is not None else None
                 if target_wid is not None and target_wid in boss.os_window_map:
-                    shpool_mux.open_workspace_in_os_window(
+                    ok_open = shpool_mux.open_workspace_in_os_window(
                         boss, target_wid, h, ws_data, shpool_state, client_id=cid, owner_host=ohost
                     )
                 else:
                     new_wid = shpool_mux.open_workspace_in_new_os_window(
                         boss, h, ws_data, shpool_state, client_id=cid, owner_host=ohost
                     )
+                    ok_open = new_wid is not None
                     if new_wid is not None and gkey is not None:
                         group_to_os_wid[gkey] = new_wid
+                if not ok_open:
+                    mux_plugins.notify(boss, f'Auto-reattach failed ({h})', f'Could not open workspace {w}')
                 _mark_all_tab_bars_dirty(boss)
+            elif _err:
+                mux_plugins.notify(boss, f'Auto-reattach failed ({h})', str(_err))
 
         mainthread.run_async(
             lambda h=host, w=ws_id: shpool_mux.claim_workspace(h, w, client_id=cid, owner_host=ohost),
@@ -426,14 +426,35 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                 grp['windows'].append(w)
 
         for (found_host, found_ws_id), grp in groups.items():
-            # Never duplicate or overwrite a workspace already registered in ANY OS window (B1-2)
-            if shpool_state.find_workspace(found_host, found_ws_id) is not None:
-                continue
             sname = shpool_state.make_kitty_session_name(found_host, found_ws_id)
             for w in grp['windows']:
                 if not (getattr(w, 'created_in_session_name', None) or '').strip():
                     with suppress(Exception):
                         w.created_in_session_name = sname
+            existing = shpool_state.find_workspace(found_host, found_ws_id)
+            if existing is not None:
+                old_os_wid, old_sname = existing
+                if old_os_wid == os_wid:
+                    continue
+                # If all panes of this workspace moved out of old_os_wid (e.g. native tab drag),
+                # re-key the workspace registration cleanly to os_wid (C-6).
+                old_tm = boss.os_window_map.get(old_os_wid)
+                old_has_panes = False
+                if old_tm is not None:
+                    for ot in getattr(old_tm, 'tabs', ()):
+                        for ow in getattr(ot, 'windows', ()):
+                            if getattr(ow, 'destroyed', False):
+                                continue
+                            oi = registry.resolve_pane_identity(ow)
+                            if oi and oi.get('host') == found_host and oi.get('ws_id') == found_ws_id:
+                                old_has_panes = True
+                                break
+                        if old_has_panes:
+                            break
+                if not old_has_panes:
+                    if registry.rekey_workspace_os_window(old_os_wid, os_wid, old_sname) is not None:
+                        recovered = True
+                continue
             if shpool_state.get_os_window_workspace(os_wid, sname) is not None:
                 continue
             reg_sn = shpool_state.register_os_window_workspace(
@@ -530,6 +551,7 @@ def _periodic_tick(boss: Boss) -> None:
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     with suppress(Exception):
         mainthread.drain()
+        registry.flush_registry_snapshot()
         shpool_state.sync_tab_bar_filter(boss)
         ctl_server.sync_servers_for_boss(boss)
         telemetry.sync_all_tab_bars(boss)
@@ -572,6 +594,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
         ctl_server.sync_servers_for_boss(boss)
     with suppress(Exception):
         mainthread.acquire_keepalive()
+    with suppress(Exception):
+        registry.flush_registry_snapshot(force=True)
     mux_plugins.load_plugins(force=False)
     mux_plugins.dispatch_lifecycle('on_load', boss, data)
 
@@ -597,7 +621,9 @@ def on_quit(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         return
     mux_plugins.dispatch_lifecycle('on_quit', boss, window, data)
     _cleanup_floating_panels()
-    registry.cleanup_registry_snapshot()
+    registry.mark_quitting()
+    with suppress(Exception):
+        ctl_server.stop_all_servers()
 
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):

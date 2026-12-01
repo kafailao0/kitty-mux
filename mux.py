@@ -218,17 +218,18 @@ elif op == 'claim':
         sys.exit(0)
     with open(p, encoding='utf-8') as f:
         d = json.load(f)
-    # Validate identity fields BEFORE mutating owner/generation on disk (B1-1c)
-    _id_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
-    _sess_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
+    # Validate identity fields BEFORE mutating owner/generation on disk (B1-1c / C-5)
+    _id_re = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
+    _sess_re = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}\Z')
     _err = ''
-    if not isinstance(d, dict) or not isinstance(d.get('id'), str) or not _id_re.match(d['id']):
+    _non_empty_tabs = 0
+    if not isinstance(d, dict) or not isinstance(d.get('id'), str) or not _id_re.match(d['id']) or d['id'] != ws_id:
         _err = 'invalid workspace id'
-    elif not isinstance(d.get('tabs'), list):
-        _err = 'tabs must be a list'
+    elif not isinstance(d.get('tabs'), list) or len(d['tabs']) > 256:
+        _err = 'tabs must be a list (max 256)'
     else:
         for _t in d['tabs']:
-            if not isinstance(_t, dict) or not isinstance(_t.get('panes'), list):
+            if not isinstance(_t, dict) or not isinstance(_t.get('panes'), list) or len(_t['panes']) > 128:
                 _err = 'invalid tab entry'
                 break
             _seen_p = set()
@@ -247,6 +248,10 @@ elif op == 'claim':
                     break
             if _err:
                 break
+            if _seen_p:
+                _non_empty_tabs += 1
+        if not _err and _non_empty_tabs == 0:
+            _err = 'workspace has no valid panes'
     if _err:
         print(json.dumps({'ok': False, 'error': 'invalid_manifest: ' + _err}))
         sys.exit(0)
@@ -549,6 +554,8 @@ def claim_workspace(
         validated = manifest.validate_manifest(ws)
     except manifest.ManifestValidationError as verr:
         return (None, f'invalid workspace manifest: {verr}')
+    if validated['id'] != valid_ws_id:
+        return (None, f'manifest id mismatch: expected {valid_ws_id!r}, got {validated["id"]!r}')
     live_set = set(data.get('live_sessions') or ())
     pruned = prune_dead_panes(validated, live_set)
     return (pruned, None)
@@ -705,6 +712,11 @@ def serialize_tab_manager_to_workspace(
             sess = (ctx.get('session') or '').strip()
             if not sess:
                 continue
+            if not zmx.is_valid_session_name(sess):
+                with suppress(Exception):
+                    from kitty.utils import log_error
+                    log_error(f'kitty_mux: skipping pane with invalid session name {sess!r} during serialize')
+                continue
             m = re.search(r'_p(\d+)$', sess)
             if m:
                 max_seq = max(max_seq, int(m.group(1)) + 1)
@@ -826,6 +838,9 @@ def open_workspace_in_new_os_window(
         clean_ws = manifest.validate_manifest(ws_data)
         ws_id = clean_ws['id']
         ws_name = clean_ws['name']
+        # Pre-flight duplicate check BEFORE creating an OS window (C-6)
+        if shpool_state_mod.find_workspace(host, ws_id) is not None:
+            return None
         sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
         session_obj, clean_ws = manifest.build_kitty_session(
             host, clean_ws, get_options(), client_id=eff_cid, session_name=sname

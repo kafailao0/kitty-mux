@@ -1,29 +1,22 @@
 """Pure workspace manifest validation, layout manipulation, and programmatic Kitty Session builders.
 
-Security model (P0-1 / B1-1):
-  - Remote workspace JSON manifests come over SSH from remote hosts and MUST be
-    treated as untrusted input.
+Security model (P0-1 / B1-1 / C-4 / C-5):
   - Two-class validation (`validate_manifest`):
-      * **Identity fields** (`id`, `shpool_session`, `pane.id`, list structure):
+      * Identity fields (`id`, `shpool_session`, `pane.id`, >=1 non-empty tab):
         strictly validated and REJECTED (`ManifestValidationError`) on violation.
-      * **Presentation fields** (`name`, `title`, `layout_name`, `layout_state`,
-        `cwd`, `pin_icon`, `cmd`, `prefill_cmd`, `owner_host`, `owner_client_id`,
-        `active_tab_idx`, `active_pane_id`): sanitized/defaulted safely so benign
-        live data (long titles, tabs in commands, Kitty layout options) NEVER
-        bricks a workspace while all control/line-break characters (including
-        U+2028/U+2029) are stripped.
-  - `build_kitty_session()` and `build_reattach_session()` construct
-    `kitty.session.Session` programmatically using `list[str]` argv (never
-    `parse_session` text!), completely eliminating `splitlines()` injection AND
-    Kitty's `$VAR` environment expansion/exfiltration.
-  - `build_managed_pane_launch_args()` is the single shared argv builder used by
-    workspace restore, `kitten.py`, and `ctl_server.py`.
+      * Presentation fields: TOTAL sanitizers (never raise on Infinity/NaN/wrong
+        types/lone surrogates/long strings).
+  - Programmatic `kitty.session.Session` builder using `list[str]` argv and
+    single-token `--opt=<val>` arguments eliminates `splitlines()` injection,
+    `$VAR` expansion, AND Kitty's `@selection`/`@first-line-on-screen` argv
+    substitution!
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import secrets
@@ -45,7 +38,6 @@ PYTHON_BIN = (
 )
 
 WS_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
-# Allows standard Kitty layouts with optional Kitty layout options (e.g. `tall:bias=50;full_size=1`)
 LAYOUT_NAME_RE = re.compile(
     r'(splits|stack|tall|fat|grid|horizontal|vertical)(:[A-Za-z0-9_;=-]{1,96})?'
 )
@@ -57,25 +49,29 @@ class ManifestValidationError(ValueError):
 
 
 def has_control_chars(text: str) -> bool:
-    """Return True if `text` contains any C0, DEL/C1, or Unicode line/paragraph separator."""
+    """Return True if `text` contains C0, DEL/C1, lone surrogates, or Unicode line separators."""
     if not text:
         return False
     for ch in text:
         o = ord(ch)
-        if o < 0x20 or (0x7F <= o <= 0x9F) or ch in ('\u2028', '\u2029'):
+        if o < 0x20 or (0x7F <= o <= 0x9F) or (0xD800 <= o <= 0xDFFF) or ch in ('\u2028', '\u2029'):
             return True
-    # Defensive check: match Python's str.splitlines() separator set exactly
     return len(('a' + text + 'a').splitlines()) > 1
 
 
 def sanitize_display_str(value: Any, *, max_len: int = 256, default: str = '', replace_tabs: bool = True) -> str:
-    """Sanitize a presentation string: remove control/line-break chars and clamp length."""
+    """Total sanitizer: strip control chars, line breaks, and lone surrogates; clamp length."""
     if not isinstance(value, str):
         return default
     s = value.replace('\t', ' ') if replace_tabs else value
     cleaned = ''.join(
         ch for ch in s
-        if not (ord(ch) < 0x20 or (0x7F <= ord(ch) <= 0x9F) or ch in ('\u2028', '\u2029'))
+        if not (
+            ord(ch) < 0x20
+            or (0x7F <= ord(ch) <= 0x9F)
+            or (0xD800 <= ord(ch) <= 0xDFFF)
+            or ch in ('\u2028', '\u2029')
+        )
     )
     cleaned = cleaned.strip()
     if len(cleaned) > max_len:
@@ -84,21 +80,35 @@ def sanitize_display_str(value: Any, *, max_len: int = 256, default: str = '', r
 
 
 def sanitize_cwd(value: Any) -> str:
-    """Sanitize a pane working directory (must start with `/` or `~`, no control chars)."""
+    """Total sanitizer for pane CWD (must be absolute `/` path; ssh.py does not expand `~`)."""
     s = sanitize_display_str(value, max_len=4096, default='', replace_tabs=False)
-    if not s or not (s.startswith('/') or s.startswith('~')):
+    if not s or not s.startswith('/'):
         return ''
     return s
 
 
 def _coerce_int(value: Any, default: int, *, minimum: int = 0) -> int:
+    """Total int coercion (never raises on inf/nan/str/list/dict)."""
     if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
         return default
     try:
         n = int(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
     return n if n >= minimum else default
+
+
+def _coerce_float(value: Any, default: float = 0.0) -> float:
+    """Total float coercion (never raises on inf/nan/str/list/dict)."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        f = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 def _require_int(value: Any, field: str, *, minimum: int = 1) -> int:
@@ -120,33 +130,32 @@ def validate_ws_id(ws_id: Any) -> str:
 
 def sanitize_layout_name(layout_name: Any) -> str:
     s = sanitize_display_str(layout_name, max_len=128, default='')
-    if not s:
-        return 'splits:split_axis=vertical'
-    if LAYOUT_NAME_RE.fullmatch(s) is None:
+    if not s or LAYOUT_NAME_RE.fullmatch(s) is None:
         return 'splits:split_axis=vertical'
     return s
 
 
-def _sanitize_pairs(node: Any, valid_ids: set[int], depth: int = 0) -> Any:
+def _sanitize_pairs(node: Any, valid_ids: set[int], seen_leaves: set[int], depth: int = 0) -> Any:
     if depth > 64 or node is None or isinstance(node, bool):
         return None
     if isinstance(node, int):
-        return node if node in valid_ids else None
+        if node in valid_ids and node not in seen_leaves:
+            seen_leaves.add(node)
+            return node
+        return None
     if not isinstance(node, dict):
         return None
-    one = _sanitize_pairs(node.get('one'), valid_ids, depth + 1) if 'one' in node else None
-    two = _sanitize_pairs(node.get('two'), valid_ids, depth + 1) if 'two' in node else None
+    one = _sanitize_pairs(node.get('one'), valid_ids, seen_leaves, depth + 1) if 'one' in node else None
+    two = _sanitize_pairs(node.get('two'), valid_ids, seen_leaves, depth + 1) if 'two' in node else None
     if one is not None and two is not None:
         out: dict[str, Any] = {
             'horizontal': bool(node.get('horizontal', False)),
             'one': one,
             'two': two,
         }
-        b = node.get('bias')
-        if not isinstance(b, bool) and isinstance(b, (int, float)):
-            bf = float(b)
-            if 0.05 <= bf <= 0.95:
-                out['bias'] = bf
+        bf = _coerce_float(node.get('bias'), -1.0)
+        if 0.05 <= bf <= 0.95:
+            out['bias'] = bf
         return out
     return one if one is not None else two
 
@@ -158,7 +167,8 @@ def _rebuild_layout_state(raw_lstate: Any, pane_ids: list[int], active_pid: int)
     if not isinstance(raw_lstate, dict):
         return default_single_pane_layout(eff_active)
 
-    sanitized_pairs = _sanitize_pairs(raw_lstate.get('pairs'), valid_ids)
+    seen_leaves: set[int] = set()
+    sanitized_pairs = _sanitize_pairs(raw_lstate.get('pairs'), valid_ids, seen_leaves)
     pairs = normalize_pairs_root(sanitized_pairs, pane_ids)
 
     raw_opts = raw_lstate.get('opts')
@@ -189,11 +199,10 @@ def _rebuild_layout_state(raw_lstate: Any, pane_ids: list[int], active_pid: int)
 
 
 def validate_manifest(ws_data: Any) -> dict[str, Any]:
-    """Validate identity fields and sanitize presentation fields of a workspace manifest.
+    """Validate identity fields and totally sanitize presentation fields of a workspace manifest.
 
-    Raises `ManifestValidationError` ONLY for invalid identity/structural fields
-    (non-dict, invalid `id`, invalid `shpool_session`, non-int/duplicate `pane.id`).
-    Presentation fields are sanitized safely so live workspaces are never bricked.
+    Drops pane-less tabs and guarantees >=1 valid tab/pane (raises
+    `ManifestValidationError` if none survive).
     """
     if not isinstance(ws_data, dict):
         raise ManifestValidationError('manifest must be a JSON object')
@@ -257,10 +266,14 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
                 pane_clean['prefill_cmd'] = prefill_cmd
             panes_out.append(pane_clean)
 
+        # Drop pane-less tabs so Kitty Session never receives a 0-window tab (C-5)
+        if not panes_out:
+            continue
+
         pane_ids = [p['id'] for p in panes_out]
-        default_pid = pane_ids[0] if pane_ids else 1
+        default_pid = pane_ids[0]
         active_pid = _coerce_int(tab.get('active_pane_id'), default_pid, minimum=1)
-        if pane_ids and active_pid not in seen_pids:
+        if active_pid not in seen_pids:
             active_pid = default_pid
         lstate = _rebuild_layout_state(tab.get('layout_state'), pane_ids, active_pid)
 
@@ -272,14 +285,11 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
             'panes': panes_out,
         })
 
-    active_tab_idx = _coerce_int(ws_data.get('active_tab_idx'), 0, minimum=0)
-    if tabs_out:
-        active_tab_idx = min(active_tab_idx, len(tabs_out) - 1)
+    if not tabs_out:
+        raise ManifestValidationError('manifest has no valid tabs with panes')
 
-    updated_at_raw = ws_data.get('updated_at')
-    updated_at = 0.0
-    if not isinstance(updated_at_raw, bool) and isinstance(updated_at_raw, (int, float)):
-        updated_at = float(updated_at_raw)
+    active_tab_idx = min(_coerce_int(ws_data.get('active_tab_idx'), 0, minimum=0), len(tabs_out) - 1)
+    updated_at = _coerce_float(ws_data.get('updated_at'), 0.0)
 
     out: dict[str, Any] = {
         'version': version,
@@ -301,7 +311,7 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
 
 
 def sanitize_workspace_list_row(item: Any) -> dict[str, Any] | None:
-    """Validate/sanitize a summary row returned by `list_workspaces` (prevents TUI escape injection)."""
+    """Total sanitizer for summary rows returned by `list_workspaces` (matches helper schema)."""
     if not isinstance(item, dict):
         return None
     try:
@@ -309,21 +319,25 @@ def sanitize_workspace_list_row(item: Any) -> dict[str, Any] | None:
     except ManifestValidationError:
         return None
     clean_tabs: list[dict[str, Any]] = []
-    for t in (item.get('tabs') or []):
-        if not isinstance(t, dict):
-            continue
-        clean_tabs.append({
-            'title': sanitize_display_str(t.get('title'), max_len=256, default=''),
-            'cwd': sanitize_cwd(t.get('cwd')),
-            'panes': _coerce_int(t.get('panes'), 0, minimum=0),
-        })
+    raw_tabs = item.get('tabs')
+    if isinstance(raw_tabs, list):
+        for idx, t in enumerate(raw_tabs[:256]):
+            if not isinstance(t, dict):
+                continue
+            p_cnt = _coerce_int(t.get('panes_count', t.get('panes')), 1, minimum=0)
+            clean_tabs.append({
+                'idx': _coerce_int(t.get('idx'), idx, minimum=0),
+                'title': sanitize_display_str(t.get('title'), max_len=256, default=''),
+                'cwd': sanitize_cwd(t.get('cwd')),
+                'panes_count': p_cnt,
+            })
     return {
         'id': ws_id,
         'name': sanitize_display_str(item.get('name'), max_len=128, default=ws_id),
         'owner_client_id': sanitize_display_str(item.get('owner_client_id'), max_len=128, default=''),
         'owner_host': sanitize_display_str(item.get('owner_host'), max_len=128, default=''),
         'generation': _coerce_int(item.get('generation'), 0, minimum=0),
-        'updated_at': float(item.get('updated_at') or 0.0) if not isinstance(item.get('updated_at'), bool) else 0.0,
+        'updated_at': _coerce_float(item.get('updated_at'), 0.0),
         'tabs_count': _coerce_int(item.get('tabs_count'), len(clean_tabs), minimum=0),
         'panes_count': _coerce_int(item.get('panes_count'), 0, minimum=0),
         'live_panes': _coerce_int(item.get('live_panes'), 0, minimum=0),
@@ -455,7 +469,10 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
         for p in (t.get('panes') or [])
     )
     if not any_live:
-        if tabs_in and (tabs_in[0].get('panes') or []):
+        non_empty = [t for t in tabs_in if (t.get('panes') or [])]
+        if non_empty:
+            ws['tabs'] = non_empty
+            ws['active_tab_idx'] = min(_coerce_int(ws.get('active_tab_idx'), 0), len(non_empty) - 1)
             ws['_resurrecting'] = True
             return ws
         seq = max(1, int(ws.get('next_pane_seq') or 1))
@@ -465,7 +482,7 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
         return ws
 
     new_tabs: list[dict[str, Any]] = []
-    old_active_tab = int(ws.get('active_tab_idx') or 0)
+    old_active_tab = _coerce_int(ws.get('active_tab_idx'), 0)
     new_active_tab = 0
     for tidx, tab in enumerate(tabs_in):
         panes = [p for p in (tab.get('panes') or []) if p.get('shpool_session') in live_sessions]
@@ -480,7 +497,7 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
             pruned = prune_pairs(lstate.get('pairs'), keep_ids)
             lstate['pairs'] = normalize_pairs_root(pruned, pane_ids)
             groups = [{'id': pid, 'window_ids': [pid]} for pid in pane_ids]
-            active_pid = int(tab.get('active_pane_id') or pane_ids[0])
+            active_pid = _coerce_int(tab.get('active_pane_id'), pane_ids[0], minimum=1)
             if active_pid not in keep_ids:
                 active_pid = pane_ids[0]
             active_g_idx = pane_ids.index(active_pid)
@@ -513,7 +530,7 @@ def prune_dead_panes(ws_data: dict[str, Any], live_sessions: set[str]) -> dict[s
     return ws
 
 
-# --- Single shared managed-pane launch argv builder (B1-3) ---
+# --- Single shared managed-pane launch argv builder (B1-3 / C-4) ---
 
 def build_managed_pane_launch_args(
     host: str,
@@ -534,8 +551,9 @@ def build_managed_pane_launch_args(
 ) -> list[str]:
     """Build Kitty `launch` / `Session.add_window` argv list for a managed `ssh.py` pane.
 
-    Uses `list[str]` (no shell quoting, no `expandvars`), `--dir=<cwd>` (requires
-    leading `/` or `~`), and `--` before the validated host.
+    Every untrusted value is passed in `--flag=<value>` single-token form so
+    Kitty's `kitty.launch._launch` can NEVER substitute `@selection` /
+    `@first-line-on-screen` / `@active-kitty-window-id` placeholders (C-4).
     """
     valid_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(host) else ssh_util.validate_host(host)
     valid_sess = zmx.validate_session_name(session)
@@ -570,23 +588,23 @@ def build_managed_pane_launch_args(
     if clean_pin:
         argv.append(f'--var=pin_icon={clean_pin}')
 
-    # Program & arguments (list argv -> Kitty skips shlex & expandvars)
-    argv.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--session', valid_sess])
+    # Single-token `--flag=<value>` prevents Kitty `@selection` argv substitution (C-4)
+    argv.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, f'--session={valid_sess}'])
     if valid_ws_id:
-        argv.extend(['--ws-id', valid_ws_id])
+        argv.append(f'--ws-id={valid_ws_id}')
     if clean_cid:
-        argv.extend(['--client-id', clean_cid])
+        argv.append(f'--client-id={clean_cid}')
     if clean_cwd:
         argv.append(f'--dir={clean_cwd}')
     if clean_resurrect:
-        argv.extend(['--resurrect-cmd', clean_resurrect])
+        argv.append(f'--resurrect-cmd={clean_resurrect}')
     elif clean_prefill:
-        argv.extend(['--prefill-cmd', clean_prefill])
+        argv.append(f'--prefill-cmd={clean_prefill}')
     argv.extend(['--', valid_host])
     return argv
 
 
-# --- Programmatic Kitty Session builders (ZERO text parsing, ZERO env expansion) ---
+# --- Programmatic Kitty Session builders ---
 
 def build_kitty_session_spec(
     host: str,
@@ -681,7 +699,7 @@ def build_reattach_session_spec(
     new_owner_host: str,
     os_wid: int,
 ) -> dict[str, Any]:
-    """Return a structured, injection-proof spec for the 'Taken over' placeholder tab."""
+    """Return a structured, injection-proof spec for the 'Taken over' placeholder tab (named `--opt=` args)."""
     valid_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(host) else ssh_util.validate_host(host)
     valid_ws_id = validate_ws_id(ws_id)
     clean_ws_name = sanitize_display_str(ws_name, max_len=128, default=valid_ws_id)
@@ -693,11 +711,11 @@ def build_reattach_session_spec(
         f'--var=shpool_ws_name={clean_ws_name}',
         PYTHON_BIN,
         REATTACH_SCRIPT,
-        valid_host,
-        valid_ws_id,
-        clean_ws_name,
-        clean_owner,
-        str(int(os_wid)),
+        f'--host={valid_host}',
+        f'--ws-id={valid_ws_id}',
+        f'--ws-name={clean_ws_name}',
+        f'--owner={clean_owner}',
+        f'--os-wid={int(os_wid)}',
     ]
     return {
         'host': valid_host,
