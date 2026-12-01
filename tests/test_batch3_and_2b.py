@@ -790,7 +790,8 @@ class TestBatch3P1Fixes(unittest.TestCase):
         self.assertFalse(after['ok'])
         self.assertEqual(after['session_cwds'], {'s1': '/work'})
 
-        # hooks/kitty_agent_hook.py: _has_blocking_background_work & PreToolUse returns {}
+        # hooks/kitty_agent_hook.py: _has_blocking_background_work & PreToolUse returns {"decision":"allow"}
+        # (emitting {} causes pretoolhook to treat empty decision/allowTool=false as deny; "allow" is neutral)
         hook_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'hooks', 'kitty_agent_hook.py')
         spec = importlib.util.spec_from_file_location('kitty_agent_hook_test', hook_path)
         mod = importlib.util.module_from_spec(spec)
@@ -804,7 +805,7 @@ class TestBatch3P1Fixes(unittest.TestCase):
              mock.patch.object(mod, '_dispatch_status'):
             rc_hook = mod.main()
         self.assertEqual(rc_hook, 0)
-        self.assertEqual(json.loads(buf_out.getvalue().strip()), {})
+        self.assertEqual(json.loads(buf_out.getvalue().strip()), {'decision': 'allow'})
 
         # tab_bar.py: no duplicate OS/CWD probe threads remain, and SESS_IDLE clears stale 'running'
         tb_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'tab_bar.py')
