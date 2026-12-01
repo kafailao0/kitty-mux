@@ -20,10 +20,11 @@ if status is-interactive
         printf '\e]1337;SetUserVar=%s=%s\e\\' "$key" "$b64"
     end
 
+    set -g __kitty_hostname (hostname -f 2>/dev/null; or hostname)
+
     function __kitty_report_osc7
-        set -l host (hostname -f 2>/dev/null; or hostname)
         set -l encoded (string escape --style=url -- "$PWD" | string replace -a '%2F' '/')
-        printf '\e]7;file://%s%s\e\\' "$host" "$encoded"
+        printf '\e]7;file://%s%s\e\\' "$__kitty_hostname" "$encoded"
     end
 
     function __kitty_report_mux_context

@@ -134,7 +134,90 @@ def _strip_toml_comment(line: str) -> str:
     return line
 
 
+def _split_toml_top_level(s: str, sep: str) -> list[str]:
+    """Split ``s`` by single-char ``sep`` outside quotes, brackets, and braces."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    depth = 0
+    for ch in s:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_quote == '"' and ch == '\\':
+            cur.append(ch)
+            escaped = True
+            continue
+        if in_quote is not None:
+            cur.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            cur.append(ch)
+        elif ch in ('[', '{'):
+            depth += 1
+            cur.append(ch)
+        elif ch in (']', '}'):
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append(''.join(cur))
+    return parts
+
+
+def _toml_bracket_delta(s: str) -> int:
+    """Return net ``[``/``{`` minus ``]``/``}`` nesting depth outside quoted strings."""
+    in_quote: str | None = None
+    escaped = False
+    delta = 0
+    for ch in s:
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == '\\':
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in ('[', '{'):
+            delta += 1
+        elif ch in (']', '}'):
+            delta -= 1
+    return delta
+
+
+def _unquote_toml_string(s: str) -> str:
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        # TOML literal strings have NO backslash escaping
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        import json as _json
+        with suppress(Exception):
+            val = _json.loads(s)
+            if isinstance(val, str):
+                return val
+        with suppress(Exception):
+            val = ast.literal_eval(s)
+            if isinstance(val, str):
+                return val
+        return s[1:-1]
+    return s
+
+
 def _parse_toml_value(raw: str) -> Any:
+    """Quote-aware TOML value parser matching stdlib ``tomllib`` for strings, bools, numbers, arrays, inline tables."""
     s = raw.strip()
     if not s:
         return ''
@@ -142,31 +225,40 @@ def _parse_toml_value(raw: str) -> Any:
         return True
     if s == 'false':
         return False
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return _unquote_toml_string(s)
     if s.startswith('[') and s.endswith(']'):
         inner = s[1:-1].strip()
         if not inner:
             return []
-        with suppress(Exception):
-            val = ast.literal_eval(s.replace('true', 'True').replace('false', 'False'))
-            if isinstance(val, list):
-                return val
-        return []
+        items: list[Any] = []
+        for elem in _split_toml_top_level(inner, ','):
+            e = elem.strip()
+            if not e:
+                continue
+            items.append(_parse_toml_value(e))
+        return items
     if s.startswith('{') and s.endswith('}'):
-        with suppress(Exception):
-            # Convert simple inline table `{ a = 1, b = "x" }` if needed
-            out: dict[str, Any] = {}
-            inner = s[1:-1].strip()
-            if not inner:
-                return out
-            for part in inner.split(','):
-                if '=' in part:
-                    k, v = part.split('=', 1)
-                    out[k.strip().strip('"\'')] = _parse_toml_value(v)
+        out: dict[str, Any] = {}
+        inner = s[1:-1].strip()
+        if not inner:
             return out
-        return {}
-    with suppress(Exception):
-        return ast.literal_eval(s)
-    return s.strip('"\'')
+        for part in _split_toml_top_level(inner, ','):
+            p = part.strip()
+            if not p:
+                continue
+            kv = _split_toml_kv(p)
+            if kv is not None:
+                k_raw, v_raw = kv
+                out[_unquote_toml_string(k_raw.strip())] = _parse_toml_value(v_raw)
+        return out
+    # Integers / floats (TOML allows underscore digit separators)
+    num_clean = s.replace('_', '')
+    with suppress(ValueError):
+        return int(num_clean, 0)
+    with suppress(ValueError):
+        return float(num_clean)
+    return _unquote_toml_string(s)
 
 
 def _split_toml_kv(line: str) -> tuple[str, str] | None:
@@ -190,30 +282,82 @@ def _split_toml_kv(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _split_toml_key_path(sec: str) -> list[str]:
+    return [_unquote_toml_string(p.strip()) for p in _split_toml_top_level(sec, '.') if p.strip()]
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
-    """Minimal TOML subset parser for Python < 3.11 (tables, strings, bools, ints, lists)."""
+    """TOML subset parser for Python < 3.11 (tables, [[array_tables]], multi-line arrays, quote-safe values)."""
     root: dict[str, Any] = {}
-    cur = root
-    for raw_line in text.splitlines():
-        line = _strip_toml_comment(raw_line).strip()
+    cur: dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = _strip_toml_comment(lines[i]).strip()
+        i += 1
         if not line:
             continue
-        if line.startswith('[') and line.endswith(']') and not line.startswith('[['):
-            sec = line[1:-1].strip()
-            parts = [p.strip().strip('"\'') for p in re.split(r'\.(?=(?:[^"]*"[^"]*")*[^"]*$)', sec) if p.strip()]
+        if line.startswith('[[') and line.endswith(']]'):
+            parts = _split_toml_key_path(line[2:-2].strip())
+            if not parts:
+                continue
+            parent = root
+            for part in parts[:-1]:
+                nxt = parent.get(part)
+                if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                    parent = nxt[-1]
+                elif isinstance(nxt, dict):
+                    parent = nxt
+                else:
+                    nxt = {}
+                    parent[part] = nxt
+                    parent = nxt
+            arr = parent.get(parts[-1])
+            if not isinstance(arr, list):
+                arr = []
+                parent[parts[-1]] = arr
+            new_tbl: dict[str, Any] = {}
+            arr.append(new_tbl)
+            cur = new_tbl
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            parts = _split_toml_key_path(line[1:-1].strip())
             cur = root
             for part in parts:
                 nxt = cur.get(part)
-                if not isinstance(nxt, dict):
+                if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                    cur = nxt[-1]
+                elif isinstance(nxt, dict):
+                    cur = nxt
+                else:
                     nxt = {}
                     cur[part] = nxt
-                cur = nxt
+                    cur = nxt
             continue
         kv = _split_toml_kv(line)
         if kv is not None:
-            key, val = kv
-            k = key.strip().strip('"\'')
-            cur[k] = _parse_toml_value(val)
+            key_raw, val_raw = kv
+            val_buf = val_raw.strip()
+            depth = _toml_bracket_delta(val_buf)
+            while depth > 0 and i < n:
+                nxt_line = _strip_toml_comment(lines[i]).strip()
+                i += 1
+                if not nxt_line:
+                    continue
+                val_buf = f'{val_buf} {nxt_line}'
+                depth += _toml_bracket_delta(nxt_line)
+            key_parts = _split_toml_key_path(key_raw.strip())
+            if not key_parts:
+                continue
+            target = cur
+            for kp in key_parts[:-1]:
+                nxt = target.get(kp)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    target[kp] = nxt
+                target = nxt
+            target[key_parts[-1]] = _parse_toml_value(val_buf)
     return root
 
 

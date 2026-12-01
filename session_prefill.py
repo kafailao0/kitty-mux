@@ -246,7 +246,9 @@ def _serialize_session_text(boss: Boss, save_args: list[str]) -> str | None:
         from kitty.session import parse_save_as_options_spec_args
 
         opts, _ = parse_save_as_options_spec_args(list(save_args))
-        has_any_ws = bool(registry.all_workspaces())
+        has_any_ws = bool(registry.all_workspaces()) or any(
+            _is_workspace_window(w) for w in getattr(boss, 'all_windows', ()) or ()
+        )
         if not has_any_ws:
             return '\n'.join(boss.serialize_state_as_session(SESSION_FILE, opts))
 
@@ -268,7 +270,7 @@ def _serialize_session_text(boss: Boss, save_args: list[str]) -> str | None:
 
 def _atomic_write_text(path: str, content: str) -> None:
     parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     tmp_path = ''
     try:
         with tempfile.NamedTemporaryFile(

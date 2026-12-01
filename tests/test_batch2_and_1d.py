@@ -290,13 +290,16 @@ class TestBatch1dDeltas(unittest.TestCase):
         self.assertIn('--next-to=id:10', captured_args[-1])
         self.assertEqual(tm.active_tab, bg_tab)
 
-        # 3. kmux_ctl: when KITTY_PID is known, NEVER crosses over to another Kitty instance's socket!
+        # 3. kmux_ctl: live KITTY_PID NEVER crosses over to another Kitty instance's socket (D-4),
+        #    while a dead KITTY_PID (stale env after Kitty restart) falls back to newest socket (E-6c).
         with tempfile.TemporaryDirectory() as td:
             other_sock = os.path.join(td, 'kmux-ctl-99999-local.sock')
             with open(other_sock, 'w', encoding='utf-8') as f:
                 f.write('')
-            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KITTY_PID': '12345', 'KMUX_CTL_SOCK': '', 'XDG_RUNTIME_DIR': ''}):
+            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KITTY_PID': str(os.getpid()), 'KMUX_CTL_SOCK': '', 'XDG_RUNTIME_DIR': ''}):
                 self.assertEqual(kmux_ctl._candidate_ctl_socks(), [])
+            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KITTY_PID': '99999999', 'KMUX_CTL_SOCK': '', 'XDG_RUNTIME_DIR': ''}):
+                self.assertEqual(kmux_ctl._candidate_ctl_socks(), [other_sock])
 
     def test_d5_d6_d7_d8_identity_validation_cwd_reject_idempotent_manifest_and_gc(self) -> None:
         # D-6: invalid session/ws_id in ssh.py argv are rejected (never registered verbatim)

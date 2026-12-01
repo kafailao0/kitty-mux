@@ -25,13 +25,12 @@ REMOTE_ZMX_FIND_SH = (
 
 
 def validate_session_name(name: str | None) -> str:
-    """Validate and return a zmx session name, or raise `ValueError`."""
+    """Validate and return a zmx session name, or raise `ValueError` (rejects leading/trailing whitespace & control chars, E-9)."""
     if not isinstance(name, str):
         raise ValueError('session name must be a string')
-    s = name.strip()
-    if not s or not SESSION_NAME_RE.match(s):
-        raise ValueError(f'invalid zmx session name: {s!r}')
-    return s
+    if not name or not SESSION_NAME_RE.match(name):
+        raise ValueError(f'invalid zmx session name: {name!r}')
+    return name
 
 
 def is_valid_session_name(name: str | None) -> bool:

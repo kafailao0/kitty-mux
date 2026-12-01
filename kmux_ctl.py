@@ -31,7 +31,13 @@ import sys
 from typing import Any
 
 KMUX_CTL_VERSION = '2'
-WS_DIR = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
+
+
+def _workspaces_dir() -> str:
+    override = (os.environ.get('KITTY_MUX_WORKSPACES_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser('~/.local/state/kitty-mux/workspaces')
 
 
 def _find_zmx() -> str:
@@ -65,8 +71,22 @@ def _kitty_state_dir() -> str:
     return os.path.expanduser('~/.local/state/kitty')
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _candidate_ctl_socks() -> list[str]:
-    """Return candidate ctl socket paths ordered best-first (newest mtime + int PID, never cross-instance when KITTY_PID known)."""
+    """Return candidate ctl socket paths ordered best-first (newest mtime + int PID, never cross-instance when KITTY_PID is live)."""
     cands: list[str] = []
     seen: set[str] = set()
 
@@ -81,16 +101,20 @@ def _candidate_ctl_socks() -> list[str]:
     runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or (f'/run/user/{os.getuid()}' if sys.platform.startswith('linux') else '')
     if runtime_dir:
         _add(os.path.join(runtime_dir, 'kmux-ctl.sock'))
+    # P1-2: Per-user 0700 ctl socket directory (used by ssh.py RemoteForward)
+    _add(os.path.expanduser('~/.local/state/kitty-mux/ctl/kmux-ctl.sock'))
 
-    # Local Kitty fallback: when KITTY_PID / KITTY_LISTEN_ON identifies our instance,
+    # Local Kitty fallback: when KITTY_PID / KITTY_LISTEN_ON identifies a LIVE Kitty instance,
     # NEVER silently fall through to another Kitty instance's socket (D-4).
+    # If that PID has exited (e.g. local zmx shell after Kitty restart), treat the env as stale
+    # and fall through to the newest-mtime local socket (E-6c).
     kitty_state = _kitty_state_dir()
     kpid = (os.environ.get('KITTY_PID') or '').strip()
     if not kpid.isdigit():
         import re as _re
         m = _re.search(r'kitty-(\d+)$', os.environ.get('KITTY_LISTEN_ON', ''))
         kpid = m.group(1) if m else ''
-    if kpid.isdigit():
+    if kpid.isdigit() and _pid_alive(int(kpid)):
         _add(os.path.join(kitty_state, f'kmux-ctl-{kpid}-local.sock'))
         return cands
 
@@ -122,7 +146,7 @@ def _default_ctl_sock() -> str:
     return os.path.join(runtime_dir, 'kmux-ctl.sock')
 
 
-def _rpc_call(req: dict[str, Any], timeout: float = 10.0, sock_path: str = '') -> dict[str, Any]:
+def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -> dict[str, Any]:
     paths_list = [sock_path] if sock_path else _candidate_ctl_socks()
     if not paths_list:
         return {'ok': False, 'error': f'kmux-ctl socket not found ({_default_ctl_sock()})'}
@@ -279,8 +303,9 @@ def cmd_ls(args: argparse.Namespace) -> int:
             cur_ws = parts[1]
 
     rows: list[dict[str, Any]] = []
-    if os.path.isdir(WS_DIR):
-        for p in sorted(glob.glob(os.path.join(WS_DIR, '*.json'))):
+    ws_dir = _workspaces_dir()
+    if os.path.isdir(ws_dir):
+        for p in sorted(glob.glob(os.path.join(ws_dir, '*.json'))):
             try:
                 with open(p, encoding='utf-8') as f:
                     d = json.load(f)
@@ -432,7 +457,7 @@ def cmd_new_tab(args: argparse.Namespace) -> int:
         'dont_take_focus': bool(args.dont_take_focus),
         'wait': bool(args.wait),
     }
-    timeout = 3600.0 if args.wait else 10.0
+    timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
 
@@ -450,7 +475,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         'dont_take_focus': bool(args.dont_take_focus),
         'wait': bool(args.wait),
     }
-    timeout = 3600.0 if args.wait else 10.0
+    timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
 
@@ -463,7 +488,7 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         'env': _parse_env_pairs(args.env),
         'wait': bool(args.wait),
     }
-    timeout = 3600.0 if args.wait else 10.0
+    timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
 

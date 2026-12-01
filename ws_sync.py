@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait as cf_wait
 from contextlib import suppress
 import json
 import os
@@ -82,6 +83,8 @@ class _WsSyncStore:
         self.slots: dict[tuple[str, str], _SaveSlot] = {}
         self.pending_reattach: dict[tuple[str, str], _ReattachEntry] = {}
         self.reattach_group_os_wids: dict[int, int] = {}
+        self.reattach_reused_startup_win: bool = False
+        self.startup_loaded: bool = False
         self.reattach_initialized: bool = False
 
 
@@ -200,6 +203,8 @@ def _apply_save_result_on_main(
     ok: bool,
     data: dict[str, Any],
     err: str,
+    *,
+    clear_inflight: bool = True,
 ) -> bool:
     key = _ws_key(host, ws_id)
     loc = registry.find_workspace(host, ws_id)
@@ -209,8 +214,11 @@ def _apply_save_result_on_main(
     if ok:
         with _LOCK:
             slot = _slot_for_locked(host, ws_id)
-            slot.inflight = False
+            if clear_inflight:
+                slot.inflight = False
             slot.last_saved_sig = sig
+            slot.dirty = False
+            slot.first_dirty_at = 0.0
             slot.consecutive_failures = 0
             slot.backoff_until = 0.0
         if os_wid is not None and sname:
@@ -242,7 +250,8 @@ def _apply_save_result_on_main(
             registry.update_workspace_rev(os_wid, data['rev'], session_name=sname)
         with _LOCK:
             slot = _slot_for_locked(host, ws_id)
-            slot.inflight = False
+            if clear_inflight:
+                slot.inflight = False
             slot.dirty = True
             if slot.first_dirty_at <= 0:
                 slot.first_dirty_at = now
@@ -253,7 +262,8 @@ def _apply_save_result_on_main(
     # Transient failure: DO NOT record last_saved_sig; retry with exponential backoff (P0-6)
     with _LOCK:
         slot = _slot_for_locked(host, ws_id)
-        slot.inflight = False
+        if clear_inflight:
+            slot.inflight = False
         slot.dirty = True
         if slot.first_dirty_at <= 0:
             slot.first_dirty_at = now
@@ -345,7 +355,11 @@ def flush_workspace_save(
     session_name: str | None = None,
     timeout: float = 4.0,
 ) -> bool:
-    """Synchronously serialize and save one workspace (used before detach / move / quit)."""
+    """Synchronously serialize and save one workspace (used before detach / move / quit).
+
+    Preserves any unrelated async ``slot.inflight`` flag (E-5c) and performs a
+    single immediate retry on ``stale_rev`` so final detach/quit state is not lost.
+    """
     if boss is None:
         return False
     from . import mux as shpool_mux
@@ -369,20 +383,125 @@ def flush_workspace_save(
         if sig == slot.last_saved_sig and not slot.dirty and slot.consecutive_failures == 0:
             return True
     ok, data, err = shpool_mux.save_workspace(host, payload, client_id, timeout=timeout, batch_mode=True)
-    return _apply_save_result_on_main(boss, host, ws_id, sig, ok, data, err)
+    res = _apply_save_result_on_main(
+        boss, host, ws_id, sig, ok, data, err, clear_inflight=False
+    )
+    if not res and err == 'stale_rev':
+        # Local rev was updated from server response; re-serialize and retry once.
+        meta2 = registry.get_os_window_workspace(os_wid, session_name=session_name)
+        if meta2 and not meta2.get('detached'):
+            payload2 = shpool_mux.serialize_tab_manager_to_workspace(tm, meta2)
+            if payload2 is not None:
+                sig2 = compute_payload_sig(payload2)
+                ok2, data2, err2 = shpool_mux.save_workspace(
+                    host, payload2, client_id, timeout=timeout, batch_mode=True
+                )
+                return _apply_save_result_on_main(
+                    boss, host, ws_id, sig2, ok2, data2, err2, clear_inflight=False
+                )
+    return res
 
 
 def flush_all_saves(boss: Any, *, timeout: float = 3.0) -> int:
-    """Synchronously flush all attached workspaces (called on Kitty ``on_quit``)."""
+    """Synchronously flush all attached workspaces concurrently within a single deadline (E-5c)."""
     if boss is None:
         return 0
-    flushed = 0
+    from . import mux as shpool_mux
+
+    # Phase 1 (main thread): serialize all dirty / unsaved attached workspaces.
+    jobs: list[tuple[int, str, str, str, str, dict[str, Any], str]] = []
+    already_clean = 0
     for (os_wid, sname), meta in list(registry.all_workspaces().items()):
         if meta.get('detached'):
             continue
+        tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid)
+        if tm is None:
+            continue
+        payload = None
         with suppress(Exception):
-            if flush_workspace_save(boss, os_wid, session_name=sname, timeout=timeout):
+            payload = shpool_mux.serialize_tab_manager_to_workspace(tm, meta)
+        if payload is None:
+            continue
+        host = str(meta.get('host') or '')
+        ws_id = str(meta.get('ws_id') or '')
+        client_id = str(meta.get('client_id') or '')
+        sig = compute_payload_sig(payload)
+        with _LOCK:
+            slot = _slot_for_locked(host, ws_id)
+            if sig == slot.last_saved_sig and not slot.dirty and slot.consecutive_failures == 0:
+                already_clean += 1
+                continue
+        jobs.append((os_wid, sname, host, ws_id, client_id, payload, sig))
+
+    if not jobs:
+        return already_clean
+
+    # Phase 2 (bounded thread pool): run SSH saves concurrently under ONE shared deadline.
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    flushed = already_clean
+    stale_retries: list[tuple[int, str, str, str, str]] = []
+
+    pool = ThreadPoolExecutor(max_workers=min(8, len(jobs)), thread_name_prefix='kitty-mux-flush')
+    try:
+        fut_map = {}
+        for job in jobs:
+            os_wid, sname, host, ws_id, client_id, payload, sig = job
+            rem = max(0.5, deadline - time.monotonic())
+            fut = pool.submit(
+                shpool_mux.save_workspace, host, payload, client_id, timeout=rem, batch_mode=True
+            )
+            fut_map[fut] = job
+
+        rem_wait = max(0.0, deadline - time.monotonic())
+        done, _not_done = cf_wait(fut_map.keys(), timeout=rem_wait)
+        for fut in done:
+            os_wid, sname, host, ws_id, client_id, _payload, sig = fut_map[fut]
+            try:
+                ok, data, err = fut.result()
+            except Exception as exc:
+                ok, data, err = False, {}, str(exc)
+            applied = _apply_save_result_on_main(
+                boss, host, ws_id, sig, ok, data, err, clear_inflight=False
+            )
+            if applied:
                 flushed += 1
+            elif err == 'stale_rev':
+                stale_retries.append((os_wid, sname, host, ws_id, client_id))
+
+        # Optional single stale_rev retry if time remains before deadline.
+        if stale_retries and time.monotonic() < deadline - 0.15:
+            retry_map = {}
+            for os_wid, sname, host, ws_id, client_id in stale_retries:
+                meta2 = registry.get_os_window_workspace(os_wid, session_name=sname)
+                tm2 = (getattr(boss, 'os_window_map', None) or {}).get(os_wid)
+                if not meta2 or meta2.get('detached') or tm2 is None:
+                    continue
+                payload2 = None
+                with suppress(Exception):
+                    payload2 = shpool_mux.serialize_tab_manager_to_workspace(tm2, meta2)
+                if payload2 is None:
+                    continue
+                sig2 = compute_payload_sig(payload2)
+                rem2 = max(0.3, deadline - time.monotonic())
+                fut2 = pool.submit(
+                    shpool_mux.save_workspace, host, payload2, client_id, timeout=rem2, batch_mode=True
+                )
+                retry_map[fut2] = (host, ws_id, sig2)
+            if retry_map:
+                done2, _ = cf_wait(retry_map.keys(), timeout=max(0.0, deadline - time.monotonic()))
+                for fut2 in done2:
+                    host, ws_id, sig2 = retry_map[fut2]
+                    try:
+                        ok2, data2, err2 = fut2.result()
+                    except Exception as exc:
+                        ok2, data2, err2 = False, {}, str(exc)
+                    if _apply_save_result_on_main(
+                        boss, host, ws_id, sig2, ok2, data2, err2, clear_inflight=False
+                    ):
+                        flushed += 1
+    finally:
+        # Never block past the quit deadline waiting for hung SSH sockets.
+        pool.shutdown(wait=False)
     return flushed
 
 
@@ -420,6 +539,32 @@ def _write_desired_open_workspaces(rows: list[dict[str, Any]]) -> None:
     )
 
 
+def load_startup_desired_set() -> int:
+    """Synchronously seed ``pending_reattach`` from disk on Kitty startup (E-5a).
+
+    Must be called from ``watcher.on_load`` BEFORE any register/unregister event
+    can call ``save_desired_open_workspaces()``, so previously-open workspaces
+    are never wiped before the 1.0 s auto-reattach timer fires.
+    """
+    with _LOCK:
+        if _STORE.startup_loaded:
+            return len(_STORE.pending_reattach)
+        _STORE.startup_loaded = True
+        rows = _read_desired_open_workspaces()
+        for row in rows:
+            key = _ws_key(row['host'], row['ws_id'])
+            if registry.find_workspace(row['host'], row['ws_id']) is not None:
+                continue
+            if key not in _STORE.pending_reattach:
+                _STORE.pending_reattach[key] = _ReattachEntry(
+                    host=row['host'],
+                    ws_id=row['ws_id'],
+                    ws_name=row['ws_name'],
+                    os_window_group=row['os_window_group'],
+                )
+        return len(_STORE.pending_reattach)
+
+
 def save_desired_open_workspaces() -> list[dict[str, Any]]:
     """Persist the durable desired set = currently open attached workspaces UNION pending auto-reattach."""
     items: list[dict[str, Any]] = []
@@ -439,6 +584,7 @@ def save_desired_open_workspaces() -> list[dict[str, Any]]:
             'os_window_group': int(os_wid),
         })
     with _LOCK:
+        need_disk_union = not _STORE.startup_loaded and not _STORE.reattach_initialized
         for entry in _STORE.pending_reattach.values():
             key = (entry.host, entry.ws_id)
             if key in seen:
@@ -450,27 +596,25 @@ def save_desired_open_workspaces() -> list[dict[str, Any]]:
                 'ws_name': entry.ws_name,
                 'os_window_group': entry.os_window_group,
             })
+    if need_disk_union:
+        # Defensive guard (E-5a): if called before startup load/reattach ran, preserve disk entries.
+        for row in _read_desired_open_workspaces():
+            key = (row['host'], row['ws_id'])
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(row)
     _write_desired_open_workspaces(items)
     return items
 
 
 def begin_startup_auto_reattach(boss: Any) -> int:
     """Load the durable desired set into pending auto-reattach (WITHOUT deleting the file, P0-6)."""
+    load_startup_desired_set()
     with _LOCK:
         if _STORE.reattach_initialized:
             return len(_STORE.pending_reattach)
         _STORE.reattach_initialized = True
-        rows = _read_desired_open_workspaces()
-        for row in rows:
-            key = _ws_key(row['host'], row['ws_id'])
-            if registry.find_workspace(row['host'], row['ws_id']) is not None:
-                continue
-            _STORE.pending_reattach[key] = _ReattachEntry(
-                host=row['host'],
-                ws_id=row['ws_id'],
-                ws_name=row['ws_name'],
-                os_window_group=row['os_window_group'],
-            )
     process_auto_reattach_tick(boss)
     with _LOCK:
         return len(_STORE.pending_reattach)
@@ -536,15 +680,20 @@ def process_auto_reattach_tick(boss: Any, *, now: float | None = None) -> int:
                         _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
                         return
                     target_os_wid: int | None = None
+                    claimed_startup_win = False
                     with _LOCK:
                         if ent.os_window_group and ent.os_window_group in _STORE.reattach_group_os_wids:
                             cand = _STORE.reattach_group_os_wids[ent.os_window_group]
                             if cand in (getattr(boss, 'os_window_map', None) or {}):
                                 target_os_wid = cand
-                    if target_os_wid is None:
-                        active_tm = getattr(boss, 'active_tab_manager', None)
-                        if active_tm is not None:
-                            target_os_wid = getattr(active_tm, 'os_window_id', None)
+                        elif not _STORE.reattach_reused_startup_win:
+                            active_tm = getattr(boss, 'active_tab_manager', None)
+                            if active_tm is not None:
+                                awid = getattr(active_tm, 'os_window_id', None)
+                                if awid is not None:
+                                    target_os_wid = awid
+                                    _STORE.reattach_reused_startup_win = True
+                                    claimed_startup_win = True
 
                     if target_os_wid is not None:
                         opened_ok = shpool_mux.open_workspace_in_os_window(
@@ -557,6 +706,9 @@ def process_auto_reattach_tick(boss: Any, *, now: float | None = None) -> int:
                             owner_host=owner_host,
                         )
                         new_owid: int | None = target_os_wid if opened_ok else None
+                        if not opened_ok and claimed_startup_win:
+                            with _LOCK:
+                                _STORE.reattach_reused_startup_win = False
                     else:
                         new_owid = shpool_mux.open_workspace_in_new_os_window(
                             boss,
@@ -626,4 +778,6 @@ def reset_for_tests() -> None:
         _STORE.slots.clear()
         _STORE.pending_reattach.clear()
         _STORE.reattach_group_os_wids.clear()
+        _STORE.reattach_reused_startup_win = False
+        _STORE.startup_loaded = False
         _STORE.reattach_initialized = False

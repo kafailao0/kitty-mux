@@ -122,25 +122,21 @@ def _detect_local_os_icon() -> str:
 
 ICON_LOCAL = _detect_local_os_icon()
 
-_REMOTE_OS_CACHE: dict[str, str] = globals().get('_REMOTE_OS_CACHE', {})
-_REMOTE_OS_INFLIGHT: set[str] = globals().get('_REMOTE_OS_INFLIGHT', set())
-_REMOTE_OS_LOCK = threading.Lock()
-_REMOTE_SESS_CWD_CACHE: dict[str, tuple[float, dict[str, str]]] = globals().get('_REMOTE_SESS_CWD_CACHE', {})
-_REMOTE_SESS_CMD_CACHE: dict[str, dict[str, tuple[str, str]]] = globals().get('_REMOTE_SESS_CMD_CACHE', {})
-_REMOTE_SESS_CWD_INFLIGHT: set[str] = globals().get('_REMOTE_SESS_CWD_INFLIGHT', set())
-_REMOTE_SESS_CWD_LOCK = threading.Lock()
-_REMOTE_SESS_CWD_TTL = 10.0
-
 
 def get_cached_session_cwds(host: str) -> dict[str, str]:
-    with _REMOTE_SESS_CWD_LOCK:
-        entry = _REMOTE_SESS_CWD_CACHE.get(host)
-        return dict(entry[1]) if entry is not None else {}
+    """Compatibility shim for external plugins: telemetry.py is the single source of truth (P1-3)."""
+    metrics = telemetry.get_host_telemetry(host)
+    if isinstance(metrics, dict) and isinstance(metrics.get('session_cwds'), dict):
+        return dict(metrics['session_cwds'])
+    return {}
 
 
 def get_cached_session_cmds(host: str) -> dict[str, tuple[str, str]]:
-    with _REMOTE_SESS_CWD_LOCK:
-        return dict(_REMOTE_SESS_CMD_CACHE.get(host) or {})
+    """Compatibility shim: telemetry.py is the single source of truth (P1-3)."""
+    metrics = telemetry.get_host_telemetry(host)
+    if isinstance(metrics, dict) and isinstance(metrics.get('session_cmds'), dict):
+        return dict(metrics['session_cmds'])
+    return {}
 
 ICON_ZOOM = '\U000f004c'     # 󰁌
 ICON_BELL = '\U000f009a'     # 󰂚
@@ -296,10 +292,6 @@ def _is_local_agent_running(window: Any) -> bool:
 def _remote_session_cmd(host: str, sess: str) -> tuple[str, str] | None:
     if not host or not sess:
         return None
-    with _REMOTE_SESS_CWD_LOCK:
-        cached = _REMOTE_SESS_CMD_CACHE.get(host)
-    if cached and sess in cached:
-        return cached[sess]
     metrics = telemetry.get_host_telemetry(host)
     if isinstance(metrics, dict):
         scmds = metrics.get('session_cmds')
@@ -344,6 +336,9 @@ def _effective_agent_status(window: Any) -> str:
     if sess:
         rcmd = _remote_session_cmd(ctx['host'], sess)
         if rcmd is not None:
+            # SESS_IDLE sentinel ('', ''): shell has no foreground agent process (P0-9 / P1-3)
+            if not rcmd[0] and not rcmd[1]:
+                return ''
             agent_cmds = {str(c) for c in (_sb_cfg().get('agent_commands') or ()) if c}
             if agent_cmds:
                 if _is_remote_agent_cmd(rcmd[0], rcmd[1], agent_cmds):
@@ -451,30 +446,18 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
             if (uv_w.get('notify_suppress') or '').strip() == '1':
                 notify_suppress = True
 
+            # P1-3: Pure read-only rendering — watcher.py clears alerts/user_vars on focus/tick.
             st = _effective_agent_status(w)
             if _in_shpool_attach_grace(w):
-                if getattr(w, 'needs_attention', False):
-                    with suppress(Exception):
-                        w.needs_attention = False
-                telemetry.clear_notification(w.id)
-                if st in ('done', 'error'):
-                    uv = getattr(w, 'user_vars', None)
-                    if isinstance(uv, dict):
-                        uv['agent_status'] = 'idle'
-                    st = 'idle'
-                if st in AGENT_ICONS:
-                    agent_icons.append(AGENT_ICONS[st])
+                eff_st = 'idle' if st in ('done', 'error') else st
+                if eff_st in AGENT_ICONS:
+                    agent_icons.append(AGENT_ICONS[eff_st])
                 continue
             if st in AGENT_ICONS:
                 agent_icons.append(AGENT_ICONS[st])
             if st in ('done', 'needs_input', 'error'):
                 has_alert_agent = True
-            if st == 'running':
-                if getattr(w, 'needs_attention', False):
-                    with suppress(Exception):
-                        w.needs_attention = False
-                telemetry.clear_notification(w.id)
-            else:
+            if st != 'running':
                 if getattr(w, 'needs_attention', False):
                     has_bell = True
                 if telemetry.get_notification(w.id) is not None:
@@ -598,174 +581,8 @@ def _draw_twotone_pill(
     _draw_seg(screen, RIGHT_CAP, right_bg, bar_bg, bold=False)
 
 
-def _schedule_tab_bar_redraw() -> None:
-    mux_plugins.mark_tab_bars_dirty()
-
-
-def _probe_remote_os_async(host: str) -> None:
-    if not host or host == 'local':
-        return
-    with _REMOTE_OS_LOCK:
-        if host in _REMOTE_OS_CACHE or host in _REMOTE_OS_INFLIGHT:
-            return
-        _REMOTE_OS_INFLIGHT.add(host)
-
-    def _worker() -> None:
-        from kitty_mux import ssh_util
-        os_id = ''
-        try:
-            argv = ssh_util.ssh_argv(
-                host,
-                'sh -c \'os_id=""; [ -r /etc/os-release ] && os_id=$(awk -F= "/^ID=/{gsub(/[^a-zA-Z0-9._-]/, \\"\\", \\$2); print tolower(\\$2); exit}" /etc/os-release 2>/dev/null); [ -z "$os_id" ] && os_id=$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]"); printf "%s\\n" "$os_id"\'',
-                stdin_null=True,
-                disable_tty=True,
-                control_master_no=True,
-                batch_mode=True,
-                connect_timeout=2,
-            )
-            res = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=2.5,
-                check=False,
-            )
-            if res.returncode == 0:
-                os_id = (res.stdout.strip().splitlines()[0] if res.stdout.strip() else '').lower()
-        except Exception:
-            os_id = ''
-        with _REMOTE_OS_LOCK:
-            _REMOTE_OS_INFLIGHT.discard(host)
-            if os_id:
-                _REMOTE_OS_CACHE[host] = os_id
-        if os_id:
-            _schedule_tab_bar_redraw()
-
-    threading.Thread(target=_worker, name=f'kitty-mux-os-probe-{host}', daemon=True).start()
-
-
-def _probe_remote_session_cwds_async(host: str) -> None:
-    if not host or host == 'local':
-        return
-    with _REMOTE_SESS_CWD_LOCK:
-        if host in _REMOTE_SESS_CWD_INFLIGHT:
-            return
-        _REMOTE_SESS_CWD_INFLIGHT.add(host)
-
-    def _worker() -> None:
-        by_pid: dict[str, tuple[int, str]] = {}
-        cmds: dict[str, tuple[str, str]] = {}
-        probe_cmd = (
-            'sh -c \''
-            'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
-            'ZMX=$(command -v zmx 2>/dev/null || true); '
-            'if [ -n "$ZMX" ]; then '
-            '  zout=$("$ZMX" list 2>/dev/null); '
-            '  pairs=""; pids=""; '
-            '  while IFS= read -r line; do '
-            '    s=""; p=""; '
-            '    for tok in $line; do '
-            '      case "$tok" in name=*|session_name=*) s="${tok#*=}" ;; pid=*) p="${tok#pid=}" ;; esac; '
-            '    done; '
-            '    [ -n "$s" ] && [ -n "$p" ] || continue; '
-            '    d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); '
-            '    [ -n "$d" ] && printf "CWD %s %s %s\\n" "$p" "$s" "$d"; '
-            '    pairs="${pairs}${p}=${s} "; pids="${pids:+${pids},}${p}"; '
-            '  done <<EOF\n$zout\nEOF\n'
-            '  if [ -n "$pids" ]; then '
-            '    ps --ppid "$pids" -o ppid=,comm=,args= 2>/dev/null | awk -v pairs="$pairs" "'
-            'BEGIN{n=split(pairs,a,\\" \\"); for(i=1;i<=n;i++){split(a[i],kv,\\"=\\"); if(kv[1]!=\\"\\") map[kv[1]]=kv[2]}} '
-            '{pp=\\$1; if((pp in map) && !(pp in seen)){seen[pp]=1; s=map[pp]; \\$1=\\"\\"; sub(/^ +/,\\"\\"); print \\"CMD \\" s \\" \\" \\$0}}"; '
-            '  fi; '
-            'else '
-            '  for p in /proc/[0-9]*; do '
-            '    [ -O "$p/environ" ] && [ -r "$p/environ" ] || continue; '
-            '    s=$({ tr "\\0" "\\n" < "$p/environ"; } 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
-            '    [ -n "$s" ] || continue; '
-            '    d=$(readlink "$p/cwd" 2>/dev/null || true); '
-            '    [ -n "$d" ] && printf "CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
-            '  done; '
-            'fi'
-            '\''
-        )
-        from kitty_mux import ssh_util
-        try:
-            argv = ssh_util.ssh_argv(
-                host,
-                probe_cmd,
-                stdin_null=True,
-                disable_tty=True,
-                control_master_no=True,
-                batch_mode=True,
-                connect_timeout=2,
-            )
-            res = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    s_line = line.strip()
-                    if s_line.startswith('CWD '):
-                        parts = s_line[4:].split(None, 2)
-                        if len(parts) == 3:
-                            with suppress(ValueError):
-                                pid = int(parts[0])
-                                sess = parts[1].strip()
-                                cwd = parts[2].strip()
-                                if sess and cwd.startswith('/'):
-                                    prev = by_pid.get(sess)
-                                    if prev is None or pid < prev[0]:
-                                        by_pid[sess] = (pid, cwd)
-                    elif s_line.startswith('CMD '):
-                        cparts = s_line[4:].split(None, 2)
-                        if len(cparts) >= 2:
-                            csess = cparts[0].strip()
-                            ccomm = cparts[1].strip()
-                            cargs = cparts[2].strip() if len(cparts) > 2 else ccomm
-                            if csess and ccomm:
-                                cmds[csess] = (ccomm, cargs)
-        except Exception:
-            pass
-        cwds = {s: d for s, (_, d) in by_pid.items()}
-        changed = False
-        with _REMOTE_SESS_CWD_LOCK:
-            _REMOTE_SESS_CWD_INFLIGHT.discard(host)
-            prev_entry = _REMOTE_SESS_CWD_CACHE.get(host)
-            prev_cwds = dict(prev_entry[1]) if prev_entry is not None else {}
-            if cwds:
-                merged = dict(prev_cwds)
-                merged.update(cwds)
-                changed = merged != prev_cwds
-                _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), merged)
-                _REMOTE_SESS_CMD_CACHE[host] = cmds
-            elif prev_entry is not None:
-                # Keep previous known CWDs on transient SSH hiccup; retry after TTL
-                _REMOTE_SESS_CWD_CACHE[host] = (time.monotonic(), prev_cwds)
-        if changed:
-            _schedule_tab_bar_redraw()
-
-    threading.Thread(target=_worker, name=f'kitty-mux-cwd-probe-{host}', daemon=True).start()
-
-
 def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
-    now = time.monotonic()
-    with _REMOTE_SESS_CWD_LOCK:
-        cached = _REMOTE_SESS_CWD_CACHE.get(host)
-    if cached is not None:
-        ts, cwds = cached
-        if now - ts > _REMOTE_SESS_CWD_TTL:
-            _probe_remote_session_cwds_async(host)
-        found = cwds.get(session)
-        if found:
-            return found
-    else:
-        _probe_remote_session_cwds_async(host)
+    """Read remote session CWD exclusively from telemetry.py (no ad-hoc SSH probe threads, P1-3)."""
     metrics = telemetry.get_host_telemetry(host)
     if metrics and isinstance(metrics.get('session_cwds'), dict):
         found = metrics['session_cwds'].get(session)
@@ -783,11 +600,6 @@ def _remote_host_icon(win: Any, host: str) -> str:
         metrics = telemetry.get_host_telemetry(host)
         if metrics:
             os_id = (metrics.get('os_id') or '').strip().lower()
-    if not os_id:
-        with _REMOTE_OS_LOCK:
-            os_id = _REMOTE_OS_CACHE.get(host, '')
-        if not os_id:
-            _probe_remote_os_async(host)
     if os_id:
         if os_id in REMOTE_OS_ICONS:
             return REMOTE_OS_ICONS[os_id]
@@ -881,60 +693,6 @@ def _metric_style(pct: int | None) -> tuple[int, bool]:
     return (C_TEXT, False)
 
 
-def _ensure_notification_hook() -> None:
-    boss = get_boss()
-    if boss is None:
-        return
-    nm = getattr(boss, 'notification_manager', None)
-    if nm is None or getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 3:
-        return
-    orig = getattr(nm, '_kitty_mux_orig_notify_with_command', None) or nm.notify_with_command
-    nm._kitty_mux_orig_notify_with_command = orig
-
-    def _wrapped(cmd: Any, channel_id: int, *args: Any, **kwargs: Any) -> Any:
-        win = boss.window_id_map.get(channel_id)
-        only_when = getattr(cmd, 'only_when', None)
-        is_always = (only_when == 'always') or (getattr(only_when, 'value', None) == 'always')
-        if (
-            win is not None
-            and not getattr(win, 'is_focused', False)
-            and _in_shpool_attach_grace(win)
-            and not is_always
-        ):
-            return None
-        res = orig(cmd, channel_id, *args, **kwargs)
-        if res is not None:
-            with suppress(Exception):
-                if win is not None and not getattr(win, 'is_focused', False):
-                    uv = getattr(win, 'user_vars', None) or {}
-                    agent_st = (uv.get('agent_status') or '').strip()
-                    if agent_st != 'running' and not _in_shpool_attach_grace(win):
-                        title = getattr(cmd, 'title', '') or 'Notification'
-                        body = getattr(cmd, 'body', '') or ''
-                        telemetry.record_notification(channel_id, title, body, kind='osc99')
-                        for tm in getattr(boss, 'all_tab_managers', ()):
-                            with suppress(Exception):
-                                tm.mark_tab_bar_dirty()
-        return res
-
-    nm.notify_with_command = _wrapped
-    nm._kitty_mux_notify_hook_rev = 3
-
-
-def _clear_focused_tab_alerts(os_window_id: int) -> None:
-    boss = get_boss()
-    if boss is None:
-        return
-    tm = boss.os_window_map.get(os_window_id)
-    if tm is None:
-        return
-    active_tab = getattr(tm, 'active_tab', None)
-    active_win = getattr(active_tab, 'active_window', None) if active_tab is not None else None
-    if active_win is None or not getattr(active_win, 'is_focused', False):
-        return
-    telemetry.clear_tab_alerts(boss, active_tab, fallback_window=active_win, from_draw=True)
-
-
 def _plugin_context(
     os_window_id: int,
     active_win: Any,
@@ -992,27 +750,16 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
     suppressed_win_ids: set[int] = set()
     running = done = blocked = unfocused_blocked = errors = bells = 0
     for w in os_windows:
+        # P1-3: Pure read-only status aggregation — watcher.py handles alert clearing.
         st = _effective_agent_status(w)
         if _in_shpool_attach_grace(w):
             suppressed_win_ids.add(w.id)
-            if getattr(w, 'needs_attention', False):
-                with suppress(Exception):
-                    w.needs_attention = False
-            telemetry.clear_notification(w.id)
             if st == 'running':
                 running += 1
-            elif st in ('done', 'error'):
-                uv = getattr(w, 'user_vars', None)
-                if isinstance(uv, dict):
-                    uv['agent_status'] = 'idle'
             continue
         if st == 'running':
             running += 1
             suppressed_win_ids.add(w.id)
-            if getattr(w, 'needs_attention', False):
-                with suppress(Exception):
-                    w.needs_attention = False
-            telemetry.clear_notification(w.id)
         elif st == 'done':
             done += 1
         elif st == 'needs_input':
@@ -1147,13 +894,8 @@ def draw_tab(
     is_last: bool,
     extra_data: ExtraData,
 ) -> int:
-    if index == 1 and not extra_data.for_layout:
-        _ensure_notification_hook()
-        _clear_focused_tab_alerts(draw_data.os_window_id)
-        boss = get_boss()
-        if boss is not None:
-            mux_state.sync_tab_bar_filter(boss)
-
+    # P1-3: Pure read-only render path — alert clearing, notification hooks, and
+    # tab_bar_filter syncing are owned by watcher.py (on_load / on_focus_change / _periodic_tick).
     bar_bg = _bar_bg(draw_data)
 
     active_win = _active_window_for_os_window(draw_data.os_window_id)

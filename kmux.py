@@ -385,7 +385,10 @@ def _kitty_action(action_args: list[str]) -> tuple[bool, str]:
     cmd = [KITTEN_BIN, '@']
     if target_to:
         cmd.extend(['--to', target_to])
-    cmd.extend(['action', 'kitten', 'kitty_mux/kitten.py', *action_args])
+    # E-1: kitten @ action joins args with spaces and parses via Kitty's shlex-like
+    # key-action parser; quote every arg so empty strings, spaces, and apostrophes round-trip.
+    quoted_args = [shlex.quote(str(a)) for a in action_args]
+    cmd.extend(['action', 'kitten', 'kitty_mux/kitten.py', *quoted_args])
     pass_fds: tuple[int, ...] = ()
     listen_on = target_to or os.environ.get('KITTY_LISTEN_ON', '')
     if listen_on.startswith('fd:'):
@@ -430,12 +433,16 @@ def move_workspace_os_window_in_kitty(
     src_os_wid: int,
     session_name: str,
     target_os_wid: str = 'new',
+    focus_tab_idx: int | None = None,
 ) -> tuple[bool, str]:
     """Move a live workspace's tabs to another OS window without claiming or rebuilding (P0-5)."""
     ok_rc, rc_err = _check_kitty_rc()
     if not ok_rc:
         return (False, rc_err)
-    return _kitty_action(['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new'])
+    args = ['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new']
+    if focus_tab_idx is not None:
+        args.append(str(int(focus_tab_idx)))
+    return _kitty_action(args)
 
 
 def open_workspace_in_kitty(
@@ -453,8 +460,14 @@ def open_workspace_in_kitty(
     if not ok_rc:
         return (False, rc_err)
     if force_move and src_os_wid is not None and session_name:
-        return _kitty_action(['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new'])
-    return _kitty_action(['attach_workspace', host, ws_id, target_os_wid or 'current'])
+        args = ['move_workspace_os_window', str(src_os_wid), session_name, target_os_wid or 'new']
+        if focus_tab_idx is not None:
+            args.append(str(int(focus_tab_idx)))
+        return _kitty_action(args)
+    args = ['attach_workspace', host, ws_id, target_os_wid or 'current']
+    if focus_tab_idx is not None:
+        args.append(str(int(focus_tab_idx)))
+    return _kitty_action(args)
 
 
 def create_workspace_in_kitty(
@@ -828,6 +841,7 @@ def query_host_tree(
                     'kind': 'tab',
                     'parent_key': grp['session_key'],
                     'attached_here': True,
+                    'snapshot_verified': snapshot_verified,
                     'is_shpool': True,
                     'os_wid': ow_id,
                     'host': found_host,
@@ -864,6 +878,7 @@ def query_host_tree(
                         'win_num': win_num,
                         'in_current_win': is_current,
                         'attached_here': True,
+                        'snapshot_verified': snapshot_verified,
                         'is_shpool': False,
                         'host': 'local',
                         'ws_id': '',
@@ -886,6 +901,7 @@ def query_host_tree(
                     'kind': 'tab',
                     'parent_key': local_group['session_key'],
                     'attached_here': True,
+                    'snapshot_verified': snapshot_verified,
                     'is_shpool': False,
                     'os_wid': ow_id,
                     'host': 'local',
@@ -2973,7 +2989,9 @@ def run_tui(
                             enter_hosts_picker('new', 'New Window')
                     elif ev == 'CHAR:m':
                         if cur_item and cur_item.get('kind') == 'tab':
-                            if not cur_item.get('attached_here') or not cur_item.get('tab_id'):
+                            if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
+                                st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
+                            elif not cur_item.get('attached_here') or not cur_item.get('tab_id'):
                                 st.set_toast('Attach session first to move its tabs', 'info')
                             else:
                                 src_h = cur_item['host']
@@ -2984,7 +3002,7 @@ def run_tui(
                                     if grp.get('host') != src_h:
                                         continue
                                     for sess in grp.get('sessions') or []:
-                                        if not sess.get('attached_here'):
+                                        if not sess.get('attached_here') or not sess.get('snapshot_verified', True):
                                             continue
                                         s_ow = sess.get('os_wid')
                                         s_sn = sess.get('session_name') or ''
@@ -3326,7 +3344,8 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument('-d', '--dir', dest='remote_dir', default='', help='Initial remote directory when creating a workspace')
-    parser.add_argument('--os-window', '--tab', dest='os_window', action='store_true', help='Open workspaces in dedicated Kitty OS windows (default)')
+    parser.add_argument('--os-window', dest='os_window', action='store_true', help='Open workspace in a new dedicated Kitty OS window')
+    parser.add_argument('--tab', dest='os_window', action='store_false', help='Open workspace in the current Kitty OS window (default)')
     parser.add_argument('--kitty-to', dest='kitty_to', default='', help=argparse.SUPPRESS)
     parser.add_argument('--parent-kitty-pid', dest='parent_kitty_pid', type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument('--pid-file', dest='pid_file', default='', help=argparse.SUPPRESS)
@@ -3391,12 +3410,13 @@ def main() -> None:
 
     sub = rest[0]
     sub_args = rest[1:] + kill_flags
+    cli_target_wid = 'new' if ns.os_window else 'current'
 
     if sub in ('ls', 'list'):
         cmd_ls(host)
     elif sub == 'new':
         name = sub_args[0] if sub_args else 'main'
-        ok, err = create_workspace_in_kitty(host, name, remote_dir=ns.remote_dir)
+        ok, err = create_workspace_in_kitty(host, name, remote_dir=ns.remote_dir, target_os_wid=cli_target_wid)
         if not ok:
             print(f'kmux: {err}', file=sys.stderr)
             sys.exit(1)
@@ -3412,7 +3432,7 @@ def main() -> None:
         if not found:
             print(f"kmux: workspace '{sub_args[0]}' not found on {host}", file=sys.stderr)
             sys.exit(1)
-        ok, oerr = open_workspace_in_kitty(host, found['id'])
+        ok, oerr = open_workspace_in_kitty(host, found['id'], target_os_wid=cli_target_wid)
         if not ok:
             print(f'kmux: {oerr}', file=sys.stderr)
             sys.exit(1)
@@ -3447,9 +3467,9 @@ def main() -> None:
             sys.exit(1)
         found = _find_workspace(rows, sub)
         if found:
-            ok, oerr = open_workspace_in_kitty(host, found['id'])
+            ok, oerr = open_workspace_in_kitty(host, found['id'], target_os_wid=cli_target_wid)
         else:
-            ok, oerr = create_workspace_in_kitty(host, sub, remote_dir=ns.remote_dir)
+            ok, oerr = create_workspace_in_kitty(host, sub, remote_dir=ns.remote_dir, target_os_wid=cli_target_wid)
         if not ok:
             print(f'kmux: {oerr}', file=sys.stderr)
             sys.exit(1)

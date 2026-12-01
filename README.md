@@ -19,7 +19,7 @@ Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
   - Zero-dependency Catppuccin Mocha overlay (`Cmd+Opt+C` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
 - **Pane move / join / break & one-shot prefix mode (`Cmd+B`)**:
-  - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+Opt+M` opens modal `move_pane` mode.
+  - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+M` opens modal `move_pane` mode.
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
   - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, keyboard-mode indicator, and hidden-session alert badges.
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).

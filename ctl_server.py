@@ -196,18 +196,22 @@ def _find_caller_context(
     caller_ws_id: str = '',
     allow_fallback: bool = True,
     allow_ws_id_fallback: bool = True,
+    strict_match: bool = False,
 ) -> tuple[Any, Any, Any] | None:
     """Locate the ``(tm, tab, window)`` on ``bound_host`` that originated a ``kmux-ctl`` call.
 
-    Resolution priority (D-3):
+    Resolution priority (D-3 / E-6d):
       1. ``caller_token`` (unique per-ephemeral-pane token registered at launch).
-         If supplied and unmatched, return ``None`` (never fall through to stale wid).
-      2. ``caller_session`` (unique live zmx session on host).
-         Matched BEFORE ``caller_wid`` because reattached zmx shells retain a stale
-         ``KITTY_WINDOW_ID``. If supplied and unmatched, return ``None``.
-      3. ``caller_wid`` (used ONLY when neither token nor session is present).
+      2. ``caller_session`` (unique live zmx session on host; checked BEFORE ``caller_wid``
+         because reattached zmx shells retain a stale ``KITTY_WINDOW_ID``).
+      3. ``caller_wid`` (used when neither token nor session matched).
       4. ``caller_ws_id`` (only when ``allow_ws_id_fallback=True`` — never for ``close``).
       5. Focused/first host window (only when ``allow_fallback=True`` — never for ``close``).
+
+    When ``strict_match=True`` (used by destructive ``close``), an unmatched supplied
+    token/session/wid returns ``None`` immediately rather than falling through.
+    For non-destructive launches (``strict_match=False``), stale inherited tokens or
+    unknown sessions fall through cleanly to the next signal (E-6d).
     """
     candidates = _find_host_windows(boss, bound_host)
     if not candidates:
@@ -217,18 +221,21 @@ def _find_caller_context(
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('pane_token') or '').strip() == caller_token:
                 return (tm, t, w)
-        return None
+        if strict_match:
+            return None
     if caller_session:
         for tm, t, w in candidates:
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('session') or '').strip() == caller_session:
                 return (tm, t, w)
-        return None
+        if strict_match:
+            return None
     if caller_wid is not None:
         for tm, t, w in candidates:
             if getattr(w, 'id', None) == caller_wid:
                 return (tm, t, w)
-        return None
+        if strict_match:
+            return None
     if allow_ws_id_fallback and caller_ws_id:
         for tm, t, w in candidates:
             ident = registry.resolve_pane_identity(w) or {}
@@ -507,7 +514,7 @@ def _op_close(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]
         found = _resolve_target_window(boss, bound_host, target, include_workspace_names=False)
         matched = found[2] if found else None
     else:
-        # P1-5 / D-3: Destructive close requires an exact pane match (never ws_id or candidates[0])
+        # P1-5 / D-3 / E-6d: Destructive close requires an exact pane match (never fall through on mismatch)
         ctx = _find_caller_context(
             boss,
             bound_host,
@@ -516,6 +523,7 @@ def _op_close(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]
             caller_session=caller_sess,
             allow_fallback=False,
             allow_ws_id_fallback=False,
+            strict_match=True,
         )
         matched = ctx[2] if ctx else None
         if matched is None:
@@ -783,6 +791,9 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any], wai
     return {'ok': False, 'error': f'unknown op {op!r}'}
 
 
+MAX_CONCURRENT_WAITERS = 64
+
+
 class _HostCtlServer:
     """One host-scoped Unix domain socket server running in a daemon accept thread."""
 
@@ -792,6 +803,10 @@ class _HostCtlServer:
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # E-6a: Per-host connection & waiter budgets so a remote host's --wait or
+        # idle connections can NEVER starve local helper signals or another host.
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+        self._waiter_sem = threading.BoundedSemaphore(MAX_CONCURRENT_WAITERS)
 
     def start(self) -> bool:
         try:
@@ -837,7 +852,7 @@ class _HostCtlServer:
                 continue
             except OSError:
                 break
-            if not _STORE.conn_sem.acquire(blocking=False):
+            if not self._conn_sem.acquire(blocking=False):
                 with suppress(OSError):
                     self._send_json(conn, {'ok': False, 'error': 'too many concurrent connections'})
                     conn.close()
@@ -850,19 +865,23 @@ class _HostCtlServer:
                     daemon=True,
                 ).start()
             except Exception:
-                _STORE.conn_sem.release()
+                self._conn_sem.release()
                 with suppress(OSError):
                     conn.close()
 
     def _handle_conn_bounded(self, conn: socket.socket) -> None:
+        conn_slot = [True]
         try:
-            self._handle_conn(conn)
+            self._handle_conn(conn, conn_slot)
         finally:
-            _STORE.conn_sem.release()
+            if conn_slot[0]:
+                conn_slot[0] = False
+                self._conn_sem.release()
 
-    def _handle_conn(self, conn: socket.socket) -> None:
+    def _handle_conn(self, conn: socket.socket, conn_slot: list[bool] | None = None) -> None:
         wait_token = ''
         waiter: _Waiter | None = None
+        waiter_slot_held = False
         try:
             conn.settimeout(5.0)
             buf = b''
@@ -907,6 +926,10 @@ class _HostCtlServer:
                 if not math.isfinite(wt_f) or wt_f <= 0:
                     self._send_json(conn, {'ok': False, 'error': 'invalid wait_timeout'})
                     return
+                if not self._waiter_sem.acquire(blocking=False):
+                    self._send_json(conn, {'ok': False, 'error': 'too many concurrent waiting requests'})
+                    return
+                waiter_slot_held = True
                 wait_timeout = min(MAX_WAIT_TIMEOUT_SECS, wt_f)
                 wait_token = uuid.uuid4().hex[:12]
                 waiter = _Waiter(wait_token)
@@ -928,6 +951,11 @@ class _HostCtlServer:
                 return
 
             if waiter is not None and isinstance(res, dict) and res.get('ok'):
+                # E-6a: Release the active-connection slot BEFORE parking in --wait
+                # so parked waiters never exhaust normal RPC capacity on this host.
+                if conn_slot is not None and conn_slot[0]:
+                    conn_slot[0] = False
+                    self._conn_sem.release()
                 finished = waiter.event.wait(timeout=wait_timeout)
                 res['waited'] = bool(finished)
                 res['exit_code'] = waiter.exit_code if finished else None
@@ -943,6 +971,8 @@ class _HostCtlServer:
             if wait_token:
                 with _LOCK:
                     _STORE.waiters.pop(wait_token, None)
+            if waiter_slot_held:
+                self._waiter_sem.release()
             with suppress(OSError):
                 conn.close()
 
@@ -1021,7 +1051,7 @@ def reset_for_tests() -> None:
         _STORE.boss_ref[0] = None
 
 
-def send_local_signal(kind: str, payload: str = '', timeout: float = 9.0) -> tuple[bool, str]:
+def send_local_signal(kind: str, payload: str = '', timeout: float = 18.0) -> tuple[bool, str]:
     """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3 / C-7)."""
     try:
         raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()

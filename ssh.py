@@ -22,6 +22,7 @@ import ipaddress
 import os
 import random
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -164,10 +165,6 @@ def _clear_kitty_remote() -> None:
         _emit_kitty_user_var(key, '')
 
 
-def _sanitize_host_key(host: str) -> str:
-    return ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in host) or 'host'
-
-
 def _unlink_dead_cm_sockets() -> list[str]:
     return ssh_util.unlink_dead_cm_sockets()
 
@@ -278,11 +275,13 @@ def _build_ssh_cmd(
     ws_id: str | None = None,
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
+    auto_key: str | None = None,
 ) -> list[str]:
     extra_opts: list[str] = []
 
-    # Forward host-scoped Kitty ctl Unix socket when running inside Kitty
-    ctl_remote_sock = ''
+    # Forward host-scoped Kitty ctl Unix socket into a 0700 per-user runtime dir on the
+    # remote host (never world-readable /tmp with predictable pid+ts, P1-2).
+    ctl_remote_rel = ''
     try:
         clean_h = paths.safe_host_slug(host)
         state_dir = paths.state_dir()
@@ -301,10 +300,16 @@ def _build_ssh_cmd(
             if cands:
                 local_ctl_sock = cands[-1]
         if local_ctl_sock and os.path.exists(local_ctl_sock):
-            ctl_remote_sock = f'/tmp/kmux-ctl-{os.getpid()}-{int(time.time())}.sock'
-            extra_opts.extend(['-o', 'ExitOnForwardFailure=no', '-R', f'{ctl_remote_sock}:{local_ctl_sock}'])
+            rand_tok = secrets.token_hex(6)
+            ktag = kpid if kpid.isdigit() else str(os.getpid())
+            ctl_remote_rel = f'.local/state/kitty-mux/ctl/kmux-ctl-{ktag}-{rand_tok}.sock'
+            extra_opts.extend([
+                '-o', 'ExitOnForwardFailure=no',
+                '-o', 'StreamLocalBindUnlink=yes',
+                '-R', f'{ctl_remote_rel}:{local_ctl_sock}',
+            ])
     except Exception:
-        ctl_remote_sock = ''
+        ctl_remote_rel = ''
 
     cmd = ssh_util.ssh_argv(
         host,
@@ -314,7 +319,9 @@ def _build_ssh_cmd(
         options=extra_opts,
     )
 
-    eff_sess = session or 'main'
+    use_auto_alloc = bool(auto and not session)
+    eff_sess = '' if use_auto_alloc else (session or 'main')
+    eff_auto_key = (auto_key or f'{os.getpid()}_{secrets.token_hex(4)}') if use_auto_alloc else ''
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     env_parts = [
         f'KITTY_SSH_HOST={shlex.quote(host)}',
@@ -325,6 +332,9 @@ def _build_ssh_cmd(
         f'KMUX_SESSION={shlex.quote(eff_sess)}',
         f'KMUX_LABELS={shlex.quote(labels)}',
     ]
+    if use_auto_alloc:
+        env_parts.append('KMUX_AUTO_ALLOC=1')
+        env_parts.append(f'KMUX_AUTO_KEY={shlex.quote(eff_auto_key)}')
     if ws_id:
         env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
     if remote_dir:
@@ -334,33 +344,84 @@ def _build_ssh_cmd(
     elif prefill_cmd:
         env_parts.append(f'KMUX_PREFILL_CMD={shlex.quote(prefill_cmd)}')
 
-    ctl_setup = ''
-    if ctl_remote_sock:
-        q_rs = shlex.quote(ctl_remote_sock)
-        ctl_setup = (
-            f'chmod 600 {q_rs} 2>/dev/null || true; '
-            f'mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true; '
-            f'ln -sfn {q_rs} "$XDG_RUNTIME_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+    ctl_setup = (
+        'CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
+        'mkdir -m 700 -p "$CTL_DIR" 2>/dev/null || true; '
+        'chmod 700 "$CTL_DIR" 2>/dev/null || true; '
+    )
+    ctl_cleanup_trap = ''
+    if ctl_remote_rel:
+        q_rel = shlex.quote(ctl_remote_rel)
+        ctl_setup += (
+            f'CTL_SOCK_ABS="$HOME/"{q_rel}; '
+            'if [ -S "$CTL_SOCK_ABS" ]; then '
+            'chmod 600 "$CTL_SOCK_ABS" 2>/dev/null || true; '
+            'ln -sfn "$CTL_SOCK_ABS" "$CTL_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then '
+            'ln -sfn "$CTL_SOCK_ABS" "$XDG_RUNTIME_DIR/kmux-ctl.sock" 2>/dev/null || true; '
             'export KMUX_CTL_SOCK="$XDG_RUNTIME_DIR/kmux-ctl.sock"; '
+            'else export KMUX_CTL_SOCK="$CTL_DIR/kmux-ctl.sock"; fi; '
+            'fi; '
         )
+        ctl_cleanup_trap = (
+            '_kmux_ctl_cleanup() { '
+            'rm -f "$CTL_SOCK_ABS" 2>/dev/null || true; '
+            '_next=""; for _c in "$CTL_DIR"/kmux-ctl-*.sock; do [ -S "$_c" ] && _next="$_c"; done; '
+            'for _lnk in "$CTL_DIR/kmux-ctl.sock" "${XDG_RUNTIME_DIR:-/nonexistent}/kmux-ctl.sock"; do '
+            'if [ -L "$_lnk" ] && [ "$(readlink "$_lnk" 2>/dev/null)" = "$CTL_SOCK_ABS" ]; then '
+            'if [ -n "$_next" ]; then ln -sfn "$_next" "$_lnk" 2>/dev/null || true; else rm -f "$_lnk" 2>/dev/null || true; fi; '
+            'fi; done; '
+            '}; '
+            'trap _kmux_ctl_cleanup EXIT HUP INT TERM; '
+        )
+
+    # P1-2: Atomic remote sN allocation under a per-user mkdir lock when --auto is used
+    # (never falls back to shared 'main', and pins KMUX_AUTO_KEY so reconnects reuse the same sN).
+    auto_alloc_snip = (
+        'if [ "${KMUX_AUTO_ALLOC:-0}" = "1" ] && [ -z "${KMUX_SESSION:-}" ]; then '
+        'AUTO_DIR="$HOME/.local/state/kitty-mux/auto"; '
+        'mkdir -m 700 -p "$AUTO_DIR" 2>/dev/null || true; '
+        'AUTO_LOCK="$AUTO_DIR/.lock"; AUTO_MAP="$AUTO_DIR/${KMUX_AUTO_KEY:-$$}.sess"; '
+        'if [ -f "$AUTO_MAP" ]; then KMUX_SESSION="$(cat "$AUTO_MAP" 2>/dev/null | tr -d "\\r\\n")"; fi; '
+        'if [ -z "${KMUX_SESSION:-}" ]; then '
+        '_i=0; while ! mkdir "$AUTO_LOCK" 2>/dev/null; do '
+        '_i=$((_i + 1)); [ "$_i" -ge 50 ] && break; sleep 0.05; done; '
+        '_used="$("$b" list --short 2>/dev/null)"; '
+        'for _mf in "$AUTO_DIR"/*.sess; do [ -f "$_mf" ] && _used="$_used\n$(cat "$_mf" 2>/dev/null)"; done; '
+        '_n=1; while [ "$_n" -le 999 ]; do '
+        'if ! printf "%b\\n" "$_used" | grep -Fxq "s$_n"; then KMUX_SESSION="s$_n"; break; fi; '
+        '_n=$((_n + 1)); done; '
+        '[ -z "${KMUX_SESSION:-}" ] && KMUX_SESSION="s_$$_$(date +%s)"; '
+        'printf "%s\\n" "$KMUX_SESSION" > "$AUTO_MAP" 2>/dev/null || true; '
+        'rmdir "$AUTO_LOCK" 2>/dev/null || true; '
+        'fi; export KMUX_SESSION; '
+        'fi; '
+    )
+
+    # E-2: ALWAYS execute KMUX_RESURRECT_CMD via POSIX /bin/sh (never fish eval, where \'
+    # escapes closing quotes inside single quotes), then exec user's login shell.
+    if ctl_cleanup_trap:
+        attach_prefix = ''
+        attach_suffix = '; _rc=$?; exit "$_rc"'
+    else:
+        attach_prefix = 'exec '
+        attach_suffix = ''
 
     remote_script = (
         'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
         f'{ctl_setup}'
+        f'{ctl_cleanup_trap}'
         '[ -n "${KMUX_TARGET_DIR:-}" ] && cd "$KMUX_TARGET_DIR" 2>/dev/null || true; '
         'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
         'if [ -x "$b" ]; then '
+        f'{auto_alloc_snip}'
         'if [ -n "${KMUX_RESURRECT_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
-        'sh_bin="${SHELL:-/bin/bash}"; '
-        'case "${sh_bin##*/}" in '
-        'fish) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval $argv[1]; exec fish -l\' -- "$KMUX_RESURRECT_CMD" ;; '
-        '*) exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" "$sh_bin" -i -c \'eval "$1"; exec "${SHELL:-/bin/bash}" -l\' _ "$KMUX_RESURRECT_CMD" ;; '
-        'esac; '
+        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"; exec "${{SHELL:-/bin/sh}}" -l\' _ "$KMUX_RESURRECT_CMD"{attach_suffix}; '
         'fi; '
         'if [ -n "${KMUX_PREFILL_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
         '(for _i in 1 2 3 4 5 6 7 8 9 10; do "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION" && break; sleep 0.15; done; sleep 0.5; printf "%s" "$KMUX_PREFILL_CMD" | "$b" send "$KMUX_SESSION") >/dev/null 2>&1 & '
         'fi; '
-        'exec "$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"; '
+        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION"{attach_suffix}; '
         'fi; '
         'done; echo "zmx not found" >&2; exit 127'
     )
@@ -818,11 +879,9 @@ def _run_local_loop(
             already_live = False
         if not already_live:
             if resurrect_cmd:
-                sh_bin = os.environ.get('SHELL') or '/bin/bash'
-                if os.path.basename(sh_bin) == 'fish':
-                    cmd.extend([sh_bin, '-i', '-c', 'eval $argv[1]; exec fish -l', '--', resurrect_cmd])
-                else:
-                    cmd.extend([sh_bin, '-i', '-c', 'eval "$1"; exec "${SHELL:-/bin/bash}" -l', '_', resurrect_cmd])
+                # E-2: Always execute POSIX shlex-quoted resurrect_cmd under POSIX /bin/sh
+                # (never fish eval, where \' escapes closing single quotes), then exec login shell.
+                cmd.extend(['/bin/sh', '-c', 'eval "$1"; exec "${SHELL:-/bin/sh}" -l', '_', resurrect_cmd])
             elif prefill_cmd:
                 pending_local_prefill = prefill_cmd
 
@@ -993,16 +1052,22 @@ def run_loop(
     attempt = 0
     backoff_idx = 0
     disconnect_since: float | None = None
+    # P1-2: Keep resurrect/prefill pending across retries until an attempt actually
+    # reaches the remote host (rc != 255 or elapsed >= STABLE_UPTIME_SECS).
+    resurrect_pending = bool(resurrect_cmd)
+    prefill_pending = bool(prefill_cmd)
+    auto_key = f'{os.getpid()}_{secrets.token_hex(4)}' if (auto and not session) else None
 
     try:
         while not terminated[0]:
             attempt += 1
             wake_flag[0] = False
-            eff_resurrect = resurrect_cmd if attempt == 1 else None
-            eff_prefill = prefill_cmd if attempt == 1 else None
+            eff_resurrect = resurrect_cmd if resurrect_pending else None
+            eff_prefill = prefill_cmd if prefill_pending else None
             cmd = _build_ssh_cmd(
                 ssh_bin, host, session, auto, remote_dir, connect_timeout,
                 ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
+                auto_key=auto_key,
             )
 
             if attempt > 1 and sys.stdout.isatty():
@@ -1040,6 +1105,8 @@ def run_loop(
 
             # Non-255 exit: clean remote shell exit / detach (0..254) or signal kill (<0)
             if rc != 255 or once:
+                resurrect_pending = False
+                prefill_pending = False
                 if rc == 0 and ws_id and client_id and os.environ.get('KITTY_WINDOW_ID'):
                     # Check if this exit was actually an eviction by another client taking over
                     try:
@@ -1071,6 +1138,8 @@ def run_loop(
 
             # SSH dropped or unreachable (exit 255): reset backoff after stable connections
             if elapsed >= STABLE_UPTIME_SECS:
+                resurrect_pending = False
+                prefill_pending = False
                 backoff_idx = 0
                 attempt = 1
                 disconnect_since = None

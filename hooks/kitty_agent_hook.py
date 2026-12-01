@@ -53,11 +53,21 @@ def _is_subagent(payload: dict[str, Any]) -> bool:
 
 
 def _has_blocking_background_work(payload: dict[str, Any]) -> bool:
-    """Return True if non-daemon background tasks or subagents appear active."""
-    transcript_path = str(payload.get('transcriptPath') or '')
-    if not transcript_path or not os.path.exists(transcript_path):
+    """Return True if non-daemon background tasks or subagents appear active (P1-3)."""
+    if payload.get('fullyIdle') is True:
+        return False
+    for key in ('blockingBackgroundTasks', 'activeBackgroundTasks', 'activeSubagents', 'pendingSubagents'):
+        val = payload.get(key)
+        if isinstance(val, bool):
+            if val:
+                return True
+        elif isinstance(val, int) and val > 0:
+            return True
+        elif isinstance(val, (list, dict)) and len(val) > 0:
+            return True
+    if payload.get('backgroundWorkActive') is True:
         return True
-    return True
+    return False
 
 
 def _is_kitty_context() -> bool:
@@ -334,11 +344,8 @@ def main() -> int:
     with suppress(Exception):
         handle_event(event, payload)
 
-    norm = event.lower().replace('-', '_')
-    if norm in ('pre_tool_use', 'pretooluse', 'needs_input'):
-        sys.stdout.write('{"decision":"allow"}\n')
-    else:
-        sys.stdout.write('{}\n')
+    # P1-3: Status-only hook must NEVER auto-approve tool execution (emit {} for PreToolUse).
+    sys.stdout.write('{}\n')
     sys.stdout.flush()
     return 0
 

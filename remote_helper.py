@@ -43,9 +43,13 @@ def _ws_dir() -> str:
     override = (os.environ.get('KITTY_MUX_WORKSPACES_DIR') or '').strip()
     if override:
         d = os.path.expanduser(override)
-    else:
-        d = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return d
+    d = os.path.expanduser('~/.local/state/kitty-mux/workspaces')
     os.makedirs(d, mode=0o700, exist_ok=True)
+    # P1-2: Ensure per-user 0700 ctl socket dir exists before ssh.py RemoteForward binds into it.
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.expanduser('~/.local/state/kitty-mux/ctl'), mode=0o700, exist_ok=True)
     return d
 
 
@@ -219,8 +223,60 @@ def _prune_pairs_helper(node, keep_ids):
     return one if one is not None else two
 
 
+def _owner_mismatch(cur_owner, expected_client):
+    """Require a non-empty matching client_id whenever a workspace has an owner (E-3a)."""
+    return bool(cur_owner and (not expected_client or cur_owner != expected_client))
+
+
+def _zmx_kill(sessions):
+    """Run ``zmx kill --force`` safely outside any lock (catches missing zmx / timeout, E-3c)."""
+    if not sessions:
+        return (True, '')
+    try:
+        res = subprocess.run(
+            [find_zmx(), 'kill', '--force', *sessions],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            env=_zmx_env(),
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or '').strip()
+            return (False, err or f'zmx kill exited {res.returncode}')
+        return (True, '')
+    except FileNotFoundError:
+        return (False, 'zmx not found')
+    except subprocess.TimeoutExpired:
+        return (False, 'zmx kill timed out')
+    except OSError as exc:
+        return (False, str(exc))
+
+
+def _build_chained_pairs(pane_ids):
+    if not pane_ids:
+        return {'horizontal': False, 'one': 1}
+    if len(pane_ids) == 1:
+        return {'horizontal': False, 'one': pane_ids[0]}
+    node = {'horizontal': False, 'one': pane_ids[0], 'two': pane_ids[1]}
+    for pid in pane_ids[2:]:
+        node = {'horizontal': False, 'one': node, 'two': pid}
+    return node
+
+
+def _normalize_pruned_pairs(raw_pairs, keep_ids, pane_ids):
+    pruned = _prune_pairs_helper(raw_pairs, keep_ids)
+    if isinstance(pruned, int) and not isinstance(pruned, bool):
+        if len(pane_ids) == 1:
+            return {'horizontal': False, 'one': pruned}
+        return _build_chained_pairs(pane_ids)
+    if isinstance(pruned, dict):
+        return pruned
+    return _build_chained_pairs(pane_ids)
+
+
 def _remove_sessions_from_manifest(d, remove_set):
-    """Remove all panes matching ``remove_set`` from manifest ``d``; return remaining pane count."""
+    """Remove all panes matching ``remove_set`` from manifest ``d`` (incl. other_layouts); return remaining pane count."""
     old_tabs = d.get('tabs') if isinstance(d.get('tabs'), list) else []
     old_active = _coerce_int(d.get('active_tab_idx'), 0, minimum=0)
     new_tabs = []
@@ -242,18 +298,25 @@ def _remove_sessions_from_manifest(d, remove_set):
         if active_pid not in keep_ids:
             active_pid = pane_ids[0]
         lstate = t.get('layout_state') if isinstance(t.get('layout_state'), dict) else {}
-        pruned_pairs = _prune_pairs_helper(lstate.get('pairs'), keep_ids)
-        if isinstance(pruned_pairs, int) and not isinstance(pruned_pairs, bool):
-            pruned_pairs = {'horizontal': False, 'one': pruned_pairs}
-        elif not isinstance(pruned_pairs, dict):
-            pruned_pairs = {'horizontal': False, 'one': pane_ids[0]}
-        new_lstate = dict(lstate)
-        new_lstate['pairs'] = pruned_pairs
-        new_lstate['all_windows'] = {
+        all_windows = {
             'active_group_idx': pane_ids.index(active_pid),
             'active_group_history': [],
             'window_groups': [{'id': pid, 'window_ids': [pid]} for pid in pane_ids],
         }
+        new_lstate = dict(lstate)
+        new_lstate['pairs'] = _normalize_pruned_pairs(lstate.get('pairs'), keep_ids, pane_ids)
+        new_lstate['all_windows'] = all_windows
+        # E-3d: Also prune removed pane IDs from other_layouts (e.g. zoomed stack's Splits state)
+        raw_others = lstate.get('other_layouts')
+        if isinstance(raw_others, dict):
+            clean_others = {}
+            for oname, ostate in raw_others.items():
+                if isinstance(ostate, dict):
+                    os_copy = dict(ostate)
+                    os_copy['pairs'] = _normalize_pruned_pairs(ostate.get('pairs'), keep_ids, pane_ids)
+                    os_copy['all_windows'] = all_windows
+                    clean_others[oname] = os_copy
+            new_lstate['other_layouts'] = clean_others
         new_tab = dict(t)
         new_tab['panes'] = kept
         new_tab['active_pane_id'] = active_pid
@@ -424,7 +487,7 @@ def dispatch(argv, stdin_text=''):
                 cur_owner = _coerce_str(cur.get('owner_client_id'))
                 cur_gen = _coerce_int(cur.get('generation'), 0, minimum=0, maximum=_MAX_GEN)
                 cur_rev = _coerce_int(cur.get('rev'), 0, minimum=0, maximum=_MAX_REV)
-                if cur_owner and expected_client and cur_owner != expected_client:
+                if _owner_mismatch(cur_owner, expected_client):
                     return {
                         'ok': False,
                         'error': 'taken_over',
@@ -463,6 +526,8 @@ def dispatch(argv, stdin_text=''):
         dst_payload = req.get('dst_payload') if isinstance(req.get('dst_payload'), dict) else None
         if not src_ws_id or not sessions:
             return {'ok': False, 'error': 'missing src_ws_id or sessions'}
+        if dst_ws_id and src_ws_id == dst_ws_id:
+            return {'ok': False, 'error': 'cannot transfer panes to the same workspace'}
         with _workspaces_lock(ws_dir, exclusive=True):
             src_p = ws_path(ws_dir, src_ws_id)
             src_deleted = False
@@ -472,7 +537,7 @@ def dispatch(argv, stdin_text=''):
                 with open(src_p, encoding='utf-8') as f:
                     src_d = json.load(f)
                 src_owner = _coerce_str(src_d.get('owner_client_id'))
-                if src_owner and client_id and src_owner != client_id:
+                if _owner_mismatch(src_owner, client_id):
                     return {
                         'ok': False,
                         'error': 'taken_over',
@@ -483,14 +548,17 @@ def dispatch(argv, stdin_text=''):
             else:
                 src_d = None
 
+            cur_dst = None
+            dst_p = ''
+            dst_existed = False
             if dst_ws_id:
                 dst_p = ws_path(ws_dir, dst_ws_id)
-                cur_dst = None
                 if os.path.exists(dst_p):
+                    dst_existed = True
                     with open(dst_p, encoding='utf-8') as f:
                         cur_dst = json.load(f)
                     dst_owner = _coerce_str(cur_dst.get('owner_client_id'))
-                    if dst_owner and client_id and dst_owner != client_id:
+                    if _owner_mismatch(dst_owner, client_id):
                         return {
                             'ok': False,
                             'error': 'taken_over',
@@ -498,6 +566,12 @@ def dispatch(argv, stdin_text=''):
                             'owner_client_id': dst_owner,
                             'owner_host': _coerce_str(cur_dst.get('owner_host')),
                         }
+                    if dst_payload is not None and dst_payload.get('id') == dst_ws_id:
+                        cur_dst_rev = _coerce_int(cur_dst.get('rev'), 0, minimum=0, maximum=_MAX_REV)
+                        inc_dst_rev = _coerce_int(dst_payload.get('rev'), -1, minimum=0, maximum=_MAX_REV) if 'rev' in dst_payload else -1
+                        if inc_dst_rev >= 0 and inc_dst_rev < cur_dst_rev:
+                            return {'ok': False, 'error': 'stale_rev', 'ws_id': dst_ws_id, 'rev': cur_dst_rev}
+
                 if dst_payload is not None and dst_payload.get('id') == dst_ws_id:
                     cur_dst_gen = _coerce_int(cur_dst.get('generation'), 0, minimum=0, maximum=_MAX_GEN) if isinstance(cur_dst, dict) else 0
                     cur_dst_rev = _coerce_int(cur_dst.get('rev'), 0, minimum=0, maximum=_MAX_REV) if isinstance(cur_dst, dict) else 0
@@ -513,17 +587,29 @@ def dispatch(argv, stdin_text=''):
 
             if src_d is not None:
                 rem = _remove_sessions_from_manifest(src_d, sessions)
-                if rem == 0:
-                    try:
-                        os.unlink(src_p)
-                    except OSError:
-                        pass
-                    src_deleted = True
-                else:
-                    src_rev = min(_MAX_REV, _coerce_int(src_d.get('rev'), 0, minimum=0, maximum=_MAX_REV) + 1)
-                    src_d['rev'] = src_rev
-                    src_d['updated_at'] = time.time()
-                    atomic_write(ws_dir, src_p, src_d)
+                try:
+                    if rem == 0:
+                        try:
+                            os.unlink(src_p)
+                            src_deleted = True
+                        except FileNotFoundError:
+                            src_deleted = True
+                    else:
+                        src_rev = min(_MAX_REV, _coerce_int(src_d.get('rev'), 0, minimum=0, maximum=_MAX_REV) + 1)
+                        src_d['rev'] = src_rev
+                        src_d['updated_at'] = time.time()
+                        atomic_write(ws_dir, src_p, src_d)
+                except OSError as exc:
+                    # Roll back dst write so we don't leave duplicate membership across manifests (E-3d)
+                    if dst_p and dst_payload is not None:
+                        try:
+                            if dst_existed and isinstance(cur_dst, dict):
+                                atomic_write(ws_dir, dst_p, cur_dst)
+                            elif not dst_existed:
+                                os.unlink(dst_p)
+                        except OSError:
+                            pass
+                    return {'ok': False, 'error': f'source update failed: {exc}'}
 
         return {'ok': True, 'src_deleted': src_deleted, 'src_rev': src_rev, 'dst_rev': dst_rev}
 
@@ -535,29 +621,36 @@ def dispatch(argv, stdin_text=''):
         sessions = [s for s in raw_sessions if isinstance(s, str) and _SESS_RE.match(s)]
         if not sessions:
             return {'ok': True, 'killed': []}
-        with _workspaces_lock(ws_dir, exclusive=True):
-            if ws_id:
+        # E-3a/b/c: Verify owner & manifest membership under lock, then run zmx kill OUTSIDE lock!
+        allowed_sessions = list(sessions)
+        if ws_id:
+            with _workspaces_lock(ws_dir, exclusive=False):
                 p = ws_path(ws_dir, ws_id)
                 if os.path.exists(p):
                     with open(p, encoding='utf-8') as f:
                         cur = json.load(f)
                     cur_owner = _coerce_str(cur.get('owner_client_id'))
-                    if cur_owner and client_id and cur_owner != client_id:
+                    if _owner_mismatch(cur_owner, client_id):
                         return {
                             'ok': False,
                             'error': 'taken_over',
                             'owner_client_id': cur_owner,
                             'owner_host': _coerce_str(cur.get('owner_host')),
                         }
-            subprocess.run(
-                [find_zmx(), 'kill', '--force', *sessions],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                env=_zmx_env(),
-                check=False,
-            )
-        return {'ok': True, 'killed': sessions}
+                    manifest_sessions = {
+                        _coerce_str(pn.get('shpool_session'))
+                        for t in (cur.get('tabs') if isinstance(cur.get('tabs'), list) else [])
+                        if isinstance(t, dict)
+                        for pn in (t.get('panes') if isinstance(t.get('panes'), list) else [])
+                        if isinstance(pn, dict)
+                    }
+                    allowed_sessions = [s for s in sessions if s in manifest_sessions]
+                    if not allowed_sessions:
+                        return {'ok': False, 'error': 'requested sessions do not belong to workspace'}
+        ok_k, err_k = _zmx_kill(allowed_sessions)
+        if not ok_k:
+            return {'ok': False, 'killed': [], 'error': err_k}
+        return {'ok': True, 'killed': allowed_sessions}
 
     if op == 'rename':
         ws_id, new_name = argv[2], argv[3]
@@ -594,14 +687,9 @@ def dispatch(argv, stdin_text=''):
                 except OSError:
                     pass
         if sessions:
-            subprocess.run(
-                [find_zmx(), 'kill', '--force', *sessions],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                env=_zmx_env(),
-                check=False,
-            )
+            ok_k, err_k = _zmx_kill(sessions)
+            if not ok_k:
+                return {'ok': False, 'killed': [], 'error': err_k}
         return {'ok': True, 'killed': sessions}
 
     if op == 'prune':
@@ -626,39 +714,53 @@ def dispatch(argv, stdin_text=''):
                     continue
         orphans = sorted(s for s in live_map.keys() if s.startswith('kmux_') and s not in referenced)
         if orphans:
-            subprocess.run(
-                [find_zmx(), 'kill', '--force', *orphans],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                env=_zmx_env(),
-                check=False,
-            )
+            ok_k, err_k = _zmx_kill(orphans)
+            if not ok_k:
+                return {'ok': False, 'pruned': [], 'error': err_k}
         return {'ok': True, 'pruned': orphans}
 
     if op == 'delete_if_owner':
         ws_id, expected_client = argv[2], argv[3]
-        with _workspaces_lock(ws_dir, exclusive=True):
+        # E-3b: Read manifest & verify owner under lock, run zmx_list_tristate() OUTSIDE lock,
+        # then re-acquire LOCK_EX and re-verify owner + rev before unlinking!
+        with _workspaces_lock(ws_dir, exclusive=False):
             p = ws_path(ws_dir, ws_id)
             if not os.path.exists(p):
                 return {'ok': True, 'deleted': False}
             with open(p, encoding='utf-8') as f:
                 cur = json.load(f)
             cur_owner = _coerce_str(cur.get('owner_client_id'))
-            if cur_owner and expected_client and cur_owner != expected_client:
+            if _owner_mismatch(cur_owner, expected_client):
                 return {
                     'ok': False,
                     'error': 'taken_over',
                     'owner_client_id': cur_owner,
                     'owner_host': _coerce_str(cur.get('owner_host')),
                 }
-            zmx_ok, live_map = zmx_list_tristate()
-            if not zmx_ok:
-                # Fail CLOSED: never delete a workspace manifest when zmx list failed (P0-6)
-                return {'ok': False, 'deleted': False, 'error': 'zmx_unavailable'}
-            # Membership strictly from manifest panes, NEVER PTY-name prefix (P0-5)
+            pre_rev = _coerce_int(cur.get('rev'), 0, minimum=0, maximum=_MAX_REV)
+
+        zmx_ok, live_map = zmx_list_tristate()
+        if not zmx_ok:
+            # Fail CLOSED: never delete a workspace manifest when zmx list failed (P0-6)
+            return {'ok': False, 'deleted': False, 'error': 'zmx_unavailable'}
+
+        with _workspaces_lock(ws_dir, exclusive=True):
+            if not os.path.exists(p):
+                return {'ok': True, 'deleted': False}
+            with open(p, encoding='utf-8') as f:
+                cur2 = json.load(f)
+            cur_owner2 = _coerce_str(cur2.get('owner_client_id'))
+            if _owner_mismatch(cur_owner2, expected_client):
+                return {
+                    'ok': False,
+                    'error': 'taken_over',
+                    'owner_client_id': cur_owner2,
+                    'owner_host': _coerce_str(cur2.get('owner_host')),
+                }
+            if _coerce_int(cur2.get('rev'), 0, minimum=0, maximum=_MAX_REV) != pre_rev:
+                return {'ok': True, 'deleted': False, 'reason': 'concurrent_update'}
             live_for_ws = []
-            for t in (cur.get('tabs') if isinstance(cur.get('tabs'), list) else []):
+            for t in (cur2.get('tabs') if isinstance(cur2.get('tabs'), list) else []):
                 if not isinstance(t, dict):
                     continue
                 for pn in (t.get('panes') if isinstance(t.get('panes'), list) else []):
@@ -670,8 +772,10 @@ def dispatch(argv, stdin_text=''):
                 return {'ok': True, 'deleted': False, 'reason': 'live_sessions', 'live_count': len(live_for_ws)}
             try:
                 os.unlink(p)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                return {'ok': True, 'deleted': False}
+            except OSError as exc:
+                return {'ok': False, 'deleted': False, 'error': str(exc)}
             return {'ok': True, 'deleted': True}
 
     if op == 'owner':

@@ -222,10 +222,13 @@ def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str
 
 
 def next_unique_session_name(host: str, open_sessions: set[str], prefix: str = 's') -> str:
-    """Pick the lowest unused zmx session name across both local Kitty panes and remote zmx list."""
+    """Pick a collision-free zmx session name without blocking Kitty's main thread (P1-4)."""
+    import secrets
     used = set(open_sessions)
-    for name, _status in list_remote_sessions(host, timeout=0.6):
-        used.add(name)
+    for _ in range(32):
+        candidate = f'{prefix}_{secrets.token_hex(4)}'
+        if candidate not in used:
+            return candidate
     n = 1
     while True:
         candidate = f'{prefix}{n}'

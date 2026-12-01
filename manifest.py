@@ -181,10 +181,23 @@ def _sanitize_pairs(node: Any, valid_ids: set[int], seen_leaves: set[int], depth
     return one if one is not None else two
 
 
+def _build_chained_pairs(pane_ids: list[int]) -> dict[str, Any]:
+    if not pane_ids:
+        return {'horizontal': False, 'one': 1}
+    if len(pane_ids) == 1:
+        return {'horizontal': False, 'one': pane_ids[0]}
+    node: dict[str, Any] = {'horizontal': False, 'one': pane_ids[0], 'two': pane_ids[1]}
+    for pid in pane_ids[2:]:
+        node = {'horizontal': False, 'one': node, 'two': pid}
+    return node
+
+
 def _rebuild_splits_state(
     raw_splits: Any,
     pane_ids: list[int],
     active_pid: int,
+    *,
+    splits_layout_name: str = 'splits:split_axis=vertical',
 ) -> dict[str, Any]:
     valid_ids = set(pane_ids)
     eff_active = active_pid if active_pid in valid_ids else (pane_ids[0] if pane_ids else 1)
@@ -192,7 +205,18 @@ def _rebuild_splits_state(
 
     seen_leaves: set[int] = set()
     sanitized_pairs = _sanitize_pairs(src.get('pairs'), valid_ids, seen_leaves)
-    pairs = normalize_pairs_root(sanitized_pairs, pane_ids)
+    # E-7c: Ensure pairs tree covers ALL pane_ids so Kitty's Splits.set_layout_state never rejects it
+    if sanitized_pairs is None:
+        pairs = _build_chained_pairs(pane_ids)
+    else:
+        missing = [pid for pid in pane_ids if pid not in seen_leaves]
+        if missing:
+            cur: Any = sanitized_pairs
+            for pid in missing:
+                cur = {'horizontal': False, 'one': cur, 'two': pid}
+            pairs = normalize_pairs_root(cur, pane_ids)
+        else:
+            pairs = normalize_pairs_root(sanitized_pairs, pane_ids)
 
     raw_opts = src.get('opts')
     clean_opts: dict[str, Any] = {
@@ -217,7 +241,7 @@ def _rebuild_splits_state(
             'active_group_history': [],
             'window_groups': groups,
         },
-        'last_used_layout': 'splits:split_axis=vertical',
+        'last_used_layout': splits_layout_name,
     }
 
 
@@ -227,31 +251,39 @@ def _rebuild_layout_state(
     active_pid: int,
     layout_name: str = 'splits:split_axis=vertical',
 ) -> dict[str, Any]:
-    """Rebuild a clean, idempotent Kitty layout_state strictly from validated pane ids.
+    """Rebuild a clean, idempotent Kitty layout_state strictly from validated pane ids (E-7).
 
-    When ``layout_name == 'stack'`` (zoomed tab) and ``other_layouts`` contains a
-    saved ``splits*`` layout, preserves that Splits tree under ``other_layouts``
-    and sets ``last_used_layout`` so un-zooming restores the exact split tree.
+    When ``layout_name == 'stack'`` (zoomed tab), emits top-level ``class: 'Stack'``
+    so Kitty's ``Stack.unserialize`` accepts it, and stores the Splits layout under
+    ``other_layouts`` with ``last_used_layout`` pointing to it.
     """
-    state = _rebuild_splits_state(raw_lstate, pane_ids, active_pid)
-    if layout_name.split(':', 1)[0] == 'stack' and isinstance(raw_lstate, dict):
-        raw_others = raw_lstate.get('other_layouts')
-        if isinstance(raw_others, dict):
-            clean_others: dict[str, Any] = {}
-            for oname, ostate in raw_others.items():
+    if layout_name.split(':', 1)[0] == 'stack':
+        splits_key = 'splits:split_axis=vertical'
+        splits_src: Any = raw_lstate
+        if isinstance(raw_lstate, dict) and isinstance(raw_lstate.get('other_layouts'), dict):
+            for oname, ostate in raw_lstate['other_layouts'].items():
                 if not isinstance(oname, str):
                     continue
                 sanitized_name = sanitize_layout_name(oname)
                 if sanitized_name.split(':', 1)[0] == 'splits':
-                    clean_others[sanitized_name] = _rebuild_splits_state(ostate, pane_ids, active_pid)
+                    splits_key = sanitized_name
+                    splits_src = ostate
                     break
-            if clean_others:
-                splits_key = next(iter(clean_others))
-                state['other_layouts'] = clean_others
-                state['last_used_layout'] = splits_key
-                # Also mirror the pairs at top level for backward-compatible readers
-                state['pairs'] = clean_others[splits_key]['pairs']
-    return state
+        elif isinstance(raw_lstate, dict) and isinstance(raw_lstate.get('last_used_layout'), str):
+            cand_lul = sanitize_layout_name(raw_lstate['last_used_layout'])
+            if cand_lul.split(':', 1)[0] == 'splits':
+                splits_key = cand_lul
+        splits_state = _rebuild_splits_state(splits_src, pane_ids, active_pid, splits_layout_name=splits_key)
+        return {
+            'class': 'Stack',
+            'all_windows': splits_state['all_windows'],
+            'pairs': splits_state['pairs'],
+            'other_layouts': {splits_key: splits_state},
+            'last_used_layout': splits_key,
+        }
+
+    splits_name = layout_name if layout_name.split(':', 1)[0] == 'splits' else 'splits:split_axis=vertical'
+    return _rebuild_splits_state(raw_lstate, pane_ids, active_pid, splits_layout_name=splits_name)
 
 
 def validate_manifest(ws_data: Any) -> dict[str, Any]:
@@ -699,10 +731,24 @@ def build_kitty_session_spec(
                 'argv': argv,
                 'focus': pid == active_pid,
             })
+        # E-7a: Include the tab's actual splits layout (e.g. splits:split_axis=horizontal) in enabled_layouts
+        enabled_list: list[str] = []
+        lstate_d = tab.get('layout_state') if isinstance(tab.get('layout_state'), dict) else {}
+        cand_layouts: list[str] = [tab['layout_name']]
+        if isinstance(lstate_d.get('last_used_layout'), str):
+            cand_layouts.append(lstate_d['last_used_layout'])
+        if isinstance(lstate_d.get('other_layouts'), dict):
+            for oname in lstate_d['other_layouts']:
+                if isinstance(oname, str):
+                    cand_layouts.append(oname)
+        cand_layouts.extend(['splits:split_axis=vertical', 'stack'])
+        for cl in cand_layouts:
+            if cl and cl not in enabled_list:
+                enabled_list.append(cl)
         tabs_spec.append({
             'title': tab['title'],
             'layout_name': tab['layout_name'],
-            'enabled_layouts': 'splits:split_axis=vertical,stack',
+            'enabled_layouts': ','.join(enabled_list),
             'layout_state_json': lstate_json,
             'windows': windows_spec,
         })

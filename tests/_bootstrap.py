@@ -30,10 +30,12 @@ def _init_hermetic_env() -> None:
     root = tempfile.mkdtemp(prefix='kitty-mux-test-')
     state_d = os.path.join(root, 'state')
     ws_d = os.path.join(root, 'workspaces')
+    cfg_f = os.path.join(root, 'kitty_mux.toml')
     os.makedirs(state_d, mode=0o700, exist_ok=True)
     os.makedirs(ws_d, mode=0o700, exist_ok=True)
     os.environ['KITTY_MUX_STATE_DIR'] = state_d
     os.environ['KITTY_MUX_WORKSPACES_DIR'] = ws_d
+    os.environ['KITTY_MUX_CONFIG'] = cfg_f
     _TEST_ROOT_DIR = root
     TEST_STATE_DIR = state_d
     TEST_WORKSPACES_DIR = ws_d

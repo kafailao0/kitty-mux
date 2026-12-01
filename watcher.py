@@ -243,6 +243,7 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
 
         # Group unregistered live windows on `host` by their TRUE manifest ws_id (not stale launch --ws-id)
         to_register: dict[tuple[int, str], dict[str, Any]] = {}
+        rekeyed_any = False
         for os_wid, tm in list((getattr(boss, 'os_window_map', None) or {}).items()):
             for t in getattr(tm, 'tabs', ()):
                 for w in getattr(t, 'windows', ()):
@@ -260,7 +261,24 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
                     real_ws_id = (m_info.get('ws_id') or '').strip()
                     if not real_ws_id:
                         continue
-                    if shpool_state.find_workspace(host, real_ws_id) is not None:
+                    existing_loc = shpool_state.find_workspace(host, real_ws_id)
+                    if existing_loc is not None:
+                        # E-5d: Pane moved from a deleted workspace into an already-registered
+                        # workspace — re-key pane identity so we don't keep polling every 10 s.
+                        reg_ow, reg_sname = existing_loc
+                        cur_ws_id = (ident.get('ws_id') or '').strip()
+                        cur_sname = shpool_state.window_session_name(w)
+                        if cur_ws_id != real_ws_id or cur_sname != reg_sname:
+                            reg_meta = shpool_state.get_os_window_workspace(reg_ow, session_name=reg_sname) or {}
+                            registry.transfer_panes_workspace(
+                                [w],
+                                dst_host=host,
+                                dst_ws_id=real_ws_id,
+                                dst_ws_name=str(reg_meta.get('ws_name') or m_info.get('ws_name') or real_ws_id),
+                                dst_session_name=reg_sname,
+                                tab=t,
+                            )
+                            rekeyed_any = True
                         continue
                     entry = to_register.setdefault(
                         (os_wid, real_ws_id),
@@ -277,6 +295,9 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
                     parsed = zmx.parse_pty_name(sess)
                     if parsed is not None and parsed[0] == real_ws_id:
                         entry['max_seq'] = max(entry['max_seq'], parsed[1])
+
+        if rekeyed_any:
+            _mark_all_tab_bars_dirty(boss)
 
         for (os_wid, ws_id), grp in to_register.items():
             info = grp['info']
@@ -307,15 +328,29 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
                         return
                     if shpool_state.find_workspace(host, wid) is not None:
                         return
-                    for t in tabs:
-                        registry.transfer_panes_workspace(
-                            [w for w in wins if w in getattr(t, 'windows', ())],
-                            dst_host=host,
-                            dst_ws_id=wid,
-                            dst_ws_name=ws_data.get('name') or wname,
-                            dst_session_name=sn,
-                            tab=t,
-                        )
+                    # E-5d: verify target OS window still exists and still contains live panes.
+                    cur_tm = (getattr(boss, 'os_window_map', None) or {}).get(ow)
+                    if cur_tm is None:
+                        return
+                    cur_tabs = list(getattr(cur_tm, 'tabs', ()))
+                    cur_tab_wins = {
+                        w for t in cur_tabs for w in getattr(t, 'windows', ())
+                        if not getattr(w, 'destroyed', False)
+                    }
+                    live_wins = [w for w in wins if not getattr(w, 'destroyed', False) and w in cur_tab_wins]
+                    if not live_wins:
+                        return
+                    for t in cur_tabs:
+                        t_wins = [w for w in live_wins if w in getattr(t, 'windows', ())]
+                        if t_wins:
+                            registry.transfer_panes_workspace(
+                                t_wins,
+                                dst_host=host,
+                                dst_ws_id=wid,
+                                dst_ws_name=ws_data.get('name') or wname,
+                                dst_session_name=sn,
+                                tab=t,
+                            )
                     shpool_state.register_os_window_workspace(
                         ow,
                         host=host,
@@ -532,6 +567,11 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
             mux_session_prefill.on_load(boss, data)
+
+    if mux_config.feature_enabled('workspaces', True):
+        # E-5a: seed pending_reattach synchronously BEFORE any event can persist desired set.
+        with suppress(Exception):
+            ws_sync.load_startup_desired_set()
 
     if not _TIMER_STARTED:
         _TIMER_STARTED = True

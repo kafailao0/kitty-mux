@@ -506,11 +506,10 @@ def _build_tab_layout_state(
         splits_state = manifest._rebuild_splits_state(None, pane_ids, active_pid)
 
     if layout_name.split(':', 1)[0] == 'stack':
-        # Preserve the Splits arrangement inside other_layouts so un-zooming restores splits!
+        # E-7b: Top-level class='Stack' so Kitty's Stack.unserialize accepts it, with Splits in other_layouts!
         return {
+            'class': 'Stack',
             'pairs': splits_state['pairs'],
-            'opts': splits_state['opts'],
-            'class': 'Splits',
             'all_windows': splits_state['all_windows'],
             'other_layouts': {splits_key: splits_state},
             'last_used_layout': splits_key,
@@ -533,7 +532,7 @@ def serialize_tab_manager_to_workspace(
     active_tab = getattr(tm, 'active_tab', None)
     active_tab_idx = 0
 
-    # Non-blocking lookup of cached per-session CWDs and foreground commands
+    # Non-blocking lookup of cached per-session CWDs and foreground commands (telemetry is single source of truth)
     cached_cwds: dict[str, str] = {}
     cached_cmds: dict[str, tuple[str, str]] = {}
     cached_argvs: dict[str, tuple[str, list[str]]] = {}
@@ -548,13 +547,6 @@ def serialize_tab_manager_to_workspace(
                     cached_cmds.update(tm_metrics['session_cmds'])
                 if isinstance(tm_metrics.get('session_cmd_argvs'), dict):
                     cached_argvs.update(tm_metrics['session_cmd_argvs'])
-    with suppress(Exception):
-        tbmod = sys.modules.get('kitty_mux.tab_bar')
-        if tbmod is not None:
-            if hasattr(tbmod, 'get_cached_session_cwds'):
-                cached_cwds.update(tbmod.get_cached_session_cwds(host))
-            if hasattr(tbmod, 'get_cached_session_cmds'):
-                cached_cmds.update(tbmod.get_cached_session_cmds(host))
 
     for tab in getattr(tm, 'tabs', ()):
         if not _tab_belongs_to_session(tab, sname, host, ws_id, state_mod):
@@ -654,6 +646,7 @@ def open_workspace_in_new_os_window(
     shpool_state_mod: Any,
     client_id: str | None = None,
     owner_host: str | None = None,
+    focus_tab_idx: int | None = None,
 ) -> int | None:
     """Open a claimed remote workspace in a new dedicated Kitty OS window (programmatic Session)."""
     from kitty.fast_data_types import focus_os_window, get_options
@@ -663,6 +656,8 @@ def open_workspace_in_new_os_window(
     eff_cid = client_id or cid
     try:
         clean_ws = manifest.validate_manifest(ws_data)
+        if focus_tab_idx is not None and clean_ws.get('tabs'):
+            clean_ws['active_tab_idx'] = max(0, min(int(focus_tab_idx), len(clean_ws['tabs']) - 1))
         ws_id = clean_ws['id']
         ws_name = clean_ws['name']
         # Pre-flight duplicate check BEFORE creating an OS window (C-6)
@@ -711,6 +706,8 @@ def switch_to_workspace_session(
     boss: Any,
     os_wid: int,
     session_name: str,
+    *,
+    focus_tab_idx: int | None = None,
 ) -> bool:
     """Instantly switch to an already-loaded Kitty native workspace session (0ms, no reconnect)."""
     from kitty.fast_data_types import focus_os_window
@@ -734,9 +731,12 @@ def switch_to_workspace_session(
             if shpool_state.tab_session_name(t) == session_name
         ]
         if sess_tabs:
-            rem_tid = shpool_state.get_session_active_tab(os_wid, session_name)
-            if rem_tid is not None:
-                target_tab = next((t for t in sess_tabs if getattr(t, 'id', None) == rem_tid), None)
+            if focus_tab_idx is not None and 0 <= focus_tab_idx < len(sess_tabs):
+                target_tab = sess_tabs[focus_tab_idx]
+            if target_tab is None:
+                rem_tid = shpool_state.get_session_active_tab(os_wid, session_name)
+                if rem_tid is not None:
+                    target_tab = next((t for t in sess_tabs if getattr(t, 'id', None) == rem_tid), None)
             if target_tab is None:
                 hist = list(getattr(tm, 'active_tab_history', ()) or ())
                 by_id = {getattr(t, 'id', None): t for t in sess_tabs}
@@ -770,6 +770,7 @@ def open_workspace_in_os_window(
     shpool_state_mod: Any,
     client_id: str | None = None,
     owner_host: str | None = None,
+    focus_tab_idx: int | None = None,
 ) -> bool:
     """Load a claimed workspace as a native Kitty session inside an existing OS window.
 
@@ -782,13 +783,15 @@ def open_workspace_in_os_window(
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
         return open_workspace_in_new_os_window(
-            boss, host, ws_data, shpool_state_mod, client_id=client_id, owner_host=owner_host
+            boss, host, ws_data, shpool_state_mod, client_id=client_id, owner_host=owner_host, focus_tab_idx=focus_tab_idx
         ) is not None
 
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
     try:
         clean_ws = manifest.validate_manifest(ws_data)
+        if focus_tab_idx is not None and clean_ws.get('tabs'):
+            clean_ws['active_tab_idx'] = max(0, min(int(focus_tab_idx), len(clean_ws['tabs']) - 1))
         ws_id = clean_ws['id']
         ws_name = clean_ws['name']
         sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
@@ -897,13 +900,14 @@ def move_workspace_to_os_window(
     dst_os_wid: int | None,
     session_name: str,
     shpool_state_mod: Any,
+    focus_tab_idx: int | None = None,
 ) -> int | None:
-    """Move all live tabs of a workspace to ``dst_os_wid`` (or new OS window) preserving splits & scrollback (P0-5)."""
+    """Move all live tabs of an attached workspace to ``dst_os_wid`` (or new OS window) preserving splits & scrollback (P0-5 / E-4e)."""
     from kitty.fast_data_types import focus_os_window
 
     src_tm = boss.os_window_map.get(src_os_wid)
     meta = shpool_state_mod.get_os_window_workspace(src_os_wid, session_name)
-    if src_tm is None or meta is None:
+    if src_tm is None or meta is None or meta.get('detached'):
         return None
     if dst_os_wid is not None and dst_os_wid == src_os_wid:
         return src_os_wid
@@ -921,10 +925,13 @@ def move_workspace_to_os_window(
 
     active_src_tab = getattr(src_tm, 'active_tab', None)
     active_idx = 0
-    for idx, t in enumerate(session_tabs):
-        if t is active_src_tab:
-            active_idx = idx
-            break
+    if focus_tab_idx is not None:
+        active_idx = max(0, min(int(focus_tab_idx), len(session_tabs) - 1))
+    else:
+        for idx, t in enumerate(session_tabs):
+            if t is active_src_tab:
+                active_idx = idx
+                break
 
     target_os_wid = dst_os_wid
     moved_tabs: list[Any] = []
@@ -945,7 +952,8 @@ def move_workspace_to_os_window(
     finally:
         shpool_state_mod.set_os_window_detaching(src_os_wid, False, session_name=session_name)
 
-    if target_os_wid is None or not moved_tabs:
+    # E-4e: Only rekey when ALL tabs of the workspace moved cleanly (never rekey on partial failure)
+    if target_os_wid is None or len(moved_tabs) != len(session_tabs):
         return None
 
     registry.rekey_workspace_os_window(src_os_wid, int(target_os_wid), session_name)
@@ -958,6 +966,9 @@ def move_workspace_to_os_window(
     if src_tm is not None:
         with suppress(Exception):
             src_tm.mark_tab_bar_dirty()
+    with suppress(Exception):
+        from kitty.session import append_to_session_history
+        append_to_session_history(session_name)
     with suppress(Exception):
         focus_os_window(int(target_os_wid))
     with suppress(Exception):
@@ -975,6 +986,8 @@ def rebuild_workspace_in_os_window(
     shpool_state_mod: Any,
     client_id: str | None = None,
     owner_host: str | None = None,
+    *,
+    focus_tab_idx: int | None = None,
 ) -> bool:
     """Rebuild tabs & splits for a single workspace session inside an existing Kitty OS window."""
     from kitty.fast_data_types import focus_os_window, get_options
@@ -983,13 +996,22 @@ def rebuild_workspace_in_os_window(
     tm = boss.os_window_map.get(os_wid)
     if tm is None:
         return open_workspace_in_new_os_window(
-            boss, host, ws_data, shpool_state_mod, client_id=client_id, owner_host=owner_host
+            boss,
+            host,
+            ws_data,
+            shpool_state_mod,
+            client_id=client_id,
+            owner_host=owner_host,
+            focus_tab_idx=focus_tab_idx,
         ) is not None
 
     cid, ohost = get_client_identity()
     eff_cid = client_id or cid
     try:
-        clean_ws = manifest.validate_manifest(ws_data)
+        ws_in = dict(ws_data)
+        if focus_tab_idx is not None:
+            ws_in['active_tab_idx'] = focus_tab_idx
+        clean_ws = manifest.validate_manifest(ws_in)
         ws_id = clean_ws['id']
         ws_name = clean_ws['name']
         sname = shpool_state_mod.make_kitty_session_name(host, ws_id)

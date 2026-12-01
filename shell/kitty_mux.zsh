@@ -26,10 +26,10 @@ __kitty_set_user_var() {
   printf '\033]1337;SetUserVar=%s=%s\033\\' "$key" "$b64"
 }
 
+typeset -g __kitty_hostname="$(hostname -f 2>/dev/null || hostname)"
+
 __kitty_report_osc7() {
-  local host
-  host="$(hostname -f 2>/dev/null || hostname)"
-  printf '\033]7;file://%s%s\033\\' "$host" "$PWD"
+  printf '\033]7;file://%s%s\033\\' "$__kitty_hostname" "$PWD"
 }
 
 __kitty_report_mux_context() {

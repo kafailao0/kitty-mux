@@ -21,21 +21,26 @@ HOTKEY_DESCRIPTIONS: dict[str, tuple[str, str, int]] = {
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[str, str, float]] = {}  # host_key -> (text, severity, updated_at)
+_LAST_ATTEMPT: dict[str, float] = {}  # host_key -> monotonic ts of last poll attempt (incl. failures)
 _INFLIGHT: set[str] = set()
 _POLL_TTL = 30.0
 _ICON_KEY = '\U000f0306'  # 󰌆
 
 
-def _poll_auth_async(host_key: str, ssh_bin: str, is_local: bool) -> None:
+def _poll_auth_async(host_key: str, ssh_bin: str, is_local: bool, cm_alive: Any = None) -> None:
     with _LOCK:
         if host_key in _INFLIGHT:
             return
         _INFLIGHT.add(host_key)
+        _LAST_ATTEMPT[host_key] = time.monotonic()
 
     def _worker() -> None:
         text = ''
         severity = 'green'
         try:
+            # P1-8: Run ControlMaster liveness check on the worker thread (never inside draw_tab!).
+            if not is_local and callable(cm_alive) and not cm_alive(host_key):
+                return
             # Replace this with your own local or SSH status command (e.g. SSO / VPN / cert check)
             if is_local:
                 res = subprocess.run(
@@ -48,7 +53,7 @@ def _poll_auth_async(host_key: str, ssh_bin: str, is_local: bool) -> None:
                 )
             else:
                 res = subprocess.run(
-                    [ssh_bin, '-n', '-T', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', host_key, 'echo "8h"'],
+                    [ssh_bin, '-n', '-T', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes', '--', host_key, 'echo "8h"'],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -64,10 +69,12 @@ def _poll_auth_async(host_key: str, ssh_bin: str, is_local: bool) -> None:
         except Exception:
             text = ''
         finally:
+            now = time.monotonic()
             with _LOCK:
                 _INFLIGHT.discard(host_key)
+                _LAST_ATTEMPT[host_key] = now
                 if text:
-                    _CACHE[host_key] = (text, severity, time.monotonic())
+                    _CACHE[host_key] = (text, severity, now)
             if text:
                 mux_plugins.mark_tab_bars_dirty()
 
@@ -91,10 +98,12 @@ def get_right_pills(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     now = time.monotonic()
     with _LOCK:
         cached = _CACHE.get(host_key)
+        last_attempt = _LAST_ATTEMPT.get(host_key)
 
-    if cached is None or (now - cached[2]) > _POLL_TTL:
-        if is_local or (callable(cm_alive) and cm_alive(host_key)):
-            _poll_auth_async(host_key, ssh_bin, is_local)
+    stale_cache = cached is None or (now - cached[2]) > _POLL_TTL
+    retry_ready = last_attempt is None or (now - last_attempt) > _POLL_TTL
+    if stale_cache and retry_ready:
+        _poll_auth_async(host_key, ssh_bin, is_local, cm_alive=cm_alive)
 
     if not cached:
         return []
@@ -117,6 +126,7 @@ def handle_action(action: str, args: list[str], target_window_id: int, boss: Any
         return False
     with _LOCK:
         _CACHE.clear()
+        _LAST_ATTEMPT.clear()
     mux_plugins.mark_tab_bars_dirty(boss)
     mux_plugins.notify(boss, 'Auth status', 'Refreshing auth chip…', window_id=target_window_id)
     return True

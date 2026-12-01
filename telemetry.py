@@ -348,11 +348,12 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "    except Exception:\n"
         "        return ''\n"
         "pairs = []\n"
-        "for tok in sys.argv[2:]:\n"
-        "    if '=' in tok:\n"
-        "        p, s = tok.split('=', 1)\n"
-        "        if p.isdigit() and s:\n"
-        "            pairs.append((int(p), s))\n"
+        "for raw in sys.argv[2:]:\n"
+        "    for tok in raw.split():\n"
+        "        if '=' in tok:\n"
+        "            p, s = tok.split('=', 1)\n"
+        "            if p.isdigit() and s:\n"
+        "                pairs.append((int(p), s))\n"
         "if not pairs:\n"
         "    sys.exit(0)\n"
         "procs = {}\n"
@@ -440,7 +441,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         '    pairs="${pairs}${p}=${s} "; pids="${pids:+${pids},}${p}"; '
         '  done <<EOF\n$zout\nEOF\n'
         '  if [ -n "$pairs" ]; then '
-        f'    python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_SESS_FG_PY_B64} $pairs 2>/dev/null || true; '
+        f'    python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_SESS_FG_PY_B64} "$pairs" 2>/dev/null || true; '
         '  fi; '
         'else '
         '  for p in /proc/[0-9]*; do '
@@ -559,7 +560,12 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
                 with suppress(Exception):
                     parsed_ws = json.loads(rest.strip())
                     if isinstance(parsed_ws, dict):
-                        ws_owners = parsed_ws
+                        # P1-3: Validate every entry is a dict so malformed JSON can never crash the poller.
+                        ws_owners = {
+                            str(k): v
+                            for k, v in parsed_ws.items()
+                            if isinstance(k, str) and k and isinstance(v, dict)
+                        }
 
         cpu_pct: int | None = None
         if total_jiffies is not None and idle_jiffies is not None:
@@ -599,39 +605,57 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
 
 
 def _metrics_sig(m: dict[str, Any] | None) -> tuple[Any, ...] | None:
-    if not m:
+    if not isinstance(m, dict):
         return None
     sc = m.get('session_cwds')
-    sc_sig = tuple(sorted(sc.items())) if isinstance(sc, dict) else ()
+    sc_sig = tuple(sorted((str(k), str(v)) for k, v in sc.items())) if isinstance(sc, dict) else ()
+    # E-2: Include session_cmds so running -> SESS_IDLE transitions bump _TELEMETRY_VERSION.
+    scmds = m.get('session_cmds')
+    scmds_sig = (
+        tuple(sorted((str(k), (str(v[0]), str(v[1])) if isinstance(v, (tuple, list)) and len(v) >= 2 else ('', '')) for k, v in scmds.items()))
+        if isinstance(scmds, dict)
+        else ()
+    )
     wo = m.get('ws_owners')
     wo_sig = (
-        tuple(sorted((k, v.get('owner_client_id'), v.get('name'), v.get('generation')) for k, v in wo.items()))
+        tuple(
+            sorted(
+                (str(k), v.get('owner_client_id'), v.get('name'), v.get('generation'))
+                for k, v in wo.items()
+                if isinstance(v, dict)
+            )
+        )
         if isinstance(wo, dict)
         else ()
     )
     return (
+        bool(m.get('ok', False)),
         m.get('cpu_pct'),
         m.get('ram_pct'),
         m.get('disk_pct'),
         m.get('os_id'),
         sc_sig,
+        scmds_sig,
         wo_sig,
     )
 
 
-def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:
-    """Daemon thread that polls local + active remote hosts without touching Kitty UI APIs."""
+def _telemetry_poll_once(ev_stop: threading.Event | None = None) -> bool:
+    """Run one poll cycle (local + active remote hosts). Returns True if any state changed."""
     global _TELEMETRY_VERSION
-    ev_stop = stop_ev or _STOP_EVENT
-    while not ev_stop.is_set():
-        changed = False
+    stop = ev_stop or _STOP_EVENT
+    changed = False
 
+    try:
         local_metrics = _fetch_local_metrics()
-        if ev_stop.is_set():
-            break
+    except Exception:
+        local_metrics = None
+    if stop.is_set():
+        return False
+    if isinstance(local_metrics, dict):
         with _LOCK:
             prev_local = _TELEMETRY.get(LOCAL_HOST_KEY)
-            if prev_local:
+            if isinstance(prev_local, dict):
                 for k in ('cpu_pct', 'ram_pct', 'disk_pct'):
                     if local_metrics.get(k) is None and prev_local.get(k) is not None:
                         local_metrics[k] = prev_local[k]
@@ -639,25 +663,51 @@ def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:
             if _metrics_sig(prev_local) != _metrics_sig(local_metrics):
                 changed = True
 
-        with _LOCK:
-            hosts = sorted(_POLL_HOSTS)
-        for host in hosts:
-            if ev_stop.is_set():
-                break
+    with _LOCK:
+        hosts = sorted(_POLL_HOSTS)
+    now = time.monotonic()
+    for host in hosts:
+        if stop.is_set():
+            break
+        try:
             metrics = _fetch_host_metrics(host)
-            with _LOCK:
-                prev = _TELEMETRY.get(host)
-                if metrics is not None:
-                    _TELEMETRY[host] = metrics
-                    if _metrics_sig(prev) != _metrics_sig(metrics):
-                        changed = True
-                elif host in _TELEMETRY:
+        except Exception:
+            metrics = None
+        with _LOCK:
+            prev = _TELEMETRY.get(host)
+            if metrics is not None:
+                _TELEMETRY[host] = metrics
+                if _metrics_sig(prev) != _metrics_sig(metrics):
+                    changed = True
+            elif isinstance(prev, dict):
+                # P1-3: Retain last-good metrics with ok=False on transient failure until TELEMETRY_STALE_AFTER.
+                age = now - float(prev.get('updated_at') or 0.0)
+                if age > TELEMETRY_STALE_AFTER:
                     del _TELEMETRY[host]
                     changed = True
+                elif prev.get('ok', True):
+                    updated = dict(prev)
+                    updated['ok'] = False
+                    _TELEMETRY[host] = updated
+                    changed = True
 
-        if changed:
-            with _LOCK:
-                _TELEMETRY_VERSION += 1
+    if changed:
+        with _LOCK:
+            _TELEMETRY_VERSION += 1
+    return changed
+
+
+def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:
+    """Daemon thread that polls local + active remote hosts without touching Kitty UI APIs."""
+    ev_stop = stop_ev or _STOP_EVENT
+    while not ev_stop.is_set():
+        try:
+            _telemetry_poll_once(ev_stop)
+        except Exception as exc:
+            # P1-3: Never allow an unexpected exception to kill the telemetry poller thread.
+            with suppress(Exception):
+                from kitty.utils import log_error
+                log_error(f'kitty_mux.telemetry poll error: {exc}')
 
         _POLL_EVENT.wait(timeout=TELEMETRY_POLL_INTERVAL)
         _POLL_EVENT.clear()

@@ -25,6 +25,7 @@ _POLL_INTERVAL = 0.03
 
 
 class _SyncEntry:
+    _is_sync_entry = True
     __slots__ = ('fn', 'event', 'started', 'cancelled', 'result', 'error')
 
     def __init__(self, fn: Callable[[], Any]) -> None:
@@ -120,7 +121,8 @@ def drain() -> int:
 
     executed = 0
     for item in items:
-        if isinstance(item, _SyncEntry):
+        # E-6b: attribute check survives importlib.reload(mainthread) unlike isinstance(item, _SyncEntry).
+        if getattr(item, '_is_sync_entry', False):
             with _LOCK:
                 if item.cancelled:
                     continue
@@ -134,7 +136,11 @@ def drain() -> int:
                 item.event.set()
             continue
 
-        cb, res, err = item
+        try:
+            cb, res, err = item
+        except Exception as unpack_err:
+            _log_error(f'kitty_mux.mainthread malformed queue item: {unpack_err}')
+            continue
         executed += 1
         try:
             cb(res, err)
@@ -260,8 +266,8 @@ def call_sync(fn: Callable[[], T], timeout: float = 8.0) -> tuple[bool, T | None
         if not already_started:
             return (False, None, TimeoutError('main thread timed out'))
         # Execution raced the timeout and is already running on the main thread:
-        # wait for its actual completion rather than falsely reporting failure.
-        if not entry.event.wait(timeout=max(5.0, wait_s)):
+        # wait for its actual completion rather than falsely reporting failure (capped so total <= 14 s).
+        if not entry.event.wait(timeout=min(6.0, max(2.0, wait_s))):
             return (False, None, TimeoutError('main thread execution stalled'))
 
     if entry.error is not None:
