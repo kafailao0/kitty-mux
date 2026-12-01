@@ -640,6 +640,18 @@ def serialize_tab_manager_to_workspace(
 
         lstate = _build_tab_layout_state(tab, panes, id_map, active_pid, layout_name)
         explicit_title = (getattr(tab, 'name', '') or '').strip()
+        if not explicit_title:
+            cand_wins = (
+                [active_win]
+                if (active_win is not None and not getattr(active_win, 'destroyed', False))
+                else []
+            ) + [w for w in win_list if w is not active_win]
+            for w in cand_wins:
+                tn = ((getattr(w, 'user_vars', None) or {}).get('tab_name') or '').strip()
+                if tn:
+                    explicit_title = manifest.sanitize_display_str(tn, max_len=128, default='')
+                    if explicit_title:
+                        break
         tabs_out.append({
             'title': explicit_title,
             'layout_name': layout_name,

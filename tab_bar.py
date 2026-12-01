@@ -305,14 +305,32 @@ def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
         if (kb_mode or (ws_meta and ws_meta.get('detached')))
         else _session_accent(chip_sname, chip_host)
     )
+    all_tms: list[Any] = []
+    if boss is not None:
+        all_tms = [tmi for tmi in (getattr(boss, 'all_tab_managers', None) or ()) if tmi is not None]
+    if tm is not None and tm not in all_tms:
+        all_tms.append(tm)
+
     os_windows = [
         w
         for t in (getattr(tm, 'tabs', ()) if tm is not None else ())
         for w in getattr(t, 'windows', ())
+        if not getattr(w, 'destroyed', False)
     ]
-    agent_status_by_wid = {w.id: telemetry.effective_agent_status(w) for w in os_windows}
+    all_windows: list[Any] = []
+    seen_wids: set[int] = set()
+    for tmi in all_tms:
+        for t in getattr(tmi, 'tabs', ()) or ():
+            for w in getattr(t, 'windows', ()) or ():
+                if getattr(w, 'destroyed', False):
+                    continue
+                if w.id not in seen_wids:
+                    seen_wids.add(w.id)
+                    all_windows.append(w)
+    agent_status_by_wid = {w.id: telemetry.effective_agent_status(w) for w in all_windows}
     snap = {
         'tm': tm,
+        'all_tab_managers': all_tms,
         'active_tab': active_tab,
         'active_win': active_win,
         'primary_win': primary_win,
@@ -321,6 +339,7 @@ def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
         'kb_mode': kb_mode,
         'chip_accent': chip_accent,
         'os_windows': os_windows,
+        'all_windows': all_windows,
         'agent_status_by_wid': agent_status_by_wid,
     }
     _DRAW_SNAPSHOTS[os_window_id] = snap
@@ -352,7 +371,32 @@ def _in_shpool_attach_grace(window: Any) -> bool:
     return bool(telemetry.is_window_in_shpool_attach_grace(window))
 
 
-_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|now)\)?$')
+_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
+_VCS_UNRESOLVED_RE = re.compile(r'\uf0e5\s*([0-9]+)')
+_VCS_SUBMIT_RE = re.compile(r'\uf427\s*([0-9]+)')
+
+
+def _extract_pane_pin_badge(window: Any, tab_obj: Any = None, tab_title: str = '') -> str:
+    """Return pane `pin_badge`, with unified title-badge fallback gated on `pin_icon` (P0-3 / P2-1)."""
+    uv_w = getattr(window, 'user_vars', None) or {}
+    pb = (uv_w.get('pin_badge') or '').strip()
+    if pb:
+        return pb
+    if not (uv_w.get('pin_icon') or '').strip():
+        return ''
+    cands = [
+        (getattr(window, 'title', '') or '').strip(),
+        (getattr(tab_obj, 'name', '') or '').strip() if tab_obj is not None else '',
+        (tab_title or '').strip(),
+        (getattr(tab_obj, 'title', '') or '').strip() if tab_obj is not None else '',
+    ]
+    for raw_t in cands:
+        if not raw_t:
+            continue
+        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
+        if m_cnt:
+            return m_cnt.group(1)
+    return ''
 
 
 def _primary_tab_window(tab_obj: Any) -> Any:
@@ -403,24 +447,37 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
     has_alert_agent = False
     has_unread_notif = False
     has_bell = False
+    has_pin_alert = False
     pin_icon = ''
     pin_badge = ''
     tab_badges: list[str] = []
+    has_high = False
+    has_low = False
+    has_none = False
     notify_priority = ''
     notify_suppress = False
     if tab_obj is not None:
+        raw_tab_t = (tab.title or '').strip()
         for w in tab_obj.windows:
+            if getattr(w, 'destroyed', False):
+                continue
             uv_w = getattr(w, 'user_vars', None) or {}
-            if not pin_icon:
-                pin_icon = (uv_w.get('pin_icon') or '').strip()
-            if not pin_badge:
-                pin_badge = (uv_w.get('pin_badge') or '').strip()
+            pi_w = (uv_w.get('pin_icon') or '').strip()
+            if not pin_icon and pi_w:
+                pin_icon = pi_w
+            pb_w = (uv_w.get('pin_badge') or '').strip()
+            if pb_w and (not pin_badge or (pb_w in ('0m', 'now') and pin_badge not in ('0m', 'now'))):
+                pin_badge = pb_w
             tb = (uv_w.get('tab_badge') or '').strip()
             if tb and tb not in tab_badges:
                 tab_badges.append(tb)
             np = (uv_w.get('notify_priority') or '').strip().lower()
-            if np == 'high' or (np == 'low' and notify_priority != 'high'):
-                notify_priority = np
+            if np == 'high':
+                has_high = True
+            elif np == 'low':
+                has_low = True
+            elif np == 'none':
+                has_none = True
             if (uv_w.get('notify_suppress') or '').strip() == '1':
                 notify_suppress = True
 
@@ -430,9 +487,16 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
                 eff_st = 'idle' if st in ('done', 'error') else st
                 if eff_st in AGENT_ICONS:
                     agent_icons.append(AGENT_ICONS[eff_st])
+                if np != 'none' and _extract_pane_pin_badge(w, tab_obj=tab_obj, tab_title=raw_tab_t) in ('0m', 'now'):
+                    has_pin_alert = True
                 continue
             if st in AGENT_ICONS:
                 agent_icons.append(AGENT_ICONS[st])
+            # P1-2: notify_priority='none' excludes pane from bells/notifs/alert agents without dimming.
+            if np == 'none':
+                continue
+            if _extract_pane_pin_badge(w, tab_obj=tab_obj, tab_title=raw_tab_t) in ('0m', 'now'):
+                has_pin_alert = True
             if st in ('done', 'needs_input', 'error'):
                 has_alert_agent = True
             if st != 'running':
@@ -440,6 +504,7 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
                     has_bell = True
                 if telemetry.get_notification(w.id) is not None:
                     has_unread_notif = True
+        notify_priority = 'high' if has_high else ('low' if has_low else ('none' if has_none else ''))
     else:
         has_bell = bool(tab.needs_attention)
 
@@ -503,6 +568,8 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
         m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
         if m_cnt:
             pin_badge = m_cnt.group(1)
+            if pin_badge in ('0m', 'now') and notify_priority != 'none':
+                has_pin_alert = True
 
     os_icon = _remote_host_icon(active_win, ctx['host']) if ctx['host'] else ''
 
@@ -515,6 +582,7 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
         'has_alert_agent': has_alert_agent,
         'has_unread_notif': has_unread_notif,
         'has_bell': has_bell,
+        'has_pin_alert': has_pin_alert,
         'is_zoomed': is_zoomed,
         'pin_icon': pin_icon,
         'pin_badge': pin_badge,
@@ -602,13 +670,71 @@ def _active_keyboard_mode(os_window_id: int) -> str:
     return (getattr(mappings, 'current_keyboard_mode_name', '') or '').strip()
 
 
+def _tab_has_unmuted_alert(tab_obj: Any, snapshot: dict[str, Any] | None = None) -> bool:
+    """Return True if `tab_obj` has any active unmuted alert (used for hidden-session chip indicator, P2-4)."""
+    if tab_obj is None:
+        return False
+    live_ws = [w for w in (getattr(tab_obj, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
+    if not live_ws:
+        return False
+    if any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws):
+        return False
+    for w in live_ws:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        np = (uv_w.get('notify_priority') or '').strip().lower()
+        if np == 'none':
+            continue
+        if np == 'high' or _extract_pane_pin_badge(w, tab_obj=tab_obj) in ('0m', 'now'):
+            return True
+        if _in_shpool_attach_grace(w):
+            continue
+        st = _effective_agent_status(w, snapshot)
+        if st in ('done', 'needs_input', 'error'):
+            return True
+        if st != 'running' and (
+            getattr(w, 'needs_attention', False) or telemetry.get_notification(w.id) is not None
+        ):
+            return True
+    return False
+
+
+def _count_hidden_session_alerts(os_window_id: int, snapshot: dict[str, Any] | None) -> int:
+    """Count distinct hidden workspaces/sessions in `os_window_id` that currently have active alerts (P2-4)."""
+    if not snapshot:
+        return 0
+    tm = snapshot.get('tm')
+    if tm is None:
+        return 0
+    ws_list = mux_state.get_workspaces_in_os_window(os_window_id)
+    ws_snames = {m['session_name'] for m in ws_list if m.get('session_name')}
+    cur_tab = snapshot.get('active_tab')
+    cur_key = (
+        mux_state.canonical_session_key(mux_state.tab_session_name(cur_tab), ws_snames)
+        if cur_tab is not None
+        else '__local__'
+    )
+    alert_sessions: set[str] = set()
+    for t in getattr(tm, 'tabs', ()) or ():
+        t_key = mux_state.canonical_session_key(mux_state.tab_session_name(t), ws_snames)
+        if t_key == cur_key or t_key in alert_sessions:
+            continue
+        if _tab_has_unmuted_alert(t, snapshot):
+            alert_sessions.add(t_key)
+    return len(alert_sessions)
+
+
 def _build_left_workspace_pill(
     os_window_id: int,
     win: Any,
     ctx: dict[str, str | None],
     kb_mode: str = '',
+    *,
+    hidden_alerts: int = 0,
 ) -> tuple[list[tuple[str, int, bool]], int]:
     chip = ws_tab_helper.get_workspace_chip_info(os_window_id, active_win=win, active_ctx=ctx)
+    alert_suffix = ''
+    if int(chip.get('session_count') or 1) > 1 and hidden_alerts > 0:
+        alert_suffix = f' {ICON_BELL}{hidden_alerts}' if hidden_alerts > 1 else f' {ICON_BELL}'
     if chip['is_workspace']:
         host = chip['host']
         short_host = _display_host(host)
@@ -619,9 +745,9 @@ def _build_left_workspace_pill(
         if scount > 1:
             if scount <= 4:
                 dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
-                count_suffix = f' {dots}'
+                count_suffix = f' {dots}{alert_suffix}'
             else:
-                count_suffix = f' ·{scount}'
+                count_suffix = f' ·{scount}{alert_suffix}'
         else:
             count_suffix = ''
         if chip['detached']:
@@ -646,9 +772,9 @@ def _build_left_workspace_pill(
     if scount > 1:
         if scount <= 4:
             dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
-            count_suffix = f' {dots}'
+            count_suffix = f' {dots}{alert_suffix}'
         else:
-            count_suffix = f' ·{scount}'
+            count_suffix = f' ·{scount}{alert_suffix}'
     else:
         count_suffix = ''
     if host:
@@ -724,13 +850,25 @@ def _build_sysstat_pill(metrics: dict[str, Any] | None) -> tuple[list[tuple[str,
     return (segs, C_SURFACE1)
 
 
-def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None) -> list[tuple[list[tuple[str, int, bool]], int]]:
-    """Build right-aligned pills sorted by order: built-in notify(10), sysstat(20) + plugins."""
-    ordered_pills: list[tuple[int, int, list[tuple[str, int, bool]], int]] = []
+def _plugin_evict_rank(order: int) -> int:
+    """Eviction rank for external right-tray pills (lower drops first; always < notify=100 & kb_mode=200)."""
+    if order < 20:
+        return 20  # e.g. quota (order=15) drops right after sysstat (10)
+    if order < 35:
+        return 30  # e.g. dev_services (order=30)
+    return 40      # e.g. auth/gcert (order=40)
+
+
+def _build_right_pills_with_meta(
+    os_window_id: int,
+    snapshot: dict[str, Any] | None = None,
+) -> list[tuple[int, int, int, list[tuple[str, int, bool]], int]]:
+    """Build right-aligned pills with `(order, seq, evict_rank, segments, bg)` (P0-2 / P0-3 / P1-1 / P1-3)."""
+    ordered_pills: list[tuple[int, int, int, list[tuple[str, int, bool]], int]] = []
     seq = 0
     snap = snapshot or _DRAW_SNAPSHOTS.get(os_window_id) or _build_os_window_snapshot(os_window_id)
 
-    # 0. Active keyboard mode indicator (order=5, left of notifications — matches tmux prefix badge)
+    # 0. Active keyboard mode indicator (order=5, evict_rank=200 — kept last on narrow bars)
     kb_mode = snap['kb_mode']
     if kb_mode:
         if kb_mode == 'prefix':
@@ -739,41 +877,93 @@ def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None
             mode_text = f'{ICON_PREFIX} move'
         else:
             mode_text = f'{ICON_PREFIX} {kb_mode}'
-        ordered_pills.append((5, seq, [(mode_text, C_CRUST, True)], C_YELLOW))
+        ordered_pills.append((5, seq, 200, [(mode_text, C_CRUST, True)], C_YELLOW))
         seq += 1
 
-    # 1. Notification / agent summary pill (order=10)
-    active_tab = snap['active_tab']
-    active_win = snap['active_win']
-    focused_tab_win_ids: set[int] = set()
-    if active_tab is not None and active_win is not None and getattr(active_win, 'is_focused', False):
-        focused_tab_win_ids = {w.id for w in getattr(active_tab, 'windows', ())}
+    # 1. Global notification / agent / VCS summary pill across ALL OS windows (order=10, evict_rank=100)
+    all_tms = snap.get('all_tab_managers')
+    if all_tms is None:
+        boss = get_boss()
+        boss_tms = list(getattr(boss, 'all_tab_managers', None) or ()) if boss is not None else []
+        if boss_tms:
+            all_tms = [tmi for tmi in boss_tms if tmi is not None]
+            tm_snap = snap.get('tm')
+            if tm_snap is not None and tm_snap not in all_tms:
+                all_tms.append(tm_snap)
+        else:
+            tm_snap = snap.get('tm')
+            all_tms = [tm_snap] if tm_snap is not None else []
 
-    os_windows = snap['os_windows']
-    os_win_ids = {w.id for w in os_windows}
+    # P1-3: Per-pane focused set (only the actively focused pane in the focused OS window).
+    focused_win_ids: set[int] = set()
+    for tmi in all_tms:
+        aw = getattr(tmi, 'active_window', None)
+        if aw is not None and not getattr(aw, 'destroyed', False) and getattr(aw, 'is_focused', False):
+            focused_win_ids.add(aw.id)
+    active_win = snap.get('active_win')
+    if not focused_win_ids and active_win is not None and not getattr(active_win, 'destroyed', False) and getattr(active_win, 'is_focused', False):
+        focused_win_ids.add(active_win.id)
+
+    all_window_entries: list[tuple[Any, Any]] = []
+    seen_wids: set[int] = set()
     muted_win_ids: set[int] = set()
-    tm_obj = snap.get('tm')
-    for t in (getattr(tm_obj, 'tabs', ()) if tm_obj is not None else ()):
-        t_wins = [w for w in getattr(t, 'windows', ()) if not getattr(w, 'destroyed', False)]
-        if any(
-            ((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1'
-            for w in t_wins
-        ):
+    for tmi in all_tms:
+        for t in getattr(tmi, 'tabs', ()) or ():
+            t_wins = [w for w in (getattr(t, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
+            tab_muted = any(
+                ((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1'
+                for w in t_wins
+            )
             for w in t_wins:
-                muted_win_ids.add(w.id)
-    for w in os_windows:
-        uv_w = getattr(w, 'user_vars', None) or {}
-        if (
-            (uv_w.get('notify_suppress') or '').strip() == '1'
-            or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
-        ):
-            muted_win_ids.add(w.id)
+                if tab_muted:
+                    muted_win_ids.add(w.id)
+                uv_w = getattr(w, 'user_vars', None) or {}
+                if (
+                    (uv_w.get('notify_suppress') or '').strip() == '1'
+                    or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+                ):
+                    muted_win_ids.add(w.id)
+                if w.id not in seen_wids:
+                    seen_wids.add(w.id)
+                    all_window_entries.append((t, w))
 
+    # Fallback for callers passing a synthetic snapshot with only `os_windows` and no `tm.tabs`.
+    if not all_window_entries:
+        for w in snap.get('os_windows') or ():
+            if getattr(w, 'destroyed', False) or w.id in seen_wids:
+                continue
+            seen_wids.add(w.id)
+            uv_w = getattr(w, 'user_vars', None) or {}
+            if (
+                (uv_w.get('notify_suppress') or '').strip() == '1'
+                or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+            ):
+                muted_win_ids.add(w.id)
+            all_window_entries.append((None, w))
+
+    all_win_ids = {w.id for _, w in all_window_entries}
     suppressed_win_ids: set[int] = set(muted_win_ids)
-    running = done = blocked = unfocused_blocked = errors = bells = 0
-    for w in os_windows:
+    high_alert_win_ids: set[int] = set()
+    running = done = blocked = unfocused_blocked = errors = unfocused_errors = bells = 0
+    vcs_unresolved = vcs_submit = 0
+
+    for t_obj, w in all_window_entries:
         if w.id in muted_win_ids:
             continue
+        uv_w = getattr(w, 'user_vars', None) or {}
+        # P0-3: Parse VCS unresolved (\uf0e5N) and submit (\uf427N) counts from tab_badge (normal grey pill).
+        tbadge = (uv_w.get('tab_badge') or '').strip()
+        if tbadge:
+            for m_u in _VCS_UNRESOLVED_RE.finditer(tbadge):
+                vcs_unresolved += int(m_u.group(1))
+            for m_s in _VCS_SUBMIT_RE.finditer(tbadge):
+                vcs_submit += int(m_s.group(1))
+        # P0-3: Count notify_priority='high' and pin_badge in ('0m', 'now') (with pinned title fallback).
+        nprio = (uv_w.get('notify_priority') or '').strip().lower()
+        pbadge = _extract_pane_pin_badge(w, tab_obj=t_obj)
+        if nprio == 'high' or pbadge in ('0m', 'now'):
+            high_alert_win_ids.add(w.id)
+
         st = _effective_agent_status(w, snap)
         if _in_shpool_attach_grace(w):
             suppressed_win_ids.add(w.id)
@@ -787,21 +977,27 @@ def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None
             done += 1
         elif st == 'needs_input':
             blocked += 1
-            if w.id not in focused_tab_win_ids:
+            if w.id not in focused_win_ids:
                 unfocused_blocked += 1
         elif st == 'error':
             errors += 1
+            if w.id not in focused_win_ids:
+                unfocused_errors += 1
         if st != 'running' and getattr(w, 'needs_attention', False):
             bells += 1
 
     notifs = {
         wid: info
         for wid, info in telemetry.get_all_notifications().items()
-        if wid in os_win_ids and wid not in suppressed_win_ids
+        if wid in all_win_ids and wid not in suppressed_win_ids
     }
-    alert_win_ids: set[int] = set(notifs.keys())
-    for w in os_windows:
-        if w.id not in suppressed_win_ids and _effective_agent_status(w, snap) != 'running' and getattr(w, 'needs_attention', False):
+    alert_win_ids: set[int] = set(notifs.keys()) | high_alert_win_ids
+    for _, w in all_window_entries:
+        if (
+            w.id not in suppressed_win_ids
+            and _effective_agent_status(w, snap) != 'running'
+            and getattr(w, 'needs_attention', False)
+        ):
             alert_win_ids.add(w.id)
 
     notify_parts: list[str] = []
@@ -813,53 +1009,83 @@ def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None
         notify_parts.append(f'?{blocked}')
     if errors > 0:
         notify_parts.append(f'\u2716{errors}')
+    if vcs_unresolved > 0:
+        notify_parts.append(f'\uf0e5{vcs_unresolved}')
+    if vcs_submit > 0:
+        notify_parts.append(f'\uf427{vcs_submit}')
 
     alert_count = len(alert_win_ids)
-    has_alert = (done > 0 or unfocused_blocked > 0 or errors > 0 or alert_count > 0 or bells > 0)
-    pill_text = (f'{ICON_BELL} {" ".join(notify_parts)}' if notify_parts else (f'{ICON_BELL} {alert_count}' if alert_count > 0 else None))
+    has_alert = (
+        done > 0
+        or unfocused_blocked > 0
+        or unfocused_errors > 0
+        or alert_count > 0
+        or bells > 0
+    )
+    pill_text = (
+        f'{ICON_BELL} {" ".join(notify_parts)}'
+        if notify_parts
+        else (f'{ICON_BELL} {alert_count}' if alert_count > 0 else None)
+    )
     if pill_text is not None:
         if has_alert:
-            ordered_pills.append((10, seq, [(pill_text, C_CRUST, True)], C_YELLOW))
+            ordered_pills.append((10, seq, 100, [(pill_text, C_CRUST, True)], C_YELLOW))
         else:
-            ordered_pills.append((10, seq, [(pill_text, C_TEXT, False)], C_SURFACE1))
+            ordered_pills.append((10, seq, 100, [(pill_text, C_TEXT, False)], C_SURFACE1))
         seq += 1
 
     win = active_win
     remote_host = snap['active_ctx']['host']
 
-    # 2. System Telemetry pill (order=20) — renders retained last-good dimmed when stale/ok=False (F-5)
+    # 2. System Telemetry pill (order=20, evict_rank=10 — dropped first on narrow bars)
     metrics: dict[str, Any] | None = None
     if mux_config.feature_enabled('telemetry', True):
         telemetry.ensure_poller_started()
         metrics = telemetry.get_host_telemetry(remote_host)
         sys_segs, sys_bg = _build_sysstat_pill(metrics)
-        ordered_pills.append((20, seq, sys_segs, sys_bg))
+        ordered_pills.append((20, seq, 10, sys_segs, sys_bg))
         seq += 1
 
     # 3. External plugin right-tray pills (~/.config/kitty/kitty_mux.d/*.py)
     pctx = _plugin_context(os_window_id, win, remote_host, metrics)
     for order, segs, bg in mux_plugins.collect_pills('get_right_pills', pctx):
-        ordered_pills.append((order, seq, segs, bg))
+        ordered_pills.append((order, seq, _plugin_evict_rank(order), segs, bg))
         seq += 1
 
     ordered_pills.sort(key=lambda item: (item[0], item[1]))
-    return [(segs, bg) for _, _, segs, bg in ordered_pills]
+    return ordered_pills
+
+
+def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None) -> list[tuple[list[tuple[str, int, bool]], int]]:
+    """Build right-aligned pills sorted by order: built-in notify(10), sysstat(20) + plugins."""
+    return [(segs, bg) for _, _, _, segs, bg in _build_right_pills_with_meta(os_window_id, snapshot=snapshot)]
 
 
 def _pill_width(segments: list[tuple[str, int, bool]]) -> int:
     return 2 + sum(len(text) for text, _, _ in segments)
 
 
+def _fit_right_pills(
+    entries: list[tuple[int, int, int, list[tuple[str, int, bool]], int]],
+    avail_cols: int,
+) -> list[tuple[list[tuple[str, int, bool]], int]]:
+    """Evict lowest-priority right pills first so `notify` and `kb_mode` survive narrow bars (P1-1)."""
+    kept = list(entries)
+    while kept:
+        total_w = sum(_pill_width(segs) for _, _, _, segs, _ in kept) + max(0, len(kept) - 1)
+        if total_w < avail_cols:
+            break
+        drop_idx = min(range(len(kept)), key=lambda i: (kept[i][2], kept[i][0], kept[i][1]))
+        kept.pop(drop_idx)
+    return [(segs, bg) for _, _, _, segs, bg in kept]
+
+
 def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: int, snapshot: dict[str, Any] | None = None) -> None:
-    pills = _build_right_pills(os_window_id, snapshot=snapshot)
-    if not pills:
+    entries = _build_right_pills_with_meta(os_window_id, snapshot=snapshot)
+    if not entries:
         return
 
-    while pills:
-        total_w = sum(_pill_width(segs) for segs, _ in pills) + max(0, len(pills) - 1)
-        if screen.columns - total_w > tab_end + 1:
-            break
-        pills.pop(0)
+    pills = _fit_right_pills(entries, screen.columns - (tab_end + 1))
     if not pills:
         return
 
@@ -877,8 +1103,13 @@ def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: in
 
 
 def _draw_left_chips(screen: Screen, bar_bg: int, os_window_id: int, snap: dict[str, Any]) -> None:
+    hidden_alerts = _count_hidden_session_alerts(os_window_id, snap)
     left_segs, left_bg = _build_left_workspace_pill(
-        os_window_id, snap['primary_win'], snap['active_ctx'], kb_mode=snap['kb_mode']
+        os_window_id,
+        snap['primary_win'],
+        snap['active_ctx'],
+        kb_mode=snap['kb_mode'],
+        hidden_alerts=hidden_alerts,
     )
     _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
     _draw_seg(screen, ' ', C_TEXT, bar_bg)
@@ -915,15 +1146,27 @@ def _draw_single_tab_pill(
     if info['is_zoomed']:
         extra_bits.append(ICON_ZOOM)
 
+    has_pin_alert = (
+        bool(info.get('has_pin_alert'))
+        if 'has_pin_alert' in info
+        else (bool(pin_icon) and pin_badge in ('0m', 'now') and notify_priority != 'none')
+    )
     raw_alert = (
         info['has_bell']
         or info['has_alert_agent']
         or info['has_unread_notif']
         or notify_priority == 'high'
-        or (bool(pin_icon) and pin_badge in ('0m', 'now'))
+        or has_pin_alert
     )
     is_alert = (not tab.is_active) and (not notify_suppress) and raw_alert
-    if not pin_icon and not tab.is_active and tab.has_activity_since_last_focus and not raw_alert and not notify_suppress:
+    if (
+        not pin_icon
+        and not tab.is_active
+        and tab.has_activity_since_last_focus
+        and not raw_alert
+        and not notify_suppress
+        and notify_priority != 'none'
+    ):
         extra_bits.append('●')
 
     extra = (' ' + ' '.join(extra_bits)) if extra_bits else ''

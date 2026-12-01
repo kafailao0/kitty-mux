@@ -55,6 +55,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.actions_nav',
     'kitty_mux.actions_transfer',
     'kitty_mux.actions_workspace',
+    'kitty_mux.watcher',
     'kitty_mux.actions_admin',
 )
 
@@ -99,6 +100,8 @@ def _reload_telemetry_module() -> None:
     saved_notifs: dict[int, dict[str, Any]] = {}
     saved_overrides: dict[int, bool] = {}
     saved_metrics: dict[str, dict[str, Any]] = {}
+    saved_attach_ts: dict[int, float] = {}
+    saved_active_grace: set[int] = set()
     saved_ver = 0
     with suppress(Exception):
         with tmod._LOCK:
@@ -106,6 +109,8 @@ def _reload_telemetry_module() -> None:
             saved_notifs = {k: dict(v) for k, v in tmod._NOTIFICATIONS.items()}
             saved_overrides = dict(tmod._TAB_BAR_OVERRIDES)
             saved_metrics = {k: dict(v) for k, v in tmod._TELEMETRY.items()}
+            saved_attach_ts = dict(getattr(tmod, '_ATTACH_GRACE_TS', {}) or {})
+            saved_active_grace = set(getattr(tmod, '_ACTIVE_GRACE_WIDS', set()) or set())
             saved_ver = int(getattr(tmod, '_TELEMETRY_VERSION', 0) or 0)
         old_stop = getattr(tmod, '_STOP_EVENT', None)
         old_poll = getattr(tmod, '_POLL_EVENT', None)
@@ -122,6 +127,10 @@ def _reload_telemetry_module() -> None:
             tmod._NOTIFICATIONS.update(saved_notifs)
             tmod._TAB_BAR_OVERRIDES.update(saved_overrides)
             tmod._TELEMETRY.update(saved_metrics)
+            if hasattr(tmod, '_ATTACH_GRACE_TS'):
+                tmod._ATTACH_GRACE_TS.update(saved_attach_ts)
+            if hasattr(tmod, '_ACTIVE_GRACE_WIDS'):
+                tmod._ACTIVE_GRACE_WIDS.update(saved_active_grace)
             tmod._TELEMETRY_VERSION = saved_ver + 1
         tmod.register_poll_hosts(saved_hosts)
         tmod.request_telemetry_poll()
@@ -129,10 +138,65 @@ def _reload_telemetry_module() -> None:
         _log_error(f'kitty_mux reload kitty_mux.telemetry failed: {err}')
 
 
+def _reload_watcher_module(boss: Any) -> None:
+    """Safely reload `kitty_mux.watcher`, preserve timer state, refresh GlobalWatchers & notification hook (P1-12)."""
+    wmod = sys.modules.get('kitty_mux.watcher')
+    saved_timer = False
+    saved_tver = -1
+    saved_pver = -1
+    if wmod is not None:
+        saved_timer = bool(getattr(wmod, '_TIMER_STARTED', False))
+        saved_tver = int(getattr(wmod, '_LAST_SEEN_TELEMETRY_VERSION', -1))
+        saved_pver = int(getattr(wmod, '_LAST_SEEN_PLUGIN_DIRTY_VERSION', -1))
+        try:
+            wmod = importlib.reload(wmod)
+            wmod._TIMER_STARTED = saved_timer or bool(getattr(boss, '_kitty_mux_watcher_timer_started', False))
+            wmod._LAST_SEEN_TELEMETRY_VERSION = saved_tver
+            wmod._LAST_SEEN_PLUGIN_DIRTY_VERSION = saved_pver
+        except Exception as err:
+            _log_error(f'kitty_mux reload kitty_mux.watcher failed: {err}')
+
+    # Invalidate Kitty's cached runpy watcher globals and GlobalWatchers instance so
+    # both existing and future windows dispatch to the newly loaded watcher code.
+    w_path = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'watcher.py'))
+    old_ans = None
+    new_ans = None
+    with suppress(Exception):
+        import kitty.launch as _kl
+        import kitty.window as _kw
+        wm = getattr(_kl, 'watcher_modules', None)
+        if isinstance(wm, dict):
+            for k in list(wm.keys()):
+                if os.path.realpath(str(k)) == w_path:
+                    wm.pop(k, None)
+        gw = getattr(_kw, 'global_watchers', None)
+        if gw is not None:
+            old_ans = getattr(gw, 'ans', None)
+            gw.options_spec = None
+            new_ans = gw()
+    if old_ans is not None and new_ans is not None and new_ans is not old_ans and boss is not None:
+        for w in list(getattr(boss, 'all_windows', ()) or ()):
+            if getattr(w, 'watchers', None) is old_ans:
+                with suppress(Exception):
+                    w.watchers = new_ans
+
+    if wmod is None:
+        with suppress(ImportError):
+            from . import watcher as wmod
+    if wmod is not None and boss is not None and hasattr(wmod, '_hook_notification_manager'):
+        try:
+            wmod._hook_notification_manager(boss, force=True)
+        except Exception as err:
+            _log_error(f'kitty_mux reload watcher notification hook failed: {err}')
+
+
 def handle_reload_config(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     with suppress(Exception):
         mux_config.reload_config()
     for mod_name in RELOAD_MODULES:
+        if mod_name == 'kitty_mux.watcher':
+            _reload_watcher_module(boss)
+            continue
         if mod_name in sys.modules:
             try:
                 importlib.reload(sys.modules[mod_name])

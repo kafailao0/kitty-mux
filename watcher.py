@@ -50,9 +50,9 @@ from kitty_mux import zmx
 _REFRESH_INTERVAL_SECONDS = 2.0
 _FALLBACK_OWNER_POLL_STALE_SECONDS = 10.0
 
-_TIMER_STARTED = False
-_LAST_SEEN_TELEMETRY_VERSION = -1
-_LAST_SEEN_PLUGIN_DIRTY_VERSION = -1
+_TIMER_STARTED = bool(globals().get('_TIMER_STARTED', False))
+_LAST_SEEN_TELEMETRY_VERSION = int(globals().get('_LAST_SEEN_TELEMETRY_VERSION', -1))
+_LAST_SEEN_PLUGIN_DIRTY_VERSION = int(globals().get('_LAST_SEEN_PLUGIN_DIRTY_VERSION', -1))
 _FALLBACK_POLL_INFLIGHT: set[str] = set()
 _RECOVERY_INFLIGHT: set[str] = set()
 _RECOVERY_BACKOFF: dict[str, float] = {}
@@ -96,6 +96,28 @@ def _in_shpool_attach_grace(window: Any) -> bool:
     return bool(telemetry.is_window_in_shpool_attach_grace(window))
 
 
+def _is_internal_notification(cmd: Any) -> bool:
+    if cmd is None:
+        return False
+    if bool(getattr(cmd, '_kmux_internal', False)):
+        return True
+    ident = str(getattr(cmd, 'identifier', '') or '')
+    return ident.startswith(mux_plugins.INTERNAL_NOTIFICATION_ID_PREFIX)
+
+
+def _set_window_user_var_safe(window: Any, key: str, val: str, *, direct: bool = False) -> None:
+    if not direct and hasattr(window, 'set_user_var'):
+        with suppress(Exception):
+            window.set_user_var(key, val)
+            return
+    uv = getattr(window, 'user_vars', None)
+    if isinstance(uv, dict):
+        if val:
+            uv[key] = val
+        else:
+            uv.pop(key, None)
+
+
 def _clear_window_stale_alerts(boss: Boss, window: Window) -> bool:
     changed = telemetry.clear_notification(window.id)
     if getattr(window, 'needs_attention', False):
@@ -111,7 +133,7 @@ def _clear_window_stale_alerts(boss: Boss, window: Window) -> bool:
         in_prog = getattr(nm, 'in_progress_notification_commands', None)
         if in_prog:
             for nid, cmd in list(in_prog.items()):
-                if getattr(cmd, 'channel_id', None) == window.id:
+                if getattr(cmd, 'channel_id', None) == window.id and not _is_internal_notification(cmd):
                     with suppress(Exception):
                         nm.close_notification(nid)
                     with suppress(Exception):
@@ -142,33 +164,39 @@ def _is_window_notify_suppressed(window: Any) -> bool:
     return False
 
 
-def _hook_notification_manager(boss: Boss) -> None:
+def _hook_notification_manager(boss: Boss, *, force: bool = False) -> None:
     nm = getattr(boss, 'notification_manager', None)
-    if nm is None or getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 4:
+    if nm is None or (not force and getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 5):
         return
     orig = getattr(nm, '_kitty_mux_orig_notify_with_command', None) or nm.notify_with_command
     nm._kitty_mux_orig_notify_with_command = orig
 
     def _wrapped(cmd: Any, channel_id: int, *args: Any, **kwargs: Any) -> Any:
+        # P1-4: Internal mux_plugins.notify / actions_common.notify toasts pass straight
+        # through to macOS/OS notifications and NEVER leak into _NOTIFICATIONS.
+        if _is_internal_notification(cmd):
+            return orig(cmd, channel_id, *args, **kwargs)
         win = boss.window_id_map.get(channel_id)
+        in_grace = bool(win is not None and _in_shpool_attach_grace(win))
+        suppressed = bool(win is not None and _is_window_notify_suppressed(win))
         if (
             win is not None
-            and not getattr(win, 'is_focused', False)
-            and (_in_shpool_attach_grace(win) or _is_window_notify_suppressed(win))
+            and (in_grace or suppressed)
             and getattr(cmd, 'only_when', None) != OnlyWhen.always
         ):
             return None
         res = orig(cmd, channel_id, *args, **kwargs)
         if res is not None:
             with suppress(Exception):
-                if win is not None and not getattr(win, 'is_focused', False):
+                if (
+                    win is not None
+                    and not getattr(win, 'is_focused', False)
+                    and not in_grace
+                    and not suppressed
+                ):
                     # F-5: Use shared effective_agent_status (respects SESS_IDLE on remote panes).
                     agent_st = telemetry.effective_agent_status(win)
-                    if (
-                        agent_st != 'running'
-                        and not _in_shpool_attach_grace(win)
-                        and not _is_window_notify_suppressed(win)
-                    ):
+                    if agent_st != 'running':
                         title = getattr(cmd, 'title', '') or 'Notification'
                         body = getattr(cmd, 'body', '') or ''
                         telemetry.record_notification(channel_id, title, body, kind='osc99')
@@ -176,7 +204,7 @@ def _hook_notification_manager(boss: Boss) -> None:
         return res
 
     nm.notify_with_command = _wrapped
-    nm._kitty_mux_notify_hook_rev = 4
+    nm._kitty_mux_notify_hook_rev = 5
 
 
 def _sync_local_agent_states(boss: Boss) -> bool:
@@ -186,23 +214,25 @@ def _sync_local_agent_states(boss: Boss) -> bool:
         raw_st = (uv.get('agent_status') or '').strip()
         # F-5: Use shared effective_agent_status so dead remote agents don't clear bells forever.
         st = telemetry.effective_agent_status(window)
-        if raw_st == 'done' and getattr(window, 'is_focused', False):
-            with suppress(Exception):
-                window.set_user_var('agent_status', 'idle')
-                changed = True
-        elif raw_st == 'running' and st == '':
-            # Telemetry confirmed remote/local agent exited -> clear stale 'running' user_var
-            with suppress(Exception):
-                window.set_user_var('agent_status', '')
-                changed = True
+        if raw_st in ('running', 'idle', 'done', 'error', 'needs_input') and st == '':
+            # P1-8: Telemetry confirmed remote/local agent exited -> clear stale user_var
+            # (including done/error/needs_input so dead agents never resurrect on stale telemetry).
+            _set_window_user_var_safe(window, 'agent_status', '')
+            changed = True
+            cur_n = telemetry.get_notification(window.id)
+            if cur_n is not None and cur_n.get('kind') in ('done', 'error', 'needs_input'):
+                telemetry.clear_notification(window.id)
+        elif raw_st in ('done', 'error') and getattr(window, 'is_focused', False):
+            # P1-3: Clear focused 'done' AND 'error' -> 'idle' consistently.
+            _set_window_user_var_safe(window, 'agent_status', 'idle')
+            changed = True
         elif _in_shpool_attach_grace(window):
             if getattr(window, 'needs_attention', False) or telemetry.get_notification(window.id) is not None:
                 if _clear_window_stale_alerts(boss, window):
                     changed = True
             if raw_st in ('done', 'error'):
-                with suppress(Exception):
-                    window.set_user_var('agent_status', 'idle')
-                    changed = True
+                _set_window_user_var_safe(window, 'agent_status', 'idle')
+                changed = True
         elif st == 'running' and (
             getattr(window, 'needs_attention', False)
             or telemetry.get_notification(window.id) is not None
@@ -562,6 +592,12 @@ def _periodic_tick(boss: Boss) -> None:
     hosts = _tick_step('active_hosts', lambda: _active_remote_hosts(boss)) or set()
     dirty = False
 
+    if _tick_step(
+        'attach_grace_expiry',
+        lambda: telemetry.consume_expired_attach_grace(list(getattr(boss, 'all_windows', ()) or ())),
+    ):
+        dirty = True
+
     if mux_config.feature_enabled('telemetry', True):
         _tick_step('register_poll_hosts', lambda: telemetry.register_poll_hosts(hosts))
         if _tick_step('sync_agent_states', lambda: _sync_local_agent_states(boss)):
@@ -593,9 +629,14 @@ def _periodic_tick(boss: Boss) -> None:
 
 def on_load(boss: Boss, data: dict[str, Any]) -> None:
     global _TIMER_STARTED
-    _hook_notification_manager(boss)
+    already_loaded = _TIMER_STARTED or bool(getattr(boss, '_kitty_mux_watcher_timer_started', False))
+    _hook_notification_manager(boss, force=already_loaded)
     with suppress(Exception):
         mux_open_url.install_open_url_hook(boss)
+    if already_loaded:
+        _TIMER_STARTED = True
+        return
+
     with suppress(Exception):
         ctl_server.sync_servers_for_boss(boss)
     with suppress(Exception):
@@ -623,7 +664,18 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
 
     if not _TIMER_STARTED:
         _TIMER_STARTED = True
-        add_timer(lambda _tid: _periodic_tick(boss), _REFRESH_INTERVAL_SECONDS, True)
+        with suppress(Exception):
+            boss._kitty_mux_watcher_timer_started = True
+
+        def _tick_dispatch(_tid: int) -> None:
+            wmod = sys.modules.get('kitty_mux.watcher')
+            fn = getattr(wmod, '_periodic_tick', None) if wmod is not None else None
+            if callable(fn):
+                fn(boss)
+            else:
+                _periodic_tick(boss)
+
+        add_timer(_tick_dispatch, _REFRESH_INTERVAL_SECONDS, True)
         if mux_config.feature_enabled('workspaces', True):
             add_timer(lambda _tid: ws_sync.begin_startup_auto_reattach(boss), 1.0, False)
         if sys.platform == 'darwin':
@@ -680,64 +732,86 @@ def on_cmd_startstop(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     mux_plugins.dispatch_lifecycle('on_cmd_startstop', boss, window, data)
 
 
-def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
-    key = data.get('key')
-    val = data.get('value')
-
-    # P0-2a/b: Never allow terminal output (OSC 1337) to spoof reserved identity
-    # or privileged control signals (helpers authenticate out of band via local ctl socket).
-    if key in registry.RESERVED_IDENTITY_VARS or key in registry.CONTROL_SIGNAL_VARS:
-        registry.sanitize_reserved_user_var(window, key)
+def handle_user_var_change(
+    boss: Boss,
+    window: Window,
+    key: Any,
+    val: Any,
+    *,
+    from_ctl: bool = False,
+) -> None:
+    """Unified handler for both OSC 1337 `on_set_user_var` and `kmux-ctl set-var` (P0-4 / P1-8)."""
+    if not key:
         return
+    # P1-8: Kitty 0.51 passes val=None on OSC 1337 SetUserVar=<key> deletion syntax.
+    val_str = '' if val is None else (val if isinstance(val, str) else str(val))
 
-    if mux_config.feature_enabled('open_url', True) and key == mux_open_url.USER_VAR_NAME:
-        mux_open_url.on_set_user_var(boss, window, data)
-        return
+    if not from_ctl:
+        # P0-2a/b: Never allow terminal output (OSC 1337) to spoof reserved identity
+        # or privileged control signals (helpers authenticate out of band via local ctl socket).
+        if key in registry.RESERVED_IDENTITY_VARS or key in registry.CONTROL_SIGNAL_VARS:
+            registry.sanitize_reserved_user_var(window, key)
+            return
 
-    if mux_config.feature_enabled('session_prefill', True):
-        with suppress(Exception):
-            mux_session_prefill.on_set_user_var(boss, window, data)
+        if mux_config.feature_enabled('open_url', True) and key == mux_open_url.USER_VAR_NAME:
+            mux_open_url.on_set_user_var(boss, window, {'key': key, 'value': val})
+            return
 
-    if mux_config.feature_enabled('workspaces', True):
-        if key in ('remote_cwd', 'tab_name', 'pin_icon'):
+        if mux_config.feature_enabled('session_prefill', True):
+            with suppress(Exception):
+                mux_session_prefill.on_set_user_var(boss, window, {'key': key, 'value': val})
+
+    # P1-8: Dirty tab bars on badge/mute/name vars regardless of workspaces feature flag.
+    if key in ('remote_cwd', 'tab_name', 'pin_icon'):
+        if not from_ctl and mux_config.feature_enabled('workspaces', True):
             schedule_workspace_save(boss, _os_window_id_for_window(window), shpool_state.window_session_name(window) or None)
-            _mark_all_tab_bars_dirty(boss)
-        elif key in ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress'):
-            _mark_all_tab_bars_dirty(boss)
+        _mark_all_tab_bars_dirty(boss)
+    elif key in ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress'):
+        _mark_all_tab_bars_dirty(boss)
 
-    if key == 'agent_status' and isinstance(val, str):
-        status = val.strip()
+    if key == 'agent_status':
+        status = val_str.strip()
         if status in ('done', 'needs_input', 'error'):
             if _in_shpool_attach_grace(window):
                 _clear_window_stale_alerts(boss, window)
                 if status in ('done', 'error'):
-                    with suppress(Exception):
-                        window.set_user_var('agent_status', 'idle')
+                    _set_window_user_var_safe(window, 'agent_status', 'idle', direct=from_ctl)
             elif not getattr(window, 'is_focused', False):
                 if not _is_window_notify_suppressed(window):
                     ctx = telemetry.detect_remote_context(window)
                     label = f"{ctx['host']}:{ctx['session']}" if ctx['host'] and ctx['session'] else (ctx['host'] or 'local')
                     msg = {'needs_input': 'Needs input', 'error': 'Error'}.get(status, 'Done')
                     telemetry.record_notification(window.id, f'{msg} ({label})', '', kind=status)
-            elif status == 'done':
-                with suppress(Exception):
-                    window.set_user_var('agent_status', 'idle')
+            elif status in ('done', 'error'):
+                # P1-3: Clear focused 'done' AND 'error' -> 'idle' consistently.
+                _set_window_user_var_safe(window, 'agent_status', 'idle', direct=from_ctl)
+                _clear_window_stale_alerts(boss, window)
         elif status in ('', 'idle', 'running'):
             _clear_window_stale_alerts(boss, window)
         _mark_all_tab_bars_dirty(boss)
         return
 
-    if key == 'notify_msg' and isinstance(val, str):
-        text = val.strip()
+    if key == 'notify_msg':
+        text = val_str.strip()
         if text:
-            telemetry.record_notification(window.id, text, '', kind='user_var')
+            # P1-8: Apply focus, attach-grace, and mute checks to notify_msg.
+            if (
+                not getattr(window, 'is_focused', False)
+                and not _in_shpool_attach_grace(window)
+                and not _is_window_notify_suppressed(window)
+            ):
+                telemetry.record_notification(window.id, text, '', kind='user_var')
         else:
             telemetry.clear_notification(window.id)
         _mark_all_tab_bars_dirty(boss)
         return
 
-    if mux_plugins.dispatch_lifecycle('on_set_user_var', boss, window, data):
+    if mux_plugins.dispatch_lifecycle('on_set_user_var', boss, window, {'key': key, 'value': val}):
         _mark_all_tab_bars_dirty(boss)
+
+
+def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    handle_user_var_change(boss, window, data.get('key'), data.get('value'), from_ctl=False)
 
 
 def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
@@ -779,6 +853,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         ctl_server.notify_window_closed(window)
     if telemetry.clear_notification(window.id):
         _mark_all_tab_bars_dirty(boss)
+    telemetry.clear_window_attach(window.id)
     with suppress(Exception):
         telemetry.sync_all_tab_bars(boss)
 

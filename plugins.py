@@ -16,8 +16,11 @@ import sys
 import threading
 from types import ModuleType
 from typing import Any
+import uuid
 
 from . import config as mux_config
+
+INTERNAL_NOTIFICATION_ID_PREFIX = 'kmux-internal:'
 
 _LOCK = threading.Lock()
 _PLUGINS: list[ModuleType] = []
@@ -130,6 +133,7 @@ def notify(boss: Any, title: str, body: str = '', window_id: int | None = None) 
         nc.title = title
         nc.body = body
         nc.only_when = OnlyWhen.always
+        nc.identifier = f'{INTERNAL_NOTIFICATION_ID_PREFIX}{uuid.uuid4().hex[:8]}'
         boss.notification_manager.notify_with_command(nc, target.id)
 
 

@@ -17,6 +17,8 @@ from typing import Any
 import urllib.parse
 
 from . import config as mux_config
+from . import kmux_ctl
+from . import registry
 from . import remote_context
 from . import ssh_util
 from . import state as _ws_state
@@ -48,6 +50,10 @@ _STOP_EVENT = threading.Event()
 
 # window_id -> {title, body, kind, ts}
 _NOTIFICATIONS: dict[int, dict[str, Any]] = {}
+
+# window_id -> monotonic timestamp of last zmx attach/reconnect (P1-7)
+_ATTACH_GRACE_TS: dict[int, float] = {}
+_ACTIVE_GRACE_WIDS: set[int] = set()
 
 # tab_id -> bool (True = force hidden, False = force shown; absent = auto)
 _TAB_BAR_OVERRIDES: dict[int, bool] = {}
@@ -1179,22 +1185,212 @@ def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:
 
 SHPOOL_ATTACH_ALERT_GRACE_SECONDS = 8.0
 
+_INTERNAL_NOTIF_PREFIX = 'kmux-internal:'
+
+_REMOTE_PERSIST_PANE_VARS_PY_B64 = base64.b64encode(
+    (
+        "import fcntl, json, os, sys\n"
+        "ok = {'pin_icon', 'pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'tab_name'}\n"
+        "sess = sys.argv[2].strip()\n"
+        "updates = json.loads(sys.argv[3])\n"
+        "if not sess or sess.isdigit() or not isinstance(updates, dict):\n"
+        "    sys.exit(0)\n"
+        "pdir = os.path.expanduser('~/.local/state/kitty-mux/pane-vars')\n"
+        "os.makedirs(pdir, mode=0o700, exist_ok=True)\n"
+        "try:\n"
+        "    os.chmod(pdir, 0o700)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "lock_path = os.path.join(pdir, '.lock')\n"
+        "target_path = os.path.join(pdir, f'{sess}.json')\n"
+        "with open(lock_path, 'a+', encoding='utf-8') as lf:\n"
+        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "    cur = {}\n"
+        "    if os.path.isfile(target_path):\n"
+        "        try:\n"
+        "            raw = json.load(open(target_path, encoding='utf-8'))\n"
+        "            if isinstance(raw, dict):\n"
+        "                cur = {str(k): str(v) for k, v in raw.items() if k in ok and isinstance(v, str) and v}\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    for k, v in updates.items():\n"
+        "        if k not in ok:\n"
+        "            continue\n"
+        "        s = '' if v is None else str(v)\n"
+        "        if s:\n"
+        "            cur[k] = s\n"
+        "        else:\n"
+        "            cur.pop(k, None)\n"
+        "    if cur:\n"
+        "        tmp = f'{target_path}.{os.getpid()}.tmp'\n"
+        "        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "        try:\n"
+        "            with os.fdopen(fd, 'w', encoding='utf-8') as tf:\n"
+        "                json.dump(cur, tf, separators=(',', ':'))\n"
+        "            os.replace(tmp, target_path)\n"
+        "        except Exception:\n"
+        "            try:\n"
+        "                os.unlink(tmp)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "            raise\n"
+        "    else:\n"
+        "        try:\n"
+        "            os.unlink(target_path)\n"
+        "        except OSError:\n"
+        "            pass\n"
+    ).encode('utf-8')
+).decode('ascii')
+
+
+def persist_pane_vars(
+    host: str | None,
+    session: str,
+    updates: dict[str, str],
+    *,
+    background: bool = True,
+) -> bool:
+    """Persist durable pane-vars atomically on local or remote host (non-blocking mux-only SSH for remotes)."""
+    sess = (session or '').strip()
+    if not sess or sess.isdigit() or not zmx.is_valid_session_name(sess) or not isinstance(updates, dict):
+        return False
+    filtered = {
+        str(k).strip(): ('' if v is None else str(v))
+        for k, v in updates.items()
+        if str(k).strip() in kmux_ctl.PERSISTED_PANE_VARS
+    }
+    if not filtered:
+        return False
+    clean_host = (host or '').strip()
+    if not clean_host or is_local_host(clean_host):
+        return kmux_ctl.persist_pane_vars(sess, filtered)
+    if not ssh_util.is_valid_host(clean_host):
+        return False
+
+    payload_json = json.dumps(filtered, separators=(',', ':'))
+    remote_cmd = (
+        f'python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" '
+        f'{_REMOTE_PERSIST_PANE_VARS_PY_B64} {shlex.quote(sess)} {shlex.quote(payload_json)}'
+    )
+
+    def _run_remote() -> bool:
+        try:
+            argv = ssh_util.ssh_argv(
+                clean_host,
+                remote_cmd,
+                ssh_bin=SSH_BIN,
+                stdin_null=True,
+                disable_tty=True,
+                batch_mode=True,
+                mux_only=True,
+                connect_timeout=3,
+            )
+            res = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    if background:
+        threading.Thread(
+            target=_run_remote,
+            name=f'kitty-mux-pv-{clean_host}',
+            daemon=True,
+        ).start()
+        return True
+    return _run_remote()
+
+
+def record_window_attach(window_id: int, now: float | None = None) -> None:
+    """Record a zmx attach/reconnect timestamp for `window_id` so attach grace suppresses replayed alerts (P1-7)."""
+    wid = int(window_id)
+    ts = time.monotonic() if now is None else float(now)
+    with _LOCK:
+        _ATTACH_GRACE_TS[wid] = ts
+        _ACTIVE_GRACE_WIDS.add(wid)
+
+
+def clear_window_attach(window_id: int) -> None:
+    """Remove attach-grace tracking for a closed window."""
+    wid = int(window_id)
+    with _LOCK:
+        _ATTACH_GRACE_TS.pop(wid, None)
+        _ACTIVE_GRACE_WIDS.discard(wid)
+
+
+def _is_managed_zmx_window(window: Any) -> bool:
+    ident = registry.resolve_pane_identity(window, register=False) or {}
+    if ident.get('session') or ident.get('ws_id'):
+        return True
+    uv = getattr(window, 'user_vars', None) or {}
+    return bool(uv.get('shpool_session') or uv.get('shpool_ws_id'))
+
 
 def is_window_in_shpool_attach_grace(
     window: Any,
     grace_seconds: float = SHPOOL_ATTACH_ALERT_GRACE_SECONDS,
 ) -> bool:
-    """Return True briefly after a shpool pane is created/resumed to suppress replayed alerts."""
+    """Return True briefly after a managed zmx/shpool pane is created or reconnected to suppress replayed alerts."""
     if window is None or getattr(window, 'destroyed', False):
         return False
-    uv = getattr(window, 'user_vars', None) or {}
-    if not (uv.get('shpool_session') or uv.get('shpool_ws_id')):
+    if not _is_managed_zmx_window(window):
         return False
-    created_ns = getattr(window, 'created_at', 0) or 0
-    if created_ns <= 0:
-        return False
-    age_secs = (time.time_ns() - created_ns) / 1e9
-    return 0.0 <= age_secs < grace_seconds
+    wid = getattr(window, 'id', None)
+    in_grace = False
+    if wid is not None:
+        with _LOCK:
+            last_ts = _ATTACH_GRACE_TS.get(int(wid))
+        if last_ts is not None:
+            age_mono = time.monotonic() - last_ts
+            if 0.0 <= age_mono < grace_seconds:
+                in_grace = True
+    if not in_grace:
+        created_ns = getattr(window, 'created_at', 0) or 0
+        if created_ns > 0:
+            age_secs = (time.time_ns() - created_ns) / 1e9
+            if 0.0 <= age_secs < grace_seconds:
+                in_grace = True
+    if in_grace and wid is not None:
+        with _LOCK:
+            _ACTIVE_GRACE_WIDS.add(int(wid))
+    return in_grace
+
+
+def consume_expired_attach_grace(
+    windows: Any,
+    grace_seconds: float = SHPOOL_ATTACH_ALERT_GRACE_SECONDS,
+) -> bool:
+    """Return True when at least one active attach-grace window has expired so tab bars redraw (P1-7)."""
+    live_by_id: dict[int, Any] = {}
+    for w in windows or ():
+        if w is None or getattr(w, 'destroyed', False):
+            continue
+        wid = getattr(w, 'id', None)
+        if wid is not None:
+            live_by_id[int(wid)] = w
+            # Track newly created windows currently inside grace so their expiry triggers a redraw.
+            is_window_in_shpool_attach_grace(w, grace_seconds=grace_seconds)
+
+    with _LOCK:
+        tracked = list(_ACTIVE_GRACE_WIDS)
+
+    expired = False
+    for wid in tracked:
+        w = live_by_id.get(wid)
+        if w is None or not is_window_in_shpool_attach_grace(w, grace_seconds=grace_seconds):
+            with _LOCK:
+                _ACTIVE_GRACE_WIDS.discard(wid)
+                last_ts = _ATTACH_GRACE_TS.get(wid)
+                if w is None or (last_ts is not None and (time.monotonic() - last_ts) >= grace_seconds):
+                    _ATTACH_GRACE_TS.pop(wid, None)
+            expired = True
+    return expired
 
 
 # --- Notification tracking (OSC 99 + user_vars) ---
@@ -1227,18 +1423,48 @@ def get_all_notifications() -> dict[int, dict[str, Any]]:
         return {wid: dict(val) for wid, val in _NOTIFICATIONS.items()}
 
 
+def _is_tab_zoomed(tab: Any, live_windows: list[Any]) -> bool:
+    if tab is None or len(live_windows) <= 1:
+        return False
+    lname = (
+        getattr(tab, '_current_layout_name', '')
+        or getattr(getattr(tab, 'current_layout', None), 'name', '')
+        or getattr(tab, 'layout_name', '')
+        or ''
+    ).strip().lower()
+    return lname == 'stack' or lname.startswith('stack:')
+
+
 def clear_tab_alerts(
     boss: Any,
     tab: Any,
     fallback_window: Any = None,
     from_draw: bool = False,
+    *,
+    all_panes: bool = False,
 ) -> bool:
-    """Clear notifications, bells, done/error agent alerts, and desktop notifs for all panes in a tab."""
-    windows = list(getattr(tab, 'windows', ()) or ()) if tab is not None else []
-    if not windows and fallback_window is not None:
-        windows = [fallback_window]
-    if not windows:
+    """Clear notifications, bells, done/error agent alerts, and desktop notifs for visible panes in a tab.
+
+    When `tab` is zoomed (`stack` layout with >1 live window) and `all_panes=False`, clears ONLY
+    `tab.active_window` so hidden stacked panes do not lose unseen alerts (P1-3).
+    """
+    all_live = [
+        w for w in (getattr(tab, 'windows', ()) or ())
+        if w is not None and not getattr(w, 'destroyed', False)
+    ] if tab is not None else []
+    if not all_live and fallback_window is not None and not getattr(fallback_window, 'destroyed', False):
+        all_live = [fallback_window]
+    if not all_live:
         return False
+
+    if not all_panes and _is_tab_zoomed(tab, all_live):
+        active_w = getattr(tab, 'active_window', None) or fallback_window
+        if active_w is not None and not getattr(active_w, 'destroyed', False):
+            windows = [active_w]
+        else:
+            windows = [all_live[0]]
+    else:
+        windows = all_live
 
     dirty = False
     borders_changed = False
@@ -1280,6 +1506,7 @@ def clear_tab_alerts(
                 (nid, cmd)
                 for nid, cmd in list(in_prog.items())
                 if getattr(cmd, 'channel_id', None) in win_ids
+                and not str(getattr(cmd, 'identifier', '') or '').startswith(_INTERNAL_NOTIF_PREFIX)
             ]
             for nid, cmd in to_close:
                 with suppress(Exception):
@@ -1299,6 +1526,132 @@ def clear_tab_alerts(
 
 AGENT_STATUS_VALUES = frozenset({'running', 'idle', 'needs_input', 'done', 'error'})
 
+_EXEC_WRAPPERS = frozenset({
+    'env', 'nice', 'nohup', 'timeout', 'stdbuf', 'caffeinate', 'setsid', 'time', 'exec', 'sudo',
+})
+_INTERPRETERS = frozenset({
+    'node', 'nodejs', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl',
+    'npx', 'uvx', 'pnpm', 'yarn', 'tsx', 'ts-node', 'sh', 'bash', 'zsh', 'dash',
+})
+_RUNNER_SUBCMDS = frozenset({'exec', 'dlx', 'run'})
+_ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+_PYTHON_VER_RE = re.compile(r'^python\d+(?:\.\d+)*$')
+_TIMEOUT_DUR_RE = re.compile(r'^\d+(?:\.\d+)?[smhd]?$')
+_APP_ID_FLAGS = frozenset({'--app_data_dir', '--app-data-dir', '--app_name', '--app-name'})
+
+
+def _tok_is_agent_exec(tok: str, agent_cmds: set[str]) -> bool:
+    t = (tok or '').strip().rstrip('/')
+    if not t:
+        return False
+    base = os.path.basename(t).lstrip('-')
+    if base in agent_cmds:
+        return True
+    for ac in agent_cmds:
+        if f'/{ac}/' in t:
+            return True
+    return False
+
+
+def _argv_matches_agent(argv: list[str] | tuple[str, ...] | None, agent_cmds: set[str], _depth: int = 0) -> bool:
+    """Return True iff `argv` executes an agent in `agent_cmds` (never matching arbitrary file arguments, P1-9)."""
+    if not argv or not agent_cmds or _depth > 4:
+        return False
+    toks = [str(a).strip() for a in argv if str(a).strip()]
+    if not toks:
+        return False
+
+    idx = 0
+    for _ in range(6):
+        if idx >= len(toks):
+            return False
+        tok = toks[idx]
+        if _tok_is_agent_exec(tok, agent_cmds):
+            return True
+        base = os.path.basename(tok.rstrip('/')).lstrip('-').lower()
+        if base in _EXEC_WRAPPERS:
+            idx += 1
+            if base == 'env':
+                while idx < len(toks):
+                    t = toks[idx]
+                    if t in ('-u', '-C', '-S', '-P'):
+                        idx += 2
+                    elif t.startswith('-') or _ENV_ASSIGN_RE.match(t):
+                        idx += 1
+                    else:
+                        break
+            elif base == 'timeout':
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    if toks[idx] in ('-k', '-s', '--kill-after', '--signal'):
+                        idx += 2
+                    else:
+                        idx += 1
+                if idx < len(toks) and _TIMEOUT_DUR_RE.match(toks[idx]):
+                    idx += 1
+            elif base == 'nice':
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    idx += 2 if toks[idx] in ('-n', '--adjustment') else 1
+            elif base == 'stdbuf':
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    idx += 2 if toks[idx] in ('-i', '-o', '-e') else 1
+            elif base == 'sudo':
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    idx += 2 if toks[idx] in ('-u', '-g', '-C', '-h', '-p', '-r', '-t') else 1
+            elif base == 'caffeinate':
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    idx += 2 if toks[idx] in ('-t', '-w') else 1
+            else:
+                while idx < len(toks) and toks[idx].startswith('-'):
+                    idx += 1
+            continue
+
+        if base in _INTERPRETERS or _PYTHON_VER_RE.match(base):
+            j = idx + 1
+            while j < len(toks):
+                arg = toks[j]
+                if arg in ('-m', '--module'):
+                    return (j + 1 < len(toks)) and _tok_is_agent_exec(toks[j + 1], agent_cmds)
+                if arg == '-c' and base in ('sh', 'bash', 'zsh', 'dash'):
+                    if j + 1 < len(toks):
+                        try:
+                            sub = shlex.split(toks[j + 1])
+                        except ValueError:
+                            sub = toks[j + 1].split()
+                        return _argv_matches_agent(sub, agent_cmds, _depth + 1)
+                    return False
+                if arg in ('-c', '-e', '--eval', '-p', '--print'):
+                    return False
+                if arg in ('-r', '--require', '--import', '-I', '-C', '-W', '-X', '--prefix', '--cwd', '--from', '--with'):
+                    j += 2
+                    continue
+                if arg.startswith('-'):
+                    j += 1
+                    continue
+                if base in ('npx', 'pnpm', 'yarn', 'uvx') and arg.lower() in _RUNNER_SUBCMDS:
+                    j += 1
+                    continue
+                # First non-flag positional token is the executed script/package; stop before data args.
+                return _tok_is_agent_exec(arg, agent_cmds)
+            return False
+
+        # Non-interpreter binary: only check explicit app-identity flags (e.g. --app_data_dir=jetski),
+        # never positional file arguments like `nvim .../jetski/cli/statusline.py`.
+        j = idx + 1
+        while j < len(toks):
+            arg = toks[j]
+            if '=' in arg:
+                fk, fv = arg.split('=', 1)
+                if fk in _APP_ID_FLAGS and _tok_is_agent_exec(fv, agent_cmds):
+                    return True
+            elif arg in _APP_ID_FLAGS and j + 1 < len(toks):
+                if _tok_is_agent_exec(toks[j + 1], agent_cmds):
+                    return True
+                j += 2
+                continue
+            j += 1
+        return False
+    return False
+
 
 def _is_local_agent_running(window: Any, agent_cmds: set[str]) -> bool:
     if window is None or getattr(window, 'destroyed', False) or not agent_cmds:
@@ -1306,37 +1659,45 @@ def _is_local_agent_running(window: Any, agent_cmds: set[str]) -> bool:
     child = getattr(window, 'child', None)
     if child is None:
         return False
-
-    def _matches(argv: list[str] | tuple[str, ...] | None) -> bool:
-        if not argv:
-            return False
-        base = os.path.basename(str(argv[0]))
-        return base in agent_cmds
-
     for proc in getattr(child, 'foreground_processes', None) or ():
-        if _matches(proc.get('cmdline')):
+        if _argv_matches_agent(proc.get('cmdline'), agent_cmds):
             return True
-    return _matches(getattr(child, 'argv', None))
+    return _argv_matches_agent(getattr(child, 'argv', None), agent_cmds)
+
+
+def _is_local_zmx_wrapper(window: Any) -> bool:
+    """Return True when Kitty's direct child process is `ssh.py` or `zmx` (so live agent lives in zmx PTY)."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    child = getattr(window, 'child', None)
+    if child is None:
+        return False
+    argv = getattr(child, 'argv', None) or ()
+    for tok in argv:
+        base = os.path.basename(str(tok))
+        if base in ('ssh.py', 'zmx'):
+            return True
+    for proc in getattr(child, 'foreground_processes', None) or ():
+        cmd = proc.get('cmdline') or ()
+        if cmd and os.path.basename(str(cmd[0])) == 'zmx':
+            return True
+    return False
 
 
 def _is_remote_agent_cmd(comm: str, args: str, agent_cmds: set[str]) -> bool:
     if not agent_cmds:
         return False
-    c_base = os.path.basename((comm or '').strip())
+    c_base = os.path.basename((comm or '').strip()).lstrip('-')
     if c_base in agent_cmds:
         return True
-    for tok in (args or '').split():
-        base = os.path.basename(tok.rstrip('/'))
-        if base in agent_cmds:
-            return True
-        if '=' in tok:
-            val = tok.split('=', 1)[1].strip()
-            if val in agent_cmds or os.path.basename(val.rstrip('/')) in agent_cmds:
-                return True
-        for ac in agent_cmds:
-            if f'/{ac}/' in tok:
-                return True
-    return False
+    raw_args = (args or '').strip()
+    if not raw_args:
+        return False
+    try:
+        argv = shlex.split(raw_args)
+    except ValueError:
+        argv = raw_args.split()
+    return _argv_matches_agent(argv, agent_cmds)
 
 
 def effective_agent_status(window: Any) -> str:
@@ -1357,26 +1718,26 @@ def effective_agent_status(window: Any) -> str:
     if sess:
         metrics = get_host_telemetry(ctx['host'])
         scmds = metrics.get('session_cmds') if isinstance(metrics, dict) else None
-        if isinstance(scmds, dict):
-            if sess in scmds:
-                rcmd = scmds[sess]
-                if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
-                    # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
-                    if not rcmd[0] and not rcmd[1]:
-                        return ''
-                    if agent_cmds:
-                        if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
-                            return st if st in AGENT_STATUS_VALUES else 'idle'
-                        schains = metrics.get('session_cmd_chains') if isinstance(metrics, dict) else None
-                        if isinstance(schains, dict):
-                            for c_comm, c_args in schains.get(sess) or ():
-                                if _is_remote_agent_cmd(str(c_comm), str(c_args), agent_cmds):
-                                    return st if st in AGENT_STATUS_VALUES else 'idle'
-                        return ''
-            elif is_local_host(ctx['host']) and scmds:
-                # Telemetry for local zmx is active, but this newly opened session has not
-                # been polled yet; don't fall back to inspecting Kitty's `zmx attach` wrapper.
-                return st if st in AGENT_STATUS_VALUES else ''
+        if isinstance(scmds, dict) and sess in scmds:
+            rcmd = scmds[sess]
+            if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
+                # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
+                if not rcmd[0] and not rcmd[1]:
+                    return ''
+                if agent_cmds:
+                    if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
+                        return st if st in AGENT_STATUS_VALUES else 'idle'
+                    schains = metrics.get('session_cmd_chains') if isinstance(metrics, dict) else None
+                    if isinstance(schains, dict):
+                        for c_comm, c_args in schains.get(sess) or ():
+                            if _is_remote_agent_cmd(str(c_comm), str(c_args), agent_cmds):
+                                return st if st in AGENT_STATUS_VALUES else 'idle'
+                    return ''
+        elif is_local_host(ctx['host']) and (bool(scmds) or _is_local_zmx_wrapper(window)):
+            # Local zmx telemetry is either active (brand-new session not polled yet) or
+            # cold-starting before first poll; don't fall back to inspecting Kitty's
+            # `ssh.py` / `zmx attach` wrapper process.
+            return st if st in AGENT_STATUS_VALUES else ''
     if not ctx['host'] or is_local_host(ctx['host']):
         if _is_local_agent_running(window, agent_cmds):
             return st if st in AGENT_STATUS_VALUES else 'idle'

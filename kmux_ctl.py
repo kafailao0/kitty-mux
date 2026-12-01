@@ -64,14 +64,24 @@ def _pane_vars_dir() -> str:
     return os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
 
 
-def _persist_pane_var(session: str, key: str, value: str) -> None:
-    """Atomically record a durable pane var in `~/.local/state/kitty-mux/pane-vars/<session>.json`."""
+def persist_pane_vars(
+    session: str,
+    updates: dict[str, str],
+    *,
+    pane_vars_dir: str | None = None,
+) -> bool:
+    """Atomically apply one or more durable pane-var updates to `pane-vars/<session>.json`."""
     sess = (session or '').strip()
-    k = (key or '').strip()
-    if not sess or sess.isdigit() or k not in PERSISTED_PANE_VARS or not _SESS_NAME_RE.match(sess):
-        return
-    val = str(value or '')
-    pdir = _pane_vars_dir()
+    if not sess or sess.isdigit() or not _SESS_NAME_RE.match(sess) or not isinstance(updates, dict):
+        return False
+    filtered: dict[str, str] = {}
+    for raw_k, raw_v in updates.items():
+        k = (str(raw_k) if raw_k is not None else '').strip()
+        if k in PERSISTED_PANE_VARS:
+            filtered[k] = '' if raw_v is None else str(raw_v)
+    if not filtered:
+        return False
+    pdir = os.path.expanduser(pane_vars_dir) if pane_vars_dir else _pane_vars_dir()
     try:
         os.makedirs(pdir, mode=0o700, exist_ok=True)
         with suppress(OSError):
@@ -91,10 +101,11 @@ def _persist_pane_var(session: str, key: str, value: str) -> None:
                             for rk, rv in raw.items()
                             if rk in PERSISTED_PANE_VARS and isinstance(rv, str) and rv
                         }
-            if val:
-                cur[k] = val
-            else:
-                cur.pop(k, None)
+            for k, val in filtered.items():
+                if val:
+                    cur[k] = val
+                else:
+                    cur.pop(k, None)
             if cur:
                 tmp_path = f'{target_path}.{os.getpid()}.tmp'
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -109,8 +120,14 @@ def _persist_pane_var(session: str, key: str, value: str) -> None:
             else:
                 with suppress(FileNotFoundError, OSError):
                     os.unlink(target_path)
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _persist_pane_var(session: str, key: str, value: str) -> None:
+    """Atomically record a durable pane var in `~/.local/state/kitty-mux/pane-vars/<session>.json`."""
+    persist_pane_vars(session, {key: value})
 
 
 def _find_zmx() -> str:
@@ -228,7 +245,12 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
     if pane_tok and 'caller_token' not in req:
         req['caller_token'] = pane_tok
     if 'caller_session' not in req:
-        cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
+        cur_sess = (
+            os.environ.get('ZMX_SESSION')
+            or os.environ.get('KMUX_SESSION')
+            or os.environ.get('SHPOOL_SESSION')
+            or ''
+        ).strip()
         if cur_sess:
             req['caller_session'] = cur_sess
     if 'caller_ws_id' not in req:
@@ -741,6 +763,27 @@ def cmd_close(args: argparse.Namespace) -> int:
     return _print_rpc_result(_rpc_call({'op': 'close', 'target': args.target or ''}), args.json)
 
 
+def _is_live_zmx_session(session: str) -> bool:
+    sess = (session or '').strip()
+    if not sess or sess.isdigit() or not _SESS_NAME_RE.match(sess):
+        return False
+    try:
+        res = subprocess.run(
+            [_find_zmx(), 'list', '--short'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            env=_zmx_env(),
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        return any(ln.strip() == sess for ln in (res.stdout or '').splitlines())
+    except Exception:
+        return False
+
+
 def cmd_set_var(args: argparse.Namespace) -> int:
     raw_target = (args.target or '').strip()
     eff_target = (
@@ -750,14 +793,26 @@ def cmd_set_var(args: argparse.Namespace) -> int:
         or os.environ.get('SHPOOL_SESSION')
         or ''
     ).strip()
-    if eff_target and not eff_target.isdigit():
-        _persist_pane_var(eff_target, args.key, args.value)
     req = {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': raw_target}
     res = _rpc_call(req)
     if res.get('ok'):
         resolved_sess = str(res.get('session') or '').strip()
-        if resolved_sess and resolved_sess != eff_target:
-            _persist_pane_var(resolved_sess, args.key, args.value)
+        persist_sess = resolved_sess or (eff_target if not raw_target.isdigit() else '')
+        if persist_sess and not persist_sess.isdigit():
+            _persist_pane_var(persist_sess, args.key, args.value)
+    else:
+        err_msg = str(res.get('error') or '').lower()
+        rejected_key = (
+            'is not writable via set_var' in err_msg
+            or 'missing key' in err_msg
+            or 'missing target' in err_msg
+        )
+        target_not_found = 'not found on host' in err_msg
+        if not rejected_key and eff_target and not eff_target.isdigit():
+            # When Kitty is reachable and rejected an unknown target, only persist if it is
+            # genuinely a live detached zmx session (never write junk files for typos).
+            if not target_not_found or _is_live_zmx_session(eff_target):
+                _persist_pane_var(eff_target, args.key, args.value)
     return _print_rpc_result(res, args.json)
 
 

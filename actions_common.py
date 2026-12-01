@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 import os
 from typing import Any
+import uuid
 
 from . import ctl_server
 from . import manifest
@@ -30,6 +31,7 @@ def notify(boss: Any, target_window_id: int, title: str, body: str) -> None:
         nc.title = title
         nc.body = body
         nc.only_when = OnlyWhen.always
+        nc.identifier = f'kmux-internal:{uuid.uuid4().hex[:8]}'
         boss.notification_manager.notify_with_command(nc, target.id)
 
 

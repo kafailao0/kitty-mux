@@ -146,13 +146,21 @@ def _emit_kitty_user_var(key: str, val: str) -> None:
         return
     b64 = base64.b64encode(val.encode('utf-8')).decode('ascii') if val else ''
     with suppress(OSError):
-        sys.stdout.write(f'\033]1337;SetUserVar={key}={b64}\007')
+        sys.stdout.write(f'\033]1337;SetUserVar={key}={b64}\033\\')
         sys.stdout.flush()
 
 
 def _emit_ctl_signal(kind: str, payload: str = '') -> tuple[bool, str]:
     """Send an authenticated out-of-band helper signal over Kitty's local 0600 ctl socket (B1-3)."""
     return ctl_server.send_local_signal(kind, payload)
+
+
+def _notify_kitty_attach() -> None:
+    """Signal Kitty to refresh this pane's attach-grace timestamp before replayed PTY output arrives (P1-7)."""
+    if not os.environ.get('KITTY_WINDOW_ID'):
+        return
+    with suppress(Exception):
+        ctl_server.send_local_signal('pane_attach', '', timeout=0.4)
 
 
 def _tag_kitty_remote(host: str, session: str | None) -> None:
@@ -566,6 +574,7 @@ def _build_ssh_cmd(
     auto_key: str | None = None,
     remote_ctl_dir: str | None = None,
     mux_only: bool = False,
+    is_reconnect: bool = False,
 ) -> list[str]:
     extra_opts: list[str] = []
 
@@ -610,6 +619,8 @@ def _build_ssh_cmd(
     if use_auto_alloc:
         env_parts.append('KMUX_AUTO_ALLOC=1')
         env_parts.append(f'KMUX_AUTO_KEY={shlex.quote(eff_auto_key)}')
+    if is_reconnect:
+        env_parts.append('KMUX_IS_RECONNECT=1')
     if ws_id:
         env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
     if remote_dir:
@@ -705,17 +716,35 @@ def _build_ssh_cmd(
         attach_suffix = ''
 
     # Replay durable server-side pane vars (pin_badge, tab_badge, notify_priority, etc.) ONLY
-    # when reattaching to an already-live zmx session; prune stale file if session is new/dead.
+    # when reattaching to an already-live zmx session. Fail closed on `zmx list --short` errors
+    # (never delete pane-vars unless zmx list exits 0 and excludes the session), emit explicit
+    # empty clears for absent keys so removed badges don't stick, and terminate OSC 1337 with ST (P1-6).
+    _pv_py = (
+        'import base64,json,os,sys\n'
+        'ok=("pin_icon","pin_badge","tab_badge","notify_priority","notify_suppress","tab_name")\n'
+        'p,reattach=sys.argv[1],sys.argv[2]=="1"\n'
+        'd={}\n'
+        'if os.path.isfile(p):\n'
+        ' try:\n'
+        '  raw=json.load(open(p,encoding="utf-8"))\n'
+        '  if isinstance(raw,dict): d=raw\n'
+        ' except Exception: pass\n'
+        'esc,st=chr(27),chr(27)+chr(92)\n'
+        'out=[]\n'
+        'for k in ok:\n'
+        ' v=d.get(k)\n'
+        ' if isinstance(v,str) and v: out.append(f"{esc}]1337;SetUserVar={k}={base64.b64encode(v.encode()).decode()}{st}")\n'
+        ' elif reattach or k!="pin_icon": out.append(f"{esc}]1337;SetUserVar={k}={st}")\n'
+        'sys.stdout.write("".join(out)); sys.stdout.flush()'
+    )
     pane_vars_replay_snip = (
         '_PV_FILE="$HOME/.local/state/kitty-mux/pane-vars/$KMUX_SESSION.json"; '
-        'if [ -n "${KMUX_SESSION:-}" ] && [ -f "$_PV_FILE" ]; then '
-        'if "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
-        'python3 -c \'import base64,json,sys; '
-        'ok={"pin_icon","pin_badge","tab_badge","notify_priority","notify_suppress","tab_name"}; '
-        'd=json.load(open(sys.argv[1],encoding="utf-8")); '
-        'sys.stdout.write("".join(f"{chr(27)}]1337;SetUserVar={k}={base64.b64encode(v.encode()).decode()}{chr(7)}" '
-        'for k,v in d.items() if k in ok and isinstance(v,str) and v)); sys.stdout.flush()\' "$_PV_FILE" 2>/dev/null || true; '
-        'else rm -f "$_PV_FILE" 2>/dev/null || true; fi; '
+        'if [ -n "${KMUX_SESSION:-}" ]; then '
+        'if _PV_LIST="$("$b" list --short 2>/dev/null)"; then '
+        'if printf "%s\\n" "$_PV_LIST" | grep -Fxq "$KMUX_SESSION"; then '
+        f'python3 -c \'{_pv_py}\' "$_PV_FILE" "${{KMUX_IS_RECONNECT:-0}}" 2>/dev/null || true; '
+        'elif [ -f "$_PV_FILE" ]; then rm -f "$_PV_FILE" 2>/dev/null || true; fi; '
+        'fi; '
         'fi; '
     )
 
@@ -1129,31 +1158,49 @@ def _wait_for_retry(
                 termios.tcsetattr(fd, termios.TCSANOW, orig)
 
 
-def _replay_local_pane_vars(session: str, already_live: bool) -> None:
-    """Replay durable local pane-vars on live zmx reattach, or prune stale file on new session."""
+def _replay_local_pane_vars(
+    session: str,
+    already_live: bool | None,
+    *,
+    clear_missing: bool = False,
+    preserve_keys: tuple[str, ...] = (),
+) -> None:
+    """Replay durable local pane-vars on live zmx reattach, or prune stale file when confirmed dead (P1-6).
+
+    Fail-closed: when `already_live is None` (e.g. `zmx list --short` errored), never delete the file.
+    """
     if not session or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}', session):
+        return
+    if already_live is None:
         return
     pdir = os.path.expanduser(
         (os.environ.get('KITTY_MUX_PANE_VARS_DIR') or '').strip()
         or '~/.local/state/kitty-mux/pane-vars'
     )
     pv_path = os.path.join(pdir, f'{session}.json')
-    if not os.path.isfile(pv_path):
-        return
-    if not already_live:
-        with suppress(OSError):
-            os.unlink(pv_path)
+    if already_live is False:
+        if os.path.isfile(pv_path):
+            with suppress(OSError):
+                os.unlink(pv_path)
         return
     allowed = ('pin_icon', 'pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'tab_name')
-    try:
-        with open(pv_path, encoding='utf-8') as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            for k, v in data.items():
-                if k in allowed and isinstance(v, str) and v:
-                    _emit_kitty_user_var(k, v)
-    except Exception:
-        pass
+    data: dict[str, Any] = {}
+    if os.path.isfile(pv_path):
+        try:
+            with open(pv_path, encoding='utf-8') as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                data = raw
+        except Exception:
+            data = {}
+    elif not clear_missing:
+        return
+    for k in allowed:
+        v = data.get(k)
+        if isinstance(v, str) and v:
+            _emit_kitty_user_var(k, v)
+        elif clear_missing and k not in preserve_keys:
+            _emit_kitty_user_var(k, '')
 
 
 def _run_local_loop(
@@ -1205,7 +1252,7 @@ def _run_local_loop(
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
     pending_local_prefill = ''
-    already_live = False
+    already_live: bool | None = None
     try:
         lr = subprocess.run(
             [zmx_bin, 'list', '--short'],
@@ -1219,8 +1266,9 @@ def _run_local_loop(
         if lr.returncode == 0:
             already_live = eff_session in _parse_zmx_list_names(lr.stdout)
     except Exception:
-        already_live = False
-    _replay_local_pane_vars(eff_session, already_live)
+        already_live = None
+    _notify_kitty_attach()
+    _replay_local_pane_vars(eff_session, already_live, clear_missing=True, preserve_keys=('pin_icon',))
     if exec_cmd or resurrect_cmd or prefill_cmd:
         if not already_live:
             if exec_cmd:
@@ -1481,6 +1529,7 @@ def run_loop(
                     ssh_bin, host, session, auto, remote_dir, connect_timeout,
                     ws_id=ws_id, exec_cmd=exec_cmd, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
                     auto_key=auto_key, remote_ctl_dir=remote_ctl_dir, mux_only=use_mux_only,
+                    is_reconnect=(attempt > 1),
                 )
 
                 if attempt > 1 and sys.stdout.isatty():
@@ -1489,6 +1538,7 @@ def run_loop(
                     )
                     sys.stdout.flush()
 
+                _notify_kitty_attach()
                 rc = _run_child_wait(cmd, active_proc)
             elapsed = time.monotonic() - started
             _restore_tty_state(tty_fd, saved_termios, emit_cleanup=(rc == 255))
