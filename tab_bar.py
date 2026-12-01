@@ -463,8 +463,12 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
         ws = _workspace_or_dir(remote_cwd)
         uv_active = (getattr(active_win, 'user_vars', None) or {}) if active_win is not None else {}
         is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))
+        raw_tab_title = (tab.title or '').strip()
         if is_ws_pane:
-            label = ws or short_host
+            if not sess and _is_meaningful_app_title(raw_tab_title, remote_cwd):
+                label = raw_tab_title
+            else:
+                label = ws or short_host
         elif sess and ws:
             label = sess if sess == ws else f'{sess}·{ws}'
         elif sess:

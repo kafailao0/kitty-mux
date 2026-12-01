@@ -368,6 +368,9 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
             launch_args.append(f'--add-to-session={tab_session}')
         if title:
             launch_args.append(f'--title={title}')
+            if op == 'new_tab':
+                launch_args.append(f'--tab-title={title}')
+                launch_args.append(f'--var=tab_name={title}')
         if dont_take_focus and op != 'split':
             launch_args.append('--keep-focus')
         launch_args.append(f'--var=kmux_ctl_host={bound_host}')

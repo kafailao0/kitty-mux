@@ -2173,6 +2173,8 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     label = t_name
                 elif script_name:
                     label = script_name
+                elif not sess and t_title and (tbmod is None or tbmod._is_meaningful_app_title(t_title, cwd)):
+                    label = t_title
                 elif ws_dir:
                     label = ws_dir
                 elif t_title:
