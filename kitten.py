@@ -1038,6 +1038,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         def _classify_tab(cand_tab: Any) -> tuple[Any, Any]:
             high_w = None
             low_w = None
+            tbmod = sys.modules.get('kitty_mux.tab_bar')
             t_title = (getattr(cand_tab, 'name', '') or getattr(cand_tab, 'title', '') or '').strip()
             for w in getattr(cand_tab, 'windows', ()):
                 if getattr(w, 'destroyed', False):
@@ -1046,7 +1047,10 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 nprio = (uv.get('notify_priority') or '').strip().lower()
                 if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':
                     continue
-                st = (uv.get('agent_status') or '').strip()
+                if tbmod is not None and hasattr(tbmod, '_effective_agent_status'):
+                    st = (tbmod._effective_agent_status(w) or '').strip()
+                else:
+                    st = (uv.get('agent_status') or '').strip()
                 in_grace = telemetry.is_window_in_shpool_attach_grace(w)
                 pbadge = (uv.get('pin_badge') or '').strip()
                 if not pbadge:

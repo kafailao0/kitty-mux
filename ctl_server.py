@@ -300,9 +300,16 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         target = str(req.get('target') or caller_sess or '').strip()
         if not key:
             return {'ok': False, 'error': 'missing key'}
-        ctx = _find_caller_context(boss, bound_host, target, caller_ws_id)
+        if not target:
+            return {'ok': False, 'error': 'missing target session or window id'}
+        ctx = None
+        for cand_tm, cand_t, cand_w in _find_host_windows(boss, bound_host):
+            uv_c = getattr(cand_w, 'user_vars', None) or {}
+            if target in ((uv_c.get('shpool_session') or '').strip(), str(cand_w.id)):
+                ctx = (cand_tm, cand_t, cand_w)
+                break
         if ctx is None:
-            return {'ok': False, 'error': f'no window found on host {bound_host}'}
+            return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
         tm, _t, w = ctx
         if key == 'agent_status' and val == 'done' and getattr(w, 'is_focused', False):
             val = 'idle'
