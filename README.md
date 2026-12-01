@@ -2,6 +2,25 @@
 
 Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal workbench** with persistent local/remote [zmx](https://github.com/neurosnap/zmx) workspaces, instant in-window session switching, Vi-style scrollback & copy mode, pane move/join/break, an extensible Catppuccin Mocha status bar with live async telemetry, AI agent status badges & desktop notifications, session autosave with command prefill, and a dynamic floating hotkeys cheatsheet.
 
+![kitty-mux workbench with splits, pinned icon tabs, AI agent badges, and live telemetry](assets/workbench.png)
+
+## Screenshots
+
+### Workspace & Session Picker (`Cmd+S`)
+Group sessions by host or OS window (`v`), expand nested tabs inline (`Space`), jump across local and remote SSH `zmx` workspaces, reorder sessions (`K`/`J`), assign colors (`c`), and view disconnected SSH hosts in one place.
+
+![kmux floating workspace picker grouped by host](assets/workspace-picker.png)
+
+### Vi-Style Scrollback & Copy Mode (`Cmd+Shift+C` / `Cmd+/`)
+Zero-dependency overlay inside any pane with ANSI color preservation, incremental `/` search match highlighting, character/line/block visual selection (`v`/`V`/`Ctrl-V`), and clipboard yank (`y`/`Y`).
+
+![Vi-style copy mode overlay with search highlights and visual line selection](assets/copy-mode.png)
+
+### Dynamic Hotkeys Cheatsheet (`Cmd+?`)
+Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--mode` leader tables into a filterable Catppuccin Mocha reference card.
+
+![Dynamic floating hotkeys cheatsheet popup](assets/hotkeys.png)
+
 ## Features
 
 - **Persistent workspaces (`kmux` + `zmx`) & instant in-window session switching**:
