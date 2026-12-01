@@ -1001,5 +1001,6 @@ def draw_tab(
 
     if is_last and not extra_data.for_layout:
         _draw_right_tray(screen, bar_bg, tab_end, os_wid, snapshot=snap)
+        _DRAW_SNAPSHOTS.pop(os_wid, None)
 
     return tab_end

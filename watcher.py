@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from contextlib import suppress
 import os
-import signal
 import sys
 import threading
 import time
@@ -494,19 +493,10 @@ def _sync_workspace_owners(boss: Boss) -> bool:
 
 
 def _cleanup_floating_panels() -> None:
+    from kitty_mux import panel_proto
     kpid = os.getpid()
     for kind in ('hotkeys', 'sp'):
-        pdict = paths.panel_paths(kind, kpid)
-        pid_file = pdict['pid']
-        if os.path.exists(pid_file):
-            with suppress(OSError, ValueError):
-                with open(pid_file, encoding='utf-8') as f:
-                    ppid = int(f.read().strip())
-                os.kill(ppid, signal.SIGTERM)
-        for p in pdict.values():
-            with suppress(OSError):
-                if os.path.exists(p):
-                    os.unlink(p)
+        panel_proto.close_panel_if_live(kind, kpid)
 
 
 def _tick_step(label: str, fn: Any) -> Any:

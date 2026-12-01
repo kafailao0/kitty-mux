@@ -300,6 +300,19 @@ class TestF5TelemetryAndTabBar(unittest.TestCase):
              mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_w1_p1': ('claude', 'claude')}}):
             self.assertEqual(telemetry.effective_agent_status(w), 'running')
 
+    def test_effective_agent_status_checks_local_workspace_pane(self) -> None:
+        w = _FakeWindow(302, user_vars={'agent_status': 'running'})
+        local_ws_ctx = {'host': 'local', 'session': 'kmux_lw1_p1', 'cwd': '/tmp'}
+        cfg = {'statusbar': {'agent_commands': ['claude']}}
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, '_is_local_agent_running', return_value=False):
+            self.assertEqual(telemetry.effective_agent_status(w), '')
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, '_is_local_agent_running', return_value=True):
+            self.assertEqual(telemetry.effective_agent_status(w), 'running')
+
     def test_tab_bar_dims_retained_stale_sysstat_metrics(self) -> None:
         try:
             from kitty_mux import tab_bar
@@ -343,6 +356,8 @@ class TestF6MiscFixes(unittest.TestCase):
             'line1\n'
             'line2\n'
             '"""\n'
+            'esc_bs_nl = """foo\\\\\n'
+            'bar"""\n'
             "multi_lit = '''\n"
             'raw1\n'
             'raw2\n'
@@ -419,6 +434,16 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
         # Lone ESC flushed on timeout
         self.assertEqual(dec.feed(b'\x1b'), [])
         self.assertEqual(dec.flush_pending_esc(), ['ESC'])
+        self.assertFalse(dec.has_pending_esc)
+
+        # Truncated ESC/CSI sequence flushed cleanly on timeout (no 25ms busy-poll)
+        self.assertEqual(dec.feed(b'\x1b['), [])
+        self.assertTrue(dec.has_pending_esc)
+        self.assertEqual(dec.flush_pending_esc(), [])
+        self.assertFalse(dec.has_pending_esc)
+        self.assertEqual(dec.feed(b'\x1bO'), [])
+        self.assertEqual(dec.flush_pending_esc(), [])
+        self.assertFalse(dec.has_pending_esc)
 
         # Split 3-byte UTF-8 ellipsis
         ell = '…'.encode('utf-8')
@@ -464,6 +489,18 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
             # Closed socket path still exists -> stale socket must return False
             self.assertFalse(panel_proto.probe_rc_sock(sock_p))
 
+            # close_panel_if_live must NEVER signal an unverified PID when rc_sock is dead on persistent panel
+            pid_f = os.path.join(sock_td, 'panel.pid')
+            with open(pid_f, 'w', encoding='utf-8') as f:
+                f.write('999999')
+            fake_paths = {'pid': pid_f, 'rc_sock': sock_p, 'visible': os.path.join(sock_td, 'vis')}
+            with mock.patch.object(panel_proto.paths, 'panel_paths', return_value=fake_paths), \
+                 mock.patch.object(panel_proto.sys, 'platform', 'darwin'), \
+                 mock.patch.object(panel_proto.os, 'kill') as m_kill:
+                panel_proto.close_panel_if_live('sp', 1234)
+            m_kill.assert_not_called()
+            self.assertFalse(os.path.exists(pid_f))
+
 
 class TestP16KmuxTreeAndController(unittest.TestCase):
     def test_restore_selection_idx_preserves_session_and_falls_back_from_tab(self) -> None:
@@ -502,6 +539,35 @@ class TestP16KmuxTreeAndController(unittest.TestCase):
         self.assertNotIn('stale', ws_out)
         self.assertEqual(ts_out.get('fresh'), 1000.0)
         self.assertEqual(os_out.get('fresh'), 'ubuntu')
+
+    def test_in_memory_remote_cache_expires_on_refresh_tree(self) -> None:
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        try:
+            now = time.time()
+            ctrl.st.remote_ws_cache = {
+                'fresh': [{'id': 'w1'}],
+                'expired': [{'id': 'w2'}],
+            }
+            ctrl.st.remote_fetched_at = {
+                'fresh': now,
+                'expired': now - (kmux_tree.REMOTE_WS_CACHE_TTL + 10.0),
+            }
+            captured: dict[str, Any] = {}
+
+            def _fake_query(**kw):
+                captured['remote_ws_by_host'] = dict(kw.get('remote_ws_by_host') or {})
+                return ([], None, None)
+
+            with mock.patch.object(kmux, 'query_host_tree', side_effect=_fake_query):
+                ctrl.refresh_tree(select_active=False)
+
+            self.assertIn('fresh', captured['remote_ws_by_host'])
+            self.assertNotIn('expired', captured['remote_ws_by_host'])
+            self.assertNotIn('expired', ctrl.st.remote_ws_cache)
+            self.assertNotIn('expired', ctrl.st.remote_fetched_at)
+        finally:
+            ctrl.wake.close()
 
     def test_probe_remote_hosts_passive_bounds_concurrency(self) -> None:
         active = 0

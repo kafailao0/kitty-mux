@@ -869,6 +869,19 @@ class TuiState:
                     self.host_idx = idx
                     break
 
+    def prune_expired_remote_cache(self, *, now: float | None = None) -> bool:
+        """Expire in-memory remote workspace cache entries older than REMOTE_WS_CACHE_TTL (P1-6)."""
+        cur_now = time.time() if now is None else float(now)
+        expired = [
+            h for h in list(self.remote_ws_cache.keys())
+            if self.remote_fetched_at.get(h, 0.0) <= 0.0
+            or (cur_now - self.remote_fetched_at.get(h, 0.0)) > REMOTE_WS_CACHE_TTL
+        ]
+        for h in expired:
+            self.remote_ws_cache.pop(h, None)
+            self.remote_fetched_at.pop(h, None)
+        return bool(expired)
+
     def filtered_tree(self) -> list[dict[str, Any]]:
         q = self.tree_filter.strip().lower()
         out: list[dict[str, Any]] = []

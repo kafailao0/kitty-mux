@@ -490,6 +490,7 @@ class _TuiController:
     def refresh_tree(self, select_active: bool = False) -> None:
         cur_wid = self._read_current_os_wid()
         with self.st.lock:
+            self.st.prune_expired_remote_cache()
             cache_snap = {h: list(rows) for h, rows in self.st.remote_ws_cache.items()}
             os_snap = dict(self.st.remote_os_cache)
             prev_flat = self.st.filtered_tree() if not select_active else []
@@ -566,6 +567,8 @@ class _TuiController:
                         if self.st.remote_ws_cache.get(h) != rows:
                             self.st.remote_ws_cache[h] = rows
                             updated = True
+                if self.st.prune_expired_remote_cache(now=now):
+                    updated = True
                 cache_to_save = {h: list(r) for h, r in self.st.remote_ws_cache.items()}
                 os_to_save = dict(self.st.remote_os_cache)
                 ts_to_save = dict(self.st.remote_fetched_at)

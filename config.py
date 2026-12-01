@@ -212,12 +212,9 @@ def _unquote_toml_string(s: str) -> str:
             inner = inner[2:]
         elif inner.startswith('\n'):
             inner = inner[1:]
-        # Handle TOML line-ending backslash trimming and standard escapes
-        inner = re.sub(r'\\[ \t]*\r?\n[ \t\r\n]*', '', inner)
+        # Handle TOML line-ending backslash trimming (only odd-count trailing backslashes) and standard escapes
+        inner = re.sub(r'(?<!\\)((?:\\\\)*)\\[ \t]*\r?\n[ \t\r\n]*', r'\1', inner)
         import json as _json
-        escaped = inner.replace('\r\n', '\\n').replace('\n', '\\n').replace('\r', '\\r').replace('"', '\\"')
-        # Preserve already-escaped quotes \" -> restore double-escaped \\\"
-        escaped = re.sub(r'\\(\\*)"', lambda m: m.group(0), inner)
         with suppress(Exception):
             # Decode TOML basic-string escapes cleanly via unicode_escape-equivalent JSON decode
             parts_out: list[str] = []

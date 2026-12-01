@@ -894,7 +894,7 @@ def effective_agent_status(window: Any) -> str:
     ctx = detect_remote_context(window)
     sb = (mux_config.load_config().get('statusbar') or {})
     agent_cmds = {str(c) for c in (sb.get('agent_commands') or ()) if c}
-    if not ctx['host']:
+    if not ctx['host'] or is_local_host(ctx['host']):
         if _is_local_agent_running(window, agent_cmds):
             return st if st in AGENT_STATUS_VALUES else 'idle'
         return ''

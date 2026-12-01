@@ -32,16 +32,10 @@ _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 
 HOTKEYS_PANEL_LINES = 34
 HOTKEYS_PANEL_COLUMNS = 118
-DEFAULT_HOTKEYS_WIDTH_PT = 1044
-DEFAULT_HOTKEYS_HEIGHT_PT = 662
 SP_PANEL_LINES = 22
 SP_PANEL_COLUMNS = 82
-DEFAULT_SP_WIDTH_PT = 730
-DEFAULT_SP_HEIGHT_PT = 435
 TAB_FINDER_LINES = 16
 TAB_FINDER_COLUMNS = 76
-DEFAULT_TF_WIDTH_PT = 680
-DEFAULT_TF_HEIGHT_PT = 330
 
 
 def find_kitten() -> str:
@@ -210,6 +204,18 @@ def _close_verified_panel(panel_pid: int, pid_file: str, rc_sock: str, *, use_pe
                 break
         time.sleep(0.03)
     cleanup_panel_files([pid_file, rc_sock])
+
+
+def close_panel_if_live(kind: str, kitty_pid: int) -> None:
+    """Safely close a persistent/non-persistent floating panel on Kitty quit using rc_sock verification."""
+    pdict = paths.panel_paths(kind, kitty_pid)
+    pid_file = pdict.get('pid', '')
+    rc_sock = pdict.get('rc_sock', '')
+    use_persistent = bool(rc_sock and sys.platform == 'darwin')
+    panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=use_persistent)
+    if panel_pid is not None:
+        _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
+    cleanup_panel_files(list(pdict.values()))
 
 
 # --- macOS centered placement & Kitty focus watcher ---

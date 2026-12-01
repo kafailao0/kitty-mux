@@ -302,10 +302,14 @@ class IncrementalKeyDecoder:
         return bool(self._buf) and self._buf[0] == 0x1B
 
     def flush_pending_esc(self) -> list[str]:
-        """Flush a lone buffered ``ESC`` after timeout."""
+        """Flush a lone buffered ``ESC`` or discard a stale truncated ESC/CSI sequence on timeout."""
+        if not self._buf or self._buf[0] != 0x1B:
+            return []
         if self._buf == b'\x1b':
             self._buf.clear()
             return ['ESC']
+        # Truncated/incomplete ESC sequence (e.g. lone b'\x1b[' or b'\x1bO') timed out -> discard to stop 25ms polling
+        self._buf.clear()
         return []
 
     def feed(self, data: bytes) -> list[str]:
