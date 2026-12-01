@@ -150,6 +150,12 @@ def mark_quitting() -> None:
     cleanup_registry_snapshot()
 
 
+def is_quitting() -> bool:
+    """Return True once Kitty shutdown has started (`mark_quitting()` was called)."""
+    with _LOCK:
+        return bool(_STORE.quitting)
+
+
 # --- Registry snapshot for out-of-process TUIs (kmux.py) ---
 
 def get_registry_snapshot_path(kitty_pid: int | None = None) -> str:

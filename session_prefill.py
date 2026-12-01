@@ -544,6 +544,8 @@ def on_resize(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     _SCHEDULED_WINDOWS.discard(window.id)
+    if registry.is_quitting():
+        return
     if _should_autosave_for_window(window):
         _schedule_autosave(boss)
 

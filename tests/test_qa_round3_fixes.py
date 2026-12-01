@@ -180,6 +180,203 @@ class TestQARound3Fixes(unittest.TestCase):
                 with open(p1_file, encoding='utf-8') as f:
                     self.assertEqual(json.load(f), {'pin_badge': '5'})
 
+    # --- Quit shutdown must never wipe open-workspaces.json ---
+
+    def test_save_desired_open_workspaces_noop_after_mark_quitting(self) -> None:
+        self.assertFalse(registry.is_quitting())
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='ws1111', ws_name='dev',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='ws2222', ws_name='ops',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_os_window_workspace(
+            2, host='local', ws_id='ws3333', ws_name='main',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        ws_sync._STORE.startup_loaded = True
+        saved = ws_sync.save_desired_open_workspaces()
+        self.assertEqual(len(saved), 3)
+
+        registry.mark_quitting()
+        self.assertTrue(registry.is_quitting())
+
+        # Even if workspaces get unregistered during shutdown, saving while quitting must NOT touch disk.
+        registry.unregister_os_window_workspace(1, 'devbox:ws1111')
+        registry.unregister_os_window_workspace(1, 'devbox:ws2222')
+        registry.unregister_os_window_workspace(2, 'local:ws3333')
+        self.assertEqual(ws_sync.save_desired_open_workspaces(), [])
+
+        persisted = ws_sync._read_desired_open_workspaces()
+        self.assertEqual(
+            {(r['host'], r['ws_id'], r['os_window_group']) for r in persisted},
+            {('devbox', 'ws1111', 1), ('devbox', 'ws2222', 1), ('local', 'ws3333', 2)},
+        )
+
+    def test_watcher_on_quit_then_on_close_preserves_open_workspaces_json(self) -> None:
+        try:
+            from kitty_mux import mux as shpool_mux
+            from kitty_mux import watcher
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+
+        w1 = types.SimpleNamespace(
+            id=11, os_window_id=1, destroyed=False, user_vars={},
+            created_in_session_name='devbox:ws1111',
+        )
+        w2 = types.SimpleNamespace(
+            id=12, os_window_id=1, destroyed=False, user_vars={},
+            created_in_session_name='devbox:ws2222',
+        )
+        w3 = types.SimpleNamespace(
+            id=21, os_window_id=2, destroyed=False, user_vars={},
+            created_in_session_name='local:ws3333',
+        )
+        t1 = types.SimpleNamespace(id=101, windows=[w1], active_window=w1, created_in_session_name='devbox:ws1111')
+        t2 = types.SimpleNamespace(id=102, windows=[w2], active_window=w2, created_in_session_name='devbox:ws2222')
+        t3 = types.SimpleNamespace(id=201, windows=[w3], active_window=w3, created_in_session_name='local:ws3333')
+        tm1 = types.SimpleNamespace(os_window_id=1, tabs=[t1, t2], active_tab=t1, mark_tab_bar_dirty=lambda: None)
+        tm2 = types.SimpleNamespace(os_window_id=2, tabs=[t3], active_tab=t3, mark_tab_bar_dirty=lambda: None)
+        boss = types.SimpleNamespace(
+            os_window_map={1: tm1, 2: tm2},
+            all_tab_managers=[tm1, tm2],
+            all_windows=[w1, w2, w3],
+            window_id_map={11: w1, 12: w2, 21: w3},
+            is_quitting=False,
+            shutting_down=False,
+        )
+
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='ws1111', ws_name='dev',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='ws2222', ws_name='ops',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_os_window_workspace(
+            2, host='local', ws_id='ws3333', ws_name='main',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_pane(11, host='devbox', session='kmux_ws1111_p1', ws_id='ws1111', ws_name='dev')
+        registry.register_pane(12, host='devbox', session='kmux_ws2222_p1', ws_id='ws2222', ws_name='ops')
+        registry.register_pane(21, host='local', session='kmux_ws3333_p1', ws_id='ws3333', ws_name='main')
+        ws_sync._STORE.startup_loaded = True
+
+        with mock.patch.object(watcher, '_cleanup_floating_panels'), \
+             mock.patch.object(ws_sync, 'flush_all_saves'), \
+             mock.patch.object(watcher.mux_session_prefill, 'on_quit'), \
+             mock.patch.object(watcher.mux_session_prefill, 'on_close') as m_sp_close, \
+             mock.patch.object(shpool_mux, 'delete_workspace_if_owner') as m_del:
+            # 1. Kitty calls on_quit(confirmed=True)
+            watcher.on_quit(boss, w1, {'confirmed': True})
+            boss.is_quitting = True
+
+            # 2. Kitty's Boss.on_os_window_closed pops each OS window BEFORE destroying tabs/windows
+            boss.os_window_map.pop(1)
+            watcher.on_close(boss, w1, {'reason': 'quit', 'cause': 'action', 'confirmed': True})
+            watcher.on_close(boss, w2, {'reason': 'quit', 'cause': 'action', 'confirmed': True})
+
+            boss.os_window_map.pop(2)
+            watcher.on_close(boss, w3, {'reason': 'quit', 'cause': 'action', 'confirmed': True})
+
+            # 3. Any stray periodic owner sync during shutdown is also a no-op
+            self.assertFalse(watcher._sync_workspace_owners(boss))
+
+        m_del.assert_not_called()
+        m_sp_close.assert_not_called()
+        persisted = ws_sync._read_desired_open_workspaces()
+        self.assertEqual(
+            {(r['host'], r['ws_id'], r['os_window_group']) for r in persisted},
+            {('devbox', 'ws1111', 1), ('devbox', 'ws2222', 1), ('local', 'ws3333', 2)},
+        )
+
+    def test_watcher_on_close_signal_quit_and_non_quit_detach(self) -> None:
+        try:
+            from kitty_mux import mux as shpool_mux
+            from kitty_mux import watcher
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+
+        # Part A: Signal/logout Boss.destroy() teardown WITHOUT prior on_quit
+        w1 = types.SimpleNamespace(
+            id=31, os_window_id=1, destroyed=False, user_vars={},
+            created_in_session_name='devbox:wsaaaa',
+        )
+        t1 = types.SimpleNamespace(id=301, windows=[w1], active_window=w1, created_in_session_name='devbox:wsaaaa')
+        tm1 = types.SimpleNamespace(os_window_id=1, tabs=[t1], active_tab=t1, mark_tab_bar_dirty=lambda: None)
+        boss_sig = types.SimpleNamespace(
+            os_window_map={},
+            all_tab_managers=[],
+            all_windows=[],
+            window_id_map={},
+            is_quitting=False,
+            shutting_down=True,
+        )
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='wsaaaa', ws_name='dev',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_pane(31, host='devbox', session='kmux_wsaaaa_p1', ws_id='wsaaaa', ws_name='dev')
+        ws_sync._STORE.startup_loaded = True
+        ws_sync.save_desired_open_workspaces()
+
+        with mock.patch.object(shpool_mux, 'delete_workspace_if_owner') as m_del:
+            watcher.on_close(boss_sig, w1, {'reason': 'quit', 'cause': 'signal', 'confirmed': False})
+
+        self.assertTrue(registry.is_quitting())
+        m_del.assert_not_called()
+        self.assertEqual(
+            {(r['host'], r['ws_id']) for r in ws_sync._read_desired_open_workspaces()},
+            {('devbox', 'wsaaaa')},
+        )
+
+        # Part B: Non-quit detach closing the last tab of OS window 1 STILL removes only that workspace
+        registry.reset_for_tests()
+        ws_sync.reset_for_tests()
+        ws_sync._STORE.startup_loaded = True
+        w_det = types.SimpleNamespace(
+            id=41, os_window_id=1, destroyed=False, user_vars={},
+            created_in_session_name='devbox:wsdet1',
+        )
+        w_keep = types.SimpleNamespace(
+            id=42, os_window_id=2, destroyed=False, user_vars={},
+            created_in_session_name='local:wskep2',
+        )
+        t_keep = types.SimpleNamespace(id=402, windows=[w_keep], active_window=w_keep, created_in_session_name='local:wskep2')
+        tm_keep = types.SimpleNamespace(os_window_id=2, tabs=[t_keep], active_tab=t_keep, mark_tab_bar_dirty=lambda: None)
+        boss_det = types.SimpleNamespace(
+            os_window_map={2: tm_keep},
+            all_tab_managers=[tm_keep],
+            all_windows=[w_keep],
+            window_id_map={42: w_keep},
+            is_quitting=False,
+            shutting_down=False,
+        )
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='wsdet1', ws_name='det',
+            client_id='c1', owner_host='mac', generation=1, detaching=True,
+        )
+        registry.register_os_window_workspace(
+            2, host='local', ws_id='wskep2', ws_name='keep',
+            client_id='c1', owner_host='mac', generation=1,
+        )
+        registry.register_pane(41, host='devbox', session='kmux_wsdet1_p1', ws_id='wsdet1', ws_name='det')
+        registry.register_pane(42, host='local', session='kmux_wskep2_p1', ws_id='wskep2', ws_name='keep')
+        ws_sync.save_desired_open_workspaces()
+
+        with mock.patch.object(shpool_mux, 'delete_workspace_if_owner') as m_del2:
+            watcher.on_close(boss_det, w_det, {'reason': 'os_window', 'cause': 'closed', 'confirmed': False})
+
+        m_del2.assert_not_called()
+        self.assertIsNone(registry.find_workspace('devbox', 'wsdet1'))
+        self.assertEqual(
+            {(r['host'], r['ws_id']) for r in ws_sync._read_desired_open_workspaces()},
+            {('local', 'wskep2')},
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

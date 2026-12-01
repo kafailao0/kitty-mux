@@ -442,7 +442,20 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
     return recovered
 
 
+def _is_quitting(boss: Any, data: dict[str, Any] | None = None) -> bool:
+    """Return True if Kitty is shutting down (via on_quit, Boss flags, or quit close_event)."""
+    if registry.is_quitting():
+        return True
+    if bool(getattr(boss, 'is_quitting', False)) or bool(getattr(boss, 'shutting_down', False)):
+        return True
+    if isinstance(data, dict) and data.get('reason') == 'quit':
+        return True
+    return False
+
+
 def _sync_workspace_owners(boss: Boss) -> bool:
+    if _is_quitting(boss):
+        return False
     changed = _recover_unregistered_workspaces(boss)
     now = time.monotonic()
     for (os_wid, sname), meta in shpool_state.all_workspaces().items():
@@ -511,6 +524,8 @@ def _tick_step(label: str, fn: Any) -> Any:
 def _periodic_tick(boss: Boss) -> None:
     """S-4: Per-step error isolation with log_error instead of one blanket suppress."""
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
+    if _is_quitting(boss):
+        return
     _tick_step('mainthread', mainthread.drain)
     _tick_step('ctl_waiters', lambda: ctl_server.reap_closed_waiters(boss))
     _tick_step('prune_dead_panes', lambda: registry.prune_dead_panes(boss))
@@ -726,6 +741,9 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    quitting = _is_quitting(boss, data)
+    if quitting:
+        registry.mark_quitting()
     # Capture workspace metadata and run close hooks BEFORE unregistering pane identity
     os_wid = _os_window_id_for_window(window)
     meta = shpool_state.get_workspace_for_window(window) if mux_config.feature_enabled('workspaces', True) else None
@@ -737,13 +755,15 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     with suppress(Exception):
         telemetry.sync_all_tab_bars(boss)
 
-    if mux_config.feature_enabled('session_prefill', True):
+    if not quitting and mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
             mux_session_prefill.on_close(boss, window, data)
 
     mux_plugins.dispatch_lifecycle('on_close', boss, window, data)
     registry.unregister_pane(getattr(window, 'id', None))
 
+    if quitting:
+        return
     if not mux_config.feature_enabled('workspaces', True):
         return
     if os_wid is None or not meta:

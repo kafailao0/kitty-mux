@@ -575,6 +575,8 @@ def load_startup_desired_set() -> int:
 
 def save_desired_open_workspaces() -> list[dict[str, Any]]:
     """Persist the durable desired set = currently open attached workspaces UNION pending auto-reattach."""
+    if registry.is_quitting():
+        return []
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for (os_wid, _sname), meta in registry.all_workspaces().items():
