@@ -234,12 +234,24 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
         return True
 
 
-def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | None:
-    """Resolve next free `sN` session name if host is reachable, so reconnects stay on it."""
+def _ctl_dir_stamp_path(host: str) -> str:
+    return os.path.join(paths.state_dir(), f'ctl-dir-{paths.safe_host_slug(host)}.ok')
+
+
+def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> bool:
+    """Ensure remote ``~/.local/state/kitty-mux/{ctl,auto}`` (0700) exist BEFORE sshd binds ``-R`` (F-4b).
+
+    Cached per host via a local stamp file so established hosts pay zero extra SSH round-trips.
+    """
+    if not host or _is_local_host(host) or not ssh_util.is_valid_host(host):
+        return False
+    stamp = _ctl_dir_stamp_path(host)
+    if os.path.exists(stamp):
+        return True
     try:
         argv = ssh_util.ssh_argv(
             host,
-            f'{REMOTE_ZMX} list --short',
+            'mkdir -m 700 -p "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto" && chmod 700 "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto"',
             ssh_bin=ssh_bin,
             stdin_null=True,
             disable_tty=True,
@@ -249,39 +261,24 @@ def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | N
         res = subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=2.5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
             check=False,
         )
-        if res.returncode != 0:
-            return None
-        used = _parse_zmx_list_names(res.stdout)
-        n = 1
-        while f'{prefix}{n}' in used:
-            n += 1
-        return f'{prefix}{n}'
+        if res.returncode == 0:
+            paths.ensure_state_dir()
+            with suppress(OSError):
+                with open(stamp, 'w', encoding='utf-8') as f:
+                    f.write('1\n')
+            return True
     except Exception:
-        return None
+        pass
+    return False
 
 
-def _build_ssh_cmd(
-    ssh_bin: str,
-    host: str,
-    session: str | None,
-    auto: bool,
-    remote_dir: str | None,
-    connect_timeout: int,
-    ws_id: str | None = None,
-    resurrect_cmd: str | None = None,
-    prefill_cmd: str | None = None,
-    auto_key: str | None = None,
-) -> list[str]:
-    extra_opts: list[str] = []
-
-    # Forward host-scoped Kitty ctl Unix socket into a 0700 per-user runtime dir on the
-    # remote host (never world-readable /tmp with predictable pid+ts, P1-2).
-    ctl_remote_rel = ''
+def _resolve_local_ctl_sock(host: str) -> tuple[str, str]:
+    """Return ``(local_ctl_sock, ktag)`` for forwarding to ``host``, or ``('', '')``."""
     try:
         clean_h = paths.safe_host_slug(host)
         state_dir = paths.state_dir()
@@ -300,16 +297,38 @@ def _build_ssh_cmd(
             if cands:
                 local_ctl_sock = cands[-1]
         if local_ctl_sock and os.path.exists(local_ctl_sock):
-            rand_tok = secrets.token_hex(6)
-            ktag = kpid if kpid.isdigit() else str(os.getpid())
-            ctl_remote_rel = f'.local/state/kitty-mux/ctl/kmux-ctl-{ktag}-{rand_tok}.sock'
-            extra_opts.extend([
-                '-o', 'ExitOnForwardFailure=no',
-                '-o', 'StreamLocalBindUnlink=yes',
-                '-R', f'{ctl_remote_rel}:{local_ctl_sock}',
-            ])
+            return (local_ctl_sock, kpid if kpid.isdigit() else str(os.getpid()))
     except Exception:
-        ctl_remote_rel = ''
+        pass
+    return ('', '')
+
+
+def _build_ssh_cmd(
+    ssh_bin: str,
+    host: str,
+    session: str | None,
+    auto: bool,
+    remote_dir: str | None,
+    connect_timeout: int,
+    ws_id: str | None = None,
+    resurrect_cmd: str | None = None,
+    prefill_cmd: str | None = None,
+    auto_key: str | None = None,
+) -> list[str]:
+    extra_opts: list[str] = []
+
+    # Forward host-scoped Kitty ctl Unix socket into a 0700 per-user runtime dir on the
+    # remote host (never world-readable /tmp with predictable pid+ts, P1-2 / F-4b).
+    ctl_remote_rel = ''
+    local_ctl_sock, ktag = _resolve_local_ctl_sock(host)
+    if local_ctl_sock:
+        rand_tok = secrets.token_hex(6)
+        ctl_remote_rel = f'.local/state/kitty-mux/ctl/kmux-ctl-{ktag}-{rand_tok}.sock'
+        extra_opts.extend([
+            '-o', 'ExitOnForwardFailure=no',
+            '-o', 'StreamLocalBindUnlink=yes',
+            '-R', f'{ctl_remote_rel}:{local_ctl_sock}',
+        ])
 
     cmd = ssh_util.ssh_argv(
         host,
@@ -363,10 +382,17 @@ def _build_ssh_cmd(
             'else export KMUX_CTL_SOCK="$CTL_DIR/kmux-ctl.sock"; fi; '
             'fi; '
         )
+        # F-4b: Probe socket liveness before re-linking and prune dead orphaned sockets.
         ctl_cleanup_trap = (
+            '_kmux_sock_live() { '
+            'python3 -c \'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()\' "$1" 2>/dev/null; '
+            '}; '
             '_kmux_ctl_cleanup() { '
             'rm -f "$CTL_SOCK_ABS" 2>/dev/null || true; '
-            '_next=""; for _c in "$CTL_DIR"/kmux-ctl-*.sock; do [ -S "$_c" ] && _next="$_c"; done; '
+            '_next=""; for _c in "$CTL_DIR"/kmux-ctl-*.sock; do '
+            '[ -S "$_c" ] || continue; '
+            'if _kmux_sock_live "$_c"; then _next="$_c"; else rm -f "$_c" 2>/dev/null || true; fi; '
+            'done; '
             'for _lnk in "$CTL_DIR/kmux-ctl.sock" "${XDG_RUNTIME_DIR:-/nonexistent}/kmux-ctl.sock"; do '
             'if [ -L "$_lnk" ] && [ "$(readlink "$_lnk" 2>/dev/null)" = "$CTL_SOCK_ABS" ]; then '
             'if [ -n "$_next" ]; then ln -sfn "$_next" "$_lnk" 2>/dev/null || true; else rm -f "$_lnk" 2>/dev/null || true; fi; '
@@ -375,19 +401,27 @@ def _build_ssh_cmd(
             'trap _kmux_ctl_cleanup EXIT HUP INT TERM; '
         )
 
-    # P1-2: Atomic remote sN allocation under a per-user mkdir lock when --auto is used
-    # (never falls back to shared 'main', and pins KMUX_AUTO_KEY so reconnects reuse the same sN).
+    # P1-2 / F-4a: Atomic remote sN allocation under a per-user mkdir lock when --auto is used.
+    # Prunes stale .lock dirs (>15s) and stale .sess files (not in zmx list & >15s), pins
+    # KMUX_AUTO_KEY across reconnects, and removes $AUTO_MAP on clean zmx exit (_rc == 0).
     auto_alloc_snip = (
+        'AUTO_MAP=""; '
         'if [ "${KMUX_AUTO_ALLOC:-0}" = "1" ] && [ -z "${KMUX_SESSION:-}" ]; then '
         'AUTO_DIR="$HOME/.local/state/kitty-mux/auto"; '
         'mkdir -m 700 -p "$AUTO_DIR" 2>/dev/null || true; '
         'AUTO_LOCK="$AUTO_DIR/.lock"; AUTO_MAP="$AUTO_DIR/${KMUX_AUTO_KEY:-$$}.sess"; '
         'if [ -f "$AUTO_MAP" ]; then KMUX_SESSION="$(cat "$AUTO_MAP" 2>/dev/null | tr -d "\\r\\n")"; fi; '
         'if [ -z "${KMUX_SESSION:-}" ]; then '
+        'find "$AUTO_LOCK" -maxdepth 0 -mmin +1 -exec rmdir {} + 2>/dev/null || true; '
         '_i=0; while ! mkdir "$AUTO_LOCK" 2>/dev/null; do '
-        '_i=$((_i + 1)); [ "$_i" -ge 50 ] && break; sleep 0.05; done; '
-        '_used="$("$b" list --short 2>/dev/null)"; '
-        'for _mf in "$AUTO_DIR"/*.sess; do [ -f "$_mf" ] && _used="$_used\n$(cat "$_mf" 2>/dev/null)"; done; '
+        '_i=$((_i + 1)); [ "$_i" -ge 50 ] && { rmdir "$AUTO_LOCK" 2>/dev/null || true; break; }; sleep 0.05; done; '
+        '_live="$("$b" list --short 2>/dev/null)"; '
+        '_used="$_live"; '
+        'for _mf in "$AUTO_DIR"/*.sess; do [ -f "$_mf" ] || continue; '
+        '_ms="$(cat "$_mf" 2>/dev/null | tr -d "\\r\\n")"; '
+        'if [ -n "$_ms" ] && printf "%s\\n" "$_live" | grep -Fxq "$_ms"; then _used="$_used\n$_ms"; '
+        'elif [ -n "$(find "$_mf" -mmin +1 2>/dev/null)" ]; then rm -f "$_mf" 2>/dev/null || true; '
+        'else _used="$_used\n$_ms"; fi; done; '
         '_n=1; while [ "$_n" -le 999 ]; do '
         'if ! printf "%b\\n" "$_used" | grep -Fxq "s$_n"; then KMUX_SESSION="s$_n"; break; fi; '
         '_n=$((_n + 1)); done; '
@@ -400,9 +434,10 @@ def _build_ssh_cmd(
 
     # E-2: ALWAYS execute KMUX_RESURRECT_CMD via POSIX /bin/sh (never fish eval, where \'
     # escapes closing quotes inside single quotes), then exec user's login shell.
-    if ctl_cleanup_trap:
+    need_post_hook = bool(ctl_cleanup_trap or use_auto_alloc)
+    if need_post_hook:
         attach_prefix = ''
-        attach_suffix = '; _rc=$?; exit "$_rc"'
+        attach_suffix = '; _rc=$?; [ "$_rc" -eq 0 ] && [ -n "${AUTO_MAP:-}" ] && rm -f "$AUTO_MAP" 2>/dev/null || true; exit "$_rc"'
     else:
         attach_prefix = 'exec '
         attach_suffix = ''
@@ -886,97 +921,117 @@ def _run_local_loop(
                 pending_local_prefill = prefill_cmd
 
     if pending_local_prefill:
-        import threading as _threading
+        _send_local_prefill_async(zmx_bin, eff_session, pending_local_prefill)
 
-        def _send_local_prefill() -> None:
-            zenv = _local_zmx_env()
-            for _ in range(10):
-                try:
-                    lr = subprocess.run(
-                        [zmx_bin, 'list', '--short'],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=1.5,
-                        env=zenv,
-                        check=False,
-                    )
-                    if lr.returncode == 0 and eff_session in _parse_zmx_list_names(lr.stdout):
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.15)
-            time.sleep(0.5)
-            with suppress(Exception):
-                subprocess.run(
-                    [zmx_bin, 'send', eff_session],
-                    input=pending_local_prefill,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2.0,
-                    env=zenv,
-                    check=False,
-                )
-
-        _threading.Thread(target=_send_local_prefill, daemon=True).start()
-
-    prev_int = signal.signal(signal.SIGINT, _ignore_sigint_in_parent)
-    rc = 0
     try:
-        proc = subprocess.Popen(
+        rc = _run_child_wait(
             cmd,
+            active_proc,
             env=_local_zmx_env(),
             cwd=remote_dir if (remote_dir and os.path.isdir(remote_dir)) else None,
         )
-        active_proc[0] = proc
-        while True:
-            try:
-                rc = proc.wait()
-                break
-            except InterruptedError:
-                continue
     except KeyboardInterrupt:
         _clear_kitty_remote()
         return 130
-    finally:
-        active_proc[0] = None
-        signal.signal(signal.SIGINT, prev_int)
 
+    _restore_tty_state(tty_fd, saved_termios, emit_cleanup=True)
+    if _check_takeover_on_exit('local', ws_id, client_id, terminated):
+        return 0
+    _clear_kitty_remote()
+    return (128 + abs(rc)) if rc < 0 else rc
+
+
+def _check_takeover_on_exit(host: str, ws_id: str | None, client_id: str | None, terminated: list[bool]) -> bool:
+    """If workspace was taken over by another client, emit `taken_over` signal and wait briefly."""
+    if not (ws_id and client_id and os.environ.get('KITTY_WINDOW_ID')):
+        return False
+    try:
+        cfg_dir = os.path.expanduser('~/.config/kitty')
+        if cfg_dir not in sys.path:
+            sys.path.insert(0, cfg_dir)
+        _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if _pkg_parent not in sys.path:
+            sys.path.insert(0, _pkg_parent)
+        from kitty_mux import mux as shpool_mux
+        ok_o, data_o, _ = shpool_mux.get_workspace_owner(host, ws_id)
+        srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
+        if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
+            owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
+            _emit_ctl_signal('taken_over', owner_h)
+            for _ in range(50):
+                if terminated[0]:
+                    break
+                time.sleep(0.1)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _restore_tty_state(tty_fd: int, saved_termios: list[Any] | None, *, emit_cleanup: bool = True) -> None:
     if saved_termios is not None and tty_fd >= 0:
         with suppress(termios.error, OSError):
             termios.tcsetattr(tty_fd, termios.TCSANOW, saved_termios)
-    if sys.stdout.isatty():
+    if emit_cleanup and sys.stdout.isatty():
         with suppress(OSError):
             sys.stdout.write(_TTY_CLEANUP_SEQ)
             sys.stdout.flush()
 
-    if ws_id and client_id and os.environ.get('KITTY_WINDOW_ID'):
-        try:
-            cfg_dir = os.path.expanduser('~/.config/kitty')
-            if cfg_dir not in sys.path:
-                sys.path.insert(0, cfg_dir)
-            _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-            if _pkg_parent not in sys.path:
-                sys.path.insert(0, _pkg_parent)
-            from kitty_mux import mux as shpool_mux
-            ok_o, data_o, _ = shpool_mux.get_workspace_owner('local', ws_id)
-            srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
-            if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
-                owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                _emit_ctl_signal('taken_over', owner_h)
-                for _ in range(50):
-                    if terminated[0]:
-                        break
-                    time.sleep(0.1)
-                return 0
-        except Exception:
-            pass
 
-    _clear_kitty_remote()
-    if rc < 0:
-        return 128 + abs(rc)
-    return rc
+def _send_local_prefill_async(zmx_bin: str, eff_session: str, prefill_cmd: str) -> None:
+    def _worker() -> None:
+        zenv = _local_zmx_env()
+        for _ in range(10):
+            try:
+                lr = subprocess.run(
+                    [zmx_bin, 'list', '--short'],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    env=zenv,
+                    check=False,
+                )
+                if lr.returncode == 0 and eff_session in _parse_zmx_list_names(lr.stdout):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        time.sleep(0.5)
+        with suppress(Exception):
+            subprocess.run(
+                [zmx_bin, 'send', eff_session],
+                input=prefill_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+                env=zenv,
+                check=False,
+            )
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _run_child_wait(
+    cmd: list[str],
+    active_proc: list[subprocess.Popen[Any] | None],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+) -> int:
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: None)
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd)
+        active_proc[0] = proc
+        while True:
+            try:
+                return proc.wait()
+            except InterruptedError:
+                continue
+    finally:
+        active_proc[0] = None
+        signal.signal(signal.SIGINT, prev_int)
 
 
 def run_loop(
@@ -1010,13 +1065,11 @@ def run_loop(
     if can_wake:
         _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
 
-    if auto and not session:
-        resolved = _resolve_auto_session(ssh_bin, host)
-        if resolved:
-            session = resolved
-            auto = False
-            _tag_kitty_remote(host, session)
+    # F-4b: Ensure remote ~/.local/state/kitty-mux/{ctl,auto} (0700) exist BEFORE sshd binds -R.
+    if _resolve_local_ctl_sock(host)[0]:
+        _ensure_remote_ctl_dir(ssh_bin, host)
 
+    # F-4a: Never pre-resolve --auto via racy list-then-attach; allocate atomically inside remote script!
     label = session or 'auto'
     tty_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
     saved_termios: list[Any] | None = None
@@ -1039,10 +1092,6 @@ def run_loop(
     def _on_wake(_sig: int, _frame: Any) -> None:
         wake_flag[0] = True
 
-    def _ignore_sigint_in_parent(_sig: int, _frame: Any) -> None:
-        # Python handler resets to SIG_DFL in child across execve, so Ctrl+C reaches kitten ssh
-        pass
-
     signal.signal(signal.SIGTERM, _on_term)
     with suppress(Exception):
         signal.signal(signal.SIGHUP, _on_term)
@@ -1052,8 +1101,6 @@ def run_loop(
     attempt = 0
     backoff_idx = 0
     disconnect_since: float | None = None
-    # P1-2: Keep resurrect/prefill pending across retries until an attempt actually
-    # reaches the remote host (rc != 255 or elapsed >= STABLE_UPTIME_SECS).
     resurrect_pending = bool(resurrect_cmd)
     prefill_pending = bool(prefill_cmd)
     auto_key = f'{os.getpid()}_{secrets.token_hex(4)}' if (auto and not session) else None
@@ -1077,66 +1124,19 @@ def run_loop(
                 sys.stdout.flush()
 
             started = time.monotonic()
-            prev_int = signal.signal(signal.SIGINT, _ignore_sigint_in_parent)
-            rc = 0
-            try:
-                proc = subprocess.Popen(cmd)
-                active_proc[0] = proc
-                while True:
-                    try:
-                        rc = proc.wait()
-                        break
-                    except InterruptedError:
-                        continue
-            finally:
-                active_proc[0] = None
-                signal.signal(signal.SIGINT, prev_int)
-
+            rc = _run_child_wait(cmd, active_proc)
             elapsed = time.monotonic() - started
-
-            # Restore local TTY state in case SSH dropped mid-TUI (nvim, agy, etc.)
-            if saved_termios is not None and tty_fd >= 0:
-                with suppress(termios.error, OSError):
-                    termios.tcsetattr(tty_fd, termios.TCSANOW, saved_termios)
-            if sys.stdout.isatty() and rc == 255:
-                with suppress(OSError):
-                    sys.stdout.write(_TTY_CLEANUP_SEQ)
-                    sys.stdout.flush()
+            _restore_tty_state(tty_fd, saved_termios, emit_cleanup=(rc == 255))
 
             # Non-255 exit: clean remote shell exit / detach (0..254) or signal kill (<0)
             if rc != 255 or once:
                 resurrect_pending = False
                 prefill_pending = False
-                if rc == 0 and ws_id and client_id and os.environ.get('KITTY_WINDOW_ID'):
-                    # Check if this exit was actually an eviction by another client taking over
-                    try:
-                        cfg_dir = os.path.expanduser('~/.config/kitty')
-                        if cfg_dir not in sys.path:
-                            sys.path.insert(0, cfg_dir)
-                        _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-                        if _pkg_parent not in sys.path:
-                            sys.path.insert(0, _pkg_parent)
-                        from kitty_mux import mux as shpool_mux
-                        ok_o, data_o, _ = shpool_mux.get_workspace_owner(host, ws_id)
-                        srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
-                        if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
-                            owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                            _emit_ctl_signal('taken_over', owner_h)
-                            # Keep this pane alive briefly so Kitty's watcher replaces the OS window
-                            # with the 'Taken over' screen instead of closing the OS window.
-                            for _ in range(50):
-                                if terminated[0]:
-                                    break
-                                time.sleep(0.1)
-                            return 0
-                    except Exception:
-                        pass
+                if rc == 0 and _check_takeover_on_exit(host, ws_id, client_id, terminated):
+                    return 0
                 _clear_kitty_remote()
-                if rc < 0:
-                    return 128 + abs(rc)
-                return rc
+                return (128 + abs(rc)) if rc < 0 else rc
 
-            # SSH dropped or unreachable (exit 255): reset backoff after stable connections
             if elapsed >= STABLE_UPTIME_SECS:
                 resurrect_pending = False
                 prefill_pending = False
@@ -1148,13 +1148,10 @@ def run_loop(
             if disconnect_since is None:
                 disconnect_since = now_mono
             paused = (now_mono - disconnect_since) >= AUTO_RECONNECT_MAX_SECS
-
             base_delay = BACKOFF_SECS[min(backoff_idx, len(BACKOFF_SECS) - 1)]
             backoff_idx += 1
 
-            # Clean dead ControlMaster sockets (or a wedged master with per-host lock/cooldown)
             was_reset = _reset_control_master(ssh_bin, host, force=False)
-
             if sys.stdout.isatty():
                 ts = time.strftime('%H:%M:%S')
                 note = f' {FG_TEAL}(reset wedged SSH master){RST}' if was_reset else ''
@@ -1172,9 +1169,7 @@ def run_loop(
             if action == 'wake':
                 _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=True)
                 _reset_control_master(ssh_bin, host, force=True)
-                backoff_idx = 0
-                attempt = 1
-                disconnect_since = None
+                backoff_idx, attempt, disconnect_since = 0, 1, None
             elif action == 'reset':
                 if sys.stdout.isatty():
                     sys.stdout.write(
@@ -1182,24 +1177,11 @@ def run_loop(
                     )
                     sys.stdout.flush()
                 _reset_control_master(ssh_bin, host, force=True)
-                backoff_idx = 0
-                attempt = 1
-                disconnect_since = None
+                backoff_idx, attempt, disconnect_since = 0, 1, None
             elif action == 'now':
                 if paused and can_wake:
                     _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
-                backoff_idx = 0
-                attempt = 1
-                disconnect_since = None
-
-            # If started with --auto and previously unreachable, try resolving session now
-            if auto and not session:
-                resolved = _resolve_auto_session(ssh_bin, host)
-                if resolved:
-                    session = resolved
-                    label = session
-                    auto = False
-                    _tag_kitty_remote(host, session)
+                backoff_idx, attempt, disconnect_since = 0, 1, None
     except KeyboardInterrupt:
         _clear_kitty_remote()
         return 130

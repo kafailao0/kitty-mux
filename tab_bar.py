@@ -12,10 +12,7 @@ from __future__ import annotations
 from contextlib import suppress
 import os
 import re
-import subprocess
 import sys
-import threading
-import time
 from typing import Any
 
 from kitty.fast_data_types import Screen, get_boss
@@ -266,86 +263,67 @@ def _active_window_for_os_window(os_window_id: int) -> Any:
     return tm.active_window
 
 
-def _is_local_agent_running(window: Any) -> bool:
-    """Return True if a local Kitty window is running a configured AI agent CLI."""
-    if window is None or getattr(window, 'destroyed', False):
-        return False
-    child = getattr(window, 'child', None)
-    if child is None:
-        return False
-    agent_cmds = {str(c) for c in (_sb_cfg().get('agent_commands') or ()) if c}
-    if not agent_cmds:
-        return False
-
-    def _matches(argv: list[str] | tuple[str, ...] | None) -> bool:
-        if not argv:
-            return False
-        base = os.path.basename(str(argv[0]))
-        return base in agent_cmds
-
-    for proc in getattr(child, 'foreground_processes', None) or ():
-        if _matches(proc.get('cmdline')):
-            return True
-    return _matches(getattr(child, 'argv', None))
+# S-3: Per-OS-window render snapshot built ONCE at index == 1 of each draw pass so
+# foreground_processes & remote context are computed once per window instead of ~8x per tab.
+_DRAW_SNAPSHOTS: dict[int, dict[str, Any]] = {}
 
 
-def _remote_session_cmd(host: str, sess: str) -> tuple[str, str] | None:
-    if not host or not sess:
-        return None
-    metrics = telemetry.get_host_telemetry(host)
-    if isinstance(metrics, dict):
-        scmds = metrics.get('session_cmds')
-        if isinstance(scmds, dict) and sess in scmds:
-            return scmds[sess]
-    return None
-
-
-def _is_remote_agent_cmd(comm: str, args: str, agent_cmds: set[str]) -> bool:
-    if not agent_cmds:
-        return False
-    c_base = os.path.basename((comm or '').strip())
-    if c_base in agent_cmds:
-        return True
-    tokens = (args or '').split()
-    for tok in tokens:
-        base = os.path.basename(tok.rstrip('/'))
-        if base in agent_cmds:
-            return True
-        if '=' in tok:
-            val = tok.split('=', 1)[1].strip()
-            if val in agent_cmds or os.path.basename(val.rstrip('/')) in agent_cmds:
-                return True
-        for ac in agent_cmds:
-            if f'/{ac}/' in tok:
-                return True
-    return False
-
-
-def _effective_agent_status(window: Any) -> str:
-    """Resolve effective agent_status for both local (with live process check) and remote panes."""
+def _effective_agent_status(window: Any, snapshot: dict[str, Any] | None = None) -> str:
+    """Resolve effective agent_status via shared ``telemetry.effective_agent_status`` (F-5)."""
     if window is None or getattr(window, 'destroyed', False):
         return ''
-    uv = getattr(window, 'user_vars', None) or {}
-    st = (uv.get('agent_status') or '').strip()
-    ctx = telemetry.detect_remote_context(window)
-    if not ctx['host']:
-        if _is_local_agent_running(window):
-            return st if st in AGENT_ICONS else 'idle'
-        return ''
-    sess = (ctx.get('session') or '').strip()
-    if sess:
-        rcmd = _remote_session_cmd(ctx['host'], sess)
-        if rcmd is not None:
-            # SESS_IDLE sentinel ('', ''): shell has no foreground agent process (P0-9 / P1-3)
-            if not rcmd[0] and not rcmd[1]:
-                return ''
-            agent_cmds = {str(c) for c in (_sb_cfg().get('agent_commands') or ()) if c}
-            if agent_cmds:
-                if _is_remote_agent_cmd(rcmd[0], rcmd[1], agent_cmds):
-                    return st if st in AGENT_ICONS else 'idle'
-                # Foreground process is known and is not an agent (e.g. returned to shell)
-                return ''
-    return st if st in AGENT_ICONS else ''
+    if snapshot is not None:
+        by_wid = snapshot.get('agent_status_by_wid')
+        if isinstance(by_wid, dict) and window.id in by_wid:
+            return by_wid[window.id]
+    return telemetry.effective_agent_status(window)
+
+
+def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
+    """Compute per-OS-window metadata and per-window agent_status once per draw pass (S-3)."""
+    boss = get_boss()
+    tm = boss.os_window_map.get(os_window_id) if boss is not None else None
+    active_tab = getattr(tm, 'active_tab', None) if tm is not None else None
+    active_win = getattr(tm, 'active_window', None) if tm is not None else (getattr(boss, 'active_window', None) if boss is not None else None)
+    primary_win = _primary_tab_window(active_tab) or active_win
+    active_ctx = telemetry.detect_remote_context(primary_win)
+    ws_meta = (
+        (mux_state.get_workspace_for_window(active_win) if active_win is not None else None)
+        or (mux_state.get_workspace_for_window(primary_win) if primary_win is not None else None)
+        or mux_state.get_os_window_workspace(os_window_id)
+    )
+    chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
+    chip_sname = (
+        (ws_meta.get('session_name') or (f"{ws_meta['host']}:{ws_meta['ws_id']}" if ws_meta.get('ws_id') else ''))
+        if ws_meta
+        else None
+    )
+    kb_mode = _active_keyboard_mode(os_window_id)
+    chip_accent = (
+        C_YELLOW
+        if (kb_mode or (ws_meta and ws_meta.get('detached')))
+        else _session_accent(chip_sname, chip_host)
+    )
+    os_windows = [
+        w
+        for t in (getattr(tm, 'tabs', ()) if tm is not None else ())
+        for w in getattr(t, 'windows', ())
+    ]
+    agent_status_by_wid = {w.id: telemetry.effective_agent_status(w) for w in os_windows}
+    snap = {
+        'tm': tm,
+        'active_tab': active_tab,
+        'active_win': active_win,
+        'primary_win': primary_win,
+        'active_ctx': active_ctx,
+        'ws_meta': ws_meta,
+        'kb_mode': kb_mode,
+        'chip_accent': chip_accent,
+        'os_windows': os_windows,
+        'agent_status_by_wid': agent_status_by_wid,
+    }
+    _DRAW_SNAPSHOTS[os_window_id] = snap
+    return snap
 
 
 _SHELL_TITLE_RE = re.compile(
@@ -416,7 +394,7 @@ def _primary_tab_window(tab_obj: Any) -> Any:
     return aw or live_ws[0]
 
 
-def _tab_summary(tab: TabBarData) -> dict[str, Any]:
+def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     tab_obj = _get_tab_obj(tab.tab_id)
     active_win = _primary_tab_window(tab_obj)
     ctx = telemetry.detect_remote_context(active_win)
@@ -446,8 +424,8 @@ def _tab_summary(tab: TabBarData) -> dict[str, Any]:
             if (uv_w.get('notify_suppress') or '').strip() == '1':
                 notify_suppress = True
 
-            # P1-3: Pure read-only rendering — watcher.py clears alerts/user_vars on focus/tick.
-            st = _effective_agent_status(w)
+            # P1-3 / S-3: Pure read-only rendering using cached per-pass agent_status snapshot.
+            st = _effective_agent_status(w, snapshot)
             if _in_shpool_attach_grace(w):
                 eff_st = 'idle' if st in ('done', 'error') else st
                 if eff_st in AGENT_ICONS:
@@ -715,14 +693,42 @@ def _plugin_context(
     }
 
 
-def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, bool]], int]]:
+def _build_sysstat_pill(metrics: dict[str, Any] | None) -> tuple[list[tuple[str, int, bool]], int]:
+    """Render CPU/RAM/Disk pill; dim last-good metrics when ``not metrics.get('ok')`` (F-5)."""
+    if not metrics:
+        return ([(f'{ICON_CPU} …', C_SUBTEXT0, False)], C_SURFACE1)
+    is_fresh = bool(metrics.get('ok'))
+    cpu_pct = metrics.get('cpu_pct')
+    ram_pct = metrics.get('ram_pct')
+    disk_pct = metrics.get('disk_pct')
+    c_fg, c_bold = _metric_style(cpu_pct) if is_fresh else (C_SUBTEXT0, False)
+    r_fg, r_bold = _metric_style(ram_pct) if is_fresh else (C_SUBTEXT0, False)
+    d_fg, d_bold = _metric_style(disk_pct) if is_fresh else (C_SUBTEXT0, False)
+
+    segs: list[tuple[str, int, bool]] = []
+    if cpu_pct is not None:
+        segs.append((f'{ICON_CPU} {cpu_pct}%', c_fg, c_bold))
+    if ram_pct is not None:
+        if segs:
+            segs.append((' ', C_SUBTEXT0 if not is_fresh else C_TEXT, False))
+        segs.append((f'{ICON_RAM} {ram_pct}%', r_fg, r_bold))
+    if disk_pct is not None:
+        if segs:
+            segs.append((' ', C_SUBTEXT0 if not is_fresh else C_TEXT, False))
+        segs.append((f'{ICON_DISK} {disk_pct}%', d_fg, d_bold))
+    if not segs:
+        return ([(f'{ICON_CPU} …', C_SUBTEXT0, False)], C_SURFACE1)
+    return (segs, C_SURFACE1)
+
+
+def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None) -> list[tuple[list[tuple[str, int, bool]], int]]:
     """Build right-aligned pills sorted by order: built-in notify(10), sysstat(20) + plugins."""
     ordered_pills: list[tuple[int, int, list[tuple[str, int, bool]], int]] = []
     seq = 0
-    boss = get_boss()
+    snap = snapshot or _DRAW_SNAPSHOTS.get(os_window_id) or _build_os_window_snapshot(os_window_id)
 
     # 0. Active keyboard mode indicator (order=5, left of notifications — matches tmux prefix badge)
-    kb_mode = _active_keyboard_mode(os_window_id)
+    kb_mode = snap['kb_mode']
     if kb_mode:
         if kb_mode == 'prefix':
             mode_text = f'{ICON_PREFIX}'
@@ -734,24 +740,18 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
         seq += 1
 
     # 1. Notification / agent summary pill (order=10)
-    tm = boss.os_window_map.get(os_window_id) if boss is not None else None
-    active_tab = getattr(tm, 'active_tab', None) if tm is not None else None
-    active_win = getattr(active_tab, 'active_window', None) if active_tab is not None else None
+    active_tab = snap['active_tab']
+    active_win = snap['active_win']
     focused_tab_win_ids: set[int] = set()
     if active_tab is not None and active_win is not None and getattr(active_win, 'is_focused', False):
         focused_tab_win_ids = {w.id for w in getattr(active_tab, 'windows', ())}
 
-    os_windows = [
-        w
-        for t in (getattr(tm, 'tabs', ()) if tm is not None else ())
-        for w in getattr(t, 'windows', ())
-    ]
+    os_windows = snap['os_windows']
     os_win_ids = {w.id for w in os_windows}
     suppressed_win_ids: set[int] = set()
     running = done = blocked = unfocused_blocked = errors = bells = 0
     for w in os_windows:
-        # P1-3: Pure read-only status aggregation — watcher.py handles alert clearing.
-        st = _effective_agent_status(w)
+        st = _effective_agent_status(w, snap)
         if _in_shpool_attach_grace(w):
             suppressed_win_ids.add(w.id)
             if st == 'running':
@@ -776,10 +776,9 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
         for wid, info in telemetry.get_all_notifications().items()
         if wid in os_win_ids and wid not in suppressed_win_ids
     }
-
     alert_win_ids: set[int] = set(notifs.keys())
     for w in os_windows:
-        if w.id not in suppressed_win_ids and _effective_agent_status(w) != 'running' and getattr(w, 'needs_attention', False):
+        if w.id not in suppressed_win_ids and _effective_agent_status(w, snap) != 'running' and getattr(w, 'needs_attention', False):
             alert_win_ids.add(w.id)
 
     notify_parts: list[str] = []
@@ -794,13 +793,7 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
 
     alert_count = len(alert_win_ids)
     has_alert = (done > 0 or unfocused_blocked > 0 or errors > 0 or alert_count > 0 or bells > 0)
-
-    pill_text: str | None = None
-    if notify_parts:
-        pill_text = f'{ICON_BELL} {" ".join(notify_parts)}'
-    elif alert_count > 0:
-        pill_text = f'{ICON_BELL} {alert_count}'
-
+    pill_text = (f'{ICON_BELL} {" ".join(notify_parts)}' if notify_parts else (f'{ICON_BELL} {alert_count}' if alert_count > 0 else None))
     if pill_text is not None:
         if has_alert:
             ordered_pills.append((10, seq, [(pill_text, C_CRUST, True)], C_YELLOW))
@@ -808,41 +801,17 @@ def _build_right_pills(os_window_id: int) -> list[tuple[list[tuple[str, int, boo
             ordered_pills.append((10, seq, [(pill_text, C_TEXT, False)], C_SURFACE1))
         seq += 1
 
-    win = _active_window_for_os_window(os_window_id)
-    ctx = telemetry.detect_remote_context(win)
-    remote_host = ctx['host']
+    win = active_win
+    remote_host = snap['active_ctx']['host']
 
-    # 2. System Telemetry pill (order=20)
+    # 2. System Telemetry pill (order=20) — renders retained last-good dimmed when stale/ok=False (F-5)
     metrics: dict[str, Any] | None = None
     if mux_config.feature_enabled('telemetry', True):
         telemetry.ensure_poller_started()
         metrics = telemetry.get_host_telemetry(remote_host)
-
-        if metrics and metrics.get('ok'):
-            cpu_pct = metrics.get('cpu_pct')
-            ram_pct = metrics.get('ram_pct')
-            disk_pct = metrics.get('disk_pct')
-            c_fg, c_bold = _metric_style(cpu_pct)
-            r_fg, r_bold = _metric_style(ram_pct)
-            d_fg, d_bold = _metric_style(disk_pct)
-
-            segs: list[tuple[str, int, bool]] = []
-            if cpu_pct is not None:
-                segs.append((f'{ICON_CPU} {cpu_pct}%', c_fg, c_bold))
-            if ram_pct is not None:
-                if segs:
-                    segs.append((' ', C_TEXT, False))
-                segs.append((f'{ICON_RAM} {ram_pct}%', r_fg, r_bold))
-            if disk_pct is not None:
-                if segs:
-                    segs.append((' ', C_TEXT, False))
-                segs.append((f'{ICON_DISK} {disk_pct}%', d_fg, d_bold))
-            if segs:
-                ordered_pills.append((20, seq, segs, C_SURFACE1))
-                seq += 1
-        else:
-            ordered_pills.append((20, seq, [(f'{ICON_CPU} …', C_SUBTEXT0, False)], C_SURFACE1))
-            seq += 1
+        sys_segs, sys_bg = _build_sysstat_pill(metrics)
+        ordered_pills.append((20, seq, sys_segs, sys_bg))
+        seq += 1
 
     # 3. External plugin right-tray pills (~/.config/kitty/kitty_mux.d/*.py)
     pctx = _plugin_context(os_window_id, win, remote_host, metrics)
@@ -858,8 +827,8 @@ def _pill_width(segments: list[tuple[str, int, bool]]) -> int:
     return 2 + sum(len(text) for text, _, _ in segments)
 
 
-def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: int) -> None:
-    pills = _build_right_pills(os_window_id)
+def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: int, snapshot: dict[str, Any] | None = None) -> None:
+    pills = _build_right_pills(os_window_id, snapshot=snapshot)
     if not pills:
         return
 
@@ -884,57 +853,32 @@ def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: in
         _draw_solid_pill(screen, bar_bg, segs, bg)
 
 
-def draw_tab(
-    draw_data: DrawData,
-    screen: Screen,
-    tab: TabBarData,
-    before: int,
-    max_tab_length: int,
-    index: int,
-    is_last: bool,
-    extra_data: ExtraData,
-) -> int:
-    # P1-3: Pure read-only render path — alert clearing, notification hooks, and
-    # tab_bar_filter syncing are owned by watcher.py (on_load / on_focus_change / _periodic_tick).
-    bar_bg = _bar_bg(draw_data)
-
-    active_win = _active_window_for_os_window(draw_data.os_window_id)
-    boss_cur = get_boss()
-    tm_cur = boss_cur.os_window_map.get(draw_data.os_window_id) if boss_cur is not None else None
-    active_tab_obj = getattr(tm_cur, 'active_tab', None) if tm_cur is not None else None
-    primary_win = _primary_tab_window(active_tab_obj) or active_win
-    active_ctx = telemetry.detect_remote_context(primary_win)
-    ws_meta = (
-        (mux_state.get_workspace_for_window(active_win) if active_win is not None else None)
-        or (mux_state.get_workspace_for_window(primary_win) if primary_win is not None else None)
-        or mux_state.get_os_window_workspace(draw_data.os_window_id)
+def _draw_left_chips(screen: Screen, bar_bg: int, os_window_id: int, snap: dict[str, Any]) -> None:
+    left_segs, left_bg = _build_left_workspace_pill(
+        os_window_id, snap['primary_win'], snap['active_ctx'], kb_mode=snap['kb_mode']
     )
-    chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
-    chip_sname = (
-        (ws_meta.get('session_name') or (f"{ws_meta['host']}:{ws_meta['ws_id']}" if ws_meta.get('ws_id') else ''))
-        if ws_meta
-        else None
-    )
-    kb_mode = _active_keyboard_mode(draw_data.os_window_id)
-    chip_accent = (
-        C_YELLOW
-        if (kb_mode or (ws_meta and ws_meta.get('detached')))
-        else _session_accent(chip_sname, chip_host)
-    )
-
-    # Far-left OS / workspace chip (+ optional external left chips) before tab 1
-    if index == 1:
-        left_segs, left_bg = _build_left_workspace_pill(draw_data.os_window_id, primary_win, active_ctx, kb_mode=kb_mode)
-        _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
+    _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
+    _draw_seg(screen, ' ', C_TEXT, bar_bg)
+    host = snap['active_ctx']['host']
+    metrics = telemetry.get_host_telemetry(host) if mux_config.feature_enabled('telemetry', True) else None
+    pctx = _plugin_context(os_window_id, snap['active_win'], host, metrics)
+    left_ext = sorted(mux_plugins.collect_pills('get_left_pills', pctx), key=lambda item: item[0])
+    for _order, segs, bg in left_ext:
+        _draw_solid_pill(screen, bar_bg, segs, bg)
         _draw_seg(screen, ' ', C_TEXT, bar_bg)
-        metrics = telemetry.get_host_telemetry(active_ctx['host']) if mux_config.feature_enabled('telemetry', True) else None
-        pctx = _plugin_context(draw_data.os_window_id, active_win, active_ctx['host'], metrics)
-        left_ext = sorted(mux_plugins.collect_pills('get_left_pills', pctx), key=lambda item: item[0])
-        for _order, segs, bg in left_ext:
-            _draw_solid_pill(screen, bar_bg, segs, bg)
-            _draw_seg(screen, ' ', C_TEXT, bar_bg)
 
-    info = _tab_summary(tab)
+
+def _draw_single_tab_pill(
+    screen: Screen,
+    bar_bg: int,
+    tab: TabBarData,
+    index: int,
+    max_tab_length: int,
+    info: dict[str, Any],
+    *,
+    kb_mode: str,
+    chip_accent: int,
+) -> None:
     label = info['label']
     pin_icon = info.get('pin_icon') or ''
     pin_badge = info.get('pin_badge') or ''
@@ -942,7 +886,6 @@ def draw_tab(
     notify_priority = info.get('notify_priority') or ''
     notify_suppress = bool(info.get('notify_suppress'))
 
-    agent_str = info['agent_icons']
     extra_bits: list[str] = []
     if tab_badge:
         extra_bits.append(tab_badge)
@@ -957,12 +900,11 @@ def draw_tab(
         or (bool(pin_icon) and pin_badge in ('0m', 'now'))
     )
     is_alert = (not tab.is_active) and (not notify_suppress) and raw_alert
-
     if not pin_icon and not tab.is_active and tab.has_activity_since_last_focus and not raw_alert and not notify_suppress:
         extra_bits.append('●')
 
     extra = (' ' + ' '.join(extra_bits)) if extra_bits else ''
-    suffix = f'{agent_str}{extra}'
+    suffix = f"{info['agent_icons']}{extra}"
 
     if pin_icon:
         if pin_badge:
@@ -986,50 +928,78 @@ def draw_tab(
         else:
             pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
             _draw_solid_pill(screen, bar_bg, [(pin_text, pin_fg, False)], C_SURFACE1)
+        return
+
+    budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
+    if len(label) > budget:
+        label = label[: max(1, budget - 1)] + '…'
+
+    if tab.is_active:
+        act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_TEXT)
+        _draw_twotone_pill(
+            screen,
+            bar_bg,
+            left_text=f'{index} ',
+            left_fg=C_CRUST,
+            left_bg=chip_accent,
+            right_segments=[(f' {label}{suffix} ', act_fg, False)],
+            right_bg=C_SURFACE1,
+            left_bold=True,
+        )
+    elif is_alert:
+        _draw_solid_pill(
+            screen,
+            bar_bg,
+            [(f'{index}', C_CRUST, True), (f' {label}{suffix} ', C_CRUST, False)],
+            C_YELLOW,
+        )
     else:
-        budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
-        if len(label) > budget:
-            label = label[: max(1, budget - 1)] + '…'
+        norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
+        _draw_twotone_pill(
+            screen,
+            bar_bg,
+            left_text=f'{index} ',
+            left_fg=norm_fg,
+            left_bg=C_SURFACE1,
+            right_segments=[(f' {label}{suffix} ', norm_fg, False)],
+            right_bg=C_SURFACE0,
+            left_bold=False,
+        )
 
-        if tab.is_active:
-            act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_TEXT)
-            _draw_twotone_pill(
-                screen,
-                bar_bg,
-                left_text=f'{index} ',
-                left_fg=C_CRUST,
-                left_bg=chip_accent,
-                right_segments=[(f' {label}{suffix} ', act_fg, False)],
-                right_bg=C_SURFACE1,
-                left_bold=True,
-            )
-        elif is_alert:
-            _draw_solid_pill(
-                screen,
-                bar_bg,
-                [
-                    (f'{index}', C_CRUST, True),
-                    (f' {label}{suffix} ', C_CRUST, False),
-                ],
-                C_YELLOW,
-            )
-        else:
-            norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
-            _draw_twotone_pill(
-                screen,
-                bar_bg,
-                left_text=f'{index} ',
-                left_fg=norm_fg,
-                left_bg=C_SURFACE1,
-                right_segments=[(f' {label}{suffix} ', norm_fg, False)],
-                right_bg=C_SURFACE0,
-                left_bold=False,
-            )
 
+def draw_tab(
+    draw_data: DrawData,
+    screen: Screen,
+    tab: TabBarData,
+    before: int,
+    max_tab_length: int,
+    index: int,
+    is_last: bool,
+    extra_data: ExtraData,
+) -> int:
+    # P1-3 / S-3: Pure read-only render path with per-pass OS-window snapshot cache.
+    bar_bg = _bar_bg(draw_data)
+    os_wid = draw_data.os_window_id
+    snap = _build_os_window_snapshot(os_wid) if index == 1 else (_DRAW_SNAPSHOTS.get(os_wid) or _build_os_window_snapshot(os_wid))
+
+    if index == 1:
+        _draw_left_chips(screen, bar_bg, os_wid, snap)
+
+    info = _tab_summary(tab, snapshot=snap)
+    _draw_single_tab_pill(
+        screen,
+        bar_bg,
+        tab,
+        index,
+        max_tab_length,
+        info,
+        kb_mode=snap['kb_mode'],
+        chip_accent=snap['chip_accent'],
+    )
     _draw_seg(screen, ' ', C_TEXT, bar_bg)
     tab_end = screen.cursor.x
 
     if is_last and not extra_data.for_layout:
-        _draw_right_tray(screen, bar_bg, tab_end, draw_data.os_window_id)
+        _draw_right_tray(screen, bar_bg, tab_end, os_wid, snapshot=snap)
 
     return tab_end

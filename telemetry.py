@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import base64
 from contextlib import suppress
-import glob
 import json
 import os
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -411,11 +409,9 @@ _WS_OWNERS_PY_B64 = base64.b64encode(
 ).decode('ascii')
 
 
-def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
-    """Fetch CPU %, RAM %, Disk %, OS ID, session CWDs, and workspace owners over existing ControlMaster."""
-    if not is_control_master_alive(host):
-        return None
-    remote_cmd = (
+def _build_metrics_probe_cmd() -> str:
+    """Build the single-shot remote shell probe for CPU/RAM/Disk/OS/CWD/FG-cmd/WS-owners."""
+    return (
         'sh -c \''
         'awk "NR==1 {t=0; for(i=2;i<=NF;i++) t+=\\$i; print \\"STAT \\" t \\" \\" (\\$5+\\$6)}" /proc/stat 2>/dev/null; '
         'awk "{print \\"LOAD \\" \\$1}" /proc/loadavg 2>/dev/null; '
@@ -457,10 +453,141 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         'fi'
         '\''
     )
+
+
+def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
+    """Parse structured remote telemetry probe output into a normalized metrics dict (S-3)."""
+    total_jiffies: int | None = None
+    idle_jiffies: int | None = None
+    load1 = ''
+    ncpu = 1
+    ram_pct: int | None = None
+    disk_pct: int | None = None
+    os_id: str | None = None
+    sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
+    session_cmds: dict[str, tuple[str, str]] = {}
+    session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    ws_owners: dict[str, dict[str, Any]] = {}
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        tag = parts[0]
+        rest = parts[1] if len(parts) > 1 else ''
+        if tag == 'STAT':
+            nums = rest.split()
+            if len(nums) >= 2:
+                with suppress(ValueError):
+                    total_jiffies = int(nums[0])
+                    idle_jiffies = int(nums[1])
+        elif tag == 'LOAD':
+            load1 = rest.strip()
+        elif tag == 'NCPU':
+            with suppress(ValueError):
+                ncpu = max(1, int(rest.strip()))
+        elif tag == 'MEM':
+            with suppress(ValueError):
+                ram_pct = max(0, min(100, int(rest.strip())))
+        elif tag == 'DISK':
+            with suppress(ValueError):
+                disk_pct = max(0, min(100, int(rest.strip())))
+        elif tag == 'OS':
+            os_id = rest.strip().lower() or None
+        elif tag == 'SESS_CWD':
+            sc_parts = rest.split(None, 2)
+            if len(sc_parts) == 3:
+                with suppress(ValueError):
+                    sc_pid = int(sc_parts[0])
+                    sc_sess = sc_parts[1].strip()
+                    sc_dir = sc_parts[2].strip()
+                    if sc_sess and sc_dir.startswith('/'):
+                        prev_sc = sess_cwd_by_pid.get(sc_sess)
+                        if prev_sc is None or sc_pid < prev_sc[0]:
+                            sess_cwd_by_pid[sc_sess] = (sc_pid, sc_dir)
+        elif tag == 'SESS_CMD_JSON':
+            cm_parts = rest.split(None, 1)
+            if len(cm_parts) == 2:
+                cm_sess = cm_parts[0].strip()
+                with suppress(Exception):
+                    obj = json.loads(cm_parts[1])
+                    if isinstance(obj, dict) and cm_sess:
+                        cm_comm = str(obj.get('comm') or '').strip()
+                        raw_argv = obj.get('argv')
+                        argv_list = [str(a) for a in raw_argv if isinstance(a, str)] if isinstance(raw_argv, list) else []
+                        if not cm_comm and argv_list:
+                            cm_comm = os.path.basename(argv_list[0].lstrip('-'))
+                        if cm_comm or argv_list:
+                            joined = ' '.join(shlex.quote(a) for a in argv_list) if argv_list else cm_comm
+                            session_cmds[cm_sess] = (cm_comm, joined)
+                            if argv_list:
+                                session_cmd_argvs[cm_sess] = (cm_comm, argv_list)
+        elif tag == 'SESS_IDLE':
+            idle_sess = rest.strip()
+            if idle_sess:
+                session_cmds[idle_sess] = ('', '')
+        elif tag == 'SESS_CMD':
+            cm_parts = rest.split(None, 2)
+            if len(cm_parts) >= 2:
+                cm_sess = cm_parts[0].strip()
+                cm_comm = cm_parts[1].strip()
+                cm_args = cm_parts[2].strip() if len(cm_parts) > 2 else cm_comm
+                if cm_sess and cm_comm:
+                    session_cmds[cm_sess] = (cm_comm, cm_args)
+        elif tag == 'WS_OWNERS':
+            with suppress(Exception):
+                parsed_ws = json.loads(rest.strip())
+                if isinstance(parsed_ws, dict):
+                    ws_owners = {
+                        str(k): v
+                        for k, v in parsed_ws.items()
+                        if isinstance(k, str) and k and isinstance(v, dict)
+                    }
+
+    cpu_pct: int | None = None
+    if total_jiffies is not None and idle_jiffies is not None:
+        with _LOCK:
+            prev = _CPU_PREV.get(host)
+            _CPU_PREV[host] = (total_jiffies, idle_jiffies)
+        if prev is not None:
+            dt = total_jiffies - prev[0]
+            di = idle_jiffies - prev[1]
+            if dt > 0:
+                cpu_pct = max(0, min(100, int(round(((dt - di) * 100) / dt))))
+    if cpu_pct is None and load1:
+        with suppress(ValueError):
+            cpu_pct = max(0, min(100, int(round((float(load1) / ncpu) * 100))))
+
+    if cpu_pct is None and ram_pct is None and disk_pct is None:
+        return None
+
+    session_cwds = {s: d for s, (_, d) in sess_cwd_by_pid.items()}
+    if isinstance(ws_owners, dict):
+        _ws_state.feed_ws_owners(host, ws_owners)
+    return {
+        'cpu_pct': cpu_pct,
+        'ram_pct': ram_pct,
+        'disk_pct': disk_pct,
+        'load1': load1,
+        'os_id': os_id,
+        'session_cwds': session_cwds,
+        'session_cmds': session_cmds,
+        'session_cmd_argvs': session_cmd_argvs,
+        'ws_owners': ws_owners,
+        'updated_at': time.monotonic(),
+        'ok': True,
+    }
+
+
+def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
+    """Fetch CPU %, RAM %, Disk %, OS ID, session CWDs, and workspace owners over existing ControlMaster."""
+    if not is_control_master_alive(host):
+        return None
     try:
         argv = ssh_util.ssh_argv(
             host,
-            remote_cmd,
+            _build_metrics_probe_cmd(),
             stdin_null=True,
             disable_tty=True,
             control_master_no=True,
@@ -477,129 +604,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         )
         if res.returncode != 0:
             return None
-
-        total_jiffies: int | None = None
-        idle_jiffies: int | None = None
-        load1 = ''
-        ncpu = 1
-        ram_pct: int | None = None
-        disk_pct: int | None = None
-        os_id: str | None = None
-        sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
-        session_cmds: dict[str, tuple[str, str]] = {}
-        session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
-        ws_owners: dict[str, dict[str, Any]] = {}
-
-        for raw_line in res.stdout.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            parts = line.split(None, 1)
-            tag = parts[0]
-            rest = parts[1] if len(parts) > 1 else ''
-            if tag == 'STAT':
-                nums = rest.split()
-                if len(nums) >= 2:
-                    with suppress(ValueError):
-                        total_jiffies = int(nums[0])
-                        idle_jiffies = int(nums[1])
-            elif tag == 'LOAD':
-                load1 = rest.strip()
-            elif tag == 'NCPU':
-                with suppress(ValueError):
-                    ncpu = max(1, int(rest.strip()))
-            elif tag == 'MEM':
-                with suppress(ValueError):
-                    ram_pct = max(0, min(100, int(rest.strip())))
-            elif tag == 'DISK':
-                with suppress(ValueError):
-                    disk_pct = max(0, min(100, int(rest.strip())))
-            elif tag == 'OS':
-                os_id = rest.strip().lower() or None
-            elif tag == 'SESS_CWD':
-                sc_parts = rest.split(None, 2)
-                if len(sc_parts) == 3:
-                    with suppress(ValueError):
-                        sc_pid = int(sc_parts[0])
-                        sc_sess = sc_parts[1].strip()
-                        sc_dir = sc_parts[2].strip()
-                        if sc_sess and sc_dir.startswith('/'):
-                            prev_sc = sess_cwd_by_pid.get(sc_sess)
-                            if prev_sc is None or sc_pid < prev_sc[0]:
-                                sess_cwd_by_pid[sc_sess] = (sc_pid, sc_dir)
-            elif tag == 'SESS_CMD_JSON':
-                cm_parts = rest.split(None, 1)
-                if len(cm_parts) == 2:
-                    cm_sess = cm_parts[0].strip()
-                    with suppress(Exception):
-                        obj = json.loads(cm_parts[1])
-                        if isinstance(obj, dict) and cm_sess:
-                            cm_comm = str(obj.get('comm') or '').strip()
-                            raw_argv = obj.get('argv')
-                            argv_list = [str(a) for a in raw_argv if isinstance(a, str)] if isinstance(raw_argv, list) else []
-                            if not cm_comm and argv_list:
-                                cm_comm = os.path.basename(argv_list[0].lstrip('-'))
-                            if cm_comm or argv_list:
-                                joined = ' '.join(shlex.quote(a) for a in argv_list) if argv_list else cm_comm
-                                session_cmds[cm_sess] = (cm_comm, joined)
-                                if argv_list:
-                                    session_cmd_argvs[cm_sess] = (cm_comm, argv_list)
-            elif tag == 'SESS_IDLE':
-                idle_sess = rest.strip()
-                if idle_sess:
-                    session_cmds[idle_sess] = ('', '')
-            elif tag == 'SESS_CMD':
-                cm_parts = rest.split(None, 2)
-                if len(cm_parts) >= 2:
-                    cm_sess = cm_parts[0].strip()
-                    cm_comm = cm_parts[1].strip()
-                    cm_args = cm_parts[2].strip() if len(cm_parts) > 2 else cm_comm
-                    if cm_sess and cm_comm:
-                        session_cmds[cm_sess] = (cm_comm, cm_args)
-            elif tag == 'WS_OWNERS':
-                with suppress(Exception):
-                    parsed_ws = json.loads(rest.strip())
-                    if isinstance(parsed_ws, dict):
-                        # P1-3: Validate every entry is a dict so malformed JSON can never crash the poller.
-                        ws_owners = {
-                            str(k): v
-                            for k, v in parsed_ws.items()
-                            if isinstance(k, str) and k and isinstance(v, dict)
-                        }
-
-        cpu_pct: int | None = None
-        if total_jiffies is not None and idle_jiffies is not None:
-            with _LOCK:
-                prev = _CPU_PREV.get(host)
-                _CPU_PREV[host] = (total_jiffies, idle_jiffies)
-            if prev is not None:
-                dt = total_jiffies - prev[0]
-                di = idle_jiffies - prev[1]
-                if dt > 0:
-                    cpu_pct = max(0, min(100, int(round(((dt - di) * 100) / dt))))
-        if cpu_pct is None and load1:
-            with suppress(ValueError):
-                cpu_pct = max(0, min(100, int(round((float(load1) / ncpu) * 100))))
-
-        if cpu_pct is None and ram_pct is None and disk_pct is None:
-            return None
-
-        session_cwds = {s: d for s, (_, d) in sess_cwd_by_pid.items()}
-        if isinstance(ws_owners, dict):
-            _ws_state.feed_ws_owners(host, ws_owners)
-        return {
-            'cpu_pct': cpu_pct,
-            'ram_pct': ram_pct,
-            'disk_pct': disk_pct,
-            'load1': load1,
-            'os_id': os_id,
-            'session_cwds': session_cwds,
-            'session_cmds': session_cmds,
-            'session_cmd_argvs': session_cmd_argvs,
-            'ws_owners': ws_owners,
-            'updated_at': time.monotonic(),
-            'ok': True,
-        }
+        return _parse_host_metrics_output(host, res.stdout)
     except Exception:
         return None
 
@@ -831,7 +836,84 @@ def clear_tab_alerts(
     return dirty
 
 
-# --- Remote context detection ---
+# --- Remote context detection & shared agent status (F-5) ---
+
+AGENT_STATUS_VALUES = frozenset({'running', 'idle', 'needs_input', 'done', 'error'})
+
+
+def _is_local_agent_running(window: Any, agent_cmds: set[str]) -> bool:
+    if window is None or getattr(window, 'destroyed', False) or not agent_cmds:
+        return False
+    child = getattr(window, 'child', None)
+    if child is None:
+        return False
+
+    def _matches(argv: list[str] | tuple[str, ...] | None) -> bool:
+        if not argv:
+            return False
+        base = os.path.basename(str(argv[0]))
+        return base in agent_cmds
+
+    for proc in getattr(child, 'foreground_processes', None) or ():
+        if _matches(proc.get('cmdline')):
+            return True
+    return _matches(getattr(child, 'argv', None))
+
+
+def _is_remote_agent_cmd(comm: str, args: str, agent_cmds: set[str]) -> bool:
+    if not agent_cmds:
+        return False
+    c_base = os.path.basename((comm or '').strip())
+    if c_base in agent_cmds:
+        return True
+    for tok in (args or '').split():
+        base = os.path.basename(tok.rstrip('/'))
+        if base in agent_cmds:
+            return True
+        if '=' in tok:
+            val = tok.split('=', 1)[1].strip()
+            if val in agent_cmds or os.path.basename(val.rstrip('/')) in agent_cmds:
+                return True
+        for ac in agent_cmds:
+            if f'/{ac}/' in tok:
+                return True
+    return False
+
+
+def effective_agent_status(window: Any) -> str:
+    """Shared effective agent_status for both ``tab_bar.py`` and ``watcher.py`` (F-5).
+
+    Uses live ``foreground_processes`` locally and ``telemetry``'s ``session_cmds``
+    (with ``SESS_IDLE`` sentinel ``('', '')``) remotely so a dead agent never stays
+    stuck in ``'running'`` suppressing OSC 99 notifications or bells.
+    """
+    if window is None or getattr(window, 'destroyed', False):
+        return ''
+    uv = getattr(window, 'user_vars', None) or {}
+    st = (uv.get('agent_status') or '').strip()
+    ctx = detect_remote_context(window)
+    sb = (mux_config.load_config().get('statusbar') or {})
+    agent_cmds = {str(c) for c in (sb.get('agent_commands') or ()) if c}
+    if not ctx['host']:
+        if _is_local_agent_running(window, agent_cmds):
+            return st if st in AGENT_STATUS_VALUES else 'idle'
+        return ''
+    sess = (ctx.get('session') or '').strip()
+    if sess:
+        metrics = get_host_telemetry(ctx['host'])
+        scmds = metrics.get('session_cmds') if isinstance(metrics, dict) else None
+        if isinstance(scmds, dict) and sess in scmds:
+            rcmd = scmds[sess]
+            if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
+                # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
+                if not rcmd[0] and not rcmd[1]:
+                    return ''
+                if agent_cmds:
+                    if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
+                        return st if st in AGENT_STATUS_VALUES else 'idle'
+                    return ''
+    return st if st in AGENT_STATUS_VALUES else ''
+
 
 def detect_remote_context(window: Any) -> dict[str, str | None]:
     """Return `{'host': str|None, 'session': str|None, 'cwd': str|None}` for a Kitty Window."""

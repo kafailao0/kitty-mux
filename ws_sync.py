@@ -25,7 +25,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, wait as cf_wait
 from contextlib import suppress
 import json
-import os
 import threading
 import time
 from typing import Any
@@ -179,6 +178,8 @@ def clear_workspace(host: str, ws_id: str) -> None:
     key = _ws_key(host, ws_id)
     with _LOCK:
         _STORE.slots.pop(key, None)
+        # F-1: Also drop from pending_reattach so detaching a workspace doesn't let auto-reattach reopen it.
+        _STORE.pending_reattach.pop(key, None)
 
 
 def _find_live_meta_and_tm(boss: Any, host: str, ws_id: str) -> tuple[dict[str, Any] | None, Any]:
@@ -205,6 +206,7 @@ def _apply_save_result_on_main(
     err: str,
     *,
     clear_inflight: bool = True,
+    dispatch_dirty_at: float | None = None,
 ) -> bool:
     key = _ws_key(host, ws_id)
     loc = registry.find_workspace(host, ws_id)
@@ -217,8 +219,11 @@ def _apply_save_result_on_main(
             if clear_inflight:
                 slot.inflight = False
             slot.last_saved_sig = sig
-            slot.dirty = False
-            slot.first_dirty_at = 0.0
+            # F-1: Preserve single-flight latest-wins — only clear dirty if no newer edit arrived
+            # while this save was in flight.
+            if dispatch_dirty_at is None or slot.last_dirty_at <= dispatch_dirty_at:
+                slot.dirty = False
+                slot.first_dirty_at = 0.0
             slot.consecutive_failures = 0
             slot.backoff_until = 0.0
         if os_wid is not None and sname:
@@ -321,6 +326,7 @@ def process_save_tick(boss: Any, *, now: float | None = None) -> int:
                 slot.dirty = False
                 slot.first_dirty_at = 0.0
                 continue
+            dispatch_dirty_at = slot.last_dirty_at
             slot.inflight = True
             slot.dirty = False
             slot.first_dirty_at = 0.0
@@ -336,12 +342,13 @@ def process_save_tick(boss: Any, *, now: float | None = None) -> int:
             h: str = host,
             wid: str = ws_id,
             s: str = sig,
+            dda: float = dispatch_dirty_at,
         ) -> None:
             if exc is not None or res is None:
-                _apply_save_result_on_main(boss, h, wid, s, False, {}, str(exc or 'save error'))
+                _apply_save_result_on_main(boss, h, wid, s, False, {}, str(exc or 'save error'), dispatch_dirty_at=dda)
                 return
             ok, data, err = res
-            _apply_save_result_on_main(boss, h, wid, s, ok, data, err)
+            _apply_save_result_on_main(boss, h, wid, s, ok, data, err, dispatch_dirty_at=dda)
 
         mainthread.run_async(_worker, _on_done, name=f'kitty-mux-save-{ws_id}')
         launched += 1
@@ -382,9 +389,10 @@ def flush_workspace_save(
         slot = _slot_for_locked(host, ws_id)
         if sig == slot.last_saved_sig and not slot.dirty and slot.consecutive_failures == 0:
             return True
+        dispatch_dirty_at = slot.last_dirty_at
     ok, data, err = shpool_mux.save_workspace(host, payload, client_id, timeout=timeout, batch_mode=True)
     res = _apply_save_result_on_main(
-        boss, host, ws_id, sig, ok, data, err, clear_inflight=False
+        boss, host, ws_id, sig, ok, data, err, clear_inflight=False, dispatch_dirty_at=dispatch_dirty_at
     )
     if not res and err == 'stale_rev':
         # Local rev was updated from server response; re-serialize and retry once.

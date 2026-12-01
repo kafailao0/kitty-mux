@@ -1,0 +1,403 @@
+"""Workspace lifecycle, tab/pane launch, and close kitten actions (S-1)."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import os
+from typing import Any
+
+from . import actions_common as common
+from . import config as mux_config
+from . import mainthread
+from . import mux as shpool_mux
+from . import registry
+from . import state as shpool_state
+
+
+def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    if len(args) < 4:
+        return
+    ws_host, ws_id = args[2], args[3]
+    target_wid = common.resolve_target_os_wid(boss, window, args[4] if len(args) > 4 else 'current')
+    focus_idx_at: int | None = int(args[5].strip()) if (len(args) > 5 and args[5].strip().isdigit()) else None
+    found = shpool_state.find_workspace(ws_host, ws_id)
+    if found is not None and found[0] in boss.os_window_map:
+        existing_wid, existing_sname = found
+        existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
+        if existing_meta and existing_meta.get('detached'):
+            if not registry.mark_attaching(ws_host, ws_id):
+                return
+            cid, ohost = shpool_mux.get_client_identity()
+
+            def _on_reattach(res: Any, err: BaseException | None) -> None:
+                registry.clear_attaching(ws_host, ws_id)
+                cur_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
+                if not cur_meta or not cur_meta.get('detached') or existing_wid not in boss.os_window_map:
+                    return
+                ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+                if ws_d is not None:
+                    ok = shpool_mux.rebuild_workspace_in_os_window(
+                        boss, existing_wid, ws_host, ws_d, shpool_state,
+                        client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                    )
+                    if not ok:
+                        common.notify(boss, target_window_id, f'Attach failed ({ws_host})', 'Invalid workspace manifest or session build failed')
+                elif claim_err:
+                    common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
+
+            mainthread.run_async(
+                lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+                _on_reattach,
+                name=f'kitty-mux-attach-{ws_id}',
+            )
+        else:
+            shpool_mux.switch_to_workspace_session(boss, existing_wid, existing_sname, focus_tab_idx=focus_idx_at)
+        return
+
+    if not registry.mark_attaching(ws_host, ws_id):
+        return
+    cid, ohost = shpool_mux.get_client_identity()
+
+    def _on_attach(res: Any, err: BaseException | None) -> None:
+        registry.clear_attaching(ws_host, ws_id)
+        ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+        if ws_d is not None:
+            already = shpool_state.find_workspace(ws_host, ws_id)
+            if already is not None and already[0] in boss.os_window_map:
+                shpool_mux.switch_to_workspace_session(boss, already[0], already[1], focus_tab_idx=focus_idx_at)
+                return
+            if target_wid is not None and target_wid in boss.os_window_map:
+                ok = shpool_mux.open_workspace_in_os_window(
+                    boss, target_wid, ws_host, ws_d, shpool_state,
+                    client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                )
+            else:
+                ok = shpool_mux.open_workspace_in_new_os_window(
+                    boss, ws_host, ws_d, shpool_state,
+                    client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                ) is not None
+            if not ok:
+                reason = (
+                    'Workspace is already open in another window'
+                    if shpool_state.find_workspace(ws_host, ws_id) is not None
+                    else 'Failed to open workspace session'
+                )
+                common.notify(boss, target_window_id, f'Attach failed ({ws_host})', reason)
+        elif claim_err:
+            common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
+
+    mainthread.run_async(
+        lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+        _on_attach,
+        name=f'kitty-mux-attach-{ws_id}',
+    )
+
+
+def handle_new_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    if len(args) < 3:
+        return
+    ws_host = args[2]
+    ws_name = args[3] if len(args) > 3 and args[3].strip() else 'main'
+    init_cwd = args[4] if len(args) > 4 else ''
+    target_wid = common.resolve_target_os_wid(boss, window, args[5] if len(args) > 5 else 'current')
+    cid, ohost = shpool_mux.get_client_identity()
+
+    def _on_new(res: Any, err: BaseException | None) -> None:
+        ws_d, create_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+        if ws_d is not None:
+            if target_wid is not None and target_wid in boss.os_window_map:
+                ok = shpool_mux.open_workspace_in_os_window(
+                    boss, target_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
+                )
+            else:
+                ok = shpool_mux.open_workspace_in_new_os_window(
+                    boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
+                ) is not None
+            if not ok:
+                common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', 'Failed to open workspace session')
+        elif create_err:
+            common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(create_err))
+
+    mainthread.run_async(
+        lambda: shpool_mux.create_workspace(ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd),
+        _on_new,
+        name=f'kitty-mux-new-{ws_host}',
+    )
+
+
+def handle_new_local_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    ctx = shpool_state.detect_remote_context(window)
+    if ctx['host']:
+        boss.launch('--type=tab', '--cwd', os.path.expanduser('~'))
+    else:
+        boss.launch('--type=tab', '--cwd=current')
+
+
+def handle_detach_session(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    if len(args) < 4:
+        return
+    raw_wid, sname = args[2], args[3]
+    if raw_wid.isdigit():
+        shpool_mux.detach_workspace_session(boss, int(raw_wid), sname, shpool_state)
+
+
+def handle_detach_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = shpool_state.get_workspace_for_window(window) or shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
+    if not (ws_meta and os_wid_cur is not None):
+        common.notify(boss, target_window_id, 'Detach Workspace', 'Active tab is not a workspace')
+        return
+    sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+    host_disp = mux_config.display_host_alias(ws_meta['host'])
+    ws_label = ws_meta.get('ws_name') or ws_meta.get('ws_id') or sname
+    boss.confirm(
+        f"Detach workspace '{host_disp}:{ws_label}'? (Remote shells keep running)",
+        lambda confirmed: shpool_mux.detach_workspace_session(boss, os_wid_cur, sname, shpool_state) if confirmed else None,
+        window=window,
+        title='Detach Workspace',
+    )
+
+
+def _close_windows_now(boss: Any, wins: list[Any]) -> None:
+    if not wins:
+        return
+    with suppress(Exception):
+        if hasattr(boss, 'close_windows_no_confirm'):
+            boss.close_windows_no_confirm(wins)
+        else:
+            for w in wins:
+                boss.close_window_no_confirm(w)
+
+
+def handle_close_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    cur_tab = (window.tabref() if (window is not None and hasattr(window, 'tabref')) else None) or tab
+    if cur_tab is None:
+        return
+    live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if not live_ws:
+        return
+    first_ws_meta = shpool_state.get_workspace_for_window(live_ws[0])
+    if (first_ws_meta and first_ws_meta.get('detached')) or all(registry.is_placeholder_window(w) for w in live_ws):
+        _close_windows_now(boss, live_ws)
+        return
+
+    os_wid_cur = shpool_state.os_window_id_for_window(live_ws[0]) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = None
+    pin_icon = ''
+    remote_by_host: dict[str, list[str]] = {}
+    for w in live_ws:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        if not pin_icon:
+            pin_icon = (uv_w.get('pin_icon') or '').strip()
+        if ws_meta is None:
+            ws_meta = shpool_state.get_workspace_for_window(w)
+        w_ctx = shpool_state.detect_remote_context(w)
+        p_host = ((ws_meta.get('host') if ws_meta else None) or w_ctx.get('host') or '').strip()
+        p_sess = (w_ctx.get('session') or '').strip()
+        if p_host and p_sess:
+            remote_by_host.setdefault(p_host, [])
+            if p_sess not in remote_by_host[p_host]:
+                remote_by_host[p_host].append(p_sess)
+
+    pane_count = len(live_ws)
+    pane_word = 'pane' if pane_count == 1 else 'panes'
+    pin_prefix = f'PINNED ({pin_icon}) — ' if pin_icon else ''
+    win_ids = [w.id for w in live_ws]
+
+    if ws_meta and remote_by_host:
+        sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        ws_tabs_count = sum(
+            1
+            for t_cand in (getattr(tm_cur, 'tabs', ()) if tm_cur is not None else ())
+            if any(not getattr(w, 'destroyed', False) and shpool_state.window_session_name(w) == sname for w in getattr(t_cand, 'windows', ()))
+        )
+        ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
+        host_disp = mux_config.display_host_alias(ws_meta['host'])
+        msg = (
+            f"{pin_prefix}Close final tab ({pane_count} {pane_word}) and DELETE workspace '{ws_label}' on {host_disp}?"
+            if ws_tabs_count <= 1
+            else f"{pin_prefix}Close tab ({pane_count} {pane_word}) and kill remote shell(s) in '{ws_label}' ({host_disp})?"
+        )
+        confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Workspace Tab'
+    else:
+        t_label = (getattr(cur_tab, 'name', '') or getattr(cur_tab, 'title', '') or 'tab').strip()
+        msg = f"{pin_prefix}Close tab '{t_label}' ({pane_count} {pane_word})?"
+        confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Tab'
+
+    def _on_confirm_tab(confirmed: bool) -> None:
+        if not confirmed:
+            return
+        if not ws_meta or not remote_by_host:
+            _close_windows_now(boss, [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map])
+            return
+        ws_id_k, ws_cid_k = ws_meta['ws_id'], ws_meta['client_id']
+
+        def _kill_worker() -> list[str]:
+            errs: list[str] = []
+            for h, sess_list in remote_by_host.items():
+                ok, _data, err = shpool_mux.kill_workspace_panes(h, ws_id_k, sess_list, ws_cid_k)
+                if not ok and err:
+                    errs.append(f'{h}: {err}')
+            return errs
+
+        def _on_kill_done(errs: Any, exc: BaseException | None) -> None:
+            _close_windows_now(boss, [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map])
+            err_list = list(errs or ())
+            if exc is not None:
+                err_list.append(str(exc))
+            if err_list:
+                common.notify(boss, target_window_id, 'Close tab warning', '; '.join(err_list))
+
+        mainthread.run_async(_kill_worker, _on_kill_done, name='kitty-mux-kill-tab')
+
+    boss.confirm(msg, _on_confirm_tab, window=window, title=confirm_title)
+
+
+def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    if window is None:
+        return
+    os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = shpool_state.get_workspace_for_window(window)
+    uv = getattr(window, 'user_vars', None) or {}
+    if registry.is_placeholder_window(window) or (ws_meta and ws_meta.get('detached')):
+        boss.close_window_no_confirm(window)
+        return
+    pin_icon = (uv.get('pin_icon') or '').strip()
+
+    def _confirm_pinned_or_default() -> None:
+        if pin_icon:
+            wid_p = window.id
+            boss.confirm(
+                f'Close pinned tab ({pin_icon})?',
+                lambda ok: _close_windows_now(boss, [boss.window_id_map[wid_p]]) if (ok and wid_p in boss.window_id_map) else None,
+                window=window,
+                title='Close Pinned Tab',
+            )
+            return
+        boss.close_window_with_confirmation()
+
+    if not ws_meta:
+        _confirm_pinned_or_default()
+        return
+
+    sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+    w_ctx = shpool_state.detect_remote_context(window)
+    p_host = (ws_meta.get('host') or w_ctx.get('host') or '').strip()
+    p_sess = (w_ctx.get('session') or '').strip()
+    if not p_host or not p_sess:
+        _confirm_pinned_or_default()
+        return
+
+    tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+    total_panes = sum(
+        1
+        for t in (getattr(tm_cur, 'tabs', ()) if tm_cur is not None else ())
+        for w in getattr(t, 'windows', ())
+        if not getattr(w, 'destroyed', False) and shpool_state.window_session_name(w) == sname
+    )
+    ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
+    pin_prefix = f'PINNED ({pin_icon}) — ' if pin_icon else ''
+    msg = (
+        f"{pin_prefix}Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
+        if total_panes <= 1
+        else f"{pin_prefix}Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
+    )
+    win_id = window.id
+
+    def _on_confirm_pane(confirmed: bool) -> None:
+        if not confirmed:
+            return
+        ws_id_kp, ws_cid_kp = ws_meta['ws_id'], ws_meta['client_id']
+
+        def _on_kill_pane_done(res: Any, exc: BaseException | None) -> None:
+            w_target = boss.window_id_map.get(win_id)
+            if w_target is not None:
+                with suppress(Exception):
+                    boss.close_window_no_confirm(w_target)
+            err_msg = str(exc) if exc is not None else (str(res[2]) if (isinstance(res, tuple) and not res[0] and len(res) > 2 and res[2]) else '')
+            if err_msg:
+                common.notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_msg)
+
+        mainthread.run_async(
+            lambda: shpool_mux.kill_workspace_panes(p_host, ws_id_kp, [p_sess], ws_cid_kp),
+            _on_kill_pane_done,
+            name=f'kitty-mux-kill-pane-{p_host}',
+        )
+
+    boss.confirm(msg, _on_confirm_pane, window=window, title='Close Pinned Tab' if pin_icon else 'Close Workspace Pane')
+
+
+def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    action = args[1]
+    os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = shpool_state.get_workspace_for_window(window)
+    if ws_meta and ws_meta.get('detached'):
+        return
+    ws_sname = (
+        ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        if ws_meta
+        else None
+    )
+    ctx = shpool_state.detect_remote_context(window)
+    host = (ws_meta['host'] if ws_meta else None) or ctx['host']
+    cwd = ctx['cwd']
+
+    if action == 'new_tab':
+        if ws_meta and os_wid_cur is not None:
+            seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
+            sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+            common.launch_remote_shpool(
+                boss, ws_meta['host'], sess, cwd, 'tab',
+                ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
+            )
+        elif host:
+            sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
+            common.launch_remote_shpool(boss, host, sess, cwd, 'tab')
+        else:
+            boss.launch('--type=tab', '--cwd=current', '--add-to-session=.')
+        return
+
+    direction = (args[2] if len(args) > 2 else '').lower()
+    axis = ('vsplit' if direction in ('left', 'right') else 'hsplit') if action in ('split', 'split_full') else action
+    if tab is not None:
+        with suppress(Exception):
+            tab.goto_layout('splits')
+
+    if not host:
+        boss.launch(f'--location={axis}', '--cwd=current', '--add-to-session=.')
+    elif ws_meta and os_wid_cur is not None:
+        seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
+        sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        common.launch_remote_shpool(
+            boss, ws_meta['host'], sess, cwd, 'window', location=axis,
+            ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
+        )
+    else:
+        sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
+        common.launch_remote_shpool(boss, host, sess, cwd, 'window', location=axis)
+
+    if tab is not None:
+        if action == 'split' and direction in ('left', 'up'):
+            with suppress(Exception):
+                tab.layout_action('rotate', ('180',))
+        elif action == 'split_full' and direction in ('left', 'right', 'up', 'down'):
+            edge = {'up': 'top', 'down': 'bottom'}.get(direction, direction)
+            with suppress(Exception):
+                tab.layout_action('move_to_screen_edge', (edge,))
+
+
+HANDLERS: dict[str, Any] = {
+    'attach_workspace': handle_attach_workspace,
+    'new_workspace': handle_new_workspace,
+    'new_local_tab': handle_new_local_tab,
+    'detach_session': handle_detach_session,
+    'detach_workspace': handle_detach_workspace,
+    'close_tab': handle_close_tab,
+    'close_pane': handle_close_pane,
+    'new_tab': handle_launch_tab_or_split,
+    'vsplit': handle_launch_tab_or_split,
+    'hsplit': handle_launch_tab_or_split,
+    'split': handle_launch_tab_or_split,
+    'split_full': handle_launch_tab_or_split,
+}

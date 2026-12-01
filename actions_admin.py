@@ -1,0 +1,328 @@
+"""Admin, panel-toggle, SSH-reset, copy-mode, link-picker, and reload kitten actions (S-1)."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import importlib
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from . import actions_common as common
+from . import config as mux_config
+from . import ctl_server
+from . import mainthread
+from . import manifest
+from . import open_url as mux_open_url
+from . import panel_proto
+from . import paths
+from . import plugins as mux_plugins
+from . import registry
+from . import session_prefill as mux_session_prefill
+from . import ssh_util
+from . import state as shpool_state
+from . import telemetry
+
+# Reload order for reload_config (S-1): dependency order, excluding thread-owning telemetry/session_prefill.
+RELOAD_MODULES: tuple[str, ...] = (
+    'kitty_mux.paths',
+    'kitty_mux.config',
+    'kitty_mux.json_store',
+    'kitty_mux.ssh_util',
+    'kitty_mux.zmx',
+    'kitty_mux.tui_term',
+    'kitty_mux.mainthread',
+    'kitty_mux.registry',
+    'kitty_mux.remote_context',
+    'kitty_mux.manifest',
+    'kitty_mux.state',
+    'kitty_mux.mux',
+    'kitty_mux.ws_sync',
+    'kitty_mux.open_url',
+    'kitty_mux.plugins',
+    'kitty_mux.panel_proto',
+    'kitty_mux.kmux_tree',
+    'kitty_mux.kmux_render',
+    'kitty_mux.tab_bar_helper',
+    'kitty_mux.tab_bar',
+    'kitty_mux.actions_common',
+    'kitty_mux.actions_nav',
+    'kitty_mux.actions_transfer',
+    'kitty_mux.actions_workspace',
+    'kitty_mux.actions_admin',
+)
+
+
+def _log_error(msg: str) -> None:
+    try:
+        from kitty.utils import log_error
+        log_error(msg)
+    except Exception:
+        sys.stderr.write(msg + '\n')
+
+
+def _kitty_config_dir() -> str:
+    with suppress(Exception):
+        from kitty.constants import config_dir
+        return config_dir
+    return os.path.expanduser('~/.config/kitty')
+
+
+def handle_hotkeys(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    panel_proto.open_hotkeys_panel(boss, config_dir=_kitty_config_dir())
+
+
+def handle_pick(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    os_wid_cur = getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = shpool_state.get_active_workspace_for_os_window(boss, os_wid_cur)
+    if ws_meta is None and os_wid_cur is not None:
+        in_win = shpool_state.get_workspaces_in_os_window(os_wid_cur)
+        if len(in_win) == 1:
+            ws_meta = in_win[0]
+    ctx = shpool_state.detect_remote_context(window)
+    pick_host = (ws_meta.get('host') if ws_meta else None) or ctx['host'] or ''
+    panel_proto.open_sp_panel(boss, window, panel_mode='tree', pick_host=pick_host, config_dir=_kitty_config_dir())
+
+
+def handle_reload_config(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    with suppress(Exception):
+        mux_config.reload_config()
+    for mod_name in RELOAD_MODULES:
+        if mod_name in sys.modules:
+            try:
+                importlib.reload(sys.modules[mod_name])
+            except Exception as err:
+                _log_error(f'kitty_mux reload {mod_name} failed: {err}')
+    with suppress(Exception):
+        ssh_util.clear_ssh_bin_cache()
+        telemetry.SSH_BIN = ssh_util.get_ssh_bin(force=True)
+    try:
+        mux_open_url.install_open_url_hook(boss)
+    except Exception as err:
+        _log_error(f'kitty_mux reload open_url hook failed: {err}')
+    try:
+        mux_plugins.reload_plugins(boss)
+    except Exception as err:
+        _log_error(f'kitty_mux reload plugins failed: {err}')
+    with suppress(Exception):
+        from kitty.tab_bar import clear_caches as clear_tab_bar_caches
+        clear_tab_bar_caches()
+    boss.load_config_file()
+    for tm in boss.all_tab_managers:
+        local_session_name = ''
+        for t in getattr(tm, 'tabs', ()):
+            for w in getattr(t, 'windows', ()):
+                if getattr(w, 'destroyed', False):
+                    continue
+                ident = registry.resolve_pane_identity(w) or {}
+                if not (ident.get('host') and ident.get('ws_id')):
+                    cur_sn = (getattr(w, 'created_in_session_name', None) or '').strip()
+                    if cur_sn and not local_session_name:
+                        local_session_name = cur_sn
+        for t in getattr(tm, 'tabs', ()):
+            for w in getattr(t, 'windows', ()):
+                if getattr(w, 'destroyed', False):
+                    continue
+                ident = registry.resolve_pane_identity(w) or {}
+                is_ws = bool(ident.get('host') and ident.get('ws_id'))
+                if not (getattr(w, 'created_in_session_name', None) or '').strip():
+                    p_sname = shpool_state.window_session_name(w) if is_ws else local_session_name
+                    if p_sname:
+                        with suppress(Exception):
+                            w.created_in_session_name = p_sname
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        ctl_server.sync_servers_for_boss(boss)
+
+
+def handle_save_session(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    mux_session_prefill.save_session_action(boss, target_window_id)
+
+
+def handle_reconnect_host(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    win = window or boss.active_window
+    ctx = shpool_state.detect_remote_context(win)
+    ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
+    host = (args[2].strip() if len(args) > 2 and args[2].strip() else '') or (
+        (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or ''
+    )
+    if host and not shpool_state.is_local_host(host):
+        mux_plugins.trigger_reconnect_host(boss, host, win)
+    else:
+        common.notify(boss, target_window_id, 'Reconnect Host', 'Active pane is not a remote host')
+
+
+def handle_reset_ssh(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    with suppress(Exception):
+        boss.close_shared_ssh_connections()
+    hosts = {
+        ctx['host']
+        for w in boss.all_windows
+        for ctx in (telemetry.detect_remote_context(w),)
+        if ctx['host'] and not telemetry.is_local_host(ctx['host'])
+    }
+
+    def _on_reset_done(closed: Any, err: BaseException | None) -> None:
+        if err is not None:
+            common.notify(boss, target_window_id, 'SSH ControlMaster reset failed', str(err))
+        else:
+            summary = ', '.join(closed) if closed else 'no active sockets'
+            common.notify(boss, target_window_id, 'SSH ControlMaster reset', f'Cleared: {summary}')
+        for tm in boss.all_tab_managers:
+            with suppress(Exception):
+                tm.mark_tab_bar_dirty()
+        with suppress(Exception):
+            shpool_state.sync_tab_bar_filter(boss)
+        with suppress(Exception):
+            ctl_server.sync_servers_for_boss(boss)
+
+    mainthread.run_async(
+        lambda: telemetry.reset_ssh_control_masters(hosts, include_all_config_hosts=True),
+        _on_reset_done,
+        name='kitty-mux-reset-ssh',
+    )
+
+
+def handle_toggle_bar(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    try:
+        tm = boss.active_tab_manager
+        if tm is None:
+            return
+        active_tab = getattr(tm, 'active_tab', None) or tab
+        new_hidden = not bool(getattr(tm, 'tab_bar_hidden', False))
+        if active_tab is not None and getattr(active_tab, 'id', None) is not None:
+            auto_hidden = any(
+                telemetry.is_window_auto_hide_bar(w)
+                for w in (getattr(active_tab, 'windows', None) or ())
+            )
+            telemetry.set_tab_bar_override(active_tab.id, None if new_hidden == auto_hidden else new_hidden)
+        telemetry.apply_tab_bar_visibility_for_tm(tm, new_hidden)
+    except Exception as err:
+        _log_error(f'kitty_mux toggle_bar failed: {err}')
+
+
+def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    win = window or boss.active_window
+    ctx = shpool_state.detect_remote_context(win)
+    ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
+    host = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or 'local'
+    sess = (ctx.get('session') or '').strip()
+    cwd = (ctx.get('cwd') or '').strip()
+    if not cwd and sess and host and host != 'local':
+        with suppress(Exception):
+            tmet = telemetry.get_host_telemetry(host)
+            if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
+                cwd = (tmet['session_cwds'].get(sess) or '').strip()
+
+    cmd_tmpl = mux_config.resolve_link_picker_command(host)
+    if not cmd_tmpl:
+        if mux_config.get_link_picker_fallback() == 'hints':
+            with suppress(Exception):
+                boss.kitten('hints')
+        return
+
+    eff_cmd = re.sub(r'(^|\s)~/', r'\1$HOME/', cmd_tmpl)
+    lp_vals = {'session': shlex.quote(sess), 'cwd': shlex.quote(cwd or '.'), 'host': shlex.quote(host)}
+    eff_cmd = re.sub(r'\{(session|cwd|host)\}', lambda m: lp_vals[m.group(1)], eff_cmd)
+
+    if shpool_state.is_local_host(host):
+        local_script = (
+            'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+            f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
+            f'{eff_cmd}'
+        )
+        with suppress(Exception):
+            subprocess.Popen(
+                ['sh', '-c', local_script],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        return
+
+    remote_script = (
+        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
+        'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        'export KMUX_CTL_SOCK="${KMUX_CTL_SOCK:-$XDG_RUNTIME_DIR/kmux-ctl.sock}"; '
+        f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
+        f'{eff_cmd}'
+    )
+    with suppress(Exception):
+        ssh_cmd = ssh_util.ssh_argv(
+            host, remote_script, stdin_null=True, disable_tty=True, batch_mode=True, connect_timeout=4
+        )
+        subprocess.Popen(
+            ssh_cmd,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def handle_popup_shell(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    ctx = telemetry.detect_remote_context(window)
+    if not ctx['host'] or telemetry.is_local_host(ctx['host']) or not ssh_util.is_valid_host(ctx['host']):
+        boss.launch('--type=overlay', '--cwd=current')
+        return
+    host = ssh_util.validate_host(ctx['host'])
+    clean_cwd = manifest.sanitize_cwd(ctx['cwd'])
+    launch_args = ['--type=overlay', common.PYTHON_BIN, common.SHPOOL_SSH_SCRIPT, '--auto']
+    if clean_cwd:
+        launch_args.append(f'--dir={clean_cwd}')
+    launch_args.extend(['--', host])
+    boss.launch(*launch_args)
+
+
+def handle_copy_mode(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    action = args[1]
+    if window is None:
+        return
+    cur_cmd = list(getattr(getattr(window, 'child', None), 'cmdline', ()) or ())
+    if any(os.path.basename(tok) == 'copy_mode.py' for tok in cur_cmd):
+        if action == 'copy_mode':
+            with suppress(Exception):
+                boss.close_window_no_confirm(window)
+        else:
+            with suppress(Exception):
+                window.write_to_child('/')
+        return
+    try:
+        raw_text = window.as_text(as_ansi=True, add_history=True)
+    except Exception as err:
+        _log_error(f'kitty_mux copy_mode capture failed: {err}')
+        return
+    state_d = paths.ensure_state_dir()
+    fd, tmp_path = tempfile.mkstemp(prefix='.copy-mode-', suffix='.ansi', dir=state_d)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(raw_text)
+    except Exception as err:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        _log_error(f'kitty_mux copy_mode write failed: {err}')
+        return
+    launch_args = ['--type=overlay', '--title=Copy Mode', common.PYTHON_BIN, common.COPY_MODE_SCRIPT]
+    if action == 'copy_mode_search':
+        launch_args.append('--search')
+    launch_args.append(tmp_path)
+    boss.launch(*launch_args)
+
+
+HANDLERS: dict[str, Any] = {
+    'hotkeys': handle_hotkeys,
+    'pick': handle_pick,
+    'reload_config': handle_reload_config,
+    'save_session': handle_save_session,
+    'reconnect_host': handle_reconnect_host,
+    'reset_ssh': handle_reset_ssh,
+    'toggle_bar': handle_toggle_bar,
+    'link_picker': handle_link_picker,
+    'popup_shell': handle_popup_shell,
+    'copy_mode': handle_copy_mode,
+    'copy_mode_search': handle_copy_mode,
+}

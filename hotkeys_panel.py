@@ -10,56 +10,52 @@ from __future__ import annotations
 
 from contextlib import suppress
 import ctypes
-import json
 import os
 import re
-import select
-import signal
-import socket
 import sys
-import termios
 import threading
-import tty
 from typing import Any
 
-# Truecolor Catppuccin Mocha palette (matches kitty-mux statusbar & popups)
-def _fg(r: int, g: int, b: int) -> str:
-    return f'\033[38;2;{r};{g};{b}m'
+try:
+    from . import panel_proto
+    from . import tui_term
+except ImportError:
+    _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if _pkg_parent not in sys.path:
+        sys.path.insert(0, _pkg_parent)
+    from kitty_mux import panel_proto
+    from kitty_mux import tui_term
 
+# Truecolor Catppuccin Mocha palette (shared via tui_term)
+RST = tui_term.RST
+BOLD = tui_term.BOLD
+NOBOLD = tui_term.NOBOLD
+DIM = tui_term.DIM
 
-def _bg(r: int, g: int, b: int) -> str:
-    return f'\033[48;2;{r};{g};{b}m'
+FG_CRUST = tui_term.FG_CRUST
+FG_SURFACE0 = tui_term.FG_SURFACE0
+FG_SURFACE1 = tui_term.FG_SURFACE1
+FG_OVERLAY0 = tui_term.FG_OVERLAY0
+FG_SUBTEXT0 = tui_term.FG_SUBTEXT0
+FG_TEXT = tui_term.FG_TEXT
+FG_BLUE = tui_term.FG_BLUE
+FG_LAVENDER = tui_term.FG_LAVENDER
+FG_MAUVE = tui_term.FG_MAUVE
+FG_GREEN = tui_term.FG_GREEN
+FG_TEAL = tui_term.FG_TEAL
+FG_PEACH = tui_term.FG_PEACH
+FG_YELLOW = tui_term.FG_YELLOW
 
-
-RST = '\033[0m'
-BOLD = '\033[1m'
-NOBOLD = '\033[22m'
-DIM = '\033[2m'
-
-FG_CRUST = _fg(0x11, 0x11, 0x1B)
-FG_SURFACE0 = _fg(0x31, 0x32, 0x44)
-FG_SURFACE1 = _fg(0x45, 0x47, 0x5A)
-FG_OVERLAY0 = _fg(0x6C, 0x70, 0x86)
-FG_SUBTEXT0 = _fg(0xA6, 0xAD, 0xC8)
-FG_TEXT = _fg(0xCD, 0xD6, 0xF4)
-FG_BLUE = _fg(0x89, 0xB4, 0xFA)
-FG_LAVENDER = _fg(0xB4, 0xBE, 0xFE)
-FG_MAUVE = _fg(0xCB, 0xA6, 0xF7)
-FG_GREEN = _fg(0xA6, 0xE3, 0xA1)
-FG_TEAL = _fg(0x94, 0xE2, 0xD5)
-FG_PEACH = _fg(0xFA, 0xB3, 0x87)
-FG_YELLOW = _fg(0xF9, 0xE2, 0xAF)
-
-BG_NONE = '\033[49m'
-BG_SURFACE0 = _bg(0x31, 0x32, 0x44)
-BG_SURFACE1 = _bg(0x45, 0x47, 0x5A)
-BG_BLUE = _bg(0x89, 0xB4, 0xFA)
-BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
-BG_TEAL = _bg(0x94, 0xE2, 0xD5)
-BG_PEACH = _bg(0xFA, 0xB3, 0x87)
-BG_GREEN = _bg(0xA6, 0xE3, 0xA1)
-BG_LAVENDER = _bg(0xB4, 0xBE, 0xFE)
-BG_YELLOW = _bg(0xF9, 0xE2, 0xAF)
+BG_NONE = tui_term.BG_NONE
+BG_SURFACE0 = tui_term.BG_SURFACE0
+BG_SURFACE1 = tui_term.BG_SURFACE1
+BG_BLUE = tui_term.BG_BLUE
+BG_MAUVE = tui_term.BG_MAUVE
+BG_TEAL = tui_term.BG_TEAL
+BG_PEACH = tui_term.BG_PEACH
+BG_GREEN = tui_term.BG_GREEN
+BG_LAVENDER = tui_term.BG_LAVENDER
+BG_YELLOW = tui_term.BG_YELLOW
 
 CAP_L = '\ue0b6'           # 
 CAP_R = '\ue0b4'           # 
@@ -754,33 +750,16 @@ def _infer_parent_pid(explicit_pid: int, pid_file: str, rc_sock: str) -> int:
 
 
 def _hide_panel_fast(rc_sock: str, parent_pid: int = 0) -> bool:
-    if not rc_sock or not os.path.exists(rc_sock):
-        return False
-    pkt = (
-        b'\x1bP@kitty-cmd'
-        + json.dumps({
-            'cmd': 'resize-os-window',
-            'version': [0, 40, 0],
-            'payload': {'action': 'hide'},
-            'no_response': False,
-        }).encode('ascii')
-        + b'\x1b\\'
+    res = panel_proto.send_panel_rc(
+        rc_sock,
+        'resize-os-window',
+        {'action': 'hide'},
+        timeout=0.3,
     )
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.3)
-            s.connect(rc_sock)
-            s.sendall(pkt)
-            buf = bytearray()
-            while b'\x1b\\' not in buf:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-        _activate_macos_pid(parent_pid)
-        return True
-    except Exception:
+    if res is None:
         return False
+    _activate_macos_pid(parent_pid)
+    return True
 
 
 def _parent_alive(parent_pid: int) -> bool:
@@ -793,6 +772,11 @@ def _parent_alive(parent_pid: int) -> bool:
         return False
 
 
+def _clear_visible_flag(visible_flag: str) -> None:
+    if visible_flag:
+        panel_proto.cleanup_panel_files([visible_flag])
+
+
 def run_panel(
     conf_path: str = KITTY_CONF,
     pid_file: str = '',
@@ -802,42 +786,36 @@ def run_panel(
 ) -> int:
     persistent = bool(rc_sock)
     parent_pid = _infer_parent_pid(parent_pid, pid_file, rc_sock)
-    _write_pid_file(pid_file)
     if sys.platform == 'darwin' and parent_pid > 1:
         threading.Thread(target=_init_macos_activator, name='hotkeys-appkit-init', daemon=True).start()
     data = parse_kitty_hotkeys(conf_path)
     fd = sys.stdin.fileno()
-    orig = termios.tcgetattr(fd)
-
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
+    wake = tui_term.WakePipe()
+    decoder = tui_term.IncrementalKeyDecoder()
 
     needs_reload = False
+    should_exit = False
 
     def _on_winch(_sig: int, _frame: Any) -> None:
-        with suppress(OSError):
-            os.write(wake_w, b'r')
+        wake.wake()
 
     def _on_usr1(_sig: int, _frame: Any) -> None:
         nonlocal needs_reload
         needs_reload = True
-        with suppress(OSError):
-            os.write(wake_w, b'u')
+        wake.wake()
 
     def _on_term(_sig: int, _frame: Any) -> None:
-        raise SystemExit(0)
+        nonlocal should_exit
+        should_exit = True
+        wake.wake()
 
-    signal.signal(signal.SIGWINCH, _on_winch)
-    signal.signal(signal.SIGTERM, _on_term)
-    with suppress(Exception):
-        signal.signal(signal.SIGUSR1, _on_usr1)
-
-    os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
-    tty.setcbreak(fd)
-    attrs = termios.tcgetattr(fd)
-    attrs[3] &= ~termios.ECHO
-    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    # P1-6: Install SIGWINCH/SIGUSR1/SIGTERM/SIGHUP BEFORE publishing pid_file!
+    prev_signals = tui_term.install_panel_signals(
+        on_winch=_on_winch,
+        on_usr1=_on_usr1,
+        on_term=_on_term,
+    )
+    _write_pid_file(pid_file)
 
     scroll = 0
     query = ''
@@ -845,138 +823,119 @@ def run_panel(
     max_scroll = 0
     need_render = True
     try:
-        while True:
-            if persistent and not _parent_alive(parent_pid):
-                return 0
-            if needs_reload:
-                needs_reload = False
-                data = parse_kitty_hotkeys(conf_path)
-                scroll = 0
-                query = ''
-                searching = False
-                need_render = True
-
-            if need_render:
-                try:
-                    sz = os.get_terminal_size()
-                    cols, lines = sz.columns, sz.lines
-                except OSError:
-                    cols, lines = 118, 36
-
-                frame, max_scroll = _render_screen(data, cols, lines, scroll, query, searching)
-                scroll = max(0, min(scroll, max_scroll))
-                with suppress(OSError):
-                    os.write(sys.stdout.fileno(), frame.encode('utf-8'))
-                need_render = False
-
-            try:
-                timeout = 2.0 if persistent else None
-                r, _, _ = select.select([fd, wake_r], [], [], timeout)
-            except InterruptedError:
-                continue
-            if not r:
-                continue
-            if wake_r in r:
-                with suppress(OSError):
-                    while os.read(wake_r, 1024):
-                        pass
-                need_render = True
-            if fd not in r:
-                continue
-
-            raw = os.read(fd, 64)
-            if not raw:
-                return 0
-
-            if searching:
-                if raw == b'\x1b':
-                    searching = False
-                    query = ''
-                    scroll = 0
-                    need_render = True
-                elif raw in (b'\r', b'\n'):
-                    searching = False
-                    need_render = True
-                elif raw in (b'\x7f', b'\x08'):
-                    query = query[:-1]
-                    scroll = 0
-                    need_render = True
-                elif raw == b'\x15':  # Ctrl+U clear search
-                    query = ''
-                    scroll = 0
-                    need_render = True
-                elif raw in (b'\x03', b'\x1d'):
-                    if persistent:
-                        searching = False
-                        query = ''
-                        scroll = 0
-                        _hide_panel_fast(rc_sock, parent_pid=parent_pid)
-                        if visible_flag:
-                            with suppress(OSError):
-                                if os.path.exists(visible_flag):
-                                    os.unlink(visible_flag)
-                        continue
+        with tui_term.RawTerminal(fd=fd, alt_screen=True):
+            while not should_exit:
+                if persistent and not _parent_alive(parent_pid):
                     return 0
-                elif not raw.startswith(b'\x1b'):
-                    txt = raw.decode('utf-8', errors='ignore')
-                    printable = ''.join(ch for ch in txt if ch.isprintable())
-                    if printable:
-                        query += printable
+                if needs_reload:
+                    needs_reload = False
+                    data = parse_kitty_hotkeys(conf_path)
+                    scroll = 0
+                    query = ''
+                    searching = False
+                    need_render = True
+
+                if need_render:
+                    try:
+                        sz = os.get_terminal_size()
+                        cols, lines = sz.columns, sz.lines
+                    except OSError:
+                        cols, lines = 118, 36
+
+                    frame, max_scroll = _render_screen(data, cols, lines, scroll, query, searching)
+                    scroll = max(0, min(scroll, max_scroll))
+                    with suppress(OSError):
+                        os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+                    need_render = False
+
+                timeout = 2.0 if persistent else None
+                events, woke = tui_term.read_key_events(fd, decoder, wake_fd=wake.r_fd, timeout=timeout)
+                if woke:
+                    wake.drain()
+                    need_render = True
+                if should_exit:
+                    return 0
+                if not events:
+                    continue
+
+                for ev in events:
+                    if ev == 'EOF':
+                        return 0
+                    if searching:
+                        if ev == 'ESC':
+                            searching = False
+                            query = ''
+                            scroll = 0
+                            need_render = True
+                        elif ev == 'ENTER':
+                            searching = False
+                            need_render = True
+                        elif ev == 'BS':
+                            query = query[:-1]
+                            scroll = 0
+                            need_render = True
+                        elif ev == 'CTRL_U':
+                            query = ''
+                            scroll = 0
+                            need_render = True
+                        elif ev in ('CTRL_C', 'TOGGLE_HIDE'):
+                            if persistent:
+                                searching = False
+                                query = ''
+                                scroll = 0
+                                _hide_panel_fast(rc_sock, parent_pid=parent_pid)
+                                _clear_visible_flag(visible_flag)
+                                break
+                            return 0
+                        elif ev.startswith('CHAR:'):
+                            ch = ev[5:]
+                            if ch.isprintable():
+                                query += ch
+                                scroll = 0
+                                need_render = True
+                        continue
+
+                    # Normal mode: Esc / Ctrl+C / toggle hides (persistent) or closes; q is disabled
+                    if ev in ('ESC', 'TOGGLE_HIDE', 'CTRL_C'):
+                        if ev == 'ESC' and query:
+                            query = ''
+                            scroll = 0
+                            need_render = True
+                            continue
+                        if persistent:
+                            query = ''
+                            scroll = 0
+                            if _hide_panel_fast(rc_sock, parent_pid=parent_pid):
+                                _clear_visible_flag(visible_flag)
+                                break
+                        return 0
+                    if ev == 'CHAR:/':
+                        searching = True
                         scroll = 0
                         need_render = True
-                continue
-
-            # Normal mode: Esc (or Cmd+Opt+/ toggle \x1d) closes; q is disabled
-            if raw in (b'\x1b', b'\x1d'):
-                if raw == b'\x1b' and query:
-                    query = ''
-                    scroll = 0
-                    need_render = True
-                    continue
-                if persistent:
-                    query = ''
-                    scroll = 0
-                    if _hide_panel_fast(rc_sock, parent_pid=parent_pid):
-                        if visible_flag:
-                            with suppress(OSError):
-                                if os.path.exists(visible_flag):
-                                    os.unlink(visible_flag)
-                        continue
-                return 0
-            if raw == b'/':
-                searching = True
-                scroll = 0
-                need_render = True
-            elif raw in (b'j', b'\x1b[B'):
-                scroll = min(max_scroll, scroll + 1)
-                need_render = True
-            elif raw in (b'k', b'\x1b[A'):
-                scroll = max(0, scroll - 1)
-                need_render = True
-            elif raw in (b'd', b'\x04', b'\x1b[6~', b' '):
-                scroll = min(max_scroll, scroll + 8)
-                need_render = True
-            elif raw in (b'u', b'\x15', b'\x1b[5~'):
-                scroll = max(0, scroll - 8)
-                need_render = True
-            elif raw in (b'g', b'\x1b[H', b'\x1bOH'):
-                scroll = 0
-                need_render = True
-            elif raw in (b'G', b'\x1b[F', b'\x1bOF'):
-                scroll = max_scroll
-                need_render = True
+                    elif ev in ('CHAR:j', 'DOWN'):
+                        scroll = min(max_scroll, scroll + 1)
+                        need_render = True
+                    elif ev in ('CHAR:k', 'UP'):
+                        scroll = max(0, scroll - 1)
+                        need_render = True
+                    elif ev in ('CHAR:d', 'CTRL_D', 'PGDN', 'CHAR: '):
+                        scroll = min(max_scroll, scroll + 8)
+                        need_render = True
+                    elif ev in ('CHAR:u', 'CTRL_U', 'PGUP'):
+                        scroll = max(0, scroll - 8)
+                        need_render = True
+                    elif ev in ('CHAR:g', 'HOME'):
+                        scroll = 0
+                        need_render = True
+                    elif ev in ('CHAR:G', 'END'):
+                        scroll = max_scroll
+                        need_render = True
+        return 0
     finally:
-        with suppress(Exception):
-            termios.tcsetattr(fd, termios.TCSANOW, orig)
-        with suppress(OSError):
-            os.write(sys.stdout.fileno(), b'\033[?25h\033[?1049l')
-        for pfd in (wake_r, wake_w):
-            with suppress(OSError):
-                os.close(pfd)
-        if visible_flag:
-            with suppress(OSError):
-                if os.path.exists(visible_flag):
-                    os.unlink(visible_flag)
+        tui_term.restore_panel_signals(prev_signals)
+        wake.close()
+        _clear_visible_flag(visible_flag)
         _remove_pid_file(pid_file)
 
 

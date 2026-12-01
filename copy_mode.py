@@ -18,48 +18,43 @@ import base64
 from contextlib import suppress
 import os
 import re
-import select
 import shutil
-import signal
 import subprocess
 import sys
-import termios
-import tty
-import unicodedata
 from typing import Any
 
-# --- Catppuccin Mocha ANSI styling ---
+try:
+    from . import tui_term
+except ImportError:
+    _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if _pkg_parent not in sys.path:
+        sys.path.insert(0, _pkg_parent)
+    from kitty_mux import tui_term
 
-def _fg(r: int, g: int, b: int) -> str:
-    return f'\033[38;2;{r};{g};{b}m'
+# --- Catppuccin Mocha ANSI styling (shared via tui_term) ---
 
+RST = tui_term.RST
+BOLD = tui_term.BOLD
 
-def _bg(r: int, g: int, b: int) -> str:
-    return f'\033[48;2;{r};{g};{b}m'
+FG_CRUST = tui_term.FG_CRUST
+FG_OVERLAY0 = tui_term.FG_OVERLAY0
+FG_SUBTEXT0 = tui_term.FG_SUBTEXT0
+FG_TEXT = tui_term.FG_TEXT
+FG_BLUE = tui_term.FG_BLUE
+FG_MAUVE = tui_term.FG_MAUVE
+FG_PEACH = tui_term.FG_PEACH
+FG_YELLOW = tui_term.FG_YELLOW
+FG_GREEN = tui_term.FG_GREEN
+FG_RED = tui_term.FG_RED
 
-
-RST = '\033[0m'
-BOLD = '\033[1m'
-
-FG_CRUST = _fg(0x11, 0x11, 0x1B)
-FG_OVERLAY0 = _fg(0x6C, 0x70, 0x86)
-FG_SUBTEXT0 = _fg(0xA6, 0xAD, 0xC8)
-FG_TEXT = _fg(0xCD, 0xD6, 0xF4)
-FG_BLUE = _fg(0x89, 0xB4, 0xFA)
-FG_MAUVE = _fg(0xCB, 0xA6, 0xF7)
-FG_PEACH = _fg(0xFA, 0xB3, 0x87)
-FG_YELLOW = _fg(0xF9, 0xE2, 0xAF)
-FG_GREEN = _fg(0xA6, 0xE3, 0xA1)
-FG_RED = _fg(0xF3, 0x8B, 0xA8)
-
-BG_CRUST = _bg(0x11, 0x11, 0x1B)
-BG_SURFACE0 = _bg(0x31, 0x32, 0x44)
-BG_SURFACE1 = _bg(0x45, 0x47, 0x5A)
-BG_YELLOW = _bg(0xF9, 0xE2, 0xAF)
-BG_PEACH = _bg(0xFA, 0xB3, 0x87)
-BG_ROSEWATER = _bg(0xF5, 0xE0, 0xDC)
-BG_BLUE = _bg(0x89, 0xB4, 0xFA)
-BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
+BG_CRUST = tui_term.BG_CRUST
+BG_SURFACE0 = tui_term.BG_SURFACE0
+BG_SURFACE1 = tui_term.BG_SURFACE1
+BG_YELLOW = tui_term.BG_YELLOW
+BG_PEACH = tui_term.BG_PEACH
+BG_ROSEWATER = tui_term.BG_ROSEWATER
+BG_BLUE = tui_term.BG_BLUE
+BG_MAUVE = tui_term.BG_MAUVE
 
 # Match & selection styles (Catppuccin Mocha palette)
 STYLE_MATCH = f'{RST}{FG_YELLOW}{BG_SURFACE1}'
@@ -70,11 +65,7 @@ STYLE_CURSOR = f'{RST}{FG_CRUST}{BG_ROSEWATER}{BOLD}'
 _OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 _CSI_RE = re.compile(r'\x1b\[([0-9;:?]*)([ -/]*[@-~])')
 
-
-def _char_width(ch: str) -> int:
-    if not ch or ord(ch) < 32 or unicodedata.combining(ch):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+_char_width = tui_term.char_width
 
 
 class _ParsedLine:
@@ -161,103 +152,10 @@ def _copy_to_clipboard(text: str) -> bool:
 
 
 def _read_key_events(raw: bytes) -> list[str]:
-    events: list[str] = []
-    i = 0
-    n = len(raw)
-    while i < n:
-        b = raw[i : i + 1]
-        if b == b'\x1b':
-            if i + 1 >= n:
-                events.append('ESC')
-                i += 1
-                continue
-            nxt = raw[i + 1 : i + 2]
-            if nxt == b'[':
-                j = i + 2
-                while j < n and not (0x40 <= raw[j] <= 0x7E):
-                    j += 1
-                if j < n:
-                    seq = raw[i : j + 1]
-                    i = j + 1
-                    mapping = {
-                        b'\x1b[A': 'UP',
-                        b'\x1b[B': 'DOWN',
-                        b'\x1b[C': 'RIGHT',
-                        b'\x1b[D': 'LEFT',
-                        b'\x1b[H': 'HOME',
-                        b'\x1b[F': 'END',
-                        b'\x1b[5~': 'PGUP',
-                        b'\x1b[6~': 'PGDN',
-                        b'\x1b[1~': 'HOME',
-                        b'\x1b[4~': 'END',
-                        # CSI u / modifyOtherKeys Ctrl+Alt+k / j
-                        b'\x1b[107;7u': 'SCROLL_UP_5',
-                        b'\x1b[106;7u': 'SCROLL_DN_5',
-                    }
-                    events.append(mapping.get(seq, ''))
-                else:
-                    events.append('ESC')
-                    i += 1
-            elif nxt == b'O' and i + 2 < n:
-                seq = raw[i : i + 3]
-                i += 3
-                events.append({
-                    b'\x1bOA': 'UP',
-                    b'\x1bOB': 'DOWN',
-                    b'\x1bOC': 'RIGHT',
-                    b'\x1bOD': 'LEFT',
-                    b'\x1bOH': 'HOME',
-                    b'\x1bOF': 'END',
-                }.get(seq, ''))
-            elif nxt == b'\x0b':  # Alt+Ctrl+k
-                events.append('SCROLL_UP_5')
-                i += 2
-            elif nxt == b'\x0a':  # Alt+Ctrl+j
-                events.append('SCROLL_DN_5')
-                i += 2
-            else:
-                events.append('ESC')
-                i += 1
-        elif b in (b'\r', b'\n'):
-            events.append('ENTER')
-            i += 1
-        elif b in (b'\x7f', b'\x08'):
-            events.append('BACKSPACE')
-            i += 1
-        elif b == b'\x03':
-            events.append('CTRL_C')
-            i += 1
-        elif b == b'\x15':
-            events.append('CTRL_U')
-            i += 1
-        elif b == b'\x04':
-            events.append('CTRL_D')
-            i += 1
-        elif b == b'\x02':
-            events.append('CTRL_B')
-            i += 1
-        elif b == b'\x06':
-            events.append('CTRL_F')
-            i += 1
-        elif b == b'\x16':
-            events.append('CTRL_V')
-            i += 1
-        elif b == b'\x17':
-            events.append('CTRL_W')
-            i += 1
-        else:
-            first = raw[i]
-            clen = (
-                1 if first < 0x80
-                else (2 if (first & 0xE0) == 0xC0
-                      else (3 if (first & 0xF0) == 0xE0
-                            else (4 if (first & 0xF8) == 0xF0 else 1)))
-            )
-            ch = raw[i : i + clen].decode('utf-8', errors='ignore')
-            i += clen
-            if ch and ch.isprintable():
-                events.append(f'CHAR:{ch}')
-    return [e for e in events if e]
+    dec = tui_term.IncrementalKeyDecoder()
+    events = dec.feed(raw)
+    events.extend(dec.flush_pending_esc())
+    return events
 
 
 class _CopyModeState:
@@ -654,264 +552,248 @@ def run_copy_mode(text_file: str, start_search: bool = False) -> None:
 
     st = _CopyModeState(lines, rows, start_search=start_search)
     fd = sys.stdin.fileno()
-    orig_termios = termios.tcgetattr(fd)
-    prev_winch = signal.getsignal(signal.SIGWINCH)
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
+    wake = tui_term.WakePipe()
+    decoder = tui_term.IncrementalKeyDecoder()
+    running = True
 
     def _on_winch(_sig: int, _frame: Any) -> None:
-        with suppress(OSError):
-            os.write(wake_w, b'1')
+        wake.wake()
+
+    def _on_term(_sig: int, _frame: Any) -> None:
+        nonlocal running
+        running = False
+        wake.wake()
+
+    prev_signals = tui_term.install_panel_signals(on_winch=_on_winch, on_term=_on_term)
 
     try:
-        signal.signal(signal.SIGWINCH, _on_winch)
-        tty.setraw(fd)
-        os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
+        with tui_term.RawTerminal(fd=fd, alt_screen=True):
+            need_render = True
+            while running:
+                if need_render:
+                    try:
+                        sz = os.get_terminal_size()
+                        cols, rows = sz.columns, sz.lines
+                    except OSError:
+                        cols, rows = 80, 24
+                    frame = _render_copy_mode(st, cols, rows)
+                    with suppress(OSError):
+                        os.write(sys.stdout.fileno(), frame.encode('utf-8'))
+                    need_render = False
 
-        running = True
-        need_render = True
-        while running:
-            if need_render:
-                try:
-                    sz = os.get_terminal_size()
-                    cols, rows = sz.columns, sz.lines
-                except OSError:
-                    cols, rows = 80, 24
-                frame = _render_copy_mode(st, cols, rows)
-                with suppress(OSError):
-                    os.write(sys.stdout.fileno(), frame.encode('utf-8'))
-                need_render = False
-
-            try:
-                rlist, _, _ = select.select([fd, wake_r], [], [])
-            except InterruptedError:
-                continue
-            if wake_r in rlist:
-                with suppress(OSError):
-                    while os.read(wake_r, 1024):
-                        pass
-                need_render = True
-            if fd not in rlist:
-                continue
-            try:
-                raw = os.read(fd, 128)
-            except OSError:
-                break
-            if not raw:
-                break
-
-            body_rows = max(1, rows - 1)
-            for ev in _read_key_events(raw):
-                st.status_msg = ''
-                if ev == 'CTRL_C':
-                    running = False
-                    break
-
-                # --- Incremental search input mode ---
-                if st.search_mode is not None:
-                    if ev == 'ESC':
-                        st.search_mode = None
-                        st.search_input = ''
-                        st.search_query = ''
-                        st.matches = []
-                        st.match_idx = -1
-                    elif ev == 'ENTER':
-                        st.search_query = st.search_input
-                        st.search_mode = None
-                        if st.search_query:
-                            st.recompute_matches(st.search_query, jump=True)
-                    elif ev == 'BACKSPACE':
-                        st.search_input = st.search_input[:-1]
-                        st.search_query = st.search_input
-                        st.recompute_matches(st.search_input, jump=True)
-                    elif ev == 'CTRL_U':
-                        st.search_input = ''
-                        st.search_query = ''
-                        st.matches = []
-                        st.match_idx = -1
-                    elif ev == 'CTRL_W':
-                        st.search_input = re.sub(r'\S+\s*$', '', st.search_input)
-                        st.search_query = st.search_input
-                        st.recompute_matches(st.search_input, jump=True)
-                    elif ev.startswith('CHAR:'):
-                        st.search_input += ev[5:]
-                        st.search_query = st.search_input
-                        st.recompute_matches(st.search_input, jump=True)
+                events, woke = tui_term.read_key_events(fd, decoder, wake_fd=wake.r_fd)
+                if woke:
+                    wake.drain()
                     need_render = True
+                if not running:
+                    break
+                if not events:
                     continue
 
-                # --- Normal / Visual mode ---
-                if st.pending_g:
-                    st.pending_g = False
-                    if ev == 'CHAR:g':
-                        cnt = st.take_count(1)
-                        st.row = max(0, min(st.total - 1, cnt - 1))
-                        st.col = 0
-                        st.clamp_cursor()
+                body_rows = max(1, rows - 1)
+                for ev in events:
+                    st.status_msg = ''
+                    if ev in ('CTRL_C', 'EOF'):
+                        running = False
+                        break
+
+                    # --- Incremental search input mode ---
+                    if st.search_mode is not None:
+                        if ev == 'ESC':
+                            st.search_mode = None
+                            st.search_input = ''
+                            st.search_query = ''
+                            st.matches = []
+                            st.match_idx = -1
+                        elif ev == 'ENTER':
+                            st.search_query = st.search_input
+                            st.search_mode = None
+                            if st.search_query:
+                                st.recompute_matches(st.search_query, jump=True)
+                        elif ev in ('BS', 'BACKSPACE'):
+                            st.search_input = st.search_input[:-1]
+                            st.search_query = st.search_input
+                            st.recompute_matches(st.search_input, jump=True)
+                        elif ev == 'CTRL_U':
+                            st.search_input = ''
+                            st.search_query = ''
+                            st.matches = []
+                            st.match_idx = -1
+                        elif ev == 'CTRL_W':
+                            st.search_input = re.sub(r'\S+\s*$', '', st.search_input)
+                            st.search_query = st.search_input
+                            st.recompute_matches(st.search_input, jump=True)
+                        elif ev.startswith('CHAR:'):
+                            st.search_input += ev[5:]
+                            st.search_query = st.search_input
+                            st.recompute_matches(st.search_input, jump=True)
                         need_render = True
                         continue
 
-                if ev.startswith('CHAR:') and ev[5:].isdigit():
-                    digit = ev[5:]
-                    if digit == '0' and not st.count_buf:
-                        st.col = 0
-                    else:
-                        st.count_buf += digit
-                    need_render = True
-                    continue
+                    # --- Normal / Visual mode ---
+                    if st.pending_g:
+                        st.pending_g = False
+                        if ev == 'CHAR:g':
+                            cnt = st.take_count(1)
+                            st.row = max(0, min(st.total - 1, cnt - 1))
+                            st.col = 0
+                            st.clamp_cursor()
+                            need_render = True
+                            continue
 
-                if ev == 'ESC':
-                    st.count_buf = ''
-                    if st.visual:
-                        st.visual = None
-                    elif st.search_query:
-                        st.search_query = ''
-                        st.matches = []
-                        st.match_idx = -1
-                    else:
+                    if ev.startswith('CHAR:') and ev[5:].isdigit():
+                        digit = ev[5:]
+                        if digit == '0' and not st.count_buf:
+                            st.col = 0
+                        else:
+                            st.count_buf += digit
+                        need_render = True
+                        continue
+
+                    if ev == 'ESC':
+                        st.count_buf = ''
+                        if st.visual:
+                            st.visual = None
+                        elif st.search_query:
+                            st.search_query = ''
+                            st.matches = []
+                            st.match_idx = -1
+                        else:
+                            running = False
+                            break
+                    elif ev == 'CHAR:q':
                         running = False
                         break
-                elif ev == 'CHAR:q':
-                    running = False
-                    break
-                elif ev in ('CHAR:h', 'LEFT'):
-                    st.col -= st.take_count(1)
-                elif ev in ('CHAR:l', 'RIGHT'):
-                    st.col += st.take_count(1)
-                elif ev in ('CHAR:j', 'DOWN'):
-                    st.row += st.take_count(1)
-                elif ev in ('CHAR:k', 'UP'):
-                    st.row -= st.take_count(1)
-                elif ev == 'CHAR:w':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_forward(big_word=False)
-                elif ev == 'CHAR:W':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_forward(big_word=True)
-                elif ev == 'CHAR:b':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_backward(big_word=False)
-                elif ev == 'CHAR:B':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_backward(big_word=True)
-                elif ev == 'CHAR:e':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_end(big_word=False)
-                elif ev == 'CHAR:E':
-                    for _ in range(st.take_count(1)):
-                        st.move_word_end(big_word=True)
-                elif ev in ('HOME', 'CHAR:^'):
-                    st.count_buf = ''
-                    plain = st.lines[st.row].plain
-                    m = re.search(r'\S', plain)
-                    st.col = m.start() if m else 0
-                elif ev in ('END', 'CHAR:$'):
-                    st.count_buf = ''
-                    st.col = max(0, st.line_len(st.row) - 1)
-                elif ev == 'CHAR:g':
-                    st.pending_g = True
-                elif ev == 'CHAR:G':
-                    if st.count_buf:
-                        st.row = max(0, min(st.total - 1, st.take_count(1) - 1))
-                    else:
-                        st.row = st.total - 1
-                elif ev == 'CHAR:H':
-                    st.count_buf = ''
-                    st.row = st.top
-                elif ev == 'CHAR:M':
-                    st.count_buf = ''
-                    st.row = min(st.total - 1, st.top + body_rows // 2)
-                elif ev == 'CHAR:L':
-                    st.count_buf = ''
-                    st.row = min(st.total - 1, st.top + body_rows - 1)
-                elif ev in ('CHAR:u', 'CTRL_U'):
-                    step = max(1, body_rows // 2) * st.take_count(1)
-                    st.row = max(0, st.row - step)
-                    st.top = max(0, st.top - step)
-                elif ev in ('CHAR:d', 'CTRL_D'):
-                    step = max(1, body_rows // 2) * st.take_count(1)
-                    st.row = min(st.total - 1, st.row + step)
-                    st.top = min(max(0, st.total - body_rows), st.top + step)
-                elif ev in ('CTRL_B', 'PGUP'):
-                    step = max(1, body_rows - 2) * st.take_count(1)
-                    st.row = max(0, st.row - step)
-                    st.top = max(0, st.top - step)
-                elif ev in ('CTRL_F', 'PGDN'):
-                    step = max(1, body_rows - 2) * st.take_count(1)
-                    st.row = min(st.total - 1, st.row + step)
-                    st.top = min(max(0, st.total - body_rows), st.top + step)
-                elif ev == 'SCROLL_UP_5':
-                    st.row = max(0, st.row - 5)
-                    st.top = max(0, st.top - 5)
-                elif ev == 'SCROLL_DN_5':
-                    st.row = min(st.total - 1, st.row + 5)
-                    st.top = min(max(0, st.total - body_rows), st.top + 5)
-                elif ev == 'CHAR:v':
-                    st.count_buf = ''
-                    if st.visual == 'char':
-                        st.visual = None
-                    else:
-                        if st.visual is None:
-                            st.anchor_row, st.anchor_col = st.row, st.col
-                        st.visual = 'char'
-                elif ev == 'CHAR:V':
-                    st.count_buf = ''
-                    if st.visual == 'line':
-                        st.visual = None
-                    else:
-                        if st.visual is None:
-                            st.anchor_row, st.anchor_col = st.row, st.col
-                        st.visual = 'line'
-                elif ev == 'CTRL_V':
-                    st.count_buf = ''
-                    if st.visual == 'block':
-                        st.visual = None
-                    else:
-                        if st.visual is None:
-                            st.anchor_row, st.anchor_col = st.row, st.col
-                        st.visual = 'block'
-                elif ev == 'CHAR:o':
-                    if st.visual:
-                        st.anchor_row, st.row = st.row, st.anchor_row
-                        st.anchor_col, st.col = st.col, st.anchor_col
-                elif ev in ('CHAR:y', 'ENTER'):
-                    _copy_to_clipboard(st.extract_selection())
-                    running = False
-                    break
-                elif ev == 'CHAR:Y':
-                    _copy_to_clipboard(st.lines[st.row].plain)
-                    running = False
-                    break
-                elif ev == 'CHAR:/':
-                    st.count_buf = ''
-                    st.search_mode = '/'
-                    st.search_dir = 1
-                    st.search_input = ''
-                elif ev == 'CHAR:?':
-                    st.count_buf = ''
-                    st.search_mode = '?'
-                    st.search_dir = -1
-                    st.search_input = ''
-                elif ev == 'CHAR:n':
-                    for _ in range(st.take_count(1)):
-                        st.next_match(reverse=False)
-                elif ev == 'CHAR:N':
-                    for _ in range(st.take_count(1)):
-                        st.next_match(reverse=True)
+                    elif ev in ('CHAR:h', 'LEFT'):
+                        st.col -= st.take_count(1)
+                    elif ev in ('CHAR:l', 'RIGHT'):
+                        st.col += st.take_count(1)
+                    elif ev in ('CHAR:j', 'DOWN'):
+                        st.row += st.take_count(1)
+                    elif ev in ('CHAR:k', 'UP'):
+                        st.row -= st.take_count(1)
+                    elif ev == 'CHAR:w':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_forward(big_word=False)
+                    elif ev == 'CHAR:W':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_forward(big_word=True)
+                    elif ev == 'CHAR:b':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_backward(big_word=False)
+                    elif ev == 'CHAR:B':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_backward(big_word=True)
+                    elif ev == 'CHAR:e':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_end(big_word=False)
+                    elif ev == 'CHAR:E':
+                        for _ in range(st.take_count(1)):
+                            st.move_word_end(big_word=True)
+                    elif ev in ('HOME', 'CHAR:^'):
+                        st.count_buf = ''
+                        plain = st.lines[st.row].plain
+                        m = re.search(r'\S', plain)
+                        st.col = m.start() if m else 0
+                    elif ev in ('END', 'CHAR:$'):
+                        st.count_buf = ''
+                        st.col = max(0, st.line_len(st.row) - 1)
+                    elif ev == 'CHAR:g':
+                        st.pending_g = True
+                    elif ev == 'CHAR:G':
+                        if st.count_buf:
+                            st.row = max(0, min(st.total - 1, st.take_count(1) - 1))
+                        else:
+                            st.row = st.total - 1
+                    elif ev == 'CHAR:H':
+                        st.count_buf = ''
+                        st.row = st.top
+                    elif ev == 'CHAR:M':
+                        st.count_buf = ''
+                        st.row = min(st.total - 1, st.top + body_rows // 2)
+                    elif ev == 'CHAR:L':
+                        st.count_buf = ''
+                        st.row = min(st.total - 1, st.top + body_rows - 1)
+                    elif ev in ('CHAR:u', 'CTRL_U'):
+                        step = max(1, body_rows // 2) * st.take_count(1)
+                        st.row = max(0, st.row - step)
+                        st.top = max(0, st.top - step)
+                    elif ev in ('CHAR:d', 'CTRL_D'):
+                        step = max(1, body_rows // 2) * st.take_count(1)
+                        st.row = min(st.total - 1, st.row + step)
+                        st.top = min(max(0, st.total - body_rows), st.top + step)
+                    elif ev in ('CTRL_B', 'PGUP'):
+                        step = max(1, body_rows - 2) * st.take_count(1)
+                        st.row = max(0, st.row - step)
+                        st.top = max(0, st.top - step)
+                    elif ev in ('CTRL_F', 'PGDN'):
+                        step = max(1, body_rows - 2) * st.take_count(1)
+                        st.row = min(st.total - 1, st.row + step)
+                        st.top = min(max(0, st.total - body_rows), st.top + step)
+                    elif ev == 'SCROLL_UP_5':
+                        st.row = max(0, st.row - 5)
+                        st.top = max(0, st.top - 5)
+                    elif ev == 'SCROLL_DN_5':
+                        st.row = min(st.total - 1, st.row + 5)
+                        st.top = min(max(0, st.total - body_rows), st.top + 5)
+                    elif ev == 'CHAR:v':
+                        st.count_buf = ''
+                        if st.visual == 'char':
+                            st.visual = None
+                        else:
+                            if st.visual is None:
+                                st.anchor_row, st.anchor_col = st.row, st.col
+                            st.visual = 'char'
+                    elif ev == 'CHAR:V':
+                        st.count_buf = ''
+                        if st.visual == 'line':
+                            st.visual = None
+                        else:
+                            if st.visual is None:
+                                st.anchor_row, st.anchor_col = st.row, st.col
+                            st.visual = 'line'
+                    elif ev == 'CTRL_V':
+                        st.count_buf = ''
+                        if st.visual == 'block':
+                            st.visual = None
+                        else:
+                            if st.visual is None:
+                                st.anchor_row, st.anchor_col = st.row, st.col
+                            st.visual = 'block'
+                    elif ev == 'CHAR:o':
+                        if st.visual:
+                            st.anchor_row, st.row = st.row, st.anchor_row
+                            st.anchor_col, st.col = st.col, st.anchor_col
+                    elif ev in ('CHAR:y', 'ENTER'):
+                        _copy_to_clipboard(st.extract_selection())
+                        running = False
+                        break
+                    elif ev == 'CHAR:Y':
+                        _copy_to_clipboard(st.lines[st.row].plain)
+                        running = False
+                        break
+                    elif ev == 'CHAR:/':
+                        st.count_buf = ''
+                        st.search_mode = '/'
+                        st.search_dir = 1
+                        st.search_input = ''
+                    elif ev == 'CHAR:?':
+                        st.count_buf = ''
+                        st.search_mode = '?'
+                        st.search_dir = -1
+                        st.search_input = ''
+                    elif ev == 'CHAR:n':
+                        for _ in range(st.take_count(1)):
+                            st.next_match(reverse=False)
+                    elif ev == 'CHAR:N':
+                        for _ in range(st.take_count(1)):
+                            st.next_match(reverse=True)
 
-                st.clamp_cursor()
-                need_render = True
+                    st.clamp_cursor()
+                    need_render = True
     finally:
-        with suppress(Exception):
-            signal.signal(signal.SIGWINCH, prev_winch)
-        with suppress(Exception):
-            termios.tcsetattr(fd, termios.TCSANOW, orig_termios)
-        with suppress(OSError):
-            os.write(sys.stdout.fileno(), b'\033[?25h\033[?1049l')
-        for pfd in (wake_r, wake_w):
-            with suppress(OSError):
-                os.close(pfd)
+        tui_term.restore_panel_signals(prev_signals)
+        wake.close()
 
 
 def main() -> None:

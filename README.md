@@ -210,8 +210,8 @@ kmux local                        # Open Workspace TUI for this machine (local z
 kmux local ls                     # List local workspaces on this machine
 kmux devbox                       # Open Workspace TUI for SSH host "devbox"
 kmux devbox ls                    # List workspaces on devbox
-kmux devbox new work              # Create & open workspace "work" in a new Kitty window
-kmux devbox work                  # Attach (or create) workspace "work"
+kmux devbox new work              # Create & open workspace "work" in current Kitty window (add --os-window for new)
+kmux devbox work                  # Attach (or create) workspace "work" in current Kitty window (add --os-window for new)
 kmux devbox rename work prod      # Rename workspace "work" -> "prod"
 kmux devbox kill work             # Kill workspace and all its remote zmx sessions
 kmux devbox kill --all            # Kill all workspaces on devbox

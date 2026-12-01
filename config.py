@@ -199,6 +199,50 @@ def _toml_bracket_delta(s: str) -> int:
 
 
 def _unquote_toml_string(s: str) -> str:
+    if len(s) >= 6 and s.startswith("'''") and s.endswith("'''"):
+        inner = s[3:-3]
+        if inner.startswith('\r\n'):
+            inner = inner[2:]
+        elif inner.startswith('\n'):
+            inner = inner[1:]
+        return inner
+    if len(s) >= 6 and s.startswith('"""') and s.endswith('"""'):
+        inner = s[3:-3]
+        if inner.startswith('\r\n'):
+            inner = inner[2:]
+        elif inner.startswith('\n'):
+            inner = inner[1:]
+        # Handle TOML line-ending backslash trimming and standard escapes
+        inner = re.sub(r'\\[ \t]*\r?\n[ \t\r\n]*', '', inner)
+        import json as _json
+        escaped = inner.replace('\r\n', '\\n').replace('\n', '\\n').replace('\r', '\\r').replace('"', '\\"')
+        # Preserve already-escaped quotes \" -> restore double-escaped \\\"
+        escaped = re.sub(r'\\(\\*)"', lambda m: m.group(0), inner)
+        with suppress(Exception):
+            # Decode TOML basic-string escapes cleanly via unicode_escape-equivalent JSON decode
+            parts_out: list[str] = []
+            idx = 0
+            ln = len(inner)
+            while idx < ln:
+                c = inner[idx]
+                if c == '\\' and idx + 1 < ln:
+                    nxt = inner[idx + 1]
+                    if nxt in ('"', '\\', 'b', 'f', 'n', 'r', 't'):
+                        parts_out.append(_json.loads('"\\' + nxt + '"'))
+                        idx += 2
+                        continue
+                    if nxt == 'u' and idx + 6 <= ln:
+                        parts_out.append(_json.loads('"\\' + inner[idx + 1 : idx + 6] + '"'))
+                        idx += 6
+                        continue
+                    if nxt == 'U' and idx + 10 <= ln:
+                        parts_out.append(chr(int(inner[idx + 2 : idx + 10], 16)))
+                        idx += 10
+                        continue
+                parts_out.append(c)
+                idx += 1
+            return ''.join(parts_out)
+        return inner
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
         # TOML literal strings have NO backslash escaping
         return s[1:-1]
@@ -216,6 +260,19 @@ def _unquote_toml_string(s: str) -> str:
     return s
 
 
+def _set_dotted_key(target: dict[str, Any], key_parts: list[str], value: Any) -> None:
+    if not key_parts:
+        return
+    cur = target
+    for kp in key_parts[:-1]:
+        nxt = cur.get(kp)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[kp] = nxt
+        cur = nxt
+    cur[key_parts[-1]] = value
+
+
 def _parse_toml_value(raw: str) -> Any:
     """Quote-aware TOML value parser matching stdlib ``tomllib`` for strings, bools, numbers, arrays, inline tables."""
     s = raw.strip()
@@ -225,7 +282,12 @@ def _parse_toml_value(raw: str) -> Any:
         return True
     if s == 'false':
         return False
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+    if (
+        (len(s) >= 6 and s.startswith('"""') and s.endswith('"""'))
+        or (len(s) >= 6 and s.startswith("'''") and s.endswith("'''"))
+        or (len(s) >= 2 and s.startswith('"') and s.endswith('"'))
+        or (len(s) >= 2 and s.startswith("'") and s.endswith("'"))
+    ):
         return _unquote_toml_string(s)
     if s.startswith('[') and s.endswith(']'):
         inner = s[1:-1].strip()
@@ -250,7 +312,8 @@ def _parse_toml_value(raw: str) -> Any:
             kv = _split_toml_kv(p)
             if kv is not None:
                 k_raw, v_raw = kv
-                out[_unquote_toml_string(k_raw.strip())] = _parse_toml_value(v_raw)
+                # F-6: Support dotted keys inside inline tables ({ a.b = 1 } -> {'a': {'b': 1}}).
+                _set_dotted_key(out, _split_toml_key_path(k_raw.strip()), _parse_toml_value(v_raw))
         return out
     # Integers / floats (TOML allows underscore digit separators)
     num_clean = s.replace('_', '')
@@ -338,26 +401,41 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
         kv = _split_toml_kv(line)
         if kv is not None:
             key_raw, val_raw = kv
-            val_buf = val_raw.strip()
-            depth = _toml_bracket_delta(val_buf)
-            while depth > 0 and i < n:
-                nxt_line = _strip_toml_comment(lines[i]).strip()
-                i += 1
-                if not nxt_line:
-                    continue
-                val_buf = f'{val_buf} {nxt_line}'
-                depth += _toml_bracket_delta(nxt_line)
+            # F-6: Check for multi-line triple-quoted strings ("""...""" / '''...''') using raw unstripped line!
+            raw_after_eq = lines[i - 1].split('=', 1)[1].lstrip() if '=' in lines[i - 1] else val_raw.strip()
+            triple_delim = ''
+            if raw_after_eq.startswith('"""'):
+                triple_delim = '"""'
+            elif raw_after_eq.startswith("'''"):
+                triple_delim = "'''"
+            if triple_delim:
+                # Single-line triple-quoted string?
+                close_pos = raw_after_eq.find(triple_delim, 3)
+                if close_pos >= 3:
+                    val_buf = raw_after_eq[: close_pos + 3]
+                else:
+                    buf_lines = [raw_after_eq]
+                    while i < n:
+                        raw_nxt = lines[i]
+                        i += 1
+                        cp = raw_nxt.find(triple_delim)
+                        if cp >= 0:
+                            buf_lines.append(raw_nxt[: cp + 3])
+                            break
+                        buf_lines.append(raw_nxt)
+                    val_buf = '\n'.join(buf_lines)
+            else:
+                val_buf = val_raw.strip()
+                depth = _toml_bracket_delta(val_buf)
+                while depth > 0 and i < n:
+                    nxt_line = _strip_toml_comment(lines[i]).strip()
+                    i += 1
+                    if not nxt_line:
+                        continue
+                    val_buf = f'{val_buf} {nxt_line}'
+                    depth += _toml_bracket_delta(nxt_line)
             key_parts = _split_toml_key_path(key_raw.strip())
-            if not key_parts:
-                continue
-            target = cur
-            for kp in key_parts[:-1]:
-                nxt = target.get(kp)
-                if not isinstance(nxt, dict):
-                    nxt = {}
-                    target[kp] = nxt
-                target = nxt
-            target[key_parts[-1]] = _parse_toml_value(val_buf)
+            _set_dotted_key(cur, key_parts, _parse_toml_value(val_buf))
     return root
 
 

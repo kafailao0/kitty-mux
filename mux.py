@@ -910,6 +910,9 @@ def move_workspace_to_os_window(
     if src_tm is None or meta is None or meta.get('detached'):
         return None
     if dst_os_wid is not None and dst_os_wid == src_os_wid:
+        # F-6: Still honor focus_tab_idx when target OS window is already the source window.
+        if focus_tab_idx is not None:
+            switch_to_workspace_session(boss, src_os_wid, session_name, focus_tab_idx=focus_tab_idx)
         return src_os_wid
     if dst_os_wid is not None and dst_os_wid not in boss.os_window_map:
         return None

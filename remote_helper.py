@@ -621,32 +621,35 @@ def dispatch(argv, stdin_text=''):
         sessions = [s for s in raw_sessions if isinstance(s, str) and _SESS_RE.match(s)]
         if not sessions:
             return {'ok': True, 'killed': []}
+        # F-2: Require non-empty valid ws_id AND existing manifest so kill_panes can never
+        # bypass ownership or manifest membership checks by passing ws_id="" or a nonexistent id.
+        if not ws_id or not _ID_RE.match(ws_id):
+            return {'ok': False, 'error': 'missing or invalid ws_id'}
         # E-3a/b/c: Verify owner & manifest membership under lock, then run zmx kill OUTSIDE lock!
-        allowed_sessions = list(sessions)
-        if ws_id:
-            with _workspaces_lock(ws_dir, exclusive=False):
-                p = ws_path(ws_dir, ws_id)
-                if os.path.exists(p):
-                    with open(p, encoding='utf-8') as f:
-                        cur = json.load(f)
-                    cur_owner = _coerce_str(cur.get('owner_client_id'))
-                    if _owner_mismatch(cur_owner, client_id):
-                        return {
-                            'ok': False,
-                            'error': 'taken_over',
-                            'owner_client_id': cur_owner,
-                            'owner_host': _coerce_str(cur.get('owner_host')),
-                        }
-                    manifest_sessions = {
-                        _coerce_str(pn.get('shpool_session'))
-                        for t in (cur.get('tabs') if isinstance(cur.get('tabs'), list) else [])
-                        if isinstance(t, dict)
-                        for pn in (t.get('panes') if isinstance(t.get('panes'), list) else [])
-                        if isinstance(pn, dict)
-                    }
-                    allowed_sessions = [s for s in sessions if s in manifest_sessions]
-                    if not allowed_sessions:
-                        return {'ok': False, 'error': 'requested sessions do not belong to workspace'}
+        with _workspaces_lock(ws_dir, exclusive=False):
+            p = ws_path(ws_dir, ws_id)
+            if not os.path.exists(p):
+                return {'ok': False, 'error': 'not_found'}
+            with open(p, encoding='utf-8') as f:
+                cur = json.load(f)
+            cur_owner = _coerce_str(cur.get('owner_client_id'))
+            if _owner_mismatch(cur_owner, client_id):
+                return {
+                    'ok': False,
+                    'error': 'taken_over',
+                    'owner_client_id': cur_owner,
+                    'owner_host': _coerce_str(cur.get('owner_host')),
+                }
+            manifest_sessions = {
+                _coerce_str(pn.get('shpool_session'))
+                for t in (cur.get('tabs') if isinstance(cur.get('tabs'), list) else [])
+                if isinstance(t, dict)
+                for pn in (t.get('panes') if isinstance(t.get('panes'), list) else [])
+                if isinstance(pn, dict)
+            }
+            allowed_sessions = [s for s in sessions if s in manifest_sessions]
+            if not allowed_sessions:
+                return {'ok': False, 'error': 'requested sessions do not belong to workspace'}
         ok_k, err_k = _zmx_kill(allowed_sessions)
         if not ok_k:
             return {'ok': False, 'killed': [], 'error': err_k}

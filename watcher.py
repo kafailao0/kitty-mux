@@ -11,7 +11,6 @@ Coordinates:
 from __future__ import annotations
 
 from contextlib import suppress
-import json
 import os
 import signal
 import sys
@@ -21,8 +20,9 @@ from typing import Any
 
 from kitty.boss import Boss
 from kitty.constants import config_dir
-from kitty.fast_data_types import add_timer, remove_timer, wakeup_main_loop
+from kitty.fast_data_types import add_timer
 from kitty.notifications import OnlyWhen
+from kitty.utils import log_error
 from kitty.window import Window
 
 _PKG_PARENT = (
@@ -140,8 +140,8 @@ def _hook_notification_manager(boss: Boss) -> None:
         if res is not None:
             with suppress(Exception):
                 if win is not None and not getattr(win, 'is_focused', False):
-                    uv = getattr(win, 'user_vars', None) or {}
-                    agent_st = (uv.get('agent_status') or '').strip()
+                    # F-5: Use shared effective_agent_status (respects SESS_IDLE on remote panes).
+                    agent_st = telemetry.effective_agent_status(win)
                     if agent_st != 'running' and not _in_shpool_attach_grace(win):
                         title = getattr(cmd, 'title', '') or 'Notification'
                         body = getattr(cmd, 'body', '') or ''
@@ -157,16 +157,23 @@ def _sync_local_agent_states(boss: Boss) -> bool:
     changed = False
     for window in boss.all_windows:
         uv = getattr(window, 'user_vars', None) or {}
-        st = (uv.get('agent_status') or '').strip()
-        if st == 'done' and getattr(window, 'is_focused', False):
+        raw_st = (uv.get('agent_status') or '').strip()
+        # F-5: Use shared effective_agent_status so dead remote agents don't clear bells forever.
+        st = telemetry.effective_agent_status(window)
+        if raw_st == 'done' and getattr(window, 'is_focused', False):
             with suppress(Exception):
                 window.set_user_var('agent_status', 'idle')
+                changed = True
+        elif raw_st == 'running' and st == '':
+            # Telemetry confirmed remote/local agent exited -> clear stale 'running' user_var
+            with suppress(Exception):
+                window.set_user_var('agent_status', '')
                 changed = True
         elif _in_shpool_attach_grace(window):
             if getattr(window, 'needs_attention', False) or telemetry.get_notification(window.id) is not None:
                 if _clear_window_stale_alerts(boss, window):
                     changed = True
-            if st in ('done', 'error'):
+            if raw_st in ('done', 'error'):
                 with suppress(Exception):
                     window.set_user_var('agent_status', 'idle')
                     changed = True
@@ -502,43 +509,51 @@ def _cleanup_floating_panels() -> None:
                     os.unlink(p)
 
 
+def _tick_step(label: str, fn: Any) -> Any:
+    try:
+        return fn()
+    except Exception as exc:
+        log_error(f'kitty_mux.watcher tick[{label}] error: {exc}')
+        return None
+
+
 def _periodic_tick(boss: Boss) -> None:
+    """S-4: Per-step error isolation with log_error instead of one blanket suppress."""
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
-    with suppress(Exception):
-        mainthread.drain()
-        ctl_server.reap_closed_waiters(boss)
-        registry.flush_registry_snapshot()
-        shpool_state.sync_tab_bar_filter(boss)
-        ctl_server.sync_servers_for_boss(boss)
-        telemetry.sync_all_tab_bars(boss)
-        hosts = _active_remote_hosts(boss)
-        dirty = False
+    _tick_step('mainthread', mainthread.drain)
+    _tick_step('ctl_waiters', lambda: ctl_server.reap_closed_waiters(boss))
+    _tick_step('registry_snapshot', registry.flush_registry_snapshot)
+    _tick_step('tab_bar_filter', lambda: shpool_state.sync_tab_bar_filter(boss))
+    _tick_step('ctl_servers', lambda: ctl_server.sync_servers_for_boss(boss))
+    _tick_step('tab_bars', lambda: telemetry.sync_all_tab_bars(boss))
+    hosts = _tick_step('active_hosts', lambda: _active_remote_hosts(boss)) or set()
+    dirty = False
 
-        if mux_config.feature_enabled('telemetry', True):
-            telemetry.register_poll_hosts(hosts)
-            if _sync_local_agent_states(boss):
-                dirty = True
-            ver = telemetry.get_telemetry_version()
-            if ver != _LAST_SEEN_TELEMETRY_VERSION:
-                _LAST_SEEN_TELEMETRY_VERSION = ver
-                dirty = True
-
-        if mux_config.feature_enabled('workspaces', True):
-            ws_sync.process_save_tick(boss)
-            ws_sync.process_auto_reattach_tick(boss)
-            if _sync_workspace_owners(boss):
-                dirty = True
-
-        if mux_plugins.dispatch_lifecycle('on_tick', boss, hosts):
+    if mux_config.feature_enabled('telemetry', True):
+        _tick_step('register_poll_hosts', lambda: telemetry.register_poll_hosts(hosts))
+        if _tick_step('sync_agent_states', lambda: _sync_local_agent_states(boss)):
+            dirty = True
+        ver = _tick_step('telemetry_version', telemetry.get_telemetry_version)
+        if ver is not None and ver != _LAST_SEEN_TELEMETRY_VERSION:
+            _LAST_SEEN_TELEMETRY_VERSION = ver
             dirty = True
 
-        pver = mux_plugins.get_dirty_version()
-        if pver != _LAST_SEEN_PLUGIN_DIRTY_VERSION:
-            _LAST_SEEN_PLUGIN_DIRTY_VERSION = pver
+    if mux_config.feature_enabled('workspaces', True):
+        _tick_step('ws_save_tick', lambda: ws_sync.process_save_tick(boss))
+        _tick_step('ws_reattach_tick', lambda: ws_sync.process_auto_reattach_tick(boss))
+        if _tick_step('sync_ws_owners', lambda: _sync_workspace_owners(boss)):
             dirty = True
 
-        if dirty:
-            _mark_all_tab_bars_dirty(boss)
+    if _tick_step('plugin_tick', lambda: mux_plugins.dispatch_lifecycle('on_tick', boss, hosts)):
+        dirty = True
+
+    pver = _tick_step('plugin_dirty_version', mux_plugins.get_dirty_version)
+    if pver is not None and pver != _LAST_SEEN_PLUGIN_DIRTY_VERSION:
+        _LAST_SEEN_PLUGIN_DIRTY_VERSION = pver
+        dirty = True
+
+    if dirty:
+        _tick_step('mark_dirty', lambda: _mark_all_tab_bars_dirty(boss))
 
 
 # --- Kitty Watcher Event Entrypoints ---

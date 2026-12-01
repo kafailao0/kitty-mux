@@ -109,13 +109,18 @@ def _is_origin_allowed(boss: Any, window: Any) -> bool:
 
 
 def _consume_rate_limit(window_id: int | None, *, now: float | None = None) -> bool:
-    """Return True and record timestamp if within per-window & global rate limits (P1-8)."""
+    """Return True and record timestamp if within per-window & global rate limits (P1-8 / F-6)."""
     t = time.monotonic() if now is None else float(now)
     wid = int(window_id) if window_id is not None else -1
     with _RATE_LOCK:
         cutoff = t - GLOBAL_WINDOW_SECS
         while _GLOBAL_OPENS and _GLOBAL_OPENS[0] < cutoff:
             _GLOBAL_OPENS.popleft()
+        # F-6: Prune expired per-window entries so _LAST_OPEN_BY_WIN never grows unboundedly.
+        win_cutoff = t - PER_WINDOW_COOLDOWN_SECS
+        expired = [k for k, ts in _LAST_OPEN_BY_WIN.items() if ts < win_cutoff]
+        for k in expired:
+            del _LAST_OPEN_BY_WIN[k]
         if len(_GLOBAL_OPENS) >= GLOBAL_MAX_OPENS:
             return False
         last_w = _LAST_OPEN_BY_WIN.get(wid)
@@ -143,11 +148,21 @@ def open_url_for_window(boss: Any, window: Any, url: str) -> bool:
     return True
 
 
+def _clear_open_url_var(window: Any) -> None:
+    if window is None:
+        return
+    uv = getattr(window, 'user_vars', None)
+    if isinstance(uv, dict):
+        uv.pop(USER_VAR_NAME, None)
+
+
 def on_set_user_var(boss: Any, window: Any, data: dict[str, Any], *, now: float | None = None) -> bool:
     """Open valid HTTP(S) URLs emitted via OSC 1337 SetUserVar=open_url (with origin + rate guards)."""
     if data.get('key') != USER_VAR_NAME:
         return False
     raw = data.get('value')
+    # F-6: Always clear the one-shot open_url user var after handling so it isn't retained in state/snapshots.
+    _clear_open_url_var(window)
     if not isinstance(raw, str):
         return False
     clean = raw.strip()
