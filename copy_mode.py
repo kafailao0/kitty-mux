@@ -61,7 +61,7 @@ BG_ROSEWATER = _bg(0xF5, 0xE0, 0xDC)
 BG_BLUE = _bg(0x89, 0xB4, 0xFA)
 BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
 
-# Match & selection styles (matching Cloudtop tmux.conf Catppuccin Mocha overrides)
+# Match & selection styles (Catppuccin Mocha palette)
 STYLE_MATCH = f'{RST}{FG_YELLOW}{BG_SURFACE1}'
 STYLE_CUR_MATCH = f'{RST}{FG_CRUST}{BG_YELLOW}{BOLD}'
 STYLE_SELECT = f'{RST}{FG_CRUST}{BG_PEACH}'

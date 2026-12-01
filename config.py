@@ -80,6 +80,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'hosts': {},
         'url_patterns': {},
     },
+    'ssh': {
+        'ssh_bin': '',
+    },
 }
 
 

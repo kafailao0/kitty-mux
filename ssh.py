@@ -34,6 +34,16 @@ import time
 import tty
 from typing import Any
 
+_PKG_PARENT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _PKG_PARENT not in sys.path:
+    sys.path.insert(0, _PKG_PARENT)
+
+from kitty_mux import ssh_util
+from kitty_mux import zmx
+
+# Pop per-window control nonce from environment immediately so child ssh/zmx/shells never inherit it.
+_CTL_NONCE = os.environ.pop('KMUX_CTL_NONCE', '').strip()
+
 # Backoff schedule (seconds); resets to 1s whenever a session stays up >= STABLE_UPTIME_SECS
 BACKOFF_SECS = (1, 2, 3, 5, 8, 10)
 STABLE_UPTIME_SECS = 10.0
@@ -84,57 +94,21 @@ def _find_kitten() -> str:
 
 
 def _find_ssh() -> str:
-    if sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh'):
-        return '/usr/local/bin/ssh'
-    return shutil.which('ssh') or '/usr/bin/ssh'
+    return ssh_util.get_ssh_bin()
 
 
-def _is_local_host(host: str | None) -> bool:
-    return bool(host and host.strip().lower() == 'local')
-
-
-def _find_local_zmx() -> str | None:
-    found = shutil.which('zmx')
-    if found and os.access(found, os.X_OK):
-        return found
-    for cand in (
-        os.path.expanduser('~/.local/bin/zmx'),
-        os.path.expanduser('~/.cargo/bin/zmx'),
-        '/opt/homebrew/bin/zmx',
-        '/usr/local/bin/zmx',
-        '/usr/bin/zmx',
-    ):
-        if os.path.exists(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
+_is_local_host = ssh_util.is_local_host
+_find_local_zmx = zmx.find_local_zmx
 
 
 def _local_zmx_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env['ZMX_NO_DETACH_KEY'] = '1'
+    env = zmx.local_zmx_env()
     env['KMUX_MANAGED'] = '1'
-    if sys.platform.startswith('linux'):
-        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     return env
 
 
 def _parse_zmx_list_names(stdout: str) -> set[str]:
-    names: set[str] = set()
-    for line in stdout.splitlines():
-        s = line.strip()
-        if not s or s.startswith('no sessions found'):
-            continue
-        for tok in s.split():
-            if tok.startswith('name='):
-                val = tok[5:].strip()
-                if val:
-                    names.add(val)
-                break
-        else:
-            first = s.split()[0]
-            if first:
-                names.add(first)
-    return names
+    return set(zmx.parse_zmx_list_detailed(stdout).keys())
 
 
 def _resolve_local_auto_session(zmx_bin: str, prefix: str = 's') -> str:
@@ -168,14 +142,19 @@ def _emit_kitty_user_var(key: str, val: str) -> None:
         sys.stdout.flush()
 
 
+def _emit_ctl_signal(key: str, payload: str) -> None:
+    """Emit an authenticated control signal to Kitty's watcher using the stripped env nonce."""
+    if _CTL_NONCE:
+        _emit_kitty_user_var(key, f'{_CTL_NONCE}:{payload}')
+
+
 def _tag_kitty_remote(host: str, session: str | None) -> None:
-    _emit_kitty_user_var('shpool_host', host)
     if session:
-        _emit_kitty_user_var('shpool_session', session)
+        _emit_ctl_signal('kmux_pane_session', session)
 
 
 def _clear_kitty_remote() -> None:
-    for key in ('shpool_host', 'shpool_session', 'remote_cwd', 'remote_os', 'agent_status'):
+    for key in ('remote_cwd', 'remote_os', 'agent_status'):
         _emit_kitty_user_var(key, '')
 
 
@@ -184,40 +163,19 @@ def _sanitize_host_key(host: str) -> str:
 
 
 def _unlink_dead_cm_sockets() -> list[str]:
-    """Remove only dead/unconnectable ~/.ssh/cm-* Unix sockets; never disturb live masters."""
-    ssh_dir = os.path.expanduser('~/.ssh')
-    removed: list[str] = []
-    if not os.path.isdir(ssh_dir):
-        return removed
-    with suppress(OSError):
-        for entry in os.listdir(ssh_dir):
-            if not entry.startswith('cm-'):
-                continue
-            full = os.path.join(ssh_dir, entry)
-            alive = False
-            try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                    s.settimeout(0.3)
-                    s.connect(full)
-                    alive = True
-            except OSError:
-                alive = False
-            if not alive:
-                with suppress(OSError):
-                    os.unlink(full)
-                    removed.append(entry)
-    return removed
+    return ssh_util.unlink_dead_cm_sockets()
 
 
 def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
     """Clean dead sockets; only issue `ssh -O exit` when forced or if master check hangs."""
+    if not ssh_util.is_valid_host(host):
+        return False
     _unlink_dead_cm_sockets()
 
     if not force:
-        # Probe whether the ControlMaster is responsive without killing a newly-healed one
         try:
             res = subprocess.run(
-                [ssh_bin, '-O', 'check', host],
+                ssh_util.ssh_argv(host, ssh_bin=ssh_bin, options=('-O', 'check')),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -226,19 +184,17 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
             )
             if res.returncode == 0:
                 return False
-            # Not running (non-zero) -> nothing wedged to kill
             return False
         except subprocess.TimeoutExpired:
-            # ControlMaster socket is genuinely wedged; coordinate reset across concurrent panes
             pass
         except Exception:
             return False
 
-    # Serialize resets per host so N reconnecting panes don't kill each other's fresh master
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     key = _sanitize_host_key(host)
     lock_path = os.path.join(STATE_DIR, f'ssh-reset-{key}.lock')
     stamp_path = os.path.join(STATE_DIR, f'ssh-reset-{key}.stamp')
+    exit_argv = ssh_util.ssh_argv(host, ssh_bin=ssh_bin, options=('-O', 'exit'))
     try:
         with open(lock_path, 'a+', encoding='utf-8') as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -251,7 +207,7 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
                         return False
             with suppress(Exception):
                 subprocess.run(
-                    [ssh_bin, '-O', 'exit', host],
+                    exit_argv,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -266,7 +222,7 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
     except OSError:
         with suppress(Exception):
             subprocess.run(
-                [ssh_bin, '-O', 'exit', host],
+                exit_argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -280,14 +236,17 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
 def _resolve_auto_session(ssh_bin: str, host: str, prefix: str = 's') -> str | None:
     """Resolve next free `sN` session name if host is reachable, so reconnects stay on it."""
     try:
+        argv = ssh_util.ssh_argv(
+            host,
+            f'{REMOTE_ZMX} list --short',
+            ssh_bin=ssh_bin,
+            stdin_null=True,
+            disable_tty=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
         res = subprocess.run(
-            [
-                ssh_bin, '-n', '-T',
-                '-o', 'BatchMode=yes',
-                '-o', 'ConnectTimeout=2',
-                host,
-                f'{REMOTE_ZMX} list --short',
-            ],
+            argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -316,9 +275,7 @@ def _build_ssh_cmd(
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
 ) -> list[str]:
-    cmd = [ssh_bin, '-t']
-    if connect_timeout > 0:
-        cmd.append(f'-oConnectTimeout={connect_timeout}')
+    extra_opts: list[str] = []
 
     # Forward host-scoped Kitty ctl Unix socket when running inside Kitty
     ctl_remote_sock = ''
@@ -342,11 +299,17 @@ def _build_ssh_cmd(
                 local_ctl_sock = cands[-1]
         if local_ctl_sock and os.path.exists(local_ctl_sock):
             ctl_remote_sock = f'/tmp/kmux-ctl-{os.getpid()}-{int(time.time())}.sock'
-            cmd.extend(['-o', 'ExitOnForwardFailure=no', '-R', f'{ctl_remote_sock}:{local_ctl_sock}'])
+            extra_opts.extend(['-o', 'ExitOnForwardFailure=no', '-R', f'{ctl_remote_sock}:{local_ctl_sock}'])
     except Exception:
         ctl_remote_sock = ''
 
-    cmd.append(host)
+    cmd = ssh_util.ssh_argv(
+        host,
+        ssh_bin=ssh_bin,
+        force_tty=True,
+        connect_timeout=connect_timeout if connect_timeout > 0 else None,
+        options=extra_opts,
+    )
 
     eff_sess = session or 'main'
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
@@ -574,19 +537,8 @@ def _maybe_wake_host(
 
     if not force:
         # Fast path 1: existing ControlMaster is already alive (zero network I/O)
-        try:
-            res = subprocess.run(
-                [ssh_bin, '-O', 'check', host],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=0.8,
-                check=False,
-            )
-            if res.returncode == 0:
-                return False
-        except Exception:
-            pass
+        if ssh_util.is_control_master_alive(host, timeout=0.8, ssh_bin=ssh_bin):
+            return False
         # Fast path 2: TCP port 22 is already reachable (~5ms on LAN)
         if _tcp_port_open(probe_target, port, timeout=0.4):
             return False
@@ -762,7 +714,7 @@ def _wait_for_retry(
                         )
                         triggered_rc = (res_rc.returncode == 0)
                 if not triggered_rc:
-                    _emit_kitty_user_var('kmux_reconnect_host', host)
+                    _emit_ctl_signal('kmux_reconnect_host', host)
                 # Stay in wait loop so SIGUSR2 wakes this pane (and user can still press Enter/q)
                 deadline = None
                 continue
@@ -938,7 +890,7 @@ def _run_local_loop(
             srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
             if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
                 owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                _emit_kitty_user_var('shpool_taken_over', owner_h)
+                _emit_ctl_signal('shpool_taken_over', owner_h)
                 for _ in range(50):
                     if terminated[0]:
                         break
@@ -1087,7 +1039,7 @@ def run_loop(
                         srv_owner = (data_o.get('owner_client_id') or '').strip() if ok_o else ''
                         if ok_o and data_o.get('exists') and srv_owner and srv_owner != client_id:
                             owner_h = (data_o.get('owner_host') or '').strip() or 'another client'
-                            _emit_kitty_user_var('shpool_taken_over', owner_h)
+                            _emit_ctl_signal('shpool_taken_over', owner_h)
                             # Keep this pane alive briefly so Kitty's watcher replaces the OS window
                             # with the 'Taken over' screen instead of closing the OS window.
                             for _ in range(50):

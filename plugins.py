@@ -148,18 +148,28 @@ def dispatch_lifecycle(hook_name: str, *args: Any, **kwargs: Any) -> bool:
 
 
 def wake_host_panes(boss: Any, host: str) -> int:
-    """Send SIGUSR2 to `ssh.py` panes for `host` that are currently waiting in `_wait_for_retry`."""
+    """Send SIGUSR2 to `ssh.py` panes for `host` that are currently waiting in `_wait_for_retry`.
+
+    Must access `boss` only on Kitty's main thread; if invoked from a background
+    thread (e.g. by an external plugin), marshals execution onto the main thread.
+    """
     if boss is None or not host:
         return 0
-    from . import state as shpool_state
+    if threading.current_thread() is not threading.main_thread():
+        from . import mainthread
+        mainthread.call_on_main(lambda: wake_host_panes(boss, host))
+        return 0
+
+    from . import registry
+    from . import remote_context
 
     state_dir = os.path.expanduser('~/.local/state/kitty')
     woken = 0
-    for w in getattr(boss, 'all_windows', ()):
+    for w in list(getattr(boss, 'all_windows', ()) or ()):
         if getattr(w, 'destroyed', False):
             continue
-        ctx = shpool_state.detect_remote_context(w)
-        ws = shpool_state.get_workspace_for_window(w)
+        ctx = remote_context.detect_remote_context(w)
+        ws = registry.get_workspace_for_window(w)
         w_host = (ws.get('host') if ws else None) or ctx.get('host') or ''
         if w_host != host:
             continue
@@ -183,21 +193,30 @@ def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
 
     Gives external plugins first chance via `on_reconnect_host(boss, host, window)`
     (e.g., to refresh auth / warm a ControlMaster once before waking panes); otherwise
-    resets stale ControlMasters for `host` and wakes all matching panes via SIGUSR2.
+    resets stale ControlMasters for `host` off the main thread and wakes all matching
+    panes on the main thread via `mainthread.run_async`.
     """
+    from . import mainthread
+    from . import ssh_util
+    from . import telemetry
+
     h = (host or '').strip()
     if boss is None or not h:
         return
+    if not ssh_util.is_local_host(h) and not ssh_util.is_valid_host(h):
+        return
     if dispatch_lifecycle('on_reconnect_host', boss, h, window):
         return
-    from . import telemetry
 
-    def _worker() -> None:
-        with suppress(Exception):
-            telemetry.reset_ssh_control_masters({h})
+    def _worker() -> list[str]:
+        return telemetry.reset_ssh_control_masters({h}, include_all_config_hosts=False)
+
+    def _on_done(_res: Any, err: BaseException | None) -> None:
+        if err is not None:
+            _log_error(f'kitty_mux: reconnect reset for {h} failed: {err}')
         wake_host_panes(boss, h)
 
-    threading.Thread(target=_worker, name=f'kitty-mux-reconnect-{h}', daemon=True).start()
+    mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reconnect-{h}')
 
 
 def collect_pills(hook_name: str, ctx: dict[str, Any]) -> list[tuple[int, list[tuple[str, int, bool]], int]]:

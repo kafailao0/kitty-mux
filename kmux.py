@@ -60,11 +60,12 @@ def _find_kitten() -> str:
     return 'kitten'
 
 
-SSH_BIN = (
-    '/usr/local/bin/ssh'
-    if (sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh'))
-    else (shutil.which('ssh') or 'ssh')
-)
+from kitty_mux import manifest as mux_manifest
+from kitty_mux import remote_context as mux_remote_ctx
+from kitty_mux import ssh_util as mux_ssh_util
+from kitty_mux import zmx as mux_zmx
+
+SSH_BIN = mux_ssh_util.SSH_BIN
 KITTEN_BIN = _find_kitten()
 
 RESERVED_SUBCOMMANDS = frozenset({
@@ -300,33 +301,23 @@ def _known_ssh_hosts() -> set[str]:
 
 def reset_control_master(host: str) -> str:
     if shpool_mux.is_local_host(host):
-        return 'local: direct local shpool (no SSH ControlMaster)'
+        return 'local: direct local zmx (no SSH ControlMaster)'
+    try:
+        argv = mux_ssh_util.ssh_argv(host, options=('-O', 'exit'))
+    except ValueError as err:
+        return f'Invalid host: {err}'
     parts: list[str] = []
-    res = subprocess.run([SSH_BIN, '-O', 'exit', host], capture_output=True, text=True, check=False)
-    msg = (res.stderr or res.stdout).strip()
-    if res.returncode == 0:
-        parts.append(f'Closed ControlMaster for {host}' + (f' ({msg})' if msg else ''))
-    else:
-        parts.append(f'No active ControlMaster for {host}' + (f' ({msg})' if msg else ''))
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=4.0, check=False)
+        msg = (res.stderr or res.stdout).strip()
+        if res.returncode == 0:
+            parts.append(f'Closed ControlMaster for {host}' + (f' ({msg})' if msg else ''))
+        else:
+            parts.append(f'No active ControlMaster for {host}' + (f' ({msg})' if msg else ''))
+    except Exception as err:
+        parts.append(f'ControlMaster reset failed for {host}: {err}')
 
-    ssh_dir = os.path.expanduser('~/.ssh')
-    removed: list[str] = []
-    if os.path.isdir(ssh_dir):
-        for name in os.listdir(ssh_dir):
-            if name.startswith('cm-'):
-                full = os.path.join(ssh_dir, name)
-                alive = False
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                        s.settimeout(0.3)
-                        s.connect(full)
-                        alive = True
-                except OSError:
-                    alive = False
-                if not alive:
-                    with suppress(OSError):
-                        os.unlink(full)
-                        removed.append(name)
+    removed = mux_ssh_util.unlink_dead_cm_sockets()
     if removed:
         parts.append(f'Removed {len(removed)} stale socket(s)')
     return '; '.join(parts)
@@ -712,9 +703,18 @@ def query_host_tree(
             is_placeholder = False
             for w in t_wins:
                 uv = w.get('user_vars') or {}
-                h = (uv.get('shpool_host') or '').strip()
-                wid = (uv.get('shpool_ws_id') or '').strip()
-                wname = (uv.get('shpool_ws_name') or '').strip()
+                ident = mux_remote_ctx.extract_identity_from_cmdline(w.get('cmdline') or []) or {}
+                h = (ident.get('host') or '').strip()
+                wid = (ident.get('ws_id') or '').strip()
+                wname = (ident.get('ws_name') or '').strip()
+                if not wname and wid:
+                    cand_wname = (uv.get('shpool_ws_name') or '').strip()
+                    if cand_wname and not mux_manifest.has_control_chars(cand_wname):
+                        wname = cand_wname
+                if wid and not mux_manifest.WS_ID_RE.match(wid):
+                    wid = ''
+                if h and not mux_ssh_util.is_local_host(h) and not mux_ssh_util.is_valid_host(h):
+                    h = ''
                 rcwd = (uv.get('remote_cwd') or '').strip()
                 ros = (uv.get('remote_os') or '').strip().lower()
                 if h and ros and not host_os.get(h):
@@ -725,7 +725,7 @@ def query_host_tree(
                     found_ws_name = found_ws_name or wname or wid
                 if rcwd and not found_cwd:
                     found_cwd = rcwd
-                if uv.get('shpool_reattach_placeholder') == '1':
+                if ident.get('is_placeholder'):
                     is_placeholder = True
 
             if found_host and found_ws_id:
@@ -1083,14 +1083,18 @@ def cmd_install_ctl(host: str) -> None:
         'os.chmod(os.path.join(sdir, "SKILL.md.tmp"), 0o644), '
         'os.replace(os.path.join(sdir, "SKILL.md.tmp"), os.path.join(sdir, "SKILL.md"))) if sb else None'
     )
-    res = subprocess.run(
-        [
-            SSH_BIN,
-            '-T',
-            '-o', 'ConnectTimeout=10',
+    try:
+        ssh_cmd = mux_ssh_util.ssh_argv(
             host,
             f'python3 -c {shlex.quote(remote_py)}',
-        ],
+            disable_tty=True,
+            connect_timeout=10,
+        )
+    except ValueError as err:
+        print(f'Invalid host {host!r}: {err}', file=sys.stderr)
+        sys.exit(1)
+    res = subprocess.run(
+        ssh_cmd,
         input=payload,
         capture_output=True,
         check=False,
@@ -1106,11 +1110,16 @@ def cmd_install_ctl(host: str) -> None:
 
 def cmd_status(host: str) -> None:
     if shpool_mux.is_local_host(host):
-        shpool_bin = shpool_mux.find_local_shpool()
-        print(f'Local shpool: {shpool_bin or "not found"}')
+        zmx_bin = mux_zmx.find_local_zmx()
+        print(f'Local zmx: {zmx_bin or "not found"}')
         cmd_ls(host)
         return
-    cm = subprocess.run([SSH_BIN, '-O', 'check', host], capture_output=True, text=True, check=False)
+    try:
+        cm_argv = mux_ssh_util.ssh_argv(host, options=('-O', 'check'))
+    except ValueError as err:
+        print(f'Invalid host {host!r}: {err}', file=sys.stderr)
+        sys.exit(1)
+    cm = subprocess.run(cm_argv, capture_output=True, text=True, timeout=4.0, check=False)
     cm_msg = (cm.stderr or cm.stdout).strip() or ('running' if cm.returncode == 0 else 'not running')
     print(f'SSH ControlMaster ({host}): {cm_msg}')
     cmd_ls(host)

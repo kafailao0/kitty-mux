@@ -75,11 +75,12 @@ def notify_window_closed(window: Any) -> None:
 def _window_host(window: Any) -> str:
     if window is None or getattr(window, 'destroyed', False):
         return ''
-    uv = getattr(window, 'user_vars', None) or {}
-    h = (uv.get('shpool_host') or uv.get('kmux_ctl_host') or '').strip()
-    if h:
-        return h
-    ctx = shpool_state.detect_remote_context(window)
+    from . import registry
+    from . import remote_context
+    ident = registry.resolve_pane_identity(window)
+    if ident and ident.get('host'):
+        return str(ident['host']).strip()
+    ctx = remote_context.detect_remote_context(window)
     return (ctx.get('host') or '').strip()
 
 
@@ -218,13 +219,13 @@ def _build_remote_exec_cmd(
     script = '; '.join(parts)
     if shpool_state.is_local_host(host):
         return ['bash', '-lc', script]
-    return [
-        shpool_state.SSH_BIN,
-        '-t',
-        '-o', 'ConnectTimeout=10',
+    from . import ssh_util
+    return ssh_util.ssh_argv(
         host,
         f'bash -lc {shlex.quote(script)}',
-    ]
+        force_tty=True,
+        connect_timeout=10,
+    )
 
 
 def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
@@ -295,17 +296,20 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         return {'ok': True, 'closed_window_id': wid}
 
     if op == 'set_var':
+        from . import registry
         key = str(req.get('key') or '').strip()
         val = str(req.get('value') or '')
         target = str(req.get('target') or caller_sess or '').strip()
         if not key:
             return {'ok': False, 'error': 'missing key'}
+        if key not in registry.ALLOWED_CTL_SET_VAR_KEYS:
+            return {'ok': False, 'error': f'key {key!r} is not writable via set_var'}
         if not target:
             return {'ok': False, 'error': 'missing target session or window id'}
         ctx = None
         for cand_tm, cand_t, cand_w in _find_host_windows(boss, bound_host):
-            uv_c = getattr(cand_w, 'user_vars', None) or {}
-            if target in ((uv_c.get('shpool_session') or '').strip(), str(cand_w.id)):
+            ident_c = registry.resolve_pane_identity(cand_w) or {}
+            if target in ((ident_c.get('session') or '').strip(), str(cand_w.id)):
                 ctx = (cand_tm, cand_t, cand_w)
                 break
         if ctx is None:

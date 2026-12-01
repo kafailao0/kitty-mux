@@ -35,12 +35,17 @@ if _PKG_PARENT not in sys.path:
 
 from kitty_mux import config as mux_config
 from kitty_mux import ctl_server
+from kitty_mux import mainthread
+from kitty_mux import manifest
 from kitty_mux import mux as shpool_mux
 from kitty_mux import open_url as mux_open_url
 from kitty_mux import plugins as mux_plugins
+from kitty_mux import registry
 from kitty_mux import session_prefill as mux_session_prefill
+from kitty_mux import ssh_util
 from kitty_mux import state as shpool_state
 from kitty_mux import telemetry
+from kitty_mux import zmx
 
 _REFRESH_INTERVAL_SECONDS = 2.0
 _WORKSPACE_SAVE_DEBOUNCE_SECONDS = 1.5
@@ -239,28 +244,10 @@ def _flush_workspace_save(boss: Boss, os_wid: int, session_name: str) -> None:
     host = meta['host']
     ws_id = meta['ws_id']
     client_id = meta['client_id']
-    done = threading.Event()
-    res_box: dict[str, Any] = {}
 
-    def _worker() -> None:
-        try:
-            ok, data, err = shpool_mux.save_workspace(host, ws_data, client_id)
-            res_box['ok'] = ok
-            res_box['data'] = data
-            res_box['err'] = err
-        finally:
-            done.set()
-            with suppress(Exception):
-                wakeup_main_loop()
-
-    def _poll(tid: int | None) -> None:
-        if not done.is_set():
-            return
-        if tid is not None:
-            with suppress(Exception):
-                remove_timer(tid)
-        data = res_box.get('data') or {}
-        if data.get('error') == 'taken_over':
+    def _on_save_done(res: Any, _exc: BaseException | None) -> None:
+        ok, data, _err = res if isinstance(res, tuple) and len(res) == 3 else (False, {}, '')
+        if isinstance(data, dict) and data.get('error') == 'taken_over':
             new_owner = data.get('owner_host') or 'another client'
             shpool_mux.transition_os_window_to_taken_over(
                 boss,
@@ -272,37 +259,26 @@ def _flush_workspace_save(boss: Boss, os_wid: int, session_name: str) -> None:
                 shpool_state,
             )
             _mark_all_tab_bars_dirty(boss)
-        elif res_box.get('ok') and data.get('name'):
+        elif ok and isinstance(data, dict) and data.get('name'):
             if shpool_state.update_os_window_workspace_name(os_wid, data['name'], session_name=session_name):
                 _mark_all_tab_bars_dirty(boss)
 
-    add_timer(_poll, 0.1, True)
-    threading.Thread(target=_worker, name=f'kitty-mux-ws-save-{ws_id}', daemon=True).start()
+    mainthread.run_async(
+        lambda: shpool_mux.save_workspace(host, ws_data, client_id),
+        _on_save_done,
+        name=f'kitty-mux-ws-save-{ws_id}',
+    )
 
 
 def _reattach_workspace_in_place(boss: Boss, os_wid: int, host: str, ws_id: str) -> None:
-    done = threading.Event()
-    res_box: dict[str, Any] = {}
+    if not registry.mark_attaching(host, ws_id):
+        return
     cid, ohost = shpool_mux.get_client_identity()
     sname = shpool_state.make_kitty_session_name(host, ws_id)
 
-    def _worker() -> None:
-        try:
-            ws_data, err = shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost)
-            res_box['ws_data'] = ws_data
-            res_box['err'] = err
-        finally:
-            done.set()
-            with suppress(Exception):
-                wakeup_main_loop()
-
-    def _poll(tid: int | None) -> None:
-        if not done.is_set():
-            return
-        if tid is not None:
-            with suppress(Exception):
-                remove_timer(tid)
-        ws_data = res_box.get('ws_data')
+    def _on_reattach_done(res: Any, exc: BaseException | None) -> None:
+        registry.clear_attaching(host, ws_id)
+        ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
         if ws_data is not None:
             _WS_LAST_SAVED_SIG.pop((os_wid, sname), None)
             shpool_mux.rebuild_workspace_in_os_window(
@@ -315,18 +291,21 @@ def _reattach_workspace_in_place(boss: Boss, os_wid: int, host: str, ws_id: str)
                 owner_host=ohost,
             )
             _mark_all_tab_bars_dirty(boss)
-        elif res_box.get('err'):
+        elif err:
             target = boss.active_window
             if target is not None:
                 with suppress(Exception):
                     nc = boss.notification_manager.create_notification_cmd()
                     nc.title = f'Reconnect failed ({host})'
-                    nc.body = str(res_box['err'])
+                    nc.body = str(err)
                     nc.only_when = OnlyWhen.always
                     boss.notification_manager.notify_with_command(nc, target.id)
 
-    add_timer(_poll, 0.05, True)
-    threading.Thread(target=_worker, name=f'kitty-mux-ws-reattach-{ws_id}', daemon=True).start()
+    mainthread.run_async(
+        lambda: shpool_mux.claim_workspace(host, ws_id, client_id=cid, owner_host=ohost),
+        _on_reattach_done,
+        name=f'kitty-mux-ws-reattach-{ws_id}',
+    )
 
 
 def _auto_reattach_saved_workspaces(boss: Boss) -> None:
@@ -349,33 +328,21 @@ def _auto_reattach_saved_workspaces(boss: Boss) -> None:
             continue
         if shpool_state.find_workspace(host, ws_id) is not None:
             continue
-        done = threading.Event()
-        res_box: dict[str, Any] = {}
+        if not registry.mark_attaching(host, ws_id):
+            continue
 
-        def _worker(h: str = host, w: str = ws_id, d: threading.Event = done, box: dict[str, Any] = res_box) -> None:
-            try:
-                ws_data, err = shpool_mux.claim_workspace(h, w, client_id=cid, owner_host=ohost)
-                box['ws_data'] = ws_data
-                box['err'] = err
-            finally:
-                d.set()
-                with suppress(Exception):
-                    wakeup_main_loop()
-
-        def _poll(
-            tid: int | None,
+        def _on_done(
+            res: Any,
+            exc: BaseException | None,
             h: str = host,
+            w: str = ws_id,
             gkey: Any = group_key,
-            d: threading.Event = done,
-            box: dict[str, Any] = res_box,
         ) -> None:
-            if not d.is_set():
-                return
-            if tid is not None:
-                with suppress(Exception):
-                    remove_timer(tid)
-            ws_data = box.get('ws_data')
+            registry.clear_attaching(h, w)
+            ws_data, _err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
             if ws_data is not None:
+                if shpool_state.find_workspace(h, w) is not None:
+                    return
                 target_wid = group_to_os_wid.get(gkey) if gkey is not None else None
                 if target_wid is not None and target_wid in boss.os_window_map:
                     shpool_mux.open_workspace_in_os_window(
@@ -389,8 +356,11 @@ def _auto_reattach_saved_workspaces(boss: Boss) -> None:
                         group_to_os_wid[gkey] = new_wid
                 _mark_all_tab_bars_dirty(boss)
 
-        add_timer(_poll, 0.1, True)
-        threading.Thread(target=_worker, name=f'kitty-mux-autoreattach-{ws_id}', daemon=True).start()
+        mainthread.run_async(
+            lambda h=host, w=ws_id: shpool_mux.claim_workspace(h, w, client_id=cid, owner_host=ohost),
+            _on_done,
+            name=f'kitty-mux-autoreattach-{ws_id}',
+        )
 
 
 def _fallback_poll_host_owners(host: str) -> None:
@@ -432,12 +402,14 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
             for w in getattr(t, 'windows', ()):
                 if getattr(w, 'destroyed', False):
                     continue
-                uv = getattr(w, 'user_vars', None) or {}
-                h = (uv.get('shpool_host') or '').strip()
-                wid = (uv.get('shpool_ws_id') or '').strip()
-                wname = (uv.get('shpool_ws_name') or '').strip()
+                ident = registry.resolve_pane_identity(w)
+                if not ident:
+                    continue
+                h = (ident.get('host') or '').strip()
+                wid = (ident.get('ws_id') or '').strip()
                 if not (h and wid):
                     continue
+                wname = (ident.get('ws_name') or '').strip()
                 key = (h, wid)
                 grp = groups.setdefault(
                     key,
@@ -445,12 +417,12 @@ def _recover_unregistered_workspaces(boss: Boss) -> bool:
                 )
                 if wname:
                     grp['ws_name'] = wname
-                if uv.get('shpool_reattach_placeholder') == '1':
+                if ident.get('is_placeholder'):
                     grp['is_placeholder'] = True
-                sess = (uv.get('shpool_session') or '').strip()
-                if sess.startswith((f'kmux_{wid}_p', f'ws_{wid}_p')):
-                    with suppress(ValueError):
-                        grp['max_seq'] = max(grp['max_seq'], int(sess.rsplit('_p', 1)[1]))
+                sess = (ident.get('session') or '').strip()
+                parsed_pty = zmx.parse_pty_name(sess)
+                if parsed_pty is not None and parsed_pty[0] == wid:
+                    grp['max_seq'] = max(grp['max_seq'], parsed_pty[1])
                 grp['windows'].append(w)
 
         for (found_host, found_ws_id), grp in groups.items():
@@ -553,6 +525,7 @@ def _cleanup_floating_panels() -> None:
 def _periodic_tick(boss: Boss) -> None:
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
     with suppress(Exception):
+        mainthread.drain()
         shpool_state.sync_tab_bar_filter(boss)
         ctl_server.sync_servers_for_boss(boss)
         telemetry.sync_all_tab_bars(boss)
@@ -659,17 +632,46 @@ def on_cmd_startstop(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     key = data.get('key')
     val = data.get('value')
+    uv_w = getattr(window, 'user_vars', None)
+
+    # P0-2b: Never allow terminal output (OSC 1337) to overwrite reserved identity vars.
+    if key in registry.RESERVED_IDENTITY_VARS:
+        registry.sanitize_reserved_user_var(window, key)
+        return
 
     if mux_config.feature_enabled('open_url', True) and key == mux_open_url.USER_VAR_NAME:
         mux_open_url.on_set_user_var(boss, window, data)
         return
 
-    if key == 'kmux_reconnect_host' and isinstance(val, str) and val.strip():
-        target_host = val.strip()
-        uv_w = getattr(window, 'user_vars', None)
+    # P0-2a: Privileged helper control signals require per-window KMUX_CTL_NONCE.
+    if key == 'kmux_reconnect_host':
         if isinstance(uv_w, dict):
             uv_w.pop('kmux_reconnect_host', None)
-        mux_plugins.trigger_reconnect_host(boss, target_host, window)
+        if isinstance(val, str):
+            rec, payload = registry.verify_control_nonce(getattr(window, 'id', None), val, require_placeholder=False)
+            if rec is not None:
+                target_host = (rec.get('host') or payload or '').strip()
+                if target_host and (ssh_util.is_local_host(target_host) or ssh_util.is_valid_host(target_host)):
+                    mux_plugins.trigger_reconnect_host(boss, target_host, window)
+        return
+
+    if key == 'kmux_pane_session':
+        if isinstance(uv_w, dict):
+            uv_w.pop('kmux_pane_session', None)
+        if isinstance(val, str):
+            rec, payload = registry.verify_control_nonce(getattr(window, 'id', None), val, require_placeholder=False)
+            if rec is not None and payload and zmx.is_valid_session_name(payload):
+                wid = getattr(window, 'id', None)
+                if wid is not None:
+                    registry.update_pane_workspace(
+                        wid,
+                        ws_id=rec.get('ws_id') or '',
+                        host=rec.get('host') or '',
+                        session=payload.strip(),
+                    )
+                    if isinstance(uv_w, dict):
+                        uv_w['shpool_session'] = payload.strip()
+                    _mark_all_tab_bars_dirty(boss)
         return
 
     if mux_config.feature_enabled('session_prefill', True):
@@ -677,47 +679,50 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             mux_session_prefill.on_set_user_var(boss, window, data)
 
     if mux_config.feature_enabled('workspaces', True):
-        if key == 'shpool_reattach' and isinstance(val, str) and val.startswith('reconnect:'):
-            parts = val.split(':', 3)
-            if len(parts) == 4:
-                _tag, raw_wid, host, ws_id = parts
-                os_wid = int(raw_wid) if raw_wid.isdigit() else (_os_window_id_for_window(window) or 0)
-                if os_wid and host and ws_id:
-                    _reattach_workspace_in_place(boss, os_wid, host, ws_id)
-            return
-
-        if key == 'shpool_taken_over' and isinstance(val, str) and val.strip():
-            os_wid = _os_window_id_for_window(window)
-            meta = shpool_state.get_workspace_for_window(window)
-            if os_wid is not None and meta and not meta.get('detached'):
-                shpool_mux.transition_os_window_to_taken_over(
-                    boss,
-                    os_wid,
-                    meta['host'],
-                    meta['ws_id'],
-                    meta.get('ws_name') or meta['ws_id'],
-                    val.strip(),
-                    shpool_state,
+        if key == 'shpool_reattach':
+            if isinstance(uv_w, dict):
+                uv_w.pop('shpool_reattach', None)
+            if isinstance(val, str):
+                rec, payload = registry.verify_control_nonce(
+                    getattr(window, 'id', None), val, require_placeholder=True
                 )
-                _mark_all_tab_bars_dirty(boss)
+                if rec is not None and payload == 'reconnect':
+                    os_wid = _os_window_id_for_window(window) or 0
+                    host = (rec.get('host') or '').strip()
+                    ws_id = (rec.get('ws_id') or '').strip()
+                    if os_wid and host and ws_id:
+                        _reattach_workspace_in_place(boss, os_wid, host, ws_id)
             return
 
-        if key in ('shpool_host', 'shpool_session', 'remote_cwd', 'tab_name', 'shpool_ws_id', 'shpool_ws_name'):
+        if key == 'shpool_taken_over':
+            if isinstance(uv_w, dict):
+                uv_w.pop('shpool_taken_over', None)
+            if isinstance(val, str):
+                rec, payload = registry.verify_control_nonce(
+                    getattr(window, 'id', None), val, require_placeholder=False
+                )
+                if rec is not None and payload.strip():
+                    os_wid = _os_window_id_for_window(window)
+                    meta = shpool_state.get_workspace_for_window(window)
+                    if os_wid is not None and meta and not meta.get('detached'):
+                        clean_owner = ''.join(
+                            ch for ch in payload.strip() if not manifest.has_control_chars(ch)
+                        ) or 'another client'
+                        shpool_mux.transition_os_window_to_taken_over(
+                            boss,
+                            os_wid,
+                            meta['host'],
+                            meta['ws_id'],
+                            meta.get('ws_name') or meta['ws_id'],
+                            clean_owner,
+                            shpool_state,
+                        )
+                        _mark_all_tab_bars_dirty(boss)
+            return
+
+        if key in ('remote_cwd', 'tab_name', 'pin_icon'):
             schedule_workspace_save(boss, _os_window_id_for_window(window), shpool_state.window_session_name(window) or None)
             _mark_all_tab_bars_dirty(boss)
-
-    if key == 'shpool_host' and isinstance(val, str) and val.strip():
-        h = val.strip()
-        ws_meta = shpool_state.get_workspace_for_window(window)
-        if (
-            mux_config.feature_enabled('telemetry', True)
-            and not telemetry.is_local_host(h)
-            and not (ws_meta and telemetry.is_local_host(ws_meta.get('host')))
-        ):
-            telemetry.register_poll_hosts(_active_remote_hosts(boss) | {h})
-            telemetry.request_telemetry_poll()
-        _mark_all_tab_bars_dirty(boss)
-        return
 
     if key == 'agent_status' and isinstance(val, str):
         status = val.strip()
@@ -781,6 +786,12 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    # Capture workspace metadata BEFORE unregistering pane identity
+    os_wid = _os_window_id_for_window(window)
+    meta = shpool_state.get_workspace_for_window(window) if mux_config.feature_enabled('workspaces', True) else None
+    was_placeholder = registry.is_placeholder_window(window)
+    registry.unregister_pane(getattr(window, 'id', None))
+
     with suppress(Exception):
         ctl_server.notify_window_closed(window)
     if telemetry.clear_notification(window.id):
@@ -796,11 +807,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
     if not mux_config.feature_enabled('workspaces', True):
         return
-    os_wid = _os_window_id_for_window(window)
-    if os_wid is None:
-        return
-    meta = shpool_state.get_workspace_for_window(window)
-    if not meta:
+    if os_wid is None or not meta:
         return
     sname = meta.get('session_name') or shpool_state.make_kitty_session_name(meta['host'], meta['ws_id'])
     if meta.get('detached') or meta.get('detaching'):
@@ -808,8 +815,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             shpool_state.unregister_os_window_workspace(os_wid, sname)
         return
 
-    uv = getattr(window, 'user_vars', None) or {}
-    if uv.get('shpool_reattach_placeholder') == '1':
+    if was_placeholder:
         if os_wid not in boss.os_window_map:
             shpool_state.unregister_os_window_workspace(os_wid, sname)
         return

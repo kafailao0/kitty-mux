@@ -611,19 +611,20 @@ def _probe_remote_os_async(host: str) -> None:
         _REMOTE_OS_INFLIGHT.add(host)
 
     def _worker() -> None:
+        from kitty_mux import ssh_util
         os_id = ''
         try:
+            argv = ssh_util.ssh_argv(
+                host,
+                'sh -c \'os_id=""; [ -r /etc/os-release ] && os_id=$(awk -F= "/^ID=/{gsub(/[^a-zA-Z0-9._-]/, \\"\\", \\$2); print tolower(\\$2); exit}" /etc/os-release 2>/dev/null); [ -z "$os_id" ] && os_id=$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]"); printf "%s\\n" "$os_id"\'',
+                stdin_null=True,
+                disable_tty=True,
+                control_master_no=True,
+                batch_mode=True,
+                connect_timeout=2,
+            )
             res = subprocess.run(
-                [
-                    telemetry.SSH_BIN,
-                    '-n',
-                    '-T',
-                    '-o', 'ControlMaster=no',
-                    '-o', 'BatchMode=yes',
-                    '-o', 'ConnectTimeout=2',
-                    host,
-                    'sh -c \'os_id=""; [ -r /etc/os-release ] && os_id=$(awk -F= "/^ID=/{gsub(/[^a-zA-Z0-9._-]/, \\"\\", \\$2); print tolower(\\$2); exit}" /etc/os-release 2>/dev/null); [ -z "$os_id" ] && os_id=$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]"); printf "%s\\n" "$os_id"\'',
-                ],
+                argv,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -688,18 +689,19 @@ def _probe_remote_session_cwds_async(host: str) -> None:
             'fi'
             '\''
         )
+        from kitty_mux import ssh_util
         try:
+            argv = ssh_util.ssh_argv(
+                host,
+                probe_cmd,
+                stdin_null=True,
+                disable_tty=True,
+                control_master_no=True,
+                batch_mode=True,
+                connect_timeout=2,
+            )
             res = subprocess.run(
-                [
-                    telemetry.SSH_BIN,
-                    '-n',
-                    '-T',
-                    '-o', 'ControlMaster=no',
-                    '-o', 'BatchMode=yes',
-                    '-o', 'ConnectTimeout=2',
-                    host,
-                    probe_cmd,
-                ],
+                argv,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,

@@ -346,17 +346,27 @@ def _launch_remote_shpool(
     ws_name: str | None = None,
     client_id: str | None = None,
 ) -> None:
-    if host:
-        with suppress(Exception):
-            from kitty_mux import ctl_server
-            ctl_server.ensure_host_server(boss, host)
+    from kitty_mux import registry, ssh_util, zmx
+
+    valid_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(host) else ssh_util.validate_host(host)
+    valid_sess = zmx.validate_session_name(session)
+    with suppress(Exception):
+        from kitty_mux import ctl_server
+        ctl_server.ensure_host_server(boss, valid_host)
+    nonce = registry.issue_control_nonce(
+        host=valid_host,
+        ws_id=ws_id or '',
+        session=valid_sess,
+        is_placeholder=False,
+    )
     launch_args: list[str] = [
         f'--type={launch_type}',
-        f'--var=shpool_host={host}',
-        f'--var=shpool_session={session}',
+        f'--env=KMUX_CTL_NONCE={nonce}',
+        f'--var=shpool_host={valid_host}',
+        f'--var=shpool_session={valid_sess}',
     ]
     if ws_id:
-        sname = shpool_state.make_kitty_session_name(host, ws_id)
+        sname = shpool_state.make_kitty_session_name(valid_host, ws_id)
         launch_args.append(f'--add-to-session={sname}')
         launch_args.append(f'--var=shpool_ws_id={ws_id}')
     if ws_name:
@@ -365,20 +375,37 @@ def _launch_remote_shpool(
         launch_args.append(f'--var=remote_cwd={cwd}')
     if location:
         launch_args.append(f'--location={location}')
-    launch_args.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--session', session])
+    launch_args.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--session', valid_sess])
     if ws_id:
         launch_args.extend(['--ws-id', ws_id])
     if client_id:
         launch_args.extend(['--client-id', client_id])
     if cwd:
         launch_args.extend(['--dir', cwd])
-    launch_args.append(host)
-    new_win = boss.launch(*launch_args)
-    if ws_id and new_win is not None:
-        sname = shpool_state.make_kitty_session_name(host, ws_id)
-        if (getattr(new_win, 'created_in_session_name', None) or '') != sname:
-            with suppress(Exception):
-                new_win.created_in_session_name = sname
+    launch_args.extend(['--', valid_host])
+    try:
+        from kitty.launch import launch as kitty_launch, parse_launch_args
+        l_opts, l_args = parse_launch_args(launch_args)
+        new_win = kitty_launch(boss, l_opts, l_args)
+    except Exception:
+        new_win = boss.launch(*launch_args)
+    if new_win is not None:
+        wid = getattr(new_win, 'id', None)
+        if wid is not None:
+            registry.register_pane(
+                wid,
+                host=valid_host,
+                session=valid_sess,
+                ws_id=ws_id or '',
+                ws_name=ws_name or '',
+                is_placeholder=False,
+                nonce=nonce,
+            )
+        if ws_id:
+            sname = shpool_state.make_kitty_session_name(valid_host, ws_id)
+            if (getattr(new_win, 'created_in_session_name', None) or '') != sname:
+                with suppress(Exception):
+                    new_win.created_in_session_name = sname
 
 
 def _notify(boss: Boss, target_window_id: int, title: str, body: str) -> None:
@@ -1204,17 +1231,18 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
             f'{eff_cmd}'
         )
+        from kitty_mux import ssh_util
         with suppress(Exception):
+            ssh_cmd = ssh_util.ssh_argv(
+                host,
+                remote_script,
+                stdin_null=True,
+                disable_tty=True,
+                batch_mode=True,
+                connect_timeout=4,
+            )
             subprocess.Popen(
-                [
-                    shpool_state.SSH_BIN,
-                    '-n',
-                    '-T',
-                    '-o', 'ConnectTimeout=4',
-                    '-o', 'BatchMode=yes',
-                    host,
-                    remote_script,
-                ],
+                ssh_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1223,16 +1251,18 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         return
 
     if action == 'popup_shell':
+        from kitty_mux import registry, ssh_util
         ctx = telemetry.detect_remote_context(window)
-        if not ctx['host'] or telemetry.is_local_host(ctx['host']):
+        if not ctx['host'] or telemetry.is_local_host(ctx['host']) or not ssh_util.is_valid_host(ctx['host']):
             boss.launch('--type=overlay', '--cwd=current')
             return
-        host = ctx['host']
+        host = ssh_util.validate_host(ctx['host'])
         cwd = ctx['cwd']
-        launch_args = ['--type=overlay', PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--auto']
+        nonce = registry.issue_control_nonce(host=host, is_placeholder=False)
+        launch_args = ['--type=overlay', f'--env=KMUX_CTL_NONCE={nonce}', PYTHON_BIN, SHPOOL_SSH_SCRIPT, '--auto']
         if cwd:
             launch_args.extend(['--dir', cwd])
-        launch_args.append(host)
+        launch_args.extend(['--', host])
         boss.launch(*launch_args)
         return
 
@@ -1776,6 +1806,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         return
 
     if action == 'attach_workspace':
+        from kitty_mux import mainthread, registry
         if len(args) < 4:
             return
         ws_host, ws_id = args[2], args[3]
@@ -1785,118 +1816,91 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
             existing_wid, existing_sname = found
             existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
             if existing_meta and existing_meta.get('detached'):
-                done = threading.Event()
-                res_box: dict[str, Any] = {}
+                if not registry.mark_attaching(ws_host, ws_id):
+                    return
                 cid, ohost = shpool_mux.get_client_identity()
 
-                def _w_re() -> None:
-                    try:
-                        ws_d, err = shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost)
-                        res_box['ws_data'] = ws_d
-                        res_box['err'] = err
-                    finally:
-                        done.set()
-                        with suppress(Exception):
-                            wakeup_main_loop()
-
-                def _p_re(tid: int | None) -> None:
-                    if not done.is_set():
-                        return
-                    if tid is not None:
-                        with suppress(Exception):
-                            remove_timer(tid)
-                    if res_box.get('ws_data') is not None:
+                def _on_reattach(res: Any, err: BaseException | None) -> None:
+                    registry.clear_attaching(ws_host, ws_id)
+                    ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+                    if ws_d is not None:
                         shpool_mux.rebuild_workspace_in_os_window(
-                            boss, existing_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                            boss, existing_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                         )
-                    elif res_box.get('err'):
-                        _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(res_box['err']))
+                    elif claim_err:
+                        _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
 
-                add_timer(_p_re, 0.05, True)
-                threading.Thread(target=_w_re, name=f'kitty-mux-attach-{ws_id}', daemon=True).start()
+                mainthread.run_async(
+                    lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+                    _on_reattach,
+                    name=f'kitty-mux-attach-{ws_id}',
+                )
             else:
                 shpool_mux.switch_to_workspace_session(boss, existing_wid, existing_sname)
             return
 
-        done = threading.Event()
-        res_box = {}
+        if not registry.mark_attaching(ws_host, ws_id):
+            return
         cid, ohost = shpool_mux.get_client_identity()
 
-        def _w_att() -> None:
-            try:
-                ws_d, err = shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost)
-                res_box['ws_data'] = ws_d
-                res_box['err'] = err
-            finally:
-                done.set()
-                with suppress(Exception):
-                    wakeup_main_loop()
-
-        def _p_att(tid: int | None) -> None:
-            if not done.is_set():
-                return
-            if tid is not None:
-                with suppress(Exception):
-                    remove_timer(tid)
-            if res_box.get('ws_data') is not None:
+        def _on_attach(res: Any, err: BaseException | None) -> None:
+            registry.clear_attaching(ws_host, ws_id)
+            ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+            if ws_d is not None:
+                # Re-check in case another attach completed first
+                already = shpool_state.find_workspace(ws_host, ws_id)
+                if already is not None and already[0] in boss.os_window_map:
+                    shpool_mux.switch_to_workspace_session(boss, already[0], already[1])
+                    return
                 if target_wid is not None and target_wid in boss.os_window_map:
                     shpool_mux.open_workspace_in_os_window(
-                        boss, target_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                        boss, target_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                     )
                 else:
                     shpool_mux.open_workspace_in_new_os_window(
-                        boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                        boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                     )
-            elif res_box.get('err'):
-                _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(res_box['err']))
+            elif claim_err:
+                _notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
 
-        add_timer(_p_att, 0.05, True)
-        threading.Thread(target=_w_att, name=f'kitty-mux-attach-{ws_id}', daemon=True).start()
+        mainthread.run_async(
+            lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+            _on_attach,
+            name=f'kitty-mux-attach-{ws_id}',
+        )
         return
 
     if action == 'new_workspace':
+        from kitty_mux import mainthread
         if len(args) < 3:
             return
         ws_host = args[2]
         ws_name = args[3] if len(args) > 3 and args[3].strip() else 'main'
         init_cwd = args[4] if len(args) > 4 else ''
         target_wid = _resolve_target_os_wid(args[5] if len(args) > 5 else 'current')
-        done = threading.Event()
-        res_box = {}
         cid, ohost = shpool_mux.get_client_identity()
 
-        def _w_new() -> None:
-            try:
-                ws_d, err = shpool_mux.create_workspace(
-                    ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd
-                )
-                res_box['ws_data'] = ws_d
-                res_box['err'] = err
-            finally:
-                done.set()
-                with suppress(Exception):
-                    wakeup_main_loop()
-
-        def _p_new(tid: int | None) -> None:
-            if not done.is_set():
-                return
-            if tid is not None:
-                with suppress(Exception):
-                    remove_timer(tid)
-            if res_box.get('ws_data') is not None:
+        def _on_new(res: Any, err: BaseException | None) -> None:
+            ws_d, create_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+            if ws_d is not None:
                 if target_wid is not None and target_wid in boss.os_window_map:
                     shpool_mux.open_workspace_in_os_window(
-                        boss, target_wid, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                        boss, target_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                     )
                 else:
                     shpool_mux.open_workspace_in_new_os_window(
-                        boss, ws_host, res_box['ws_data'], shpool_state, client_id=cid, owner_host=ohost
+                        boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
                     )
-            elif res_box.get('err'):
-                _notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(res_box['err']))
+            elif create_err:
+                _notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(create_err))
 
-        add_timer(_p_new, 0.05, True)
-        threading.Thread(target=_w_new, name=f'kitty-mux-new-{ws_host}', daemon=True).start()
+        mainthread.run_async(
+            lambda: shpool_mux.create_workspace(
+                ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd
+            ),
+            _on_new,
+            name=f'kitty-mux-new-{ws_host}',
+        )
         return
 
     if action == 'open_workspace_payload':
@@ -2347,11 +2351,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
         if not live_ws:
             return
+        from kitty_mux import mainthread, registry
         # Single-pane detached/reattach placeholder tab closes immediately
-        if all(
-            ((getattr(w, 'user_vars', None) or {}).get('shpool_reattach_placeholder') == '1')
-            for w in live_ws
-        ):
+        if all(registry.is_placeholder_window(w) for w in live_ws):
             with suppress(Exception):
                 if hasattr(boss, 'close_windows_no_confirm'):
                     boss.close_windows_no_confirm(live_ws)
@@ -2375,7 +2377,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 ws_meta = shpool_state.get_workspace_for_window(w)
             w_ctx = shpool_state.detect_remote_context(w)
             p_host = ((ws_meta.get('host') if ws_meta else None) or w_ctx.get('host') or '').strip()
-            p_sess = (w_ctx.get('session') or uv_w.get('shpool_session') or '').strip()
+            p_sess = (w_ctx.get('session') or '').strip()
             if p_host and p_sess:
                 remote_by_host.setdefault(p_host, [])
                 if p_sess not in remote_by_host[p_host]:
@@ -2423,28 +2425,15 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                                 boss.close_window_no_confirm(w_t)
                 return
 
-            done = threading.Event()
-            err_box: list[str] = []
+            def _kill_worker() -> list[str]:
+                errs: list[str] = []
+                for h, sess_list in remote_by_host.items():
+                    ok, err = shpool_state.kill_remote_sessions(h, sess_list)
+                    if not ok and err:
+                        errs.append(f'{h}: {err}')
+                return errs
 
-            def _worker() -> None:
-                try:
-                    for h, sess_list in remote_by_host.items():
-                        ok, err = shpool_state.kill_remote_sessions(h, sess_list)
-                        if not ok and err:
-                            err_box.append(f'{h}: {err}')
-                except Exception as exc:
-                    err_box.append(str(exc))
-                finally:
-                    done.set()
-                    with suppress(Exception):
-                        wakeup_main_loop()
-
-            def _poll_done(tid: int | None) -> None:
-                if not done.is_set():
-                    return
-                if tid is not None:
-                    with suppress(Exception):
-                        remove_timer(tid)
+            def _on_kill_done(errs: Any, exc: BaseException | None) -> None:
                 targets = [boss.window_id_map[wid] for wid in win_ids if wid in boss.window_id_map]
                 if targets:
                     with suppress(Exception):
@@ -2453,11 +2442,13 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                         else:
                             for w_t in targets:
                                 boss.close_window_no_confirm(w_t)
-                if err_box:
-                    _notify(boss, target_window_id, 'Close tab warning', '; '.join(err_box))
+                err_list = list(errs or ())
+                if exc is not None:
+                    err_list.append(str(exc))
+                if err_list:
+                    _notify(boss, target_window_id, 'Close tab warning', '; '.join(err_list))
 
-            add_timer(_poll_done, 0.05, True)
-            threading.Thread(target=_worker, name='kitty-mux-kill-tab', daemon=True).start()
+            mainthread.run_async(_kill_worker, _on_kill_done, name='kitty-mux-kill-tab')
 
         boss.confirm(msg, _on_confirm_tab, window=window, title=confirm_title)
         return
@@ -2465,10 +2456,11 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
     if action == 'close_pane':
         if window is None:
             return
+        from kitty_mux import mainthread, registry
         os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
         ws_meta = shpool_state.get_workspace_for_window(window)
         uv = getattr(window, 'user_vars', None) or {}
-        if uv.get('shpool_reattach_placeholder') == '1' or (ws_meta and ws_meta.get('detached')):
+        if registry.is_placeholder_window(window) or (ws_meta and ws_meta.get('detached')):
             boss.close_window_no_confirm(window)
             return
         pin_icon = (uv.get('pin_icon') or '').strip()
@@ -2500,7 +2492,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
         w_ctx = shpool_state.detect_remote_context(window)
         p_host = (ws_meta.get('host') or w_ctx.get('host') or '').strip()
-        p_sess = (w_ctx.get('session') or uv.get('shpool_session') or '').strip()
+        p_sess = (w_ctx.get('session') or '').strip()
         if not p_host or not p_sess:
             if pin_icon:
                 win_id = window.id
@@ -2549,36 +2541,25 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         def _on_confirm_pane(confirmed: bool) -> None:
             if not confirmed:
                 return
-            done = threading.Event()
-            err_box: list[str] = []
 
-            def _worker() -> None:
-                try:
-                    ok, err = shpool_state.kill_remote_sessions(p_host, [p_sess])
-                    if not ok and err:
-                        err_box.append(err)
-                except Exception as exc:
-                    err_box.append(str(exc))
-                finally:
-                    done.set()
-                    with suppress(Exception):
-                        wakeup_main_loop()
-
-            def _poll_done(tid: int | None) -> None:
-                if not done.is_set():
-                    return
-                if tid is not None:
-                    with suppress(Exception):
-                        remove_timer(tid)
+            def _on_kill_pane_done(res: Any, exc: BaseException | None) -> None:
                 w_target = boss.window_id_map.get(win_id)
                 if w_target is not None:
                     with suppress(Exception):
                         boss.close_window_no_confirm(w_target)
-                if err_box:
-                    _notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_box[0])
+                err_msg = ''
+                if exc is not None:
+                    err_msg = str(exc)
+                elif isinstance(res, tuple) and not res[0] and res[1]:
+                    err_msg = str(res[1])
+                if err_msg:
+                    _notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_msg)
 
-            add_timer(_poll_done, 0.05, True)
-            threading.Thread(target=_worker, name=f'kitty-mux-kill-pane-{p_host}', daemon=True).start()
+            mainthread.run_async(
+                lambda: shpool_state.kill_remote_sessions(p_host, [p_sess]),
+                _on_kill_pane_done,
+                name=f'kitty-mux-kill-pane-{p_host}',
+            )
 
         confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Workspace Pane'
         boss.confirm(msg, _on_confirm_pane, window=window, title=confirm_title)

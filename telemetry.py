@@ -18,6 +18,8 @@ import time
 from typing import Any
 
 from . import config as mux_config
+from . import remote_context
+from . import ssh_util
 from . import state as _ws_state
 
 # Telemetry polling intervals (seconds)
@@ -25,11 +27,10 @@ TELEMETRY_POLL_INTERVAL = 4.0
 TELEMETRY_STALE_AFTER = 45.0
 LOCAL_HOST_KEY = '__local__'
 
-SSH_BIN = (
-    '/usr/local/bin/ssh'
-    if (sys.platform == 'darwin' and os.path.exists('/usr/local/bin/ssh'))
-    else (shutil.which('ssh') or 'ssh')
-)
+SSH_BIN = ssh_util.SSH_BIN
+LOCAL_HOST_ALIAS = ssh_util.LOCAL_HOST_ALIAS
+is_local_host = ssh_util.is_local_host
+is_control_master_alive = ssh_util.is_control_master_alive
 
 _LOCK = threading.Lock()
 # key (host or LOCAL_HOST_KEY) -> {cpu_pct, ram_pct, disk_pct, load1, os_id, session_cwds, ws_owners, updated_at, ok}
@@ -42,46 +43,11 @@ _POLLER_STARTED = False
 _POLL_EVENT = threading.Event()
 _STOP_EVENT = threading.Event()
 
-
-def stop_poller() -> None:
-    """Signal any running telemetry poller thread in this module to exit cleanly."""
-    global _POLLER_STARTED
-    _STOP_EVENT.set()
-    _POLL_EVENT.set()
-    _POLLER_STARTED = False
-
 # window_id -> {title, body, kind, ts}
 _NOTIFICATIONS: dict[int, dict[str, Any]] = {}
 
 # tab_id -> bool (True = force hidden, False = force shown; absent = auto)
 _TAB_BAR_OVERRIDES: dict[int, bool] = {}
-
-# Re-export workspace registry helpers from kitty_mux.state (single source of truth)
-_OS_WINDOW_WORKSPACES = _ws_state._OS_WINDOW_WORKSPACES
-OPEN_WORKSPACES_FILE = _ws_state.OPEN_WORKSPACES_FILE
-LOCAL_HOST_ALIAS = _ws_state.LOCAL_HOST_ALIAS
-is_local_host = _ws_state.is_local_host
-register_os_window_workspace = _ws_state.register_os_window_workspace
-get_os_window_workspace = _ws_state.get_os_window_workspace
-get_workspace_for_window = _ws_state.get_workspace_for_window
-get_workspaces_in_os_window = _ws_state.get_workspaces_in_os_window
-window_session_name = _ws_state.window_session_name
-all_workspaces = _ws_state.all_workspaces
-all_os_window_workspaces = _ws_state.all_os_window_workspaces
-find_workspace = _ws_state.find_workspace
-find_os_window_for_workspace = _ws_state.find_os_window_for_workspace
-get_or_assign_session_color = _ws_state.get_or_assign_session_color
-set_session_color = _ws_state.set_session_color
-SESSION_COLOR_POOL = _ws_state.SESSION_COLOR_POOL
-update_os_window_workspace_name = _ws_state.update_os_window_workspace_name
-allocate_next_pane_seq = _ws_state.allocate_next_pane_seq
-mark_os_window_detached = _ws_state.mark_os_window_detached
-set_os_window_detaching = _ws_state.set_os_window_detaching
-mark_all_workspaces_detaching = _ws_state.mark_all_workspaces_detaching
-unregister_os_window_workspace = _ws_state.unregister_os_window_workspace
-save_open_workspaces_snapshot = _ws_state.save_open_workspaces_snapshot
-load_open_workspaces_snapshot = _ws_state.load_open_workspaces_snapshot
-clear_open_workspaces_snapshot = _ws_state.clear_open_workspaces_snapshot
 
 
 def set_tab_bar_override(tab_id: int, hidden: bool | None) -> None:
@@ -244,22 +210,6 @@ def clear_telemetry_cache() -> None:
         _TELEMETRY.clear()
         _CPU_PREV.clear()
         _TELEMETRY_VERSION += 1
-
-
-def is_control_master_alive(host: str) -> bool:
-    """Pure local check against the existing SSH ControlMaster socket (zero network I/O)."""
-    try:
-        res = subprocess.run(
-            [SSH_BIN, '-O', 'check', host],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
 
 
 def _fetch_local_metrics() -> dict[str, Any]:
@@ -439,17 +389,17 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         '\''
     )
     try:
+        argv = ssh_util.ssh_argv(
+            host,
+            remote_cmd,
+            stdin_null=True,
+            disable_tty=True,
+            control_master_no=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
         res = subprocess.run(
-            [
-                SSH_BIN,
-                '-n',
-                '-T',
-                '-o', 'ControlMaster=no',
-                '-o', 'BatchMode=yes',
-                '-o', 'ConnectTimeout=2',
-                host,
-                remote_cmd,
-            ],
+            argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -742,285 +692,28 @@ def clear_tab_alerts(
 
 # --- Remote context detection ---
 
-def _extract_ssh_host_from_cmdline(cmdline: list[str] | tuple[str, ...] | None) -> tuple[str | None, str | None]:
-    """Parse (host, session) from an ssh / kitten ssh / kmux / sp command line."""
-    if not cmdline:
-        return (None, None)
-    args = [str(a) for a in cmdline]
-    base0 = os.path.basename(args[0]) if args else ''
-
-    if base0 in ('kmux', 'sp'):
-        reserved = {'ls', 'list', 'kill', 'rm', 'detach', 'status', 'reset'}
-        pos: list[str] = []
-        i = 1
-        while i < len(args):
-            tok = args[i]
-            if tok in ('-d', '--dir') and i + 1 < len(args):
-                i += 2
-                continue
-            if tok.startswith('--dir='):
-                i += 1
-                continue
-            if tok.startswith('-'):
-                i += 1
-                continue
-            pos.append(tok)
-            i += 1
-        if len(pos) < 2 or pos[0] in reserved:
-            return (None, None)
-        host = pos[0].split('@', 1)[-1]
-        sub = pos[1]
-        if sub in reserved:
-            return (None, None)
-        if sub in ('attach', 'a'):
-            return (host, pos[2]) if len(pos) >= 3 else (None, None)
-        if sub == 'new':
-            return (host, pos[2] if len(pos) >= 3 else None)
-        return (host, sub)
-
-    shpool_idx = -1
-    if base0 == 'shpool_ssh.py' or (base0 == 'ssh.py' and ('kitty_mux' in args[0] or 'kitty_shpool' in args[0])):
-        shpool_idx = 1
-    elif base0.startswith('python') and len(args) >= 2:
-        b1 = os.path.basename(args[1])
-        if b1 == 'shpool_ssh.py' or (b1 == 'ssh.py' and ('kitty_mux' in args[1] or 'kitty_shpool' in args[1])):
-            shpool_idx = 2
-    if shpool_idx > 0:
-        host = None
-        session = None
-        i = shpool_idx
-        while i < len(args):
-            tok = args[i]
-            if tok in ('-s', '--session') and i + 1 < len(args):
-                session = args[i + 1]
-                i += 2
-                continue
-            if tok.startswith('--session='):
-                session = tok.split('=', 1)[1]
-                i += 1
-                continue
-            if tok in ('-d', '--dir', '--connect-timeout', '--ws-id', '--client-id') and i + 1 < len(args):
-                i += 2
-                continue
-            if tok.startswith('-'):
-                i += 1
-                continue
-            host = tok.split('@', 1)[-1]
-            break
-        return (host, session or ('main' if host else None))
-
-    idx = -1
-    if base0 == 'ssh':
-        idx = 1
-    elif base0 in ('kitten', 'kitty'):
-        for j, tok in enumerate(args[1:], start=1):
-            if tok == 'ssh':
-                idx = j + 1
-                break
-    if idx < 0:
-        return (None, None)
-
-    session = None
-    host = None
-    skip_next = False
-    value_flags = {
-        '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l',
-        '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w', '--kitten',
-    }
-    i = idx
-    while i < len(args):
-        tok = args[i]
-        if skip_next:
-            skip_next = False
-            i += 1
-            continue
-        if tok == '--kitten' and i + 1 < len(args):
-            kv = args[i + 1]
-            if kv.startswith('env=SHPOOL_SESSION='):
-                session = kv.split('=', 2)[2]
-            i += 2
-            continue
-        if tok.startswith('--kitten='):
-            kv = tok.split('=', 1)[1]
-            if kv.startswith('env=SHPOOL_SESSION='):
-                session = kv.split('=', 2)[2]
-            i += 1
-            continue
-        if tok in value_flags:
-            skip_next = True
-            i += 1
-            continue
-        if tok.startswith('-'):
-            i += 1
-            continue
-        host = tok.split('@', 1)[-1]
-        break
-    return (host, session)
-
-
 def detect_remote_context(window: Any) -> dict[str, str | None]:
-    """Return {'host': str|None, 'session': str|None, 'cwd': str|None} for a Kitty Window."""
+    """Return `{'host': str|None, 'session': str|None, 'cwd': str|None}` for a Kitty Window."""
     if window is None or getattr(window, 'destroyed', False) or is_window_auto_hide_bar(window):
         return {'host': None, 'session': None, 'cwd': None}
-
-    uv = getattr(window, 'user_vars', None) or {}
-    host = uv.get('shpool_host') or None
-    session = uv.get('shpool_session') or None
-    cwd = uv.get('remote_cwd') or None
-
-    if not host:
-        child = getattr(window, 'child', None)
-        if child is not None:
-            fg = getattr(child, 'foreground_processes', None) or []
-            for proc in fg:
-                p_host, p_sess = _extract_ssh_host_from_cmdline(proc.get('cmdline'))
-                if p_host:
-                    host = p_host
-                    if not session and p_sess:
-                        session = p_sess
-                    break
-            if not host:
-                p_host, p_sess = _extract_ssh_host_from_cmdline(getattr(child, 'argv', None))
-                if p_host:
-                    host = p_host
-                    if not session and p_sess:
-                        session = p_sess
-
-    if host and not cwd:
-        reported = getattr(window, 'last_reported_cwd', None)
-        if not reported:
-            child = getattr(window, 'child', None)
-            if child is not None:
-                reported = getattr(child, 'last_reported_cwd', None)
-        if isinstance(reported, str) and reported.startswith('/'):
-            cwd = reported
-
-    ws_meta = get_workspace_for_window(window)
-    if ws_meta and is_local_host(ws_meta.get('host')):
-        host = LOCAL_HOST_ALIAS
-
-    return {'host': host, 'session': session, 'cwd': cwd}
+    return remote_context.detect_remote_context(window)
 
 
 def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str]]:
-    """Return [(name, status), ...] from local or remote `zmx list`."""
+    """Return `[(name, status), ...]` from local or remote `zmx list`."""
     return _ws_state.list_remote_sessions(host, timeout=timeout)
 
 
-def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -> tuple[bool, str]:
-    """Kill one or more remote `shpool` sessions over SSH."""
-    clean = [s.strip() for s in sessions if s and s.strip()]
-    if not host or not clean:
-        return (True, '')
-    quoted = ' '.join(shlex.quote(s) for s in clean)
-    try:
-        res = subprocess.run(
-            [
-                SSH_BIN,
-                '-n',
-                '-T',
-                '-o', 'BatchMode=yes',
-                '-o', 'ConnectTimeout=3',
-                host,
-                'sh -c \'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
-                'for b in "$(command -v shpool 2>/dev/null)" "$HOME/.local/bin/shpool" "$HOME/.cargo/bin/shpool" /usr/local/bin/shpool /usr/bin/shpool; do '
-                '[ -x "$b" ] && exec "$b" kill "$@"; done; echo "shpool not found" >&2; exit 127\' _ ' + quoted,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except Exception as err:
-        return (False, str(err))
-    if res.returncode == 0:
-        return (True, '')
-    err = (res.stderr or res.stdout or '').strip()
-    if 'not found' in err.lower() and 'shpool not found' not in err.lower():
-        return (True, '')
-    return (False, err or f'ssh exited {res.returncode}')
-
-
-def _parse_ssh_config_hosts(path: str, hosts: set[str], visited: set[str]) -> None:
-    real = os.path.realpath(path)
-    if real in visited:
-        return
-    visited.add(real)
-    ssh_dir = os.path.expanduser('~/.ssh')
-    try:
-        with open(path, encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
-    except OSError:
-        return
-    for line in lines:
-        s = line.strip()
-        if not s or s.startswith('#'):
-            continue
-        parts = s.split()
-        if len(parts) < 2:
-            continue
-        key = parts[0].lower()
-        if key == 'include':
-            for raw_pat in parts[1:]:
-                pat = os.path.expanduser(raw_pat.strip('"').strip("'"))
-                if not os.path.isabs(pat):
-                    pat = os.path.join(ssh_dir, pat)
-                for matched in sorted(glob.glob(pat)):
-                    if os.path.isfile(matched):
-                        _parse_ssh_config_hosts(matched, hosts, visited)
-        elif key == 'host':
-            for h in parts[1:]:
-                h = h.strip('"').strip("'")
-                if h and '*' not in h and '?' not in h and not h.startswith('!'):
-                    hosts.add(h)
-
-
-def _ssh_config_hosts() -> set[str]:
-    hosts: set[str] = set()
-    _parse_ssh_config_hosts(os.path.expanduser('~/.ssh/config'), hosts, set())
-    return hosts
-
-
-def reset_ssh_control_masters(hosts: set[str] | None = None) -> list[str]:
-    """Close active/stale SSH ControlMaster sockets cleanly."""
-    targets = set(hosts or ()) | _ssh_config_hosts()
-    closed: list[str] = []
-    for host in sorted(targets):
-        if not host:
-            continue
-        try:
-            res = subprocess.run(
-                [SSH_BIN, '-O', 'exit', host],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            if res.returncode == 0:
-                closed.append(host)
-        except Exception:
-            pass
-
-    ssh_dir = os.path.expanduser('~/.ssh')
-    try:
-        for entry in os.listdir(ssh_dir):
-            if entry.startswith('cm-'):
-                full = os.path.join(ssh_dir, entry)
-                alive = False
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                        s.settimeout(0.3)
-                        s.connect(full)
-                        alive = True
-                except OSError:
-                    alive = False
-                if not alive:
-                    with suppress(OSError):
-                        os.unlink(full)
-                        closed.append(entry)
-    except OSError:
-        pass
+def reset_ssh_control_masters(
+    hosts: set[str] | None = None,
+    *,
+    include_all_config_hosts: bool = False,
+) -> list[str]:
+    """Close active/stale SSH ControlMaster sockets for `hosts` (or all when requested)."""
+    closed = ssh_util.reset_ssh_control_masters(
+        hosts,
+        include_all_config_hosts=include_all_config_hosts,
+    )
     clear_telemetry_cache()
+    _ws_state.clear_ws_owners_cache()
     return closed
