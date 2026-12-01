@@ -269,19 +269,37 @@ class TestF4SshHardening(unittest.TestCase):
     def test_no_resolve_auto_session_and_build_cmd_hardened(self) -> None:
         self.assertFalse(hasattr(mux_ssh, '_resolve_auto_session'))
         with mock.patch.object(mux_ssh, '_resolve_local_ctl_sock', return_value=('/tmp/fake-ctl.sock', '1234')):
-            cmd = mux_ssh._build_ssh_cmd('/usr/bin/ssh', 'devbox', 'kmux_w1_p1', False, None, 5)
+            cmd = mux_ssh._build_ssh_cmd(
+                '/usr/bin/ssh', 'devbox', 'kmux_w1_p1', False, None, 5,
+                remote_ctl_dir='/home/alice/.local/state/kitty-mux/ctl',
+            )
         joined = ' '.join(cmd)
         self.assertIn('_kmux_sock_live', joined)
         self.assertIn('rm -f "$AUTO_MAP"', joined)
+        r_idx = cmd.index('-R')
+        self.assertTrue(cmd[r_idx + 1].startswith('/home/alice/.local/state/kitty-mux/ctl/kmux-ctl-'))
+        # Relative remote_ctl_dir is never forwarded to sshd -R
+        with mock.patch.object(mux_ssh, '_resolve_local_ctl_sock', return_value=('/tmp/fake-ctl.sock', '1234')), \
+             mock.patch.object(mux_ssh, '_cached_remote_ctl_dir', return_value=''):
+            cmd_no_abs = mux_ssh._build_ssh_cmd(
+                '/usr/bin/ssh', 'devbox', 'kmux_w1_p1', False, None, 5,
+                remote_ctl_dir='.local/state/kitty-mux/ctl',
+            )
+        self.assertNotIn('-R', cmd_no_abs)
 
     def test_ensure_remote_ctl_dir_caches_stamp(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # Legacy '1\n' stamp forces re-probe and upgrades to absolute path
+            legacy_stamp = os.path.join(td, 'ctl-dir-devbox.ok')
+            with open(legacy_stamp, 'w', encoding='utf-8') as f:
+                f.write('1\n')
+            fake_res = types.SimpleNamespace(returncode=0, stdout='/home/alice/.local/state/kitty-mux/ctl\n')
             with mock.patch.object(mux_paths, 'state_dir', return_value=td), \
-                 mock.patch.object(mux_ssh.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0)) as m_run:
-                ok1 = mux_ssh._ensure_remote_ctl_dir('/usr/bin/ssh', 'devbox')
-                ok2 = mux_ssh._ensure_remote_ctl_dir('/usr/bin/ssh', 'devbox')
-        self.assertTrue(ok1)
-        self.assertTrue(ok2)
+                 mock.patch.object(mux_ssh.subprocess, 'run', return_value=fake_res) as m_run:
+                dir1 = mux_ssh._ensure_remote_ctl_dir('/usr/bin/ssh', 'devbox')
+                dir2 = mux_ssh._ensure_remote_ctl_dir('/usr/bin/ssh', 'devbox')
+        self.assertEqual(dir1, '/home/alice/.local/state/kitty-mux/ctl')
+        self.assertEqual(dir2, '/home/alice/.local/state/kitty-mux/ctl')
         self.assertEqual(m_run.call_count, 1)
 
 

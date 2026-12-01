@@ -21,9 +21,12 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+import fcntl
 import glob
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -32,12 +35,80 @@ from typing import Any
 
 KMUX_CTL_VERSION = '2'
 
+# Durable per-session pane vars persisted server-side so badges & notification
+# state survive Kitty restarts, workspace reattach, and headless background updates.
+PERSISTED_PANE_VARS: frozenset[str] = frozenset((
+    'pin_icon',
+    'pin_badge',
+    'tab_badge',
+    'notify_priority',
+    'notify_suppress',
+    'tab_name',
+))
+_SESS_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
+
 
 def _workspaces_dir() -> str:
     override = (os.environ.get('KITTY_MUX_WORKSPACES_DIR') or '').strip()
     if override:
         return os.path.expanduser(override)
     return os.path.expanduser('~/.local/state/kitty-mux/workspaces')
+
+
+def _pane_vars_dir() -> str:
+    override = (os.environ.get('KITTY_MUX_PANE_VARS_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
+
+
+def _persist_pane_var(session: str, key: str, value: str) -> None:
+    """Atomically record a durable pane var in `~/.local/state/kitty-mux/pane-vars/<session>.json`."""
+    sess = (session or '').strip()
+    k = (key or '').strip()
+    if not sess or k not in PERSISTED_PANE_VARS or not _SESS_NAME_RE.match(sess):
+        return
+    val = str(value or '')
+    pdir = _pane_vars_dir()
+    try:
+        os.makedirs(pdir, mode=0o700, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(pdir, 0o700)
+        lock_path = os.path.join(pdir, '.lock')
+        target_path = os.path.join(pdir, f'{sess}.json')
+        with open(lock_path, 'a+', encoding='utf-8') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            cur: dict[str, str] = {}
+            if os.path.isfile(target_path):
+                with suppress(OSError, ValueError, TypeError):
+                    with open(target_path, encoding='utf-8') as f:
+                        raw = json.load(f)
+                    if isinstance(raw, dict):
+                        cur = {
+                            str(rk): str(rv)
+                            for rk, rv in raw.items()
+                            if rk in PERSISTED_PANE_VARS and isinstance(rv, str) and rv
+                        }
+            if val:
+                cur[k] = val
+            else:
+                cur.pop(k, None)
+            if cur:
+                tmp_path = f'{target_path}.{os.getpid()}.tmp'
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as tf:
+                        json.dump(cur, tf, separators=(',', ':'))
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    with suppress(OSError):
+                        os.unlink(tmp_path)
+                    raise
+            else:
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(target_path)
+    except Exception:
+        pass
 
 
 def _find_zmx() -> str:
@@ -430,7 +501,7 @@ def _print_rpc_result(res: dict[str, Any], as_json: bool) -> int:
 
 
 def cmd_ping(args: argparse.Namespace) -> int:
-    res = _rpc_call({'op': 'ping'}, timeout=3.0)
+    res = _rpc_call({'op': 'ping'}, timeout=5.0)
     if args.json:
         print(json.dumps(res))
     elif res.get('ok'):
@@ -501,6 +572,14 @@ def cmd_close(args: argparse.Namespace) -> int:
 
 
 def cmd_set_var(args: argparse.Namespace) -> int:
+    eff_target = (
+        args.target
+        or os.environ.get('ZMX_SESSION')
+        or os.environ.get('KMUX_SESSION')
+        or os.environ.get('SHPOOL_SESSION')
+        or ''
+    ).strip()
+    _persist_pane_var(eff_target, args.key, args.value)
     req = {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': args.target or ''}
     return _print_rpc_result(_rpc_call(req), args.json)
 

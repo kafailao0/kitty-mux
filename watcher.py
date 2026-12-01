@@ -657,6 +657,8 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         if key in ('remote_cwd', 'tab_name', 'pin_icon'):
             schedule_workspace_save(boss, _os_window_id_for_window(window), shpool_state.window_session_name(window) or None)
             _mark_all_tab_bars_dirty(boss)
+        elif key in ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress'):
+            _mark_all_tab_bars_dirty(boss)
 
     if key == 'agent_status' and isinstance(val, str):
         status = val.strip()

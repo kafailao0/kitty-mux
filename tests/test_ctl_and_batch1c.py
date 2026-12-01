@@ -351,6 +351,51 @@ class TestBatch1c(unittest.TestCase):
                 env = kmux_ctl._zmx_env()
                 self.assertNotIn('XDG_RUNTIME_DIR', env)
 
+    def test_pane_vars_persistence_and_replay(self) -> None:
+        from kitty_mux import ssh as mux_ssh
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {'KITTY_MUX_PANE_VARS_DIR': td, 'ZMX_SESSION': 'kmux_abc_p9'}):
+                # Durable badge var is persisted even when Kitty ctl socket is absent
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'pin_badge', '3')
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'tab_badge', 'hi')
+                # Transient agent_status is NOT persisted
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'agent_status', 'done')
+                # Path traversal session name is rejected
+                kmux_ctl._persist_pane_var('../escape', 'pin_badge', '9')
+                self.assertFalse(os.path.exists(os.path.join(os.path.dirname(td), 'escape.json')))
+
+                pv_file = os.path.join(td, 'kmux_abc_p9.json')
+                self.assertTrue(os.path.isfile(pv_file))
+                with open(pv_file, encoding='utf-8') as f:
+                    saved = json.load(f)
+                self.assertEqual(saved, {'pin_badge': '3', 'tab_badge': 'hi'})
+
+                # Local replay emits OSC 1337 vars when session is live
+                emitted: list[tuple[str, str]] = []
+                with mock.patch.object(mux_ssh, '_emit_kitty_user_var', side_effect=lambda k, v: emitted.append((k, v))):
+                    mux_ssh._replay_local_pane_vars('kmux_abc_p9', already_live=True)
+                self.assertEqual(dict(emitted), {'pin_badge': '3', 'tab_badge': 'hi'})
+
+                # Clearing keys deletes the file once empty
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'pin_badge', '')
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'tab_badge', '')
+                self.assertFalse(os.path.exists(pv_file))
+
+                # Dead session replay prunes stale file instead of emitting
+                kmux_ctl._persist_pane_var('kmux_abc_p9', 'pin_badge', '7')
+                self.assertTrue(os.path.isfile(pv_file))
+                emitted.clear()
+                with mock.patch.object(mux_ssh, '_emit_kitty_user_var', side_effect=lambda k, v: emitted.append((k, v))):
+                    mux_ssh._replay_local_pane_vars('kmux_abc_p9', already_live=False)
+                self.assertEqual(emitted, [])
+                self.assertFalse(os.path.exists(pv_file))
+
+        # Remote _build_ssh_cmd includes live-only pane-vars replay snippet
+        cmd = mux_ssh._build_ssh_cmd('/usr/bin/ssh', 'devbox', 'kmux_abc_p9', False, None, 5)
+        joined = ' '.join(cmd)
+        self.assertIn('.local/state/kitty-mux/pane-vars/$KMUX_SESSION.json', joined)
+        self.assertIn('SetUserVar=', joined)
+
 
 if __name__ == '__main__':
     unittest.main()

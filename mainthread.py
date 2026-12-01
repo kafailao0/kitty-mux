@@ -17,11 +17,13 @@ from collections import deque
 from contextlib import suppress
 import sys
 import threading
+import time
 from typing import Any, Callable, TypeVar
 
 T = TypeVar('T')
 
 _POLL_INTERVAL = 0.03
+_STALE_TIMER_SECS = 1.5
 
 
 class _SyncEntry:
@@ -47,6 +49,8 @@ class _MainThreadStore:
         self.keepalive: int = 0
         self.keepalive_keys: set[str] = set()
         self.timer_id: int | None = None
+        self.timer_started_at: float = 0.0
+        self.last_timer_tick: float = 0.0
 
 
 def _migrate_store(prev: Any) -> _MainThreadStore:
@@ -152,22 +156,41 @@ def drain() -> int:
 
 
 def _timer_callback(_tid: int) -> None:
-    drain()
+    try:
+        with _LOCK:
+            _STORE.last_timer_tick = time.monotonic()
+        drain()
+    except Exception as exc:
+        _log_error(f'kitty_mux.mainthread timer error: {exc}')
 
 
 def _ensure_timer_on_main_thread() -> None:
     if threading.current_thread() is not threading.main_thread():
         return
+    stale_tid: int | None = None
+    now = time.monotonic()
     with _LOCK:
         if _STORE.timer_id is not None:
-            return
+            ref_t = _STORE.last_timer_tick or _STORE.timer_started_at
+            if ref_t > 0.0 and (now - ref_t) <= _STALE_TIMER_SECS:
+                return
+            stale_tid = _STORE.timer_id
+            _STORE.timer_id = None
+            _STORE.timer_started_at = 0.0
+            _STORE.last_timer_tick = 0.0
     add_timer, remove_timer, _ = _get_kitty_loop_hooks()
+    if stale_tid is not None and remove_timer is not None:
+        with suppress(Exception):
+            remove_timer(stale_tid)
     if add_timer is None:
         return
     tid = add_timer(_timer_callback, _POLL_INTERVAL, True)
+    now_reg = time.monotonic()
     with _LOCK:
         if _STORE.timer_id is None:
             _STORE.timer_id = tid
+            _STORE.timer_started_at = now_reg
+            _STORE.last_timer_tick = now_reg
         else:
             if remove_timer is not None:
                 with suppress(Exception):
@@ -330,3 +353,5 @@ def reset_for_tests() -> None:
         _STORE.keepalive = 0
         _STORE.keepalive_keys.clear()
         _STORE.timer_id = None
+        _STORE.timer_started_at = 0.0
+        _STORE.last_timer_tick = 0.0

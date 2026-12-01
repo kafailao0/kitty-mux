@@ -720,6 +720,15 @@ def dispatch(argv, stdin_text=''):
             ok_k, err_k = _zmx_kill(orphans)
             if not ok_k:
                 return {'ok': False, 'pruned': [], 'error': err_k}
+        # Also clean up stale server-side pane-vars files for dead zmx sessions.
+        pv_dir = os.path.expanduser('~/.local/state/kitty-mux/pane-vars')
+        if os.path.isdir(pv_dir):
+            alive_after = set(live_map.keys()) - set(orphans)
+            for pv_path in glob.glob(os.path.join(pv_dir, '*.json')):
+                sess_name = os.path.basename(pv_path)[:-5]
+                if sess_name and sess_name not in alive_after:
+                    with contextlib.suppress(OSError):
+                        os.unlink(pv_path)
         return {'ok': True, 'pruned': orphans}
 
     if op == 'delete_if_owner':

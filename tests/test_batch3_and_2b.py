@@ -723,12 +723,16 @@ class TestBatch3P1Fixes(unittest.TestCase):
             open(sock_p, 'w').close()
             with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td, 'KITTY_PID': str(os.getpid())}):
                 cmd = mux_ssh._build_ssh_cmd(
-                    '/usr/bin/ssh', 'devbox', None, True, None, 5, resurrect_cmd='nvim', auto_key='k123'
+                    '/usr/bin/ssh', 'devbox', None, True, None, 5,
+                    resurrect_cmd='nvim', auto_key='k123',
+                    remote_ctl_dir='/home/alice/.local/state/kitty-mux/ctl',
                 )
         joined = ' '.join(cmd)
-        # Never uses /tmp/kmux-ctl-*
+        # Never uses /tmp/kmux-ctl-* and ALWAYS passes an absolute remote -R path
         self.assertNotIn('/tmp/kmux-ctl-', joined)
-        self.assertIn('.local/state/kitty-mux/ctl/kmux-ctl-', joined)
+        r_idx = cmd.index('-R')
+        fwd_spec = cmd[r_idx + 1]
+        self.assertTrue(fwd_spec.startswith('/home/alice/.local/state/kitty-mux/ctl/kmux-ctl-'), fwd_spec)
         # --auto sets KMUX_AUTO_ALLOC=1 & KMUX_AUTO_KEY and NEVER falls back to 'main'
         self.assertIn('KMUX_AUTO_ALLOC=1', joined)
         self.assertIn('KMUX_AUTO_KEY=k123', joined)

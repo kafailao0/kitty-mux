@@ -19,6 +19,7 @@ import fcntl
 import fnmatch
 import glob
 import ipaddress
+import json
 import os
 import random
 import re
@@ -238,20 +239,56 @@ def _ctl_dir_stamp_path(host: str) -> str:
     return os.path.join(paths.state_dir(), f'ctl-dir-{paths.safe_host_slug(host)}.ok')
 
 
-def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> bool:
-    """Ensure remote ``~/.local/state/kitty-mux/{ctl,auto}`` (0700) exist BEFORE sshd binds ``-R`` (F-4b).
+def _is_valid_remote_ctl_dir(path: str) -> bool:
+    """Validate an absolute remote directory path safe for OpenSSH ``-R <remote>:<local>``."""
+    p = (path or '').strip()
+    if not p or not p.startswith('/') or len(p) > 78:
+        return False
+    if ':' in p or any(ch.isspace() or ord(ch) < 32 for ch in p):
+        return False
+    if '..' in p.split('/'):
+        return False
+    return True
 
-    Cached per host via a local stamp file so established hosts pay zero extra SSH round-trips.
+
+def _cached_remote_ctl_dir(host: str) -> str:
+    """Return cached absolute remote ctl directory for ``host``, or ``''`` if uncached/legacy."""
+    if not host or _is_local_host(host) or not ssh_util.is_valid_host(host):
+        return ''
+    stamp = _ctl_dir_stamp_path(host)
+    try:
+        with open(stamp, encoding='utf-8') as f:
+            val = f.read().strip()
+        return val if _is_valid_remote_ctl_dir(val) else ''
+    except OSError:
+        return ''
+
+
+def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> str:
+    """Ensure remote 0700 ctl/auto dirs exist and return the absolute remote ctl dir path (F-4b).
+
+    OpenSSH ``sshd`` requires an absolute path for ``-R <remote_sock>:<local_sock>`` (its cwd is
+    ``/``, not ``$HOME``). Cached per host via an atomic local stamp file so established hosts pay
+    zero extra SSH round-trips.
     """
     if not host or _is_local_host(host) or not ssh_util.is_valid_host(host):
-        return False
-    stamp = _ctl_dir_stamp_path(host)
-    if os.path.exists(stamp):
-        return True
+        return ''
+    cached = _cached_remote_ctl_dir(host)
+    if cached:
+        return cached
+    remote_probe = (
+        'CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
+        'if [ "${#CTL_DIR}" -gt 72 ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then '
+        'CTL_DIR="$XDG_RUNTIME_DIR/kitty-mux-ctl"; '
+        'fi; '
+        'mkdir -m 700 -p "$CTL_DIR" "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto" '
+        '&& chmod 700 "$CTL_DIR" "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto" '
+        '&& printf "%s\\n" "$CTL_DIR"'
+    )
     try:
         argv = ssh_util.ssh_argv(
             host,
-            'mkdir -m 700 -p "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto" && chmod 700 "$HOME/.local/state/kitty-mux/ctl" "$HOME/.local/state/kitty-mux/auto"',
+            f'sh -c {shlex.quote(remote_probe)}',
             ssh_bin=ssh_bin,
             stdin_null=True,
             disable_tty=True,
@@ -261,20 +298,26 @@ def _ensure_remote_ctl_dir(ssh_bin: str, host: str) -> bool:
         res = subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
             timeout=3.0,
             check=False,
         )
         if res.returncode == 0:
-            paths.ensure_state_dir()
-            with suppress(OSError):
-                with open(stamp, 'w', encoding='utf-8') as f:
-                    f.write('1\n')
-            return True
+            lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+            ctl_dir = lines[-1] if lines else ''
+            if _is_valid_remote_ctl_dir(ctl_dir):
+                paths.ensure_state_dir()
+                stamp = _ctl_dir_stamp_path(host)
+                tmp = f'{stamp}.{os.getpid()}.tmp'
+                with suppress(OSError):
+                    with open(tmp, 'w', encoding='utf-8') as f:
+                        f.write(f'{ctl_dir}\n')
+                    os.replace(tmp, stamp)
+                return ctl_dir
     except Exception:
         pass
-    return False
+    return ''
 
 
 def _resolve_local_ctl_sock(host: str) -> tuple[str, str]:
@@ -314,20 +357,24 @@ def _build_ssh_cmd(
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
     auto_key: str | None = None,
+    remote_ctl_dir: str | None = None,
 ) -> list[str]:
     extra_opts: list[str] = []
 
-    # Forward host-scoped Kitty ctl Unix socket into a 0700 per-user runtime dir on the
-    # remote host (never world-readable /tmp with predictable pid+ts, P1-2 / F-4b).
-    ctl_remote_rel = ''
+    # Forward host-scoped Kitty ctl Unix socket into a 0700 per-user dir on the remote host
+    # using an ABSOLUTE remote path (OpenSSH sshd rejects relative -R Unix socket paths).
+    ctl_remote_dir = (remote_ctl_dir or '').strip()
+    if not _is_valid_remote_ctl_dir(ctl_remote_dir):
+        ctl_remote_dir = _cached_remote_ctl_dir(host)
+    ctl_remote_abs = ''
     local_ctl_sock, ktag = _resolve_local_ctl_sock(host)
-    if local_ctl_sock:
+    if local_ctl_sock and ctl_remote_dir:
         rand_tok = secrets.token_hex(6)
-        ctl_remote_rel = f'.local/state/kitty-mux/ctl/kmux-ctl-{ktag}-{rand_tok}.sock'
+        ctl_remote_abs = f'{ctl_remote_dir.rstrip("/")}/kmux-ctl-{ktag}-{rand_tok}.sock'
         extra_opts.extend([
             '-o', 'ExitOnForwardFailure=no',
             '-o', 'StreamLocalBindUnlink=yes',
-            '-R', f'{ctl_remote_rel}:{local_ctl_sock}',
+            '-R', f'{ctl_remote_abs}:{local_ctl_sock}',
         ])
 
     cmd = ssh_util.ssh_argv(
@@ -363,23 +410,27 @@ def _build_ssh_cmd(
     elif prefill_cmd:
         env_parts.append(f'KMUX_PREFILL_CMD={shlex.quote(prefill_cmd)}')
 
+    ctl_dir_expr = shlex.quote(ctl_remote_dir) if ctl_remote_dir else '"$HOME/.local/state/kitty-mux/ctl"'
     ctl_setup = (
-        'CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
-        'mkdir -m 700 -p "$CTL_DIR" 2>/dev/null || true; '
-        'chmod 700 "$CTL_DIR" 2>/dev/null || true; '
+        f'CTL_DIR={ctl_dir_expr}; '
+        'HOME_CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
+        'RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        'mkdir -m 700 -p "$CTL_DIR" "$HOME_CTL_DIR" 2>/dev/null || true; '
+        'chmod 700 "$CTL_DIR" "$HOME_CTL_DIR" 2>/dev/null || true; '
     )
     ctl_cleanup_trap = ''
-    if ctl_remote_rel:
-        q_rel = shlex.quote(ctl_remote_rel)
+    if ctl_remote_abs:
+        q_abs = shlex.quote(ctl_remote_abs)
         ctl_setup += (
-            f'CTL_SOCK_ABS="$HOME/"{q_rel}; '
+            f'CTL_SOCK_ABS={q_abs}; '
             'if [ -S "$CTL_SOCK_ABS" ]; then '
             'chmod 600 "$CTL_SOCK_ABS" 2>/dev/null || true; '
             'ln -sfn "$CTL_SOCK_ABS" "$CTL_DIR/kmux-ctl.sock" 2>/dev/null || true; '
-            'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then '
-            'ln -sfn "$CTL_SOCK_ABS" "$XDG_RUNTIME_DIR/kmux-ctl.sock" 2>/dev/null || true; '
-            'export KMUX_CTL_SOCK="$XDG_RUNTIME_DIR/kmux-ctl.sock"; '
-            'else export KMUX_CTL_SOCK="$CTL_DIR/kmux-ctl.sock"; fi; '
+            '[ "$CTL_DIR" = "$HOME_CTL_DIR" ] || ln -sfn "$CTL_SOCK_ABS" "$HOME_CTL_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            'if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; then '
+            'ln -sfn "$CTL_SOCK_ABS" "$RUN_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            'export KMUX_CTL_SOCK="$RUN_DIR/kmux-ctl.sock"; '
+            'else export KMUX_CTL_SOCK="$HOME_CTL_DIR/kmux-ctl.sock"; fi; '
             'fi; '
         )
         # F-4b: Probe socket liveness before re-linking and prune dead orphaned sockets.
@@ -393,7 +444,7 @@ def _build_ssh_cmd(
             '[ -S "$_c" ] || continue; '
             'if _kmux_sock_live "$_c"; then _next="$_c"; else rm -f "$_c" 2>/dev/null || true; fi; '
             'done; '
-            'for _lnk in "$CTL_DIR/kmux-ctl.sock" "${XDG_RUNTIME_DIR:-/nonexistent}/kmux-ctl.sock"; do '
+            'for _lnk in "$CTL_DIR/kmux-ctl.sock" "$HOME_CTL_DIR/kmux-ctl.sock" "${RUN_DIR:-/nonexistent}/kmux-ctl.sock"; do '
             'if [ -L "$_lnk" ] && [ "$(readlink "$_lnk" 2>/dev/null)" = "$CTL_SOCK_ABS" ]; then '
             'if [ -n "$_next" ]; then ln -sfn "$_next" "$_lnk" 2>/dev/null || true; else rm -f "$_lnk" 2>/dev/null || true; fi; '
             'fi; done; '
@@ -442,6 +493,21 @@ def _build_ssh_cmd(
         attach_prefix = 'exec '
         attach_suffix = ''
 
+    # Replay durable server-side pane vars (pin_badge, tab_badge, notify_priority, etc.) ONLY
+    # when reattaching to an already-live zmx session; prune stale file if session is new/dead.
+    pane_vars_replay_snip = (
+        '_PV_FILE="$HOME/.local/state/kitty-mux/pane-vars/$KMUX_SESSION.json"; '
+        'if [ -n "${KMUX_SESSION:-}" ] && [ -f "$_PV_FILE" ]; then '
+        'if "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
+        'python3 -c \'import base64,json,sys; '
+        'ok={"pin_icon","pin_badge","tab_badge","notify_priority","notify_suppress","tab_name"}; '
+        'd=json.load(open(sys.argv[1],encoding="utf-8")); '
+        'sys.stdout.write("".join(f"{chr(27)}]1337;SetUserVar={k}={base64.b64encode(v.encode()).decode()}{chr(7)}" '
+        'for k,v in d.items() if k in ok and isinstance(v,str) and v)); sys.stdout.flush()\' "$_PV_FILE" 2>/dev/null || true; '
+        'else rm -f "$_PV_FILE" 2>/dev/null || true; fi; '
+        'fi; '
+    )
+
     remote_script = (
         'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
         f'{ctl_setup}'
@@ -450,6 +516,7 @@ def _build_ssh_cmd(
         'for b in "$(command -v zmx 2>/dev/null)" "$HOME/.local/bin/zmx" "$HOME/.cargo/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx /usr/bin/zmx; do '
         'if [ -x "$b" ]; then '
         f'{auto_alloc_snip}'
+        f'{pane_vars_replay_snip}'
         'if [ -n "${KMUX_RESURRECT_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
         f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"; exec "${{SHELL:-/bin/sh}}" -l\' _ "$KMUX_RESURRECT_CMD"{attach_suffix}; '
         'fi; '
@@ -848,6 +915,33 @@ def _wait_for_retry(
                 termios.tcsetattr(fd, termios.TCSANOW, orig)
 
 
+def _replay_local_pane_vars(session: str, already_live: bool) -> None:
+    """Replay durable local pane-vars on live zmx reattach, or prune stale file on new session."""
+    if not session or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}', session):
+        return
+    pdir = os.path.expanduser(
+        (os.environ.get('KITTY_MUX_PANE_VARS_DIR') or '').strip()
+        or '~/.local/state/kitty-mux/pane-vars'
+    )
+    pv_path = os.path.join(pdir, f'{session}.json')
+    if not os.path.isfile(pv_path):
+        return
+    if not already_live:
+        with suppress(OSError):
+            os.unlink(pv_path)
+        return
+    allowed = ('pin_icon', 'pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'tab_name')
+    try:
+        with open(pv_path, encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if k in allowed and isinstance(v, str) and v:
+                    _emit_kitty_user_var(k, v)
+    except Exception:
+        pass
+
+
 def _run_local_loop(
     session: str | None = 'main',
     auto: bool = False,
@@ -896,22 +990,23 @@ def _run_local_loop(
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     cmd = [zmx_bin, 'attach', '--labels', labels, eff_session]
     pending_local_prefill = ''
-    if resurrect_cmd or prefill_cmd:
+    already_live = False
+    try:
+        lr = subprocess.run(
+            [zmx_bin, 'list', '--short'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            env=_local_zmx_env(),
+            check=False,
+        )
+        if lr.returncode == 0:
+            already_live = eff_session in _parse_zmx_list_names(lr.stdout)
+    except Exception:
         already_live = False
-        try:
-            lr = subprocess.run(
-                [zmx_bin, 'list', '--short'],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                env=_local_zmx_env(),
-                check=False,
-            )
-            if lr.returncode == 0:
-                already_live = eff_session in _parse_zmx_list_names(lr.stdout)
-        except Exception:
-            already_live = False
+    _replay_local_pane_vars(eff_session, already_live)
+    if resurrect_cmd or prefill_cmd:
         if not already_live:
             if resurrect_cmd:
                 # E-2: Always execute POSIX shlex-quoted resurrect_cmd under POSIX /bin/sh
@@ -1065,9 +1160,10 @@ def run_loop(
     if can_wake:
         _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
 
-    # F-4b: Ensure remote ~/.local/state/kitty-mux/{ctl,auto} (0700) exist BEFORE sshd binds -R.
+    # F-4b: Ensure remote 0700 ctl/auto dirs exist and resolve absolute remote ctl dir BEFORE sshd binds -R.
+    remote_ctl_dir = ''
     if _resolve_local_ctl_sock(host)[0]:
-        _ensure_remote_ctl_dir(ssh_bin, host)
+        remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
 
     # F-4a: Never pre-resolve --auto via racy list-then-attach; allocate atomically inside remote script!
     label = session or 'auto'
@@ -1111,10 +1207,12 @@ def run_loop(
             wake_flag[0] = False
             eff_resurrect = resurrect_cmd if resurrect_pending else None
             eff_prefill = prefill_cmd if prefill_pending else None
+            if not remote_ctl_dir and _resolve_local_ctl_sock(host)[0]:
+                remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
             cmd = _build_ssh_cmd(
                 ssh_bin, host, session, auto, remote_dir, connect_timeout,
                 ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
-                auto_key=auto_key,
+                auto_key=auto_key, remote_ctl_dir=remote_ctl_dir,
             )
 
             if attempt > 1 and sys.stdout.isatty():
