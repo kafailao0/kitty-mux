@@ -667,6 +667,63 @@ class TestP16KmuxTreeAndController(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('timed out', err.lower())
 
+    def test_context_sensitive_m_move_key_replaces_w(self) -> None:
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.view = 'tree'
+        st.host = 'devbox'
+        st.host_groups = [{
+            'host': 'devbox',
+            'sessions': [
+                {
+                    'kind': 'session', 'host': 'devbox', 'ws_id': 'w1', 'ws_name': 'dev', 'is_shpool': True,
+                    'attached_here': True, 'snapshot_verified': True, 'os_wid': 1, 'win_num': 1,
+                    'session_name': 'devbox:w1', 'session_key': 'devbox:w1',
+                    'tabs': [{
+                        'kind': 'tab', 'host': 'devbox', 'attached_here': True, 'snapshot_verified': True,
+                        'os_wid': 1, 'session_name': 'devbox:w1', 'tab_id': 101, 'tab_idx': 0,
+                        'title': 't1', 'panes_count': 1,
+                    }],
+                },
+                {
+                    'kind': 'session', 'host': 'devbox', 'ws_id': 'w2', 'ws_name': 'urs', 'is_shpool': True,
+                    'attached_here': True, 'snapshot_verified': True, 'os_wid': 1, 'win_num': 1,
+                    'session_name': 'devbox:w2', 'session_key': 'devbox:w2',
+                    'tabs': [{
+                        'kind': 'tab', 'host': 'devbox', 'attached_here': True, 'snapshot_verified': True,
+                        'os_wid': 1, 'session_name': 'devbox:w2', 'tab_id': 102, 'tab_idx': 0,
+                        'title': 't2', 'panes_count': 1,
+                    }],
+                },
+            ],
+        }]
+        st.expanded_sessions.add('devbox:w1')
+        try:
+            items = st.filtered_tree()
+            sess_idx = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and it.get('ws_id') == 'w1')
+            tab_idx = next(i for i, it in enumerate(items) if it.get('kind') == 'tab' and it.get('tab_id') == 101)
+
+            # Pressing 'w' is unbound (stays in normal mode)
+            st.tree_idx = sess_idx
+            ctrl._handle_tree_event('CHAR:w')
+            self.assertEqual(st.mode, 'normal')
+
+            # Pressing 'm' on a session row enters move_win
+            ctrl._handle_tree_event('CHAR:m')
+            self.assertEqual(st.mode, 'move_win')
+            self.assertEqual(st.target_ws_id, 'w1')
+
+            # Pressing 'm' on a tab row enters move_tab
+            st.mode = 'normal'
+            st.tree_idx = tab_idx
+            ctrl._handle_tree_event('CHAR:m')
+            self.assertEqual(st.mode, 'move_tab')
+            self.assertEqual(st.move_tab_id, 101)
+            self.assertEqual([t['session_name'] for t in st.move_tab_targets], ['devbox:w2'])
+        finally:
+            ctrl.wake.close()
+
 
 class TestS1AndS4Decomposition(unittest.TestCase):
     def test_kitten_is_thin_shim_with_all_handlers(self) -> None:

@@ -580,7 +580,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
             cur_tag = '*' if winfo.get('is_current') else ''
             parts.append(f'{FG_LAVENDER}{BOLD}[{wn}]{RST} {FG_TEXT if cur_tag else FG_SUBTEXT0}{lbl}{cur_tag}{RST}')
         parts.append(f'{FG_TEAL}{BOLD}[n]{RST} {FG_TEAL}new{RST}')
-        status_line = f'{left_pad}{FG_SUBTEXT0}Move to: {RST}' + '  '.join(parts)
+        status_line = f'{left_pad}{FG_SUBTEXT0}Move session to: {RST}' + '  '.join(parts)
     elif st.mode == 'move_tab':
         parts = []
         for idx, tinfo in enumerate(st.move_tab_targets[:9]):
@@ -625,12 +625,12 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
         if st.group_by == 'window':
             hints = [
                 ('Enter', 'jump'), ('K/J', 'reorder'), ('Space/l', 'expand'),
-                ('w', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
+                ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
             ]
         else:
             hints = [
-                ('Enter', 'jump'), ('Space/l', 'expand'), ('m', 'move tab'),
-                ('w', 'move'), ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
+                ('Enter', 'jump'), ('Space/l', 'expand'), ('m', 'move'),
+                ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
             ]
     elif st.view == 'hosts':
         hints = [

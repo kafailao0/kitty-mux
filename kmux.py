@@ -1116,9 +1116,7 @@ class _TuiController:
             else:
                 self.enter_hosts_picker(target_w, target_lbl)
         elif ev == 'CHAR:m':
-            self._prepare_move_tab(cur_item)
-        elif ev == 'CHAR:w':
-            self._prepare_move_win(cur_item)
+            self._prepare_move(cur_item)
         elif ev == 'CHAR:c':
             if cur_item and cur_item.get('kind') == 'session':
                 if not cur_item.get('is_shpool'):
@@ -1140,6 +1138,14 @@ class _TuiController:
         elif ev == 'ENTER':
             self._trigger_tree_enter(cur_item, cur_wid_str)
         return True
+
+    def _prepare_move(self, cur_item: dict[str, Any] | None) -> None:
+        if cur_item and cur_item.get('kind') == 'tab':
+            self._prepare_move_tab(cur_item)
+        elif cur_item and cur_item.get('kind') == 'session':
+            self._prepare_move_win(cur_item)
+        else:
+            self.st.set_toast('Select a session or tab to move', 'info')
 
     def _prepare_move_tab(self, cur_item: dict[str, Any] | None) -> None:
         st = self.st
@@ -1179,7 +1185,7 @@ class _TuiController:
 
     def _prepare_move_win(self, cur_item: dict[str, Any] | None) -> None:
         st = self.st
-        if not (cur_item and cur_item.get('kind') in ('session', 'tab')):
+        if not (cur_item and cur_item.get('kind') == 'session'):
             st.set_toast('Select a session to move', 'info')
             return
         if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
