@@ -183,6 +183,41 @@ class TestRegistryAndContext(unittest.TestCase):
         self.assertEqual(ident['ws_name'], 'prod')
         self.assertEqual(ident['ws_id'], 'w1')
 
+    def test_send_local_signal_real_unix_socket_roundtrip(self) -> None:
+        import json as _json
+        import socket as _socket
+        import tempfile as _tempfile
+        import threading as _threading
+        from unittest import mock as _mock
+
+        received: list[dict] = []
+        with _tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, 'kmux-ctl-77777-local.sock')
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+
+            def _accept() -> None:
+                conn, _ = srv.accept()
+                try:
+                    data = conn.recv(4096)
+                    received.append(_json.loads(data.decode('utf-8')))
+                    conn.sendall(b'{"ok":true}\n')
+                finally:
+                    conn.close()
+                    srv.close()
+
+            th = _threading.Thread(target=_accept, daemon=True)
+            th.start()
+            with _mock.patch.object(ctl_server, 'STATE_DIR', td):
+                with _mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '42', 'KITTY_PID': '77777'}):
+                    ok, err = ctl_server.send_local_signal('reconnect_host', 'devbox')
+            th.join(timeout=2.0)
+
+        self.assertTrue(ok, msg=err)
+        self.assertEqual(err, '')
+        self.assertEqual(received, [{'op': 'signal', 'window_id': 42, 'kind': 'reconnect_host', 'payload': 'devbox'}])
+
     def test_b1_8_set_var_policy_includes_notify_keys_and_blocks_reserved(self) -> None:
         for allowed in ('agent_status', 'notify_priority', 'notify_suppress', 'tab_badge', 'pin_icon', 'remote_cwd'):
             self.assertTrue(registry.is_ctl_writable_var(allowed), msg=allowed)

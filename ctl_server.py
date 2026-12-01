@@ -767,29 +767,29 @@ def send_local_signal(kind: str, payload: str = '', timeout: float = 3.0) -> tup
 
     Used by `ssh.py` and `reattach.py` instead of OSC 1337 user vars.
     """
-    raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()
-    if not raw_wid.isdigit():
-        return (False, 'not running inside a Kitty window')
-    kpid = os.environ.get('KITTY_PID', '').strip()
-    if not kpid.isdigit():
-        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
-        m = re.search(r'kitty-(\d+)$', listen_on)
-        kpid = m.group(1) if m else ''
-    if not kpid.isdigit():
-        return (False, 'cannot determine Kitty PID for local ctl socket')
-
-    sock_path = os.path.join(CTL_SOCK_DIR, f'kmux-ctl-{kpid}-local.sock')
-    if not os.path.exists(sock_path):
-        return (False, f'local ctl socket not found ({sock_path})')
-
-    req = {
-        'op': 'signal',
-        'window_id': int(raw_wid),
-        'kind': kind,
-        'payload': payload,
-    }
-    raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
     try:
+        raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()
+        if not raw_wid.isdigit():
+            return (False, 'not running inside a Kitty window')
+        kpid = os.environ.get('KITTY_PID', '').strip()
+        if not kpid.isdigit():
+            listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+            m = re.search(r'kitty-(\d+)$', listen_on)
+            kpid = m.group(1) if m else ''
+        if not kpid.isdigit():
+            return (False, 'cannot determine Kitty PID for local ctl socket')
+
+        sock_path = local_ctl_sock_path('local', int(kpid))
+        if not os.path.exists(sock_path):
+            return (False, f'local ctl socket not found ({sock_path})')
+
+        req = {
+            'op': 'signal',
+            'window_id': int(raw_wid),
+            'kind': kind,
+            'payload': payload,
+        }
+        raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(sock_path)
