@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,7 +18,14 @@ if _TESTS_DIR not in sys.path:
 import _bootstrap  # noqa: E402,F401
 
 from kitty_mux import config as mux_config
+from kitty_mux import ssh as mux_ssh
 from kitty_mux import ssh_util
+
+_PY_BIN = (
+    '/usr/bin/python3'
+    if (sys.platform == 'darwin' and os.path.exists('/usr/bin/python3'))
+    else (shutil.which('python3') or sys.executable)
+)
 
 
 class TestSshUtil(unittest.TestCase):
@@ -129,6 +139,179 @@ class TestSshUtil(unittest.TestCase):
             self.assertTrue(os.path.exists(reg_file))
             self.assertTrue(os.path.exists(live_sock))
             self.assertFalse(os.path.exists(dead_sock))
+
+    def test_get_control_master_config_parses_enabled_and_disabled(self) -> None:
+        enabled_out = (
+            'controlmaster auto\n'
+            'controlpath /tmp/cm-test-1\n'
+            'controlpersist 600\n'
+        )
+        with mock.patch.object(ssh_util.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=enabled_out)):
+            cfg = ssh_util.get_control_master_config('devbox', ssh_bin='/usr/bin/ssh')
+        self.assertTrue(cfg['enabled'])
+        self.assertTrue(cfg['has_persist'])
+        self.assertEqual(cfg['control_path'], '/tmp/cm-test-1')
+
+        no_persist_out = 'controlmaster auto\ncontrolpath /tmp/cm-test-2\ncontrolpersist no\n'
+        with mock.patch.object(ssh_util.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=no_persist_out)):
+            cfg2 = ssh_util.get_control_master_config('devbox', ssh_bin='/usr/bin/ssh')
+        self.assertTrue(cfg2['enabled'])
+        self.assertFalse(cfg2['has_persist'])
+
+        disabled_out = 'controlmaster false\ncontrolpath none\ncontrolpersist no\n'
+        with mock.patch.object(ssh_util.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=disabled_out)):
+            cfg3 = ssh_util.get_control_master_config('devbox', ssh_bin='/usr/bin/ssh')
+        self.assertFalse(cfg3['enabled'])
+
+    def test_ensure_control_master_fast_path_non_mux_and_default_persist(self) -> None:
+        mux_ssh._CM_CFG_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td}):
+            # Disabled ControlMaster skips check & bootstrap
+            with mock.patch.object(
+                ssh_util, 'get_control_master_config',
+                return_value={'enabled': False, 'control_master': 'no', 'control_path': '', 'control_persist': 'no', 'has_persist': False},
+            ), mock.patch.object(ssh_util, 'is_control_master_alive') as m_alive:
+                ok, rc = mux_ssh._ensure_control_master('/usr/bin/ssh', 'nomux', 'p1', 5, [None], [False], [False])
+            self.assertEqual((ok, rc), (True, 0))
+            m_alive.assert_not_called()
+
+            # Already-alive ControlMaster takes zero-lock fast path
+            mux_ssh._CM_CFG_CACHE.clear()
+            with mock.patch.object(
+                ssh_util, 'get_control_master_config',
+                return_value={'enabled': True, 'control_master': 'auto', 'control_path': '/tmp/cm-fast', 'control_persist': '600', 'has_persist': True},
+            ), mock.patch.object(ssh_util, 'is_control_master_alive', return_value=True), \
+               mock.patch.object(mux_ssh, '_run_child_wait') as m_wait:
+                ok, rc = mux_ssh._ensure_control_master('/usr/bin/ssh', 'fastbox', 'p1', 5, [None], [False], [False])
+            self.assertEqual((ok, rc), (True, 0))
+            m_wait.assert_not_called()
+
+            # When ControlPersist is not set in ssh_config, bootstrap adds ControlPersist=10m
+            mux_ssh._CM_CFG_CACHE.clear()
+            seen_cmds: list[list[str]] = []
+            alive_state = [False]
+
+            def _fake_child_wait(cmd, _ap):
+                seen_cmds.append(list(cmd))
+                alive_state[0] = True
+                return 0
+
+            with mock.patch.object(
+                ssh_util, 'get_control_master_config',
+                return_value={'enabled': True, 'control_master': 'auto', 'control_path': '/tmp/cm-np', 'control_persist': 'no', 'has_persist': False},
+            ), mock.patch.object(ssh_util, 'is_control_master_alive', side_effect=lambda *_a, **_kw: alive_state[0]), \
+               mock.patch.object(mux_ssh, '_run_child_wait', side_effect=_fake_child_wait):
+                ok, rc = mux_ssh._ensure_control_master('/usr/bin/ssh', 'nopersist', 'p1', 5, [None], [False], [False])
+            self.assertEqual((ok, rc), (True, 0))
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn('ControlPersist=10m', seen_cmds[0])
+            self.assertEqual(seen_cmds[0][-2:], ['nopersist', 'true'])
+
+    def _write_fake_ssh(self, td: str, *, succeed: bool) -> tuple[str, str, str]:
+        fake_ssh = os.path.join(td, 'fake-ssh')
+        alive_flag = os.path.join(td, 'cm.alive')
+        log_file = os.path.join(td, 'handshakes.log')
+        script = f"""#!{_PY_BIN}
+import os, sys, time
+args = sys.argv[1:]
+if '-G' in args:
+    print('controlmaster auto')
+    print('controlpath {os.path.join(td, "cm-sock")}')
+    print('controlpersist 600')
+    sys.exit(0)
+if '-O' in args and 'check' in args:
+    sys.exit(0 if os.path.exists({alive_flag!r}) else 255)
+if args and args[-1] == 'true':
+    with open({log_file!r}, 'a', encoding='utf-8') as f:
+        f.write(f'{{os.getpid()}}\\n')
+    time.sleep(0.30)
+    if {succeed!r}:
+        with open({alive_flag!r}, 'w', encoding='utf-8') as f:
+            f.write('1\\n')
+        sys.exit(0)
+    sys.exit(255)
+sys.exit(0)
+"""
+        with open(fake_ssh, 'w', encoding='utf-8') as f:
+            f.write(script)
+        os.chmod(fake_ssh, stat.S_IRWXU)
+        return (fake_ssh, alive_flag, log_file)
+
+    def test_ensure_control_master_serializes_concurrent_processes_single_handshake(self) -> None:
+        pkg_parent = os.path.dirname(os.path.dirname(_TESTS_DIR))
+        with tempfile.TemporaryDirectory() as td:
+            fake_ssh, _alive, log_file = self._write_fake_ssh(td, succeed=True)
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env['PYTHONPATH'] = pkg_parent
+            worker_code = (
+                'import sys; '
+                f'sys.path.insert(0, {pkg_parent!r}); '
+                'from kitty_mux import ssh; '
+                f'ok, rc = ssh._ensure_control_master({fake_ssh!r}, "herdhost", sys.argv[1], 5, [None], [False], [False]); '
+                'print(f"{ok}:{rc}")'
+            )
+            procs = [
+                subprocess.Popen(
+                    [_PY_BIN, '-c', worker_code, f'pane_{i}'],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                for i in range(6)
+            ]
+            outs = [p.communicate(timeout=10.0) for p in procs]
+            for (stdout, stderr), p in zip(outs, procs):
+                self.assertEqual(p.returncode, 0, stderr)
+                self.assertEqual(stdout.strip(), 'True:0', stderr)
+            with open(log_file, encoding='utf-8') as f:
+                handshakes = [ln.strip() for ln in f if ln.strip()]
+            self.assertEqual(len(handshakes), 1, f'expected exactly 1 handshake, got {handshakes}')
+
+    def test_ensure_control_master_failure_cooldown_blocks_cascading_prompts(self) -> None:
+        pkg_parent = os.path.dirname(os.path.dirname(_TESTS_DIR))
+        with tempfile.TemporaryDirectory() as td:
+            fake_ssh, _alive, log_file = self._write_fake_ssh(td, succeed=False)
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env['PYTHONPATH'] = pkg_parent
+            worker_code = (
+                'import sys; '
+                f'sys.path.insert(0, {pkg_parent!r}); '
+                'from kitty_mux import ssh; '
+                'ignore = (sys.argv[2] == "1"); '
+                f'ok, rc = ssh._ensure_control_master({fake_ssh!r}, "failhost", sys.argv[1], 5, [None], [False], [False], ignore_fail_cooldown=ignore); '
+                'print(f"{ok}:{rc}")'
+            )
+            procs = [
+                subprocess.Popen(
+                    [_PY_BIN, '-c', worker_code, f'pane_{i}', '0'],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                for i in range(5)
+            ]
+            outs = [p.communicate(timeout=10.0) for p in procs]
+            for (stdout, stderr), p in zip(outs, procs):
+                self.assertEqual(p.returncode, 0, stderr)
+                self.assertEqual(stdout.strip(), 'False:255', stderr)
+            with open(log_file, encoding='utf-8') as f:
+                handshakes = [ln.strip() for ln in f if ln.strip()]
+            self.assertEqual(len(handshakes), 1, f'expected 1 failed attempt, got {handshakes}')
+
+            # Explicit retry (ignore_fail_cooldown=True) still retries immediately
+            r = subprocess.run(
+                [_PY_BIN, '-c', worker_code, 'pane_explicit', '1'],
+                capture_output=True, text=True, timeout=10.0, env=env, check=False,
+            )
+            self.assertEqual(r.stdout.strip(), 'False:255', r.stderr)
+            with open(log_file, encoding='utf-8') as f:
+                handshakes_after = [ln.strip() for ln in f if ln.strip()]
+            self.assertEqual(len(handshakes_after), 2)
 
 
 if __name__ == '__main__':

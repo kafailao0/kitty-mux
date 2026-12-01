@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import suppress
+import errno
 import fcntl
 import fnmatch
 import glob
@@ -51,7 +52,13 @@ BACKOFF_SECS = (1, 2, 3, 5, 8, 10)
 STABLE_UPTIME_SECS = 10.0
 AUTO_RECONNECT_MAX_SECS = 180.0  # Give up auto-reconnecting after 3 minutes and wait for Enter
 RESET_COOLDOWN_SECS = 5.0
+BOOTSTRAP_FAIL_COOLDOWN_SECS = 2.5
+BOOTSTRAP_LOCK_POLL_SECS = 0.1
+BOOTSTRAP_CHECK_EVERY_SECS = 0.3
+BOOTSTRAP_DEFAULT_PERSIST = '10m'
 DEFAULT_WOL_WAIT_SECS = 25.0
+
+_CM_CFG_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 # Catppuccin Mocha ANSI accents (matching Kitty statusbar & popups)
 RST = '\033[0m'
@@ -233,6 +240,204 @@ def _reset_control_master(ssh_bin: str, host: str, force: bool = False) -> bool:
             )
         _unlink_dead_cm_sockets()
         return True
+
+
+def _get_cached_cm_config(ssh_bin: str, host: str) -> dict[str, Any]:
+    key = (ssh_bin, host)
+    cached = _CM_CFG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cfg = ssh_util.get_control_master_config(host, ssh_bin=ssh_bin)
+    if cfg.get('ok'):
+        _CM_CFG_CACHE[key] = cfg
+    return cfg
+
+
+def _read_bootstrap_fail_stamp(fail_path: str) -> tuple[float, int] | None:
+    try:
+        with open(fail_path, encoding='utf-8') as f:
+            parts = f.read().strip().split()
+        if not parts:
+            return None
+        ts = float(parts[0])
+        rc = int(parts[1]) if len(parts) >= 2 else 255
+        return (ts, rc)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_bootstrap_fail_stamp(fail_path: str, ts: float, rc: int = 255) -> None:
+    tmp = f'{fail_path}.{os.getpid()}.tmp'
+    with suppress(OSError):
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(f'{ts:.3f} {int(rc)}\n')
+        os.replace(tmp, fail_path)
+
+
+def _read_lock_leader_label(lock_path: str) -> str:
+    try:
+        with open(lock_path, encoding='utf-8') as f:
+            line = f.readline().strip()
+        return line[:48] if line else ''
+    except OSError:
+        return ''
+
+
+def _ensure_control_master(
+    ssh_bin: str,
+    host: str,
+    label: str,
+    connect_timeout: int,
+    active_proc: list[subprocess.Popen[Any] | None],
+    terminated: list[bool],
+    wake_flag: list[bool],
+    *,
+    ignore_fail_cooldown: bool = False,
+) -> tuple[bool, int]:
+    """Serialize cold/reconnect SSH ControlMaster establishment per host.
+
+    Fast path: if `ssh -O check` reports an already-live ControlMaster (or the host
+    does not enable ControlMaster in SSH config), returns `(True, 0)` immediately so
+    all panes attach in parallel with zero extra overhead.
+
+    Cold path: acquires a per-host flock so only ONE pane runs the interactive SSH
+    handshake (`ssh -n -T ... true`) to establish the shared ControlPersist master
+    (requiring a single security-key tap instead of N simultaneous prompts). Waiting
+    panes block politely until the master is ready, then attach in parallel. If the
+    leader fails or is cancelled, a short shared failure stamp prevents N-1 cascading
+    retry prompts while preserving normal backoff.
+    """
+    if not host or _is_local_host(host) or not ssh_util.is_valid_host(host):
+        return (True, 0)
+
+    cm_cfg = _get_cached_cm_config(ssh_bin, host)
+    if not cm_cfg.get('enabled'):
+        return (True, 0)
+
+    # Fast path: ControlMaster is already live -> attach immediately in parallel.
+    if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin):
+        return (True, 0)
+
+    paths.ensure_state_dir()
+    lock_path, fail_path = paths.ssh_connect_paths(host)
+    wait_started = time.time()
+
+    if not ignore_fail_cooldown:
+        recent = _read_bootstrap_fail_stamp(fail_path)
+        if recent is not None and (wait_started - recent[0]) < BOOTSTRAP_FAIL_COOLDOWN_SECS:
+            return (False, recent[1] or 255)
+
+    try:
+        lf = open(lock_path, 'a+', encoding='utf-8')
+    except OSError:
+        return (True, 0)
+
+    locked = False
+    waited = False
+    try:
+        last_check = time.monotonic()
+        while not terminated[0]:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EINTR):
+                    return (True, 0)
+
+            if not waited:
+                waited = True
+                if sys.stdout.isatty():
+                    leader = _read_lock_leader_label(lock_path)
+                    who = f' (authenticating in {leader})' if leader else ''
+                    sys.stdout.write(
+                        f'{FG_TEAL}⏳{RST} {FG_SUBTEXT0}Waiting for shared SSH ControlMaster for '
+                        f'{FG_TEXT}{host}{FG_SUBTEXT0}{who}…{RST}\n'
+                    )
+                    sys.stdout.flush()
+
+            now_m = time.monotonic()
+            if wake_flag[0] or (now_m - last_check >= BOOTSTRAP_CHECK_EVERY_SECS):
+                last_check = now_m
+                if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin):
+                    return (True, 0)
+            time.sleep(BOOTSTRAP_LOCK_POLL_SECS)
+
+        if terminated[0]:
+            return (False, 143)
+
+        # Re-check under the lock in case the previous leader just brought the master up.
+        if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin):
+            return (True, 0)
+
+        # If we waited behind a leader that just failed, back off together instead of cascading prompts.
+        if waited or not ignore_fail_cooldown:
+            recent = _read_bootstrap_fail_stamp(fail_path)
+            if recent is not None:
+                fail_ts, fail_rc = recent
+                age = time.time() - fail_ts
+                if (waited and fail_ts >= wait_started - 0.5 and age < BOOTSTRAP_FAIL_COOLDOWN_SECS) or (
+                    not ignore_fail_cooldown and age < BOOTSTRAP_FAIL_COOLDOWN_SECS
+                ):
+                    return (False, fail_rc or 255)
+
+        # Single leader establishes the shared ControlMaster once.
+        with suppress(OSError):
+            lf.seek(0)
+            lf.truncate()
+            lf.write(f'{label}\n{os.getpid()}\n')
+            lf.flush()
+        with suppress(OSError):
+            if os.path.exists(fail_path):
+                os.unlink(fail_path)
+
+        _unlink_dead_cm_sockets()
+        cpath = str(cm_cfg.get('control_path') or '').strip()
+        if cpath:
+            ssh_util.unlink_dead_unix_socket(cpath)
+
+        if sys.stdout.isatty():
+            sys.stdout.write(
+                f'{FG_BLUE}↻{RST} {FG_SUBTEXT0}Establishing shared SSH ControlMaster for '
+                f'{FG_TEXT}{host}{FG_SUBTEXT0} ({label})…{RST}\n'
+            )
+            sys.stdout.flush()
+
+        extra_opts: list[str] = []
+        if not cm_cfg.get('has_persist'):
+            extra_opts.extend(['-o', f'ControlPersist={BOOTSTRAP_DEFAULT_PERSIST}'])
+        bootstrap_cmd = ssh_util.ssh_argv(
+            host,
+            'true',
+            ssh_bin=ssh_bin,
+            stdin_null=True,
+            disable_tty=True,
+            connect_timeout=connect_timeout if connect_timeout > 0 else None,
+            options=extra_opts,
+        )
+        rc = _run_child_wait(bootstrap_cmd, active_proc)
+        if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin):
+            return (True, 0)
+        if rc == 0:
+            return (True, 0)
+        # Always write 255 for waiters so a Ctrl+C in the leader pane pauses waiters cleanly
+        # instead of closing them or triggering N-1 cascading prompts.
+        _write_bootstrap_fail_stamp(fail_path, time.time(), 255)
+        if rc < 0 or rc == 130:
+            return (False, rc)
+        return (False, 255)
+    finally:
+        if locked:
+            with suppress(OSError):
+                lf.seek(0)
+                lf.truncate()
+                lf.flush()
+            with suppress(OSError):
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        with suppress(OSError):
+            lf.close()
 
 
 def _ctl_dir_stamp_path(host: str) -> str:
@@ -1160,10 +1365,8 @@ def run_loop(
     if can_wake:
         _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
 
-    # F-4b: Ensure remote 0700 ctl/auto dirs exist and resolve absolute remote ctl dir BEFORE sshd binds -R.
-    remote_ctl_dir = ''
-    if _resolve_local_ctl_sock(host)[0]:
-        remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
+    # F-4b: Cached remote ctl dir (probed inside the loop after ControlMaster bootstrap).
+    remote_ctl_dir = _cached_remote_ctl_dir(host) if _resolve_local_ctl_sock(host)[0] else ''
 
     # F-4a: Never pre-resolve --auto via racy list-then-attach; allocate atomically inside remote script!
     label = session or 'auto'
@@ -1199,6 +1402,7 @@ def run_loop(
     disconnect_since: float | None = None
     resurrect_pending = bool(resurrect_cmd)
     prefill_pending = bool(prefill_cmd)
+    force_bootstrap = False
     auto_key = f'{os.getpid()}_{secrets.token_hex(4)}' if (auto and not session) else None
 
     try:
@@ -1207,22 +1411,36 @@ def run_loop(
             wake_flag[0] = False
             eff_resurrect = resurrect_cmd if resurrect_pending else None
             eff_prefill = prefill_cmd if prefill_pending else None
-            if not remote_ctl_dir and _resolve_local_ctl_sock(host)[0]:
-                remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
-            cmd = _build_ssh_cmd(
-                ssh_bin, host, session, auto, remote_dir, connect_timeout,
-                ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
-                auto_key=auto_key, remote_ctl_dir=remote_ctl_dir,
-            )
-
-            if attempt > 1 and sys.stdout.isatty():
-                sys.stdout.write(
-                    f'{FG_BLUE}↻{RST} {FG_SUBTEXT0}Connecting to {FG_TEXT}{host}{FG_SUBTEXT0} ({label})…{RST}\n'
-                )
-                sys.stdout.flush()
-
             started = time.monotonic()
-            rc = _run_child_wait(cmd, active_proc)
+            cm_ok, cm_rc = _ensure_control_master(
+                ssh_bin,
+                host,
+                label,
+                connect_timeout,
+                active_proc,
+                terminated,
+                wake_flag,
+                ignore_fail_cooldown=force_bootstrap,
+            )
+            force_bootstrap = False
+            if not cm_ok:
+                rc = cm_rc
+            else:
+                if not remote_ctl_dir and _resolve_local_ctl_sock(host)[0]:
+                    remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host)
+                cmd = _build_ssh_cmd(
+                    ssh_bin, host, session, auto, remote_dir, connect_timeout,
+                    ws_id=ws_id, resurrect_cmd=eff_resurrect, prefill_cmd=eff_prefill,
+                    auto_key=auto_key, remote_ctl_dir=remote_ctl_dir,
+                )
+
+                if attempt > 1 and sys.stdout.isatty():
+                    sys.stdout.write(
+                        f'{FG_BLUE}↻{RST} {FG_SUBTEXT0}Connecting to {FG_TEXT}{host}{FG_SUBTEXT0} ({label})…{RST}\n'
+                    )
+                    sys.stdout.flush()
+
+                rc = _run_child_wait(cmd, active_proc)
             elapsed = time.monotonic() - started
             _restore_tty_state(tty_fd, saved_termios, emit_cleanup=(rc == 255))
 
@@ -1267,6 +1485,7 @@ def run_loop(
             if action == 'wake':
                 _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=True)
                 _reset_control_master(ssh_bin, host, force=True)
+                force_bootstrap = True
                 backoff_idx, attempt, disconnect_since = 0, 1, None
             elif action == 'reset':
                 if sys.stdout.isatty():
@@ -1275,10 +1494,12 @@ def run_loop(
                     )
                     sys.stdout.flush()
                 _reset_control_master(ssh_bin, host, force=True)
+                force_bootstrap = True
                 backoff_idx, attempt, disconnect_since = 0, 1, None
             elif action == 'now':
                 if paused and can_wake:
                     _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
+                force_bootstrap = True
                 backoff_idx, attempt, disconnect_since = 0, 1, None
     except KeyboardInterrupt:
         _clear_kitty_remote()

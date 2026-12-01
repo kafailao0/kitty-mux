@@ -760,6 +760,7 @@ class TestBatch3P1Fixes(unittest.TestCase):
 
         with mock.patch.object(mux_ssh, '_build_ssh_cmd', side_effect=spy_build), \
              mock.patch.object(mux_ssh, '_load_wol_config', return_value=None), \
+             mock.patch.object(mux_ssh, '_ensure_control_master', return_value=(True, 0)), \
              mock.patch.object(mux_ssh, '_reset_control_master', return_value=False), \
              mock.patch.object(mux_ssh, '_wait_for_retry', return_value='now'), \
              mock.patch.object(mux_ssh.subprocess, 'Popen', side_effect=lambda *_a, **_kw: _FakeProc(rcs.pop(0))):

@@ -108,6 +108,14 @@ def ssh_reset_paths(key: str) -> tuple[str, str]:
     )
 
 
+def ssh_connect_paths(key: str) -> tuple[str, str]:
+    safe = safe_host_slug(key)
+    return (
+        state_path(f'ssh-connect-{safe}.lock'),
+        state_path(f'ssh-connect-{safe}.fail'),
+    )
+
+
 def panel_paths(kind: str, kitty_pid: int) -> dict[str, str]:
     kpid = int(kitty_pid)
     prefix = 'hotkeys-panel' if kind == 'hotkeys' else 'sp-panel'

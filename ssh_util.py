@@ -237,12 +237,101 @@ def is_control_master_alive(host: str, timeout: float = 1.0, ssh_bin: str | None
         return False
 
 
-def unlink_dead_cm_sockets(ssh_dir: str | None = None) -> list[str]:
-    """Remove only confirmed-dead Unix domain sockets matching `~/.ssh/cm-*`.
+def get_control_master_config(
+    host: str,
+    *,
+    ssh_bin: str | None = None,
+    timeout: float = 1.5,
+) -> dict[str, object]:
+    """Query effective OpenSSH ControlMaster settings for `host` via `ssh -G` (no network I/O)."""
+    empty: dict[str, object] = {
+        'ok': False,
+        'enabled': False,
+        'control_master': '',
+        'control_path': '',
+        'control_persist': '',
+        'has_persist': False,
+    }
+    if not host or is_local_host(host):
+        return empty
+    try:
+        argv = ssh_argv(host, ssh_bin=ssh_bin, options=('-G',))
+    except ValueError:
+        return empty
+    try:
+        res = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:
+        return empty
+    if res.returncode != 0 or not res.stdout:
+        return empty
+
+    cm = ''
+    cp = ''
+    persist = ''
+    for raw_line in res.stdout.splitlines():
+        parts = raw_line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        k = parts[0].lower()
+        v = parts[1].strip()
+        if k == 'controlmaster':
+            cm = v.lower()
+        elif k == 'controlpath':
+            cp = v
+        elif k == 'controlpersist':
+            persist = v.lower()
+
+    cp_clean = '' if cp.lower() in ('', 'none') else os.path.expanduser(cp)
+    enabled = (cm not in ('', 'no', 'false')) and bool(cp_clean)
+    has_persist = persist not in ('', 'no', 'false', '0')
+    return {
+        'ok': True,
+        'enabled': enabled,
+        'control_master': cm,
+        'control_path': cp_clean,
+        'control_persist': persist,
+        'has_persist': has_persist,
+    }
+
+
+def unlink_dead_unix_socket(sock_path: str) -> bool:
+    """Safely unlink `sock_path` only if it is a confirmed-dead Unix domain socket.
 
     Verifies `S_ISSOCK` before probing and unlinks ONLY on `ECONNREFUSED`/`ENOENT`
     (never on timeout so busy live ControlMasters are never dropped).
     """
+    if not sock_path:
+        return False
+    try:
+        st = os.lstat(sock_path)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    dead = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(sock_path)
+    except OSError as err:
+        if err.errno in (errno.ECONNREFUSED, errno.ENOENT):
+            dead = True
+    if dead:
+        with suppress(OSError):
+            os.unlink(sock_path)
+            return True
+    return False
+
+
+def unlink_dead_cm_sockets(ssh_dir: str | None = None) -> list[str]:
+    """Remove only confirmed-dead Unix domain sockets matching `~/.ssh/cm-*`."""
     target_dir = ssh_dir or os.path.expanduser('~/.ssh')
     removed: list[str] = []
     try:
@@ -253,24 +342,8 @@ def unlink_dead_cm_sockets(ssh_dir: str | None = None) -> list[str]:
         if not entry.startswith('cm-'):
             continue
         full = os.path.join(target_dir, entry)
-        try:
-            st = os.lstat(full)
-        except OSError:
-            continue
-        if not stat.S_ISSOCK(st.st_mode):
-            continue
-        dead = False
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.3)
-                s.connect(full)
-        except OSError as err:
-            if err.errno in (errno.ECONNREFUSED, errno.ENOENT):
-                dead = True
-        if dead:
-            with suppress(OSError):
-                os.unlink(full)
-                removed.append(entry)
+        if unlink_dead_unix_socket(full):
+            removed.append(entry)
     return removed
 
 
