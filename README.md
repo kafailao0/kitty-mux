@@ -17,7 +17,7 @@ Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal
 - **Host-scoped remote control CLI (`kmux-ctl`)**:
   - Zero-dependency Python CLI installed to `~/.local/bin/kmux-ctl` via `kmux <host> install-ctl` over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling remote scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
-  - Zero-dependency Catppuccin Mocha overlay (`Cmd+Opt+C` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
+  - Zero-dependency Catppuccin Mocha overlay (`Cmd+Shift+C` / `Cmd+B [` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
 - **Pane move / join / break & one-shot prefix mode (`Cmd+B`)**:
   - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+M` opens modal `move_pane` mode.
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
