@@ -443,8 +443,6 @@ class TestRightPillAndTabStyling(unittest.TestCase):
             'active_tab': t1,
             'agent_status_by_wid': {51: '', 52: 'done', 53: 'done'},
         }
-        self.assertEqual(tab_bar._count_hidden_session_alerts(1, snap), 1)
-
         fake_chip = {
             'is_workspace': True,
             'host': 'devbox',
@@ -458,11 +456,58 @@ class TestRightPillAndTabStyling(unittest.TestCase):
             'label': 'devbox:one',
         }
         with mock.patch.object(tab_bar.ws_tab_helper, 'get_workspace_chip_info', return_value=fake_chip):
-            segs1, _bg1 = tab_bar._build_left_workspace_pill(1, w1, {'host': 'devbox', 'session': 'p1', 'cwd': None}, hidden_alerts=1)
-            segs2, _bg2 = tab_bar._build_left_workspace_pill(1, w1, {'host': 'devbox', 'session': 'p1', 'cwd': None}, hidden_alerts=2)
-        self.assertIn(f' {tab_bar.ICON_BELL}', segs1[0][0])
-        self.assertNotIn(f'{tab_bar.ICON_BELL}2', segs1[0][0])
-        self.assertIn(f' {tab_bar.ICON_BELL}2', segs2[0][0])
+            segs1, _bg1 = tab_bar._build_left_workspace_pill(1, w1, {'host': 'devbox', 'session': 'p1', 'cwd': None})
+        # Session pill stays clean (no notification bell icon — alerts live in the right-tray pill)
+        self.assertNotIn(tab_bar.ICON_BELL, segs1[0][0])
+
+    def test_overlay_in_pane_flag_uses_native_overlay_not_os_panel(self) -> None:
+        # 1. CLI parses --in-pane and forwards in_pane=True in RPC payload
+        sent_reqs: list[dict] = []
+        with mock.patch.object(kmux_ctl, '_rpc_call', side_effect=lambda req, **_kw: (sent_reqs.append(req) or {'ok': True})):
+            rc = kmux_ctl.main(['overlay', '--in-pane', '--wait', '--title', 'Links', '--', 'link_picker', '--popup', '/tmp/s'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent_reqs), 1)
+        self.assertTrue(sent_reqs[0].get('in_pane'))
+        self.assertEqual(sent_reqs[0].get('op'), 'overlay')
+
+        # 2. ctl_server._op_launch uses --type=overlay (not --type=os-panel) when in_pane=True even if os-panel is available
+        registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='dev')
+        w1 = _FakeWin(10, session_name='devbox:w1', is_focused=True)
+        tab1 = _FakeTab(100, [w1], session_name='devbox:w1')
+        w1.tabref = lambda: tab1
+        tm = _FakeTM(1, [tab1], active_tab=tab1)
+        boss = types.SimpleNamespace(
+            all_tab_managers=[tm],
+            os_window_map={1: tm},
+            window_id_map={10: w1},
+            active_window=w1,
+            active_tab=tab1,
+        )
+        launched: list[list[str]] = []
+
+        def _fake_launch(_boss, launch_args, **_kw):
+            launched.append(list(launch_args))
+            nw = _FakeWin(20, session_name='devbox:w1')
+            nw.tabref = lambda: tab1
+            return nw
+
+        with mock.patch.object(ctl_server, '_can_use_os_panel', return_value=True), \
+             mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=_fake_launch), \
+             mock.patch.object(ctl_server.shpool_state, 'sync_tab_bar_filter'):
+            res_pane = ctl_server._op_launch(
+                boss, 'devbox', 'overlay',
+                {'caller_session': 'kmux_w1_p1', 'in_pane': True, 'cmd': ['link_picker', '--popup', '/tmp/s']},
+            )
+            res_modal = ctl_server._op_launch(
+                boss, 'devbox', 'overlay',
+                {'caller_session': 'kmux_w1_p1', 'in_pane': False, 'cmd': ['vcs_pane', '--popup', '/tmp/m']},
+            )
+        self.assertTrue(res_pane['ok'])
+        self.assertTrue(res_modal['ok'])
+        self.assertIn('--type=overlay', launched[0])
+        self.assertIn('--var=kmux_aux_pane=1', launched[0])
+        self.assertNotIn('--type=os-panel', launched[0])
+        self.assertIn('--type=os-panel', launched[1])
 
 
 class TestCtlSetVarWatcherAndReload(unittest.TestCase):

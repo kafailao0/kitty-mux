@@ -670,71 +670,13 @@ def _active_keyboard_mode(os_window_id: int) -> str:
     return (getattr(mappings, 'current_keyboard_mode_name', '') or '').strip()
 
 
-def _tab_has_unmuted_alert(tab_obj: Any, snapshot: dict[str, Any] | None = None) -> bool:
-    """Return True if `tab_obj` has any active unmuted alert (used for hidden-session chip indicator, P2-4)."""
-    if tab_obj is None:
-        return False
-    live_ws = [w for w in (getattr(tab_obj, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
-    if not live_ws:
-        return False
-    if any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws):
-        return False
-    for w in live_ws:
-        uv_w = getattr(w, 'user_vars', None) or {}
-        np = (uv_w.get('notify_priority') or '').strip().lower()
-        if np == 'none':
-            continue
-        if np == 'high' or _extract_pane_pin_badge(w, tab_obj=tab_obj) in ('0m', 'now'):
-            return True
-        if _in_shpool_attach_grace(w):
-            continue
-        st = _effective_agent_status(w, snapshot)
-        if st in ('done', 'needs_input', 'error'):
-            return True
-        if st != 'running' and (
-            getattr(w, 'needs_attention', False) or telemetry.get_notification(w.id) is not None
-        ):
-            return True
-    return False
-
-
-def _count_hidden_session_alerts(os_window_id: int, snapshot: dict[str, Any] | None) -> int:
-    """Count distinct hidden workspaces/sessions in `os_window_id` that currently have active alerts (P2-4)."""
-    if not snapshot:
-        return 0
-    tm = snapshot.get('tm')
-    if tm is None:
-        return 0
-    ws_list = mux_state.get_workspaces_in_os_window(os_window_id)
-    ws_snames = {m['session_name'] for m in ws_list if m.get('session_name')}
-    cur_tab = snapshot.get('active_tab')
-    cur_key = (
-        mux_state.canonical_session_key(mux_state.tab_session_name(cur_tab), ws_snames)
-        if cur_tab is not None
-        else '__local__'
-    )
-    alert_sessions: set[str] = set()
-    for t in getattr(tm, 'tabs', ()) or ():
-        t_key = mux_state.canonical_session_key(mux_state.tab_session_name(t), ws_snames)
-        if t_key == cur_key or t_key in alert_sessions:
-            continue
-        if _tab_has_unmuted_alert(t, snapshot):
-            alert_sessions.add(t_key)
-    return len(alert_sessions)
-
-
 def _build_left_workspace_pill(
     os_window_id: int,
     win: Any,
     ctx: dict[str, str | None],
     kb_mode: str = '',
-    *,
-    hidden_alerts: int = 0,
 ) -> tuple[list[tuple[str, int, bool]], int]:
     chip = ws_tab_helper.get_workspace_chip_info(os_window_id, active_win=win, active_ctx=ctx)
-    alert_suffix = ''
-    if int(chip.get('session_count') or 1) > 1 and hidden_alerts > 0:
-        alert_suffix = f' {ICON_BELL}{hidden_alerts}' if hidden_alerts > 1 else f' {ICON_BELL}'
     if chip['is_workspace']:
         host = chip['host']
         short_host = _display_host(host)
@@ -745,9 +687,9 @@ def _build_left_workspace_pill(
         if scount > 1:
             if scount <= 4:
                 dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
-                count_suffix = f' {dots}{alert_suffix}'
+                count_suffix = f' {dots}'
             else:
-                count_suffix = f' ·{scount}{alert_suffix}'
+                count_suffix = f' ·{scount}'
         else:
             count_suffix = ''
         if chip['detached']:
@@ -772,9 +714,9 @@ def _build_left_workspace_pill(
     if scount > 1:
         if scount <= 4:
             dots = ''.join('•' if i == sidx else '◦' for i in range(1, scount + 1))
-            count_suffix = f' {dots}{alert_suffix}'
+            count_suffix = f' {dots}'
         else:
-            count_suffix = f' ·{scount}{alert_suffix}'
+            count_suffix = f' ·{scount}'
     else:
         count_suffix = ''
     if host:
@@ -1103,13 +1045,11 @@ def _draw_right_tray(screen: Screen, bar_bg: int, tab_end: int, os_window_id: in
 
 
 def _draw_left_chips(screen: Screen, bar_bg: int, os_window_id: int, snap: dict[str, Any]) -> None:
-    hidden_alerts = _count_hidden_session_alerts(os_window_id, snap)
     left_segs, left_bg = _build_left_workspace_pill(
         os_window_id,
         snap['primary_win'],
         snap['active_ctx'],
         kb_mode=snap['kb_mode'],
-        hidden_alerts=hidden_alerts,
     )
     _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
     _draw_seg(screen, ' ', C_TEXT, bar_bg)

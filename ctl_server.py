@@ -495,6 +495,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
 
     title = manifest.sanitize_display_str(req.get('title'), max_len=256, default='')
     dont_take_focus = bool(req.get('dont_take_focus'))
+    in_pane = bool(req.get('in_pane'))
     wait_mode = bool(req.get('wait'))
     # Non-wait `split`/`new_tab` launches with a command stay zmx-backed so sibling
     # discovery (`kmux-ctl ls`), pane reuse, and restart persistence work automatically.
@@ -512,6 +513,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'cwd': cwd,
         'title': title,
         'dont_take_focus': dont_take_focus,
+        'in_pane': in_pane,
         'ephemeral': ephemeral,
     }, '')
 
@@ -1211,6 +1213,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     edge = validated['edge']
     bias = validated['bias']
     dont_take_focus = validated['dont_take_focus']
+    in_pane = validated['in_pane']
     ephemeral = validated['ephemeral']
 
     os_wid = getattr(tm, 'os_window_id', None)
@@ -1222,11 +1225,12 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     launch_args: list[str] = []
     use_os_panel = False
     if op == 'overlay':
-        if not dont_take_focus and _can_use_os_panel():
+        if not in_pane and not dont_take_focus and _can_use_os_panel():
             use_os_panel = True
             launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, req))
         else:
             launch_args.append('--type=overlay')
+            launch_args.append('--var=kmux_aux_pane=1')
             if getattr(orig_win, 'id', None) is not None:
                 launch_args.append(f'--next-to=id:{orig_win.id}')
     elif op == 'new_tab':

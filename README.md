@@ -21,7 +21,7 @@ Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal
 - **Pane move / join / break & one-shot prefix mode (`Cmd+B`)**:
   - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+M` opens modal `move_pane` mode.
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
-  - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, keyboard-mode indicator, and hidden-session alert indicator.
+  - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, and keyboard-mode indicator.
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).
   - Right-aligned global alert pill (`󰂚 ✦N ✔N ?N ✖N N N`, aggregated across all Kitty OS windows and workspaces) + live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
   - **External extensibility outside this repo**: Customize host aliases/colors/rules in `~/.config/kitty/kitty_mux.toml` and drop custom tab-bar chips, async pollers, or custom kitten actions into `~/.config/kitty/kitty_mux.d/*.py`.
