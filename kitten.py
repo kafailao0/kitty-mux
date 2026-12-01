@@ -1111,9 +1111,9 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
         if not live_ws:
             return
-        # Detect current mode across tab windows: regular -> muted -> always-alert -> regular
+        # Detect current mode across tab windows: regular -> muted -> always (yellow) -> regular
         is_muted = any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws)
-        is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() == 'high' for w in live_ws)
+        is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() in ('low', 'high') for w in live_ws)
         if not is_muted and not is_always:
             next_mode = 'muted'
         elif is_muted:
@@ -1130,7 +1130,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 uv.pop('notify_priority', None)
             elif next_mode == 'always':
                 uv.pop('notify_suppress', None)
-                uv['notify_priority'] = 'high'
+                uv['notify_priority'] = 'low'
             else:
                 uv.pop('notify_suppress', None)
                 uv.pop('notify_priority', None)
@@ -1141,7 +1141,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                 tm_cur.mark_tab_bar_dirty()
         label_map = {
             'muted': 'Muted (suppressed)',
-            'always': 'Always alert (high priority)',
+            'always': 'Always alerted (yellow)',
             'regular': 'Regular',
         }
         _notify(boss, target_window_id, 'Tab Notifications', label_map[next_mode])
@@ -1453,11 +1453,15 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                         moved_tab = new_t
                     moved_tm = boss.os_window_map.get(dst_ow) or moved_tm
 
+                new_sn = '' if dst_sn == '__local__' else dst_sn
+                if moved_tab is not None:
+                    with suppress(Exception):
+                        moved_tab.created_in_session_name = new_sn
                 for w in live_wins:
                     if getattr(w, 'destroyed', False):
                         continue
                     with suppress(Exception):
-                        w.created_in_session_name = '' if dst_sn == '__local__' else dst_sn
+                        w.created_in_session_name = new_sn
                     uv_w = getattr(w, 'user_vars', None)
                     if isinstance(uv_w, dict):
                         if dst_ws is not None:
@@ -2114,6 +2118,15 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                     continue
                 seq += 1
                 aw = getattr(cand_tab, 'active_window', None) or live_ws[0]
+                uv_aw = getattr(aw, 'user_vars', None) or {}
+                if uv_aw.get('kmux_aux_pane') == '1' or not uv_aw.get('shpool_session'):
+                    for cand_w in live_ws:
+                        uv_c = getattr(cand_w, 'user_vars', None) or {}
+                        if uv_c.get('kmux_aux_pane') == '1':
+                            continue
+                        if uv_c.get('shpool_session'):
+                            aw = cand_w
+                            break
                 uv = getattr(aw, 'user_vars', None) or {}
                 w_ctx = shpool_state.detect_remote_context(aw)
                 ws_meta_t = shpool_state.get_workspace_for_window(aw)
@@ -2142,7 +2155,7 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
                         pin_badge = (uvw.get('pin_badge') or '').strip()
 
                 t_name = (getattr(cand_tab, 'name', '') or '').strip()
-                t_title = (getattr(cand_tab, 'title', '') or getattr(aw, 'title', '') or '').strip()
+                t_title = (getattr(aw, 'title', '') or getattr(cand_tab, 'title', '') or '').strip()
                 if t_title in ('python3', 'python', 'ssh'):
                     t_title = ''
 

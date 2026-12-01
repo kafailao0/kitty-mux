@@ -804,8 +804,11 @@ def _tab_belongs_to_session(
 
 
 def _tag_session_windows(tabs: list[Any], session_name: str) -> None:
-    """Ensure every live window in `tabs` has `created_in_session_name = session_name`."""
+    """Ensure every tab and live window in `tabs` has `created_in_session_name = session_name`."""
     for t in tabs:
+        if (getattr(t, 'created_in_session_name', None) or '') != session_name:
+            with suppress(Exception):
+                t.created_in_session_name = session_name
         for w in getattr(t, 'windows', ()):
             if getattr(w, 'destroyed', False):
                 continue

@@ -189,6 +189,22 @@ def tab_session_name(tab: Any) -> str:
     return ''
 
 
+def set_tab_session_name(tab: Any, session_name: str) -> None:
+    """Update Kitty's native session name on both `tab` and all of its live windows."""
+    if tab is None:
+        return
+    sn = (session_name or '').strip()
+    if (getattr(tab, 'created_in_session_name', None) or '') != sn:
+        with suppress(Exception):
+            tab.created_in_session_name = sn
+    for w in getattr(tab, 'windows', ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        if (getattr(w, 'created_in_session_name', None) or '') != sn:
+            with suppress(Exception):
+                w.created_in_session_name = sn
+
+
 def sync_tab_bar_filter(boss: Any) -> str:
     """Keep Kitty's tab_bar_filter matching EVERY OS window's active session.
 
@@ -203,7 +219,16 @@ def sync_tab_bar_filter(boss: Any) -> str:
     active_sessions: list[str] = []
     seen: set[str] = set()
     has_empty = False
+    dirty_tms: list[Any] = []
     for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        # Self-heal any tab whose Kitty `tab.created_in_session_name` drifted from
+        # its windows' session (Kitty's `tab_bar_filter` matches `tab.created_in_session_name`).
+        for t in getattr(tm, 'tabs', ()) or ():
+            expected_sn = tab_session_name(t)
+            if (getattr(t, 'created_in_session_name', None) or '') != expected_sn:
+                with suppress(Exception):
+                    t.created_in_session_name = expected_sn
+                dirty_tms.append(tm)
         active_tab = getattr(tm, 'active_tab', None)
         if active_tab is None:
             continue
@@ -224,6 +249,10 @@ def sync_tab_bar_filter(boss: Any) -> str:
         if getattr(opts, 'tab_bar_filter', '') != expr:
             opts.tab_bar_filter = expr
             for tm in getattr(boss, 'all_tab_managers', ()) or ():
+                with suppress(Exception):
+                    tm.mark_tab_bar_dirty()
+        elif dirty_tms:
+            for tm in dirty_tms:
                 with suppress(Exception):
                     tm.mark_tab_bar_dirty()
     except Exception:

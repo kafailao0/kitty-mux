@@ -438,6 +438,12 @@ def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         if new_win is not None and tab_session:
             with suppress(Exception):
                 new_win.created_in_session_name = tab_session
+            if op == 'new_tab':
+                with suppress(Exception):
+                    tref = getattr(new_win, 'tabref', None)
+                    new_tab_s = tref() if callable(tref) else None
+                    if new_tab_s is not None:
+                        new_tab_s.created_in_session_name = tab_session
         if op == 'new_tab' and title and new_win is not None:
             with suppress(Exception):
                 tref = getattr(new_win, 'tabref', None)

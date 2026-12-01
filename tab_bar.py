@@ -381,9 +381,49 @@ def _in_shpool_attach_grace(window: Any) -> bool:
 _PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|now)\)?$')
 
 
+def _primary_tab_window(tab_obj: Any) -> Any:
+    """Return the primary pane for a tab's label/host/cwd, preferring managed session panes over auxiliary splits."""
+    if tab_obj is None:
+        return None
+    live_ws = [w for w in getattr(tab_obj, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if not live_ws:
+        return getattr(tab_obj, 'active_window', None)
+    aw = getattr(tab_obj, 'active_window', None)
+    if aw is not None and not getattr(aw, 'destroyed', False):
+        uv_a = getattr(aw, 'user_vars', None) or {}
+        if uv_a.get('kmux_aux_pane') != '1':
+            if uv_a.get('shpool_session'):
+                return aw
+            has_managed_sibling = any(
+                (getattr(w, 'user_vars', None) or {}).get('kmux_aux_pane') != '1'
+                and bool((getattr(w, 'user_vars', None) or {}).get('shpool_session'))
+                for w in live_ws
+                if w is not aw
+            )
+            if not has_managed_sibling:
+                return aw
+    for w in live_ws:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        if uv_w.get('kmux_aux_pane') == '1':
+            continue
+        if uv_w.get('shpool_session'):
+            return w
+    for w in live_ws:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        if uv_w.get('kmux_aux_pane') == '1':
+            continue
+        if uv_w.get('remote_cwd') or uv_w.get('shpool_ws_id'):
+            return w
+    for w in live_ws:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        if uv_w.get('kmux_aux_pane') != '1':
+            return w
+    return aw or live_ws[0]
+
+
 def _tab_summary(tab: TabBarData) -> dict[str, Any]:
     tab_obj = _get_tab_obj(tab.tab_id)
-    active_win = tab_obj.active_window if tab_obj is not None else None
+    active_win = _primary_tab_window(tab_obj)
     ctx = telemetry.detect_remote_context(active_win)
 
     agent_icons: list[str] = []
@@ -1115,11 +1155,15 @@ def draw_tab(
     bar_bg = _bar_bg(draw_data)
 
     active_win = _active_window_for_os_window(draw_data.os_window_id)
-    active_ctx = telemetry.detect_remote_context(active_win)
+    boss_cur = get_boss()
+    tm_cur = boss_cur.os_window_map.get(draw_data.os_window_id) if boss_cur is not None else None
+    active_tab_obj = getattr(tm_cur, 'active_tab', None) if tm_cur is not None else None
+    primary_win = _primary_tab_window(active_tab_obj) or active_win
+    active_ctx = telemetry.detect_remote_context(primary_win)
     ws_meta = (
-        mux_state.get_workspace_for_window(active_win)
-        if active_win is not None
-        else mux_state.get_os_window_workspace(draw_data.os_window_id)
+        (mux_state.get_workspace_for_window(active_win) if active_win is not None else None)
+        or (mux_state.get_workspace_for_window(primary_win) if primary_win is not None else None)
+        or mux_state.get_os_window_workspace(draw_data.os_window_id)
     )
     chip_host = ws_meta['host'] if ws_meta else active_ctx['host']
     chip_sname = (
@@ -1136,7 +1180,7 @@ def draw_tab(
 
     # Far-left OS / workspace chip (+ optional external left chips) before tab 1
     if index == 1:
-        left_segs, left_bg = _build_left_workspace_pill(draw_data.os_window_id, active_win, active_ctx, kb_mode=kb_mode)
+        left_segs, left_bg = _build_left_workspace_pill(draw_data.os_window_id, primary_win, active_ctx, kb_mode=kb_mode)
         _draw_solid_pill(screen, bar_bg, left_segs, left_bg)
         _draw_seg(screen, ' ', C_TEXT, bar_bg)
         metrics = telemetry.get_host_telemetry(active_ctx['host']) if mux_config.feature_enabled('telemetry', True) else None
@@ -1188,7 +1232,7 @@ def draw_tab(
                 pin_bg = C_YELLOW
             elif notify_suppress:
                 pin_bg = C_OVERLAY0
-            elif notify_priority == 'low':
+            elif notify_priority in ('low', 'high'):
                 pin_bg = C_PEACH
             else:
                 pin_bg = chip_accent
@@ -1196,7 +1240,7 @@ def draw_tab(
         elif is_alert:
             _draw_solid_pill(screen, bar_bg, [(pin_text, C_CRUST, True)], C_YELLOW)
         else:
-            pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_SUBTEXT0)
+            pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
             _draw_solid_pill(screen, bar_bg, [(pin_text, pin_fg, False)], C_SURFACE1)
     else:
         budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
@@ -1204,7 +1248,7 @@ def draw_tab(
             label = label[: max(1, budget - 1)] + '…'
 
         if tab.is_active:
-            act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_TEXT)
+            act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_TEXT)
             _draw_twotone_pill(
                 screen,
                 bar_bg,
@@ -1226,7 +1270,7 @@ def draw_tab(
                 C_YELLOW,
             )
         else:
-            norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority == 'low' else C_SUBTEXT0)
+            norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
             _draw_twotone_pill(
                 screen,
                 bar_bg,
