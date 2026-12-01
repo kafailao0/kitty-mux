@@ -755,28 +755,6 @@ def _remote_host_icon(win: Any, host: str) -> str:
     return ICON_REMOTE
 
 
-def _has_background_session_alert(os_window_id: int, active_sname: str) -> bool:
-    """Return True if a hidden workspace session in `os_window_id` has an unread alert/bell."""
-    boss = get_boss()
-    tm = boss.os_window_map.get(os_window_id) if boss is not None else None
-    if tm is None or not active_sname:
-        return False
-    notifs = telemetry.get_all_notifications()
-    for t in getattr(tm, 'tabs', ()):
-        for w in getattr(t, 'windows', ()):
-            if getattr(w, 'destroyed', False):
-                continue
-            w_sname = telemetry.window_session_name(w)
-            if not w_sname or w_sname == active_sname:
-                continue
-            if w.id in notifs or getattr(w, 'needs_attention', False):
-                return True
-            uv = getattr(w, 'user_vars', None) or {}
-            if (uv.get('agent_status') or '').strip() in ('done', 'needs_input', 'error'):
-                return True
-    return False
-
-
 def _active_keyboard_mode(os_window_id: int) -> str:
     """Return active Kitty keyboard mode name (e.g. 'prefix', 'resize', 'move_pane') for the focused OS window."""
     boss = get_boss()
@@ -811,8 +789,6 @@ def _build_left_workspace_pill(
                 count_suffix = f' ·{scount}'
         else:
             count_suffix = ''
-        if scount > 1 and _has_background_session_alert(os_window_id, chip.get('session_name') or ''):
-            count_suffix += f' {ICON_BELL}'
         if chip['detached']:
             chip_text = (
                 f'{icon} {short_host}:{ws_name} (detached){count_suffix}'
@@ -840,8 +816,6 @@ def _build_left_workspace_pill(
             count_suffix = f' ·{scount}'
     else:
         count_suffix = ''
-    if scount > 1 and _has_background_session_alert(os_window_id, '__local__'):
-        count_suffix += f' {ICON_BELL}'
     if host:
         short_host = _display_host(host)
         icon = _remote_host_icon(win, host)
