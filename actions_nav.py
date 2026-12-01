@@ -2,24 +2,251 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import suppress
+import json
 import os
 import re
+import subprocess
 import sys
+import threading
 from typing import Any
 
 from . import actions_common as common
 from . import config as mux_config
 from . import ctl_server
+from . import kmux_ctl
 from . import mux as shpool_mux
 from . import panel_proto
+from . import paths
 from . import registry
+from . import ssh_util
 from . import state as shpool_state
 from . import telemetry
 from . import ws_sync
+from . import zmx
 
 _BADGE_NUM_RE = re.compile(r'^[1-9][0-9]*$')
 _TITLE_BADGE_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
+_AGENT_STATUS_RANK: dict[str, int] = {
+    'needs_input': 5,
+    'error': 4,
+    'done': 3,
+    'running': 2,
+    'idle': 1,
+}
+
+_PANE_VAR_PERSIST_LOCK = threading.Lock()
+_PANE_VAR_PENDING: dict[tuple[str, str], dict[str, str]] = {}
+_PANE_VAR_WORKERS: set[str] = set()
+_PANE_VAR_THREADS: dict[str, threading.Thread] = {}
+
+_REMOTE_PERSIST_PANE_VARS_SRC = """\
+import fcntl, json, os, re, sys
+ok = {"pin_icon", "pin_badge", "tab_badge", "notify_priority", "notify_suppress", "tab_name"}
+sre = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")
+batch = json.load(sys.stdin)
+if not isinstance(batch, dict):
+    sys.exit(0)
+pdir = os.path.expanduser(
+    (os.environ.get("KITTY_MUX_PANE_VARS_DIR") or "").strip()
+    or "~/.local/state/kitty-mux/pane-vars"
+)
+os.makedirs(pdir, mode=0o700, exist_ok=True)
+try:
+    os.chmod(pdir, 0o700)
+except OSError:
+    pass
+with open(os.path.join(pdir, ".lock"), "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    for sess, kv in batch.items():
+        if not isinstance(sess, str) or not sess or sess.isdigit() or not sre.match(sess) or not isinstance(kv, dict):
+            continue
+        tp = os.path.join(pdir, f"{sess}.json")
+        cur = {}
+        if os.path.isfile(tp):
+            try:
+                with open(tp, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    cur = {str(rk): str(rv) for rk, rv in raw.items() if rk in ok and isinstance(rv, str) and rv}
+            except Exception:
+                cur = {}
+        for k, v in kv.items():
+            if k not in ok:
+                continue
+            sv = str(v or "")
+            if sv:
+                cur[k] = sv
+            else:
+                cur.pop(k, None)
+        if cur:
+            tmp = f"{tp}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    json.dump(cur, tf, separators=(",", ":"))
+                os.replace(tmp, tp)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        else:
+            try:
+                os.unlink(tp)
+            except OSError:
+                pass
+"""
+_REMOTE_PERSIST_PANE_VARS_B64 = base64.b64encode(_REMOTE_PERSIST_PANE_VARS_SRC.encode('utf-8')).decode('ascii')
+
+
+def _pane_host_and_session(w: Any) -> tuple[str, str]:
+    ident = registry.resolve_pane_identity(w, register=False) or {}
+    host = (ident.get('host') or '').strip()
+    sess = (ident.get('session') or '').strip()
+    if not sess:
+        ctx = shpool_state.detect_remote_context(w)
+        if not host:
+            host = (ctx.get('host') or '').strip()
+        sess = (ctx.get('session') or '').strip()
+    if not sess:
+        uv = getattr(w, 'user_vars', None) or {}
+        sess = (uv.get('shpool_session') or '').strip()
+        if not host and sess:
+            host = (uv.get('shpool_host') or '').strip() or ssh_util.LOCAL_HOST_ALIAS
+    return (host, sess)
+
+
+def _persist_local_pane_vars(session: str, updates: dict[str, str]) -> None:
+    sess = (session or '').strip()
+    if not sess or sess.isdigit() or not zmx.is_valid_session_name(sess):
+        return
+    clean = {
+        str(k).strip(): str(v or '')
+        for k, v in updates.items()
+        if str(k).strip() in kmux_ctl.PERSISTED_PANE_VARS
+    }
+    if not clean:
+        return
+    kmux_ctl.persist_pane_vars(sess, clean, pane_vars_dir=paths.pane_vars_dir())
+
+
+def _write_remote_pane_vars_batch(host: str, batch: dict[str, dict[str, str]]) -> None:
+    if not batch or not ssh_util.is_valid_host(host) or ssh_util.is_local_host(host):
+        return
+    remote_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{_REMOTE_PERSIST_PANE_VARS_B64}\"))'"
+    try:
+        argv = ssh_util.ssh_argv(
+            host,
+            remote_cmd,
+            disable_tty=True,
+            mux_only=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
+        subprocess.run(
+            argv,
+            input=json.dumps(batch, separators=(',', ':')),
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _drain_remote_pane_vars(host: str) -> None:
+    try:
+        while True:
+            batch: dict[str, dict[str, str]] = {}
+            with _PANE_VAR_PERSIST_LOCK:
+                keys = [k for k in _PANE_VAR_PENDING if k[0] == host]
+                if not keys:
+                    _PANE_VAR_WORKERS.discard(host)
+                    _PANE_VAR_THREADS.pop(host, None)
+                    return
+                for k in keys:
+                    kv = _PANE_VAR_PENDING.pop(k, None)
+                    if kv:
+                        batch[k[1]] = kv
+            if batch:
+                _write_remote_pane_vars_batch(host, batch)
+    finally:
+        with _PANE_VAR_PERSIST_LOCK:
+            _PANE_VAR_WORKERS.discard(host)
+            _PANE_VAR_THREADS.pop(host, None)
+
+
+def _persist_pane_vars_for_windows(windows: list[Any], updates: dict[str, str]) -> None:
+    """Persist durable pane vars locally (sync atomic) or remotely (serialized non-blocking mux-only SSH)."""
+    clean = {
+        str(k).strip(): str(v or '')
+        for k, v in updates.items()
+        if str(k).strip() in kmux_ctl.PERSISTED_PANE_VARS
+    }
+    if not clean or not windows:
+        return
+    local_sessions: set[str] = set()
+    remote_pairs: list[tuple[str, str]] = []
+    seen_remote: set[tuple[str, str]] = set()
+    for w in windows:
+        if w is None or getattr(w, 'destroyed', False):
+            continue
+        host, sess = _pane_host_and_session(w)
+        if not sess or sess.isdigit() or not zmx.is_valid_session_name(sess):
+            continue
+        if not host or ssh_util.is_local_host(host):
+            local_sessions.add(sess)
+        elif ssh_util.is_valid_host(host):
+            pair = (host, sess)
+            if pair not in seen_remote:
+                seen_remote.add(pair)
+                remote_pairs.append(pair)
+
+    for sess in sorted(local_sessions):
+        _persist_local_pane_vars(sess, clean)
+
+    if not remote_pairs:
+        return
+
+    hosts_to_start: list[str] = []
+    with _PANE_VAR_PERSIST_LOCK:
+        for host, sess in remote_pairs:
+            entry = _PANE_VAR_PENDING.setdefault((host, sess), {})
+            entry.update(clean)
+            if host not in _PANE_VAR_WORKERS:
+                _PANE_VAR_WORKERS.add(host)
+                hosts_to_start.append(host)
+        for host in hosts_to_start:
+            t = threading.Thread(
+                target=_drain_remote_pane_vars,
+                args=(host,),
+                name=f'kitty-mux-panevars-{host}',
+                daemon=True,
+            )
+            _PANE_VAR_THREADS[host] = t
+            t.start()
+
+
+def _wait_remote_pane_vars_for_tests(timeout: float = 2.0) -> None:
+    """Join any in-flight remote pane-vars persistence threads (test helper)."""
+    deadline = threading.Event()
+    while True:
+        with _PANE_VAR_PERSIST_LOCK:
+            threads = list(_PANE_VAR_THREADS.values())
+        if not threads:
+            return
+        for t in threads:
+            t.join(timeout=timeout)
+        with _PANE_VAR_PERSIST_LOCK:
+            if not _PANE_VAR_THREADS:
+                return
+            if deadline.is_set():
+                return
+            deadline.set()
 
 
 def handle_nav_or_swap(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -42,89 +269,263 @@ def handle_nav_or_swap(args: list[str], target_window_id: int, boss: Any, window
             tab.move_window(direction)
 
 
-def _classify_alert_tab(cand_tab: Any) -> tuple[Any, Any]:
+def _same_window(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    aid = getattr(a, 'id', None)
+    bid = getattr(b, 'id', None)
+    return aid is not None and aid == bid
+
+
+def _is_tab_muted(live_ws: list[Any]) -> bool:
+    return any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws)
+
+
+def _classify_alert_window(w: Any, t_title: str) -> tuple[bool, bool]:
+    uv = getattr(w, 'user_vars', None) or {}
+    nprio = (uv.get('notify_priority') or '').strip().lower()
+    if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':
+        return (False, False)
+    st = telemetry.effective_agent_status(w)
+    in_grace = telemetry.is_window_in_shpool_attach_grace(w)
+    pin_icon = (uv.get('pin_icon') or '').strip()
+    pbadge = (uv.get('pin_badge') or '').strip()
+    if not pbadge and pin_icon:
+        w_title = (getattr(w, 'title', '') or '').strip() or t_title
+        m_tb = _TITLE_BADGE_RE.search(w_title)
+        if m_tb:
+            pbadge = m_tb.group(1)
+    tbadge = (uv.get('tab_badge') or '').strip()
+
+    is_high = False
+    is_low = False
+    if not in_grace and st != 'running':
+        if (
+            getattr(w, 'needs_attention', False)
+            or telemetry.get_notification(w.id) is not None
+            or st in ('done', 'needs_input', 'error')
+        ):
+            is_high = True
+    if pbadge in ('0m', 'now') or nprio == 'high':
+        is_high = True
+    if st == 'running' or bool(_BADGE_NUM_RE.match(pbadge)) or bool(tbadge) or nprio == 'low':
+        is_low = True
+    return (is_high, is_low)
+
+
+def _classify_alert_tab(
+    cand_tab: Any,
+    *,
+    exclude_window: Any = None,
+    start_after_window: Any = None,
+) -> tuple[Any, Any]:
     high_w = None
     low_w = None
     t_title = (getattr(cand_tab, 'name', '') or getattr(cand_tab, 'title', '') or '').strip()
     live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
-    if any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws):
+    if not live_ws or _is_tab_muted(live_ws):
         return (None, None)
-    for w in live_ws:
-        uv = getattr(w, 'user_vars', None) or {}
-        nprio = (uv.get('notify_priority') or '').strip().lower()
-        if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':
+    ordered_ws = live_ws
+    if start_after_window is not None:
+        for idx, w in enumerate(live_ws):
+            if _same_window(w, start_after_window):
+                ordered_ws = live_ws[idx + 1:] + live_ws[:idx + 1]
+                break
+    for w in ordered_ws:
+        if exclude_window is not None and _same_window(w, exclude_window):
             continue
-        st = telemetry.effective_agent_status(w)
-        in_grace = telemetry.is_window_in_shpool_attach_grace(w)
-        pbadge = (uv.get('pin_badge') or '').strip()
-        if not pbadge:
-            w_title = (getattr(w, 'title', '') or '').strip() or t_title
-            m_tb = _TITLE_BADGE_RE.search(w_title)
-            if m_tb:
-                pbadge = m_tb.group(1)
-        tbadge = (uv.get('tab_badge') or '').strip()
-
-        is_high = False
-        is_low = False
-        if not in_grace and st != 'running':
-            if (
-                getattr(w, 'needs_attention', False)
-                or telemetry.get_notification(w.id) is not None
-                or st in ('done', 'needs_input', 'error')
-            ):
-                is_high = True
-        if pbadge in ('0m', 'now') or nprio == 'high':
-            is_high = True
-        if st == 'running' or bool(_BADGE_NUM_RE.match(pbadge)) or bool(tbadge) or nprio == 'low':
-            is_low = True
-
+        is_high, is_low = _classify_alert_window(w, t_title)
         if is_high and high_w is None:
             high_w = w
         if is_low and low_w is None:
             low_w = w
+        if high_w is not None and low_w is not None:
+            break
     return (high_w, low_w)
 
 
+def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, Any, Any, Any]:
+    """Classify non-active split panes in `cur_tab` in a single pass, split around `cur_active_win`."""
+    t_title = (getattr(cur_tab, 'name', '') or getattr(cur_tab, 'title', '') or '').strip()
+    live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if not live_ws or _is_tab_muted(live_ws):
+        return (None, None, None, None)
+    if cur_active_win is None:
+        hw, lw = _classify_alert_tab(cur_tab)
+        return (hw, lw, None, None)
+
+    split_idx = -1
+    for idx, w in enumerate(live_ws):
+        if _same_window(w, cur_active_win):
+            split_idx = idx
+            break
+    if split_idx >= 0:
+        after_ws = live_ws[split_idx + 1:]
+        before_ws = live_ws[:split_idx]
+    else:
+        after_ws = [w for w in live_ws if not _same_window(w, cur_active_win)]
+        before_ws = []
+
+    after_hw = after_lw = before_hw = before_lw = None
+    for w in after_ws:
+        is_high, is_low = _classify_alert_window(w, t_title)
+        if is_high and after_hw is None:
+            after_hw = w
+        if is_low and after_lw is None:
+            after_lw = w
+        if after_hw is not None and after_lw is not None:
+            break
+    for w in before_ws:
+        is_high, is_low = _classify_alert_window(w, t_title)
+        if is_high and before_hw is None:
+            before_hw = w
+        if is_low and before_lw is None:
+            before_lw = w
+        if before_hw is not None and before_lw is not None:
+            break
+    return (after_hw, after_lw, before_hw, before_lw)
+
+
+def _has_clearable_alert(w: Any) -> bool:
+    if w is None or getattr(w, 'destroyed', False):
+        return False
+    if getattr(w, 'needs_attention', False):
+        return True
+    wid = getattr(w, 'id', None)
+    if wid is not None and telemetry.get_notification(wid) is not None:
+        return True
+    if getattr(w, 'last_cmd_end_notification', None) is not None:
+        return True
+    uv = getattr(w, 'user_vars', None) or {}
+    return (uv.get('agent_status') or '').strip() in ('done', 'error')
+
+
+def _resolve_tab_manager_for_tab(boss: Any, cur_tab: Any, fallback_window: Any = None) -> Any:
+    tm_cur = None
+    if cur_tab is not None:
+        tm_ref = getattr(cur_tab, 'tab_manager_ref', None)
+        if callable(tm_ref):
+            with suppress(Exception):
+                tm_cur = tm_ref()
+    if tm_cur is None and fallback_window is not None:
+        os_wid_cur = shpool_state.os_window_id_for_window(fallback_window)
+        if os_wid_cur is not None:
+            tm_cur = (getattr(boss, 'os_window_map', None) or {}).get(os_wid_cur)
+    if tm_cur is None:
+        tm_cur = getattr(boss, 'active_tab_manager', None)
+    return tm_cur
+
+
+def _mark_all_tab_bars_dirty(boss: Any, extra_tm: Any = None) -> None:
+    dirty_tms = list(getattr(boss, 'all_tab_managers', ()) or ())
+    if extra_tm is not None and extra_tm not in dirty_tms:
+        dirty_tms.append(extra_tm)
+    for dtm in dirty_tms:
+        with suppress(Exception):
+            dtm.mark_tab_bar_dirty()
+
+
 def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    tm = boss.active_tab_manager
+    all_tms = list(getattr(boss, 'all_tab_managers', ()) or ())
+    tm = getattr(boss, 'active_tab_manager', None)
+    if tm is None and tab is not None:
+        tm = _resolve_tab_manager_for_tab(boss, tab, fallback_window=window)
+    if tm is None and all_tms:
+        tm = all_tms[0]
     if tm is None:
         return
-    tabs = list(getattr(tm, 'tabs', ()))
-    if not tabs:
-        return
-    cur_idx = getattr(tm, 'active_tab_idx', 0)
+    if tm not in all_tms:
+        all_tms.insert(0, tm)
+
+    cur_tabs = list(getattr(tm, 'tabs', ()) or ())
     cur_tab = getattr(tm, 'active_tab', None)
-    ow_id = getattr(tm, 'os_window_id', None)
-    n = len(tabs)
+    raw_idx = getattr(tm, 'active_tab_idx', None)
+    if raw_idx is None and cur_tab is not None and cur_tab in cur_tabs:
+        cur_idx = cur_tabs.index(cur_tab)
+    else:
+        cur_idx = int(raw_idx or 0)
+    if cur_tabs:
+        cur_idx = cur_idx % len(cur_tabs)
+        if cur_tab is None:
+            cur_tab = cur_tabs[cur_idx]
 
-    def _jump_to(cand_tab: Any, cand_win: Any) -> None:
-        if cur_tab is not None and cur_tab is not cand_tab and ow_id is not None:
-            cur_sn = shpool_state.tab_session_name(cur_tab)
-            cand_sn = shpool_state.tab_session_name(cand_tab)
-            if cur_sn != cand_sn:
-                shpool_state.record_session_active_tab(
-                    ow_id, cur_sn or '__local__', getattr(cur_tab, 'id', None)
-                )
-        tm.set_active_tab(cand_tab)
-        with suppress(Exception):
-            cand_tab.set_active_window(cand_win)
-        with suppress(Exception):
-            shpool_state.sync_tab_bar_filter(boss)
-        with suppress(Exception):
-            tm.mark_tab_bar_dirty()
+    cur_active_win = getattr(cur_tab, 'active_window', None) if cur_tab is not None else None
+    if cur_active_win is None and window is not None and cur_tab is not None:
+        if any(_same_window(w, window) for w in getattr(cur_tab, 'windows', ())):
+            cur_active_win = window
 
-    for offset in range(1, n + 1):
-        cand = tabs[(cur_idx + offset) % n]
-        hw, _lw = _classify_alert_tab(cand)
+    other_tab_entries: list[tuple[Any, Any]] = []
+    if cur_tabs:
+        for i in range(cur_idx + 1, len(cur_tabs)):
+            if cur_tabs[i] is not cur_tab:
+                other_tab_entries.append((tm, cur_tabs[i]))
+    tm_pos = all_tms.index(tm)
+    for otm in all_tms[tm_pos + 1:] + all_tms[:tm_pos]:
+        for ot in getattr(otm, 'tabs', ()) or ():
+            other_tab_entries.append((otm, ot))
+    if cur_tabs:
+        for i in range(0, cur_idx):
+            if cur_tabs[i] is not cur_tab:
+                other_tab_entries.append((tm, cur_tabs[i]))
+
+    if cur_tab is None and not other_tab_entries:
+        return
+
+    def _jump_to(target_tm: Any, cand_tab: Any, cand_win: Any) -> None:
+        _activate_matched_tab(
+            boss,
+            target_tm,
+            cand_tab,
+            target_win=cand_win,
+            focus_os_window=(target_tm is not tm),
+        )
+
+    after_hw = after_lw = before_hw = before_lw = None
+    if cur_tab is not None:
+        after_hw, after_lw, before_hw, before_lw = _classify_cur_tab_splits(cur_tab, cur_active_win)
+    if after_hw is not None:
+        _jump_to(tm, cur_tab, after_hw)
+        return
+
+    low_candidates: list[tuple[Any, Any, Any]] = []
+    if after_lw is not None:
+        low_candidates.append((tm, cur_tab, after_lw))
+
+    for cand_tm, cand_tab in other_tab_entries:
+        hw, lw = _classify_alert_tab(cand_tab)
         if hw is not None:
-            _jump_to(cand, hw)
+            _jump_to(cand_tm, cand_tab, hw)
             return
-    for offset in range(1, n + 1):
-        cand = tabs[(cur_idx + offset) % n]
-        _hw, lw = _classify_alert_tab(cand)
         if lw is not None:
-            _jump_to(cand, lw)
-            return
+            low_candidates.append((cand_tm, cand_tab, lw))
+
+    if before_hw is not None:
+        _jump_to(tm, cur_tab, before_hw)
+        return
+    if before_lw is not None:
+        low_candidates.append((tm, cur_tab, before_lw))
+
+    if low_candidates:
+        target_tm, target_tab, target_win = low_candidates[0]
+        _jump_to(target_tm, target_tab, target_win)
+        return
+
+    if cur_tab is not None:
+        cur_live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        if not _is_tab_muted(cur_live_ws) and _has_clearable_alert(cur_active_win):
+            cleared = False
+            with suppress(Exception):
+                cleared = bool(
+                    telemetry.clear_tab_alerts(
+                        boss, cur_tab, fallback_window=cur_active_win, from_draw=False
+                    )
+                )
+            if cleared:
+                _mark_all_tab_bars_dirty(boss, extra_tm=tm)
+                return
+
     common.notify(boss, target_window_id, 'Kitty', 'No active alerts, pending items, or running agents')
 
 
@@ -139,49 +540,82 @@ def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any,
     is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() in ('low', 'high') for w in live_ws)
     next_mode = 'muted' if (not is_muted and not is_always) else ('always' if is_muted else 'regular')
 
+    if next_mode == 'muted':
+        updates = {'notify_suppress': '1', 'notify_priority': ''}
+    elif next_mode == 'always':
+        updates = {'notify_suppress': '', 'notify_priority': 'low'}
+    else:
+        updates = {'notify_suppress': '', 'notify_priority': ''}
+
     for w in live_ws:
         uv = getattr(w, 'user_vars', None)
         if not isinstance(uv, dict):
             continue
-        if next_mode == 'muted':
-            uv['notify_suppress'] = '1'
-            uv.pop('notify_priority', None)
-        elif next_mode == 'always':
-            uv.pop('notify_suppress', None)
-            uv['notify_priority'] = 'low'
-        else:
-            uv.pop('notify_suppress', None)
-            uv.pop('notify_priority', None)
+        for k, val in updates.items():
+            if val:
+                uv[k] = val
+            else:
+                uv.pop(k, None)
 
-    tm_cur = boss.active_tab_manager
-    if tm_cur is not None:
+    _persist_pane_vars_for_windows(live_ws, updates)
+
+    if next_mode == 'muted':
         with suppress(Exception):
-            tm_cur.mark_tab_bar_dirty()
-    label_map = {'muted': 'Muted (suppressed)', 'always': 'Always alerted (yellow)', 'regular': 'Regular'}
+            try:
+                telemetry.clear_tab_alerts(
+                    boss, cur_tab, fallback_window=window, from_draw=False, all_panes=True
+                )
+            except TypeError:
+                telemetry.clear_tab_alerts(boss, cur_tab, fallback_window=window, from_draw=False)
+
+    tm_cur = _resolve_tab_manager_for_tab(boss, cur_tab, fallback_window=window or live_ws[0])
+    _mark_all_tab_bars_dirty(boss, extra_tm=tm_cur)
+    label_map = {
+        'muted': 'Muted (suppressed)',
+        'always': 'Always in Cmd+A (low priority)',
+        'regular': 'Regular',
+    }
     common.notify(boss, target_window_id, 'Tab Notifications', label_map[next_mode])
 
 
-def _activate_matched_tab(boss: Any, matched_tm: Any, matched_tab: Any) -> None:
+def _activate_matched_tab(
+    boss: Any,
+    matched_tm: Any,
+    matched_tab: Any,
+    *,
+    target_win: Any = None,
+    focus_os_window: bool = True,
+) -> None:
     target_ow = getattr(matched_tm, 'os_window_id', None)
     cur_tab_on_tm = getattr(matched_tm, 'active_tab', None)
-    target_sn = shpool_state.tab_session_name(matched_tab)
+    in_win_ws = shpool_state.get_workspaces_in_os_window(target_ow) if target_ow is not None else ()
+    ws_snames = {m['session_name'] for m in in_win_ws if m.get('session_name')}
+    raw_target_sn = shpool_state.tab_session_name(matched_tab)
+    target_key = shpool_state.canonical_session_key(raw_target_sn, ws_snames)
     if cur_tab_on_tm is not None and cur_tab_on_tm is not matched_tab and target_ow is not None:
-        cur_sn = shpool_state.tab_session_name(cur_tab_on_tm)
-        if cur_sn != target_sn:
+        raw_cur_sn = shpool_state.tab_session_name(cur_tab_on_tm)
+        cur_key = shpool_state.canonical_session_key(raw_cur_sn, ws_snames)
+        if cur_key != target_key:
             shpool_state.record_session_active_tab(
-                target_ow, cur_sn or '__local__', getattr(cur_tab_on_tm, 'id', None)
+                target_ow, cur_key, getattr(cur_tab_on_tm, 'id', None)
             )
-    with suppress(Exception):
-        matched_tm.set_active_tab(matched_tab)
-    if target_sn:
+    if cur_tab_on_tm is not matched_tab:
+        with suppress(Exception):
+            matched_tm.set_active_tab(matched_tab)
+    if target_win is not None:
+        with suppress(Exception):
+            matched_tab.set_active_window(target_win)
+    if raw_target_sn and (target_key != '__local__' or not ws_snames):
         with suppress(Exception):
             from kitty.session import append_to_session_history
-            append_to_session_history(target_sn)
-    common.focus_os_window_safe(target_ow)
+            append_to_session_history(raw_target_sn)
+    if focus_os_window:
+        common.focus_os_window_safe(target_ow)
     with suppress(Exception):
         shpool_state.sync_tab_bar_filter(boss)
     with suppress(Exception):
-        matched_tm.mark_tab_bar_dirty()
+        ctl_server.sync_servers_for_boss(boss)
+    _mark_all_tab_bars_dirty(boss, extra_tm=matched_tm)
 
 
 def handle_switch_session(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -385,16 +819,48 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
             color = shpool_state.get_or_assign_session_color(t_sn) if t_sn != '__local__' else 'teal'
             pin_icon = ''
             pin_badge = ''
+            tab_badges: list[str] = []
+            notify_suppress = _is_tab_muted(live_ws)
+            notify_priority = ''
+            agent_status = ''
+            best_agent_rank = 0
+            t_name = (getattr(cand_tab, 'name', '') or '').strip()
+            t_title = (getattr(aw, 'title', '') or getattr(cand_tab, 'title', '') or '').strip()
+            if t_title in ('python3', 'python', 'ssh'):
+                t_title = ''
+            fallback_tab_title = t_name or t_title
+            has_alert = False
             for w in live_ws:
                 uvw = getattr(w, 'user_vars', None) or {}
                 if not pin_icon:
                     pin_icon = (uvw.get('pin_icon') or '').strip()
                 if not pin_badge:
                     pin_badge = (uvw.get('pin_badge') or '').strip()
-            t_name = (getattr(cand_tab, 'name', '') or '').strip()
-            t_title = (getattr(aw, 'title', '') or getattr(cand_tab, 'title', '') or '').strip()
-            if t_title in ('python3', 'python', 'ssh'):
-                t_title = ''
+                tb = (uvw.get('tab_badge') or '').strip()
+                if tb and tb not in tab_badges:
+                    tab_badges.append(tb)
+                nprio = (uvw.get('notify_priority') or '').strip().lower()
+                if nprio == 'high':
+                    notify_priority = 'high'
+                elif nprio == 'low' and notify_priority != 'high':
+                    notify_priority = 'low'
+                elif nprio == 'none' and not notify_priority:
+                    notify_priority = 'none'
+                st = telemetry.effective_agent_status(w)
+                if telemetry.is_window_in_shpool_attach_grace(w) and st in ('done', 'error'):
+                    st = 'idle'
+                rank = _AGENT_STATUS_RANK.get(st, 0)
+                if rank > best_agent_rank:
+                    best_agent_rank = rank
+                    agent_status = st
+                if not notify_suppress and not has_alert:
+                    is_high, _is_low = _classify_alert_window(w, fallback_tab_title)
+                    if is_high:
+                        has_alert = True
+            if pin_icon and not pin_badge and fallback_tab_title:
+                m_pb = _TITLE_BADGE_RE.search(fallback_tab_title)
+                if m_pb:
+                    pin_badge = m_pb.group(1)
             cwd = ''
             if sess:
                 if host not in telemetry_by_host:
@@ -441,6 +907,11 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
                 'color': color,
                 'pin_icon': pin_icon,
                 'pin_badge': pin_badge,
+                'tab_badge': ' '.join(tab_badges),
+                'agent_status': agent_status,
+                'has_alert': has_alert,
+                'notify_suppress': notify_suppress,
+                'notify_priority': notify_priority,
                 'label': label,
                 'title': t_title,
                 'is_active': (cand_tab is active_t),
@@ -565,19 +1036,23 @@ def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: A
 def handle_pin_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     if window is None:
         return
+    cur_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
     icon = args[2].strip() if len(args) > 2 else ''
     os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
     if icon:
-        window.user_vars['pin_icon'] = icon
+        uv_win = getattr(window, 'user_vars', None)
+        if isinstance(uv_win, dict):
+            uv_win['pin_icon'] = icon
+        _persist_pane_vars_for_windows([window], {'pin_icon': icon})
     else:
-        targets = list(getattr(tab, 'windows', ())) if tab is not None else [window]
-        for w in targets:
-            if getattr(w, 'destroyed', False):
-                continue
+        targets = list(getattr(cur_tab, 'windows', ())) if cur_tab is not None else [window]
+        live_targets = [w for w in targets if not getattr(w, 'destroyed', False)]
+        for w in live_targets:
             uv_w = getattr(w, 'user_vars', None)
             if isinstance(uv_w, dict):
                 uv_w.pop('pin_icon', None)
-    tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        _persist_pane_vars_for_windows(live_targets, {'pin_icon': ''})
+    tm_cur = _resolve_tab_manager_for_tab(boss, cur_tab, fallback_window=window)
     if tm_cur is not None:
         with suppress(Exception):
             tm_cur.mark_tab_bar_dirty()

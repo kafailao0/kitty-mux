@@ -12,7 +12,7 @@ Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal
   - **Native `zmx` labels & orphan pruning**: Every pane is named `kmux_<ws_id>_p<N>` and labeled `managed_by=kmux ws_id=<ws_id>` in `zmx` (`ZMX_NO_DETACH_KEY=1`), with `kmux <host> prune` to clean up orphaned sessions.
   - **Single-client hand-off**: Layouts persist atomically in `~/.local/state/kitty-mux/workspaces/<id>.json`; claiming from another machine transitions the previous client's session into a `"Taken over"` reconnect screen.
 - **Pinned icon tabs, dynamic badges & `goto` leader mode (`Cmd+G`)**:
-  - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`low` / `high`), and `notify_suppress` (`1`) via `kmux-ctl set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
+  - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`none` / `low` / `high`), and `notify_suppress` (`1`) via `kmux-ctl set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
   - Persists `pin_icon` in workspace JSON across detach/reattach; bind custom `map --mode goto <key> kitten kitty_mux/kitten.py goto_tab <icon> [title_regex] [label]` shortcuts in `kitty.conf` to jump straight to pinned tabs across all sessions and OS windows.
 - **Host-scoped remote control CLI (`kmux-ctl`)**:
   - Zero-dependency Python CLI installed to `~/.local/bin/kmux-ctl` via `kmux <host> install-ctl` over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling remote scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
@@ -21,13 +21,14 @@ Turn [Kitty](https://sw.kovidgoyal.net/kitty/) into a full **tmux-grade terminal
 - **Pane move / join / break & one-shot prefix mode (`Cmd+B`)**:
   - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+M` opens modal `move_pane` mode.
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
-  - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, keyboard-mode indicator, and hidden-session alert badges.
+  - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, keyboard-mode indicator, and hidden-session alert indicator.
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).
-  - Right-aligned compact alert pill (`󰂚 ✦N ✔N ?N ✖N`) + live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
+  - Right-aligned global alert pill (`󰂚 ✦N ✔N ?N ✖N N N`, aggregated across all Kitty OS windows and workspaces) + live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
   - **External extensibility outside this repo**: Customize host aliases/colors/rules in `~/.config/kitty/kitty_mux.toml` and drop custom tab-bar chips, async pollers, or custom kitten actions into `~/.config/kitty/kitty_mux.d/*.py`.
-- **AI Agent Status & Alert Jumping (`Cmd+A`)**:
+- **AI Agent Status, Alert Jumping (`Cmd+A`) & Per-Tab Notification Modes (`Cmd+Shift+A`)**:
   - Built-in lifecycle hook ([`hooks/kitty_agent_hook.py`](hooks/kitty_agent_hook.py)) emitting `OSC 1337 SetUserVar=agent_status` + unfocused `OSC 99` desktop notifications (with tmux fallback).
-  - `Cmd+A` (`next_alert`) jumps to the next tab/pane with an active alert (`needs_attention`, unread notification, or `done`/`needs_input`/`error` agent state), falling back to the next `running` agent when no alerts are pending.
+  - `Cmd+A` (`next_alert`) cycles globally across all tabs, splits, workspaces, and Kitty OS windows — prioritizing High-tier alerts (`needs_attention`, unread OSC 99 notifications, `done`/`needs_input`/`error` agents, `0m`/`now` pinned countdowns, `notify_priority=high`) before Low-tier items (`running` agents, numeric `pin_badge`, `tab_badge`, `notify_priority=low`).
+  - `Cmd+Shift+A` (`toggle_notify_mode`) cycles the current tab through `regular` → `muted` (`notify_suppress=1`, immediately clearing active alerts) → `always in Cmd+A` (`notify_priority=low`) → `regular`, persisting durably to per-session `pane-vars` across Kitty restarts and SSH reconnects.
 - **Configurable Link Picker (`Cmd+O`) & Per-Host Browser Routing (`[open_url]`)**:
   - `Cmd+O` / `Cmd+B` → `o` dispatches per-host link picker commands configured in `[link_picker.hosts]` (e.g., a remote Vimium hint overlay via `kmux-ctl`), falling back to Kitty's `kitten hints` on unmatched hosts.
   - Hooks `boss.open_url` so mouse clicks (`Shift+click`, plain click), `kitten hints`, and `OSC 1337 SetUserVar=open_url` all route through per-host / per-URL-pattern opener commands in `[open_url]` (e.g., separate work vs. personal browser profiles).
@@ -245,7 +246,7 @@ Drop any `.py` file into `~/.config/kitty/kitty_mux.d/` (loaded in alphabetical 
 
 | Export | Purpose |
 | :--- | :--- |
-| `get_right_pills(ctx)` | Return custom right-tray status bar chips: `[{'order': 40, 'segments': [(text, fg_rgb, bold)], 'bg': bg_rgb}]`. Built-in pills use `order=10` (alerts) and `order=20` (sysstat); higher `order` values render further right and survive narrow windows longest. |
+| `get_right_pills(ctx)` | Return custom right-tray status bar chips: `[{'order': 40, 'segments': [(text, fg_rgb, bold)], 'bg': bg_rgb}]`. Built-in pills use `order=10` (alerts) and `order=20` (sysstat); higher `order` values render further right (while alerts and keyboard-mode pills are preserved during narrow-window eviction). |
 | `get_left_pills(ctx)` | Return extra left-side chips rendered immediately after the workspace chip. |
 | `on_load(boss, data)` | Called once when Kitty loads (and again on `reload_config`). |
 | `on_tick(boss, active_hosts)` | Called every 2s from the watcher timer; return `True` to trigger a tab-bar redraw. |

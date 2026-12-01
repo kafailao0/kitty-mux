@@ -80,20 +80,33 @@ def all_os_window_workspaces() -> dict[int, dict[str, Any]]:
 
 
 def sync_tab_bar_filter(boss: Any) -> str:
-    """Keep Kitty's tab_bar_filter matching EVERY OS window's active session."""
+    """Keep Kitty's tab_bar_filter matching EVERY OS window's active session.
+
+    When one OS window displays a workspace session while another displays
+    unmanaged local tabs (empty session name), scope the local-active OS
+    window's local tabs by explicit ``id:<tab_id>`` clauses instead of global
+    ``session:^$`` so hidden local tabs in workspace-active OS windows never
+    leak into their tab bars.
+    """
     if boss is None:
         return ''
     active_sessions: list[str] = []
     seen: set[str] = set()
     has_empty = False
+    has_hidden_local = False
+    active_local_tab_ids: set[int] = set()
+    all_local_have_ids = True
     dirty_tms: list[Any] = []
     for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        local_tabs_in_tm: list[Any] = []
         for t in getattr(tm, 'tabs', ()) or ():
             expected_sn = tab_session_name(t)
             if (getattr(t, 'created_in_session_name', None) or '') != expected_sn:
                 with suppress(Exception):
                     t.created_in_session_name = expected_sn
                 dirty_tms.append(tm)
+            if not expected_sn:
+                local_tabs_in_tm.append(t)
         active_tab = getattr(tm, 'active_tab', None)
         if active_tab is None:
             continue
@@ -102,11 +115,24 @@ def sync_tab_bar_filter(boss: Any) -> str:
             if sn not in seen:
                 seen.add(sn)
                 active_sessions.append(sn)
+            if local_tabs_in_tm:
+                has_hidden_local = True
         else:
             has_empty = True
+            cand_locals = local_tabs_in_tm or [active_tab]
+            for lt in cand_locals:
+                tid = getattr(lt, 'id', None)
+                if isinstance(tid, int) and not isinstance(tid, bool):
+                    active_local_tab_ids.add(tid)
+                else:
+                    all_local_have_ids = False
     parts = [f'session:^{re.escape(sn)}$' for sn in sorted(active_sessions)]
     if has_empty:
-        parts.append('session:^$')
+        if (has_hidden_local or active_sessions) and all_local_have_ids and active_local_tab_ids:
+            for tid in sorted(active_local_tab_ids):
+                parts.append(f'id:{tid}')
+        else:
+            parts.append('session:^$')
     expr = ' or '.join(parts) if parts else 'session:~'
     try:
         from kitty.fast_data_types import get_options
