@@ -271,9 +271,47 @@ def _parse_ps_procs_output(stdout: str) -> dict[int, tuple[int, int, int, str]]:
     return procs
 
 
+_INTERACTIVE_SHELLS = frozenset({
+    'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'ash', 'nu', 'elvish', 'xonsh', 'pwsh',
+})
+
+
+def _ancestor_chain_to_root(fg_pid: int, spid: int, procs: dict[int, tuple[Any, ...]]) -> list[int]:
+    """Return `[fg_pid, parent, ...]` walking up `ppid` toward (excluding) `spid`."""
+    chain: list[int] = [fg_pid]
+    seen = {fg_pid, spid}
+    cur = fg_pid
+    for _ in range(32):
+        rec = procs.get(cur)
+        if rec is None:
+            break
+        pp = int(rec[0])
+        if pp <= 1 or pp in seen or pp not in procs:
+            break
+        chain.append(pp)
+        seen.add(pp)
+        cur = pp
+    return chain
+
+
+def _parse_ps_args_cmd(raw_args: str) -> tuple[str, list[str], str]:
+    s = (raw_args or '').strip()
+    if not s:
+        return ('', [], '')
+    try:
+        argv = shlex.split(s)
+    except ValueError:
+        argv = s.split()
+    comm = os.path.basename(argv[0].lstrip('-')) if argv else ''
+    joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
+    return (comm, argv, joined)
+
+
 def _resolve_fg_cmds_from_procs(
     pairs: list[tuple[int, str]],
     procs: dict[int, tuple[int, int, int, str]],
+    *,
+    out_chains: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
     """Resolve foreground `(comm, args)` and `(comm, argv)` for each `(shell_pid, session)` pair."""
     session_cmds: dict[str, tuple[str, str]] = {}
@@ -282,9 +320,17 @@ def _resolve_fg_cmds_from_procs(
         sst = procs.get(spid)
         if sst is None:
             continue
-        _ppid, spgrp, tpgid, _args = sst
+        _ppid, spgrp, tpgid, sp_args = sst
         if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
-            session_cmds[sess] = ('', '')
+            s_comm, s_argv, s_joined = _parse_ps_args_cmd(sp_args)
+            if s_comm and s_comm.lower() not in _INTERACTIVE_SHELLS:
+                session_cmds[sess] = (s_comm, s_joined)
+                if s_argv:
+                    session_cmd_argvs[sess] = (s_comm, s_argv)
+                if out_chains is not None:
+                    out_chains[sess] = [(s_comm, s_joined)]
+            else:
+                session_cmds[sess] = ('', '')
             continue
         cands = [pid for pid, (_pp, pg, _tg, _a) in procs.items() if pg == tpgid and pid != spid]
         if not cands:
@@ -297,27 +343,44 @@ def _resolve_fg_cmds_from_procs(
             fg_pid = tpgid
         else:
             fg_pid = min(cands)
-        raw_args = procs[fg_pid][3].strip()
-        if not raw_args:
-            session_cmds[sess] = ('', '')
-            continue
-        try:
-            argv = shlex.split(raw_args)
-        except ValueError:
-            argv = raw_args.split()
-        comm = os.path.basename(argv[0].lstrip('-')) if argv else ''
+        comm, argv, joined = _parse_ps_args_cmd(procs[fg_pid][3])
         if comm or argv:
-            joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
             session_cmds[sess] = (comm, joined)
             if argv:
                 session_cmd_argvs[sess] = (comm, argv)
+            if out_chains is not None:
+                chain_cmds: list[tuple[str, str]] = []
+                for cpid in _ancestor_chain_to_root(fg_pid, spid, procs):
+                    cc, _ca, cj = _parse_ps_args_cmd(procs[cpid][3])
+                    if cc or cj:
+                        chain_cmds.append((cc, cj))
+                if chain_cmds:
+                    out_chains[sess] = chain_cmds
         else:
             session_cmds[sess] = ('', '')
     return (session_cmds, session_cmd_argvs)
 
 
+def _read_linux_proc_cmd(pid: int) -> tuple[str, list[str], str]:
+    comm = ''
+    with suppress(OSError):
+        with open(f'/proc/{pid}/comm', encoding='utf-8', errors='replace') as f:
+            comm = f.read().strip()
+    argv: list[str] = []
+    with suppress(OSError):
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            raw_cmd = f.read()
+        argv = [p.decode('utf-8', errors='replace') for p in raw_cmd.split(b'\x00') if p]
+    if not comm and argv:
+        comm = os.path.basename(argv[0].lstrip('-'))
+    joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
+    return (comm, argv, joined)
+
+
 def _collect_local_zmx_cmds_linux(
     pairs: list[tuple[int, str]],
+    *,
+    out_chains: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
     """Collect local foreground commands from Linux `/proc` without spawning subprocesses."""
     procs: dict[int, tuple[int, int, int]] = {}
@@ -349,7 +412,16 @@ def _collect_local_zmx_cmds_linux(
             continue
         _ppid, spgrp, tpgid = sst
         if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
-            session_cmds[sess] = ('', '')
+            s_comm, s_argv, s_joined = _read_linux_proc_cmd(spid)
+            s_base = os.path.basename((s_argv[0] if s_argv else s_comm).lstrip('-')).lower()
+            if s_comm and s_base not in _INTERACTIVE_SHELLS:
+                session_cmds[sess] = (s_comm, s_joined)
+                if s_argv:
+                    session_cmd_argvs[sess] = (s_comm, s_argv)
+                if out_chains is not None:
+                    out_chains[sess] = [(s_comm, s_joined)]
+            else:
+                session_cmds[sess] = ('', '')
             continue
         cands = [pid for pid, (_pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]
         if not cands:
@@ -362,28 +434,29 @@ def _collect_local_zmx_cmds_linux(
             fg_pid = tpgid
         else:
             fg_pid = min(cands)
-        comm = ''
-        with suppress(OSError):
-            with open(f'/proc/{fg_pid}/comm', encoding='utf-8', errors='replace') as f:
-                comm = f.read().strip()
-        argv: list[str] = []
-        with suppress(OSError):
-            with open(f'/proc/{fg_pid}/cmdline', 'rb') as f:
-                raw_cmd = f.read()
-            argv = [p.decode('utf-8', errors='replace') for p in raw_cmd.split(b'\x00') if p]
-        if not comm and argv:
-            comm = os.path.basename(argv[0].lstrip('-'))
+        comm, argv, joined = _read_linux_proc_cmd(fg_pid)
         if comm or argv:
-            joined = ' '.join(shlex.quote(a) for a in argv) if argv else comm
             session_cmds[sess] = (comm, joined)
             if argv:
                 session_cmd_argvs[sess] = (comm, argv)
+            if out_chains is not None:
+                chain_cmds: list[tuple[str, str]] = []
+                for cpid in _ancestor_chain_to_root(fg_pid, spid, procs):
+                    cc, _ca, cj = _read_linux_proc_cmd(cpid)
+                    if cc or cj:
+                        chain_cmds.append((cc, cj))
+                if chain_cmds:
+                    out_chains[sess] = chain_cmds
         else:
             session_cmds[sess] = ('', '')
     return (session_cmds, session_cmd_argvs)
 
 
-def _collect_local_zmx_sessions() -> tuple[
+def _collect_local_zmx_sessions(
+    *,
+    out_chains: dict[str, list[tuple[str, str]]] | None = None,
+    probe_status: dict[str, bool] | None = None,
+) -> tuple[
     dict[str, str],
     dict[str, tuple[str, str]],
     dict[str, tuple[str, list[str]]],
@@ -403,8 +476,12 @@ def _collect_local_zmx_sessions() -> tuple[
             check=False,
         )
     except Exception:
+        if probe_status is not None:
+            probe_status['cmd_ok'] = False
         return ({}, {}, {})
     if res.returncode != 0 or not res.stdout.strip():
+        if probe_status is not None:
+            probe_status['cmd_ok'] = (res.returncode == 0)
         return ({}, {}, {})
     detailed = zmx.parse_zmx_list_detailed(res.stdout)
     if not detailed:
@@ -431,7 +508,7 @@ def _collect_local_zmx_sessions() -> tuple[
                 d = os.readlink(f'/proc/{pid}/cwd')
                 if d.startswith('/'):
                     session_cwds[sess] = d
-        session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(pairs)
+        session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(pairs, out_chains=out_chains)
         return (session_cwds, session_cmds, session_cmd_argvs)
 
     lsof_bin = '/usr/sbin/lsof' if os.path.exists('/usr/sbin/lsof') else (shutil.which('lsof') or '')
@@ -468,9 +545,14 @@ def _collect_local_zmx_sessions() -> tuple[
             )
             if pres.returncode == 0 and pres.stdout:
                 procs = _parse_ps_procs_output(pres.stdout)
-                session_cmds, session_cmd_argvs = _resolve_fg_cmds_from_procs(pairs, procs)
+                session_cmds, session_cmd_argvs = _resolve_fg_cmds_from_procs(
+                    pairs, procs, out_chains=out_chains
+                )
+            elif probe_status is not None:
+                probe_status['cmd_ok'] = False
         except Exception:
-            pass
+            if probe_status is not None:
+                probe_status['cmd_ok'] = False
 
     return (session_cwds, session_cmds, session_cmd_argvs)
 
@@ -573,7 +655,12 @@ def _fetch_local_metrics() -> dict[str, Any]:
     except OSError:
         pass
 
-    session_cwds, session_cmds, session_cmd_argvs = _collect_local_zmx_sessions()
+    session_cmd_chains: dict[str, list[tuple[str, str]]] = {}
+    probe_status: dict[str, bool] = {'cmd_ok': True}
+    session_cwds, session_cmds, session_cmd_argvs = _collect_local_zmx_sessions(
+        out_chains=session_cmd_chains,
+        probe_status=probe_status,
+    )
 
     return {
         'cpu_pct': cpu_pct,
@@ -583,6 +670,8 @@ def _fetch_local_metrics() -> dict[str, Any]:
         'session_cwds': session_cwds,
         'session_cmds': session_cmds,
         'session_cmd_argvs': session_cmd_argvs,
+        'session_cmd_chains': session_cmd_chains,
+        '_zmx_cmd_ok': bool(probe_status.get('cmd_ok', True)),
         'updated_at': time.monotonic(),
         'ok': True,
     }
@@ -591,6 +680,7 @@ def _fetch_local_metrics() -> dict[str, Any]:
 _SESS_FG_PY_B64 = base64.b64encode(
     (
         "import json, os, sys\n"
+        "SHELLS = {'sh','bash','zsh','fish','dash','ksh','csh','tcsh','ash','nu','elvish','xonsh','pwsh'}\n"
         "def read_stat(pid):\n"
         "    try:\n"
         "        raw = open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace').read()\n"
@@ -636,7 +726,13 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "        continue\n"
         "    _ppid, spgrp, tpgid = sst\n"
         "    if tpgid <= 0 or tpgid == spgrp or tpgid == spid:\n"
-        "        print('SESS_IDLE ' + sess)\n"
+        "        s_comm = read_comm(spid)\n"
+        "        s_argv = read_argv(spid)\n"
+        "        s_base = os.path.basename((s_argv[0] if s_argv else s_comm).lstrip('-')).lower()\n"
+        "        if (s_comm or s_argv) and s_base not in SHELLS:\n"
+        "            print('SESS_CMD_JSON ' + sess + ' ' + json.dumps({'comm': s_comm, 'argv': s_argv}, separators=(',', ':')))\n"
+        "        else:\n"
+        "            print('SESS_IDLE ' + sess)\n"
         "        continue\n"
         "    cands = [pid for pid, (pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]\n"
         "    if not cands:\n"
@@ -651,8 +747,27 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "        fg_pid = min(cands)\n"
         "    comm = read_comm(fg_pid)\n"
         "    argv = read_argv(fg_pid)\n"
+        "    chain = []\n"
+        "    cur = fg_pid\n"
+        "    seen = {fg_pid, spid}\n"
+        "    for _ in range(32):\n"
+        "        rec = procs.get(cur)\n"
+        "        if rec is None:\n"
+        "            break\n"
+        "        pp = rec[0]\n"
+        "        if pp <= 1 or pp in seen or pp not in procs:\n"
+        "            break\n"
+        "        seen.add(pp)\n"
+        "        ac = read_comm(pp)\n"
+        "        aa = read_argv(pp)\n"
+        "        if ac or aa:\n"
+        "            chain.append([ac, aa])\n"
+        "        cur = pp\n"
         "    if comm or argv:\n"
-        "        print('SESS_CMD_JSON ' + sess + ' ' + json.dumps({'comm': comm, 'argv': argv}, separators=(',', ':')))\n"
+        "        obj = {'comm': comm, 'argv': argv}\n"
+        "        if chain:\n"
+        "            obj['chain'] = chain\n"
+        "        print('SESS_CMD_JSON ' + sess + ' ' + json.dumps(obj, separators=(',', ':')))\n"
         "    else:\n"
         "        print('SESS_IDLE ' + sess)\n"
     ).encode('utf-8')
@@ -737,6 +852,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
     session_cmds: dict[str, tuple[str, str]] = {}
     session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    session_cmd_chains: dict[str, list[tuple[str, str]]] = {}
     ws_owners: dict[str, dict[str, Any]] = {}
 
     for raw_line in stdout.splitlines():
@@ -793,6 +909,20 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
                             session_cmds[cm_sess] = (cm_comm, joined)
                             if argv_list:
                                 session_cmd_argvs[cm_sess] = (cm_comm, argv_list)
+                            raw_chain = obj.get('chain')
+                            if isinstance(raw_chain, list):
+                                chain_list: list[tuple[str, str]] = [(cm_comm, joined)]
+                                for item in raw_chain:
+                                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                                        ac = str(item[0] or '').strip()
+                                        aa = [str(a) for a in item[1] if isinstance(a, str)] if isinstance(item[1], list) else []
+                                        if not ac and aa:
+                                            ac = os.path.basename(aa[0].lstrip('-'))
+                                        aj = ' '.join(shlex.quote(a) for a in aa) if aa else ac
+                                        if ac or aj:
+                                            chain_list.append((ac, aj))
+                                if len(chain_list) > 1:
+                                    session_cmd_chains[cm_sess] = chain_list
         elif tag == 'SESS_IDLE':
             idle_sess = rest.strip()
             if idle_sess:
@@ -844,6 +974,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
         'session_cwds': session_cwds,
         'session_cmds': session_cmds,
         'session_cmd_argvs': session_cmd_argvs,
+        'session_cmd_chains': session_cmd_chains,
         'ws_owners': ws_owners,
         'updated_at': time.monotonic(),
         'ok': True,
@@ -965,6 +1096,10 @@ def _telemetry_poll_once(
                 for k in ('cpu_pct', 'ram_pct', 'disk_pct'):
                     if local_metrics.get(k) is None and prev_local.get(k) is not None:
                         local_metrics[k] = prev_local[k]
+                if not local_metrics.get('_zmx_cmd_ok', True):
+                    for k in ('session_cmds', 'session_cmd_argvs', 'session_cmd_chains'):
+                        if not local_metrics.get(k) and prev_local.get(k):
+                            local_metrics[k] = prev_local[k]
             _TELEMETRY[LOCAL_HOST_KEY] = local_metrics
             if _metrics_sig(prev_local) != _metrics_sig(local_metrics):
                 local_changed = True
@@ -1222,16 +1357,26 @@ def effective_agent_status(window: Any) -> str:
     if sess:
         metrics = get_host_telemetry(ctx['host'])
         scmds = metrics.get('session_cmds') if isinstance(metrics, dict) else None
-        if isinstance(scmds, dict) and sess in scmds:
-            rcmd = scmds[sess]
-            if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
-                # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
-                if not rcmd[0] and not rcmd[1]:
-                    return ''
-                if agent_cmds:
-                    if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
-                        return st if st in AGENT_STATUS_VALUES else 'idle'
-                    return ''
+        if isinstance(scmds, dict):
+            if sess in scmds:
+                rcmd = scmds[sess]
+                if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
+                    # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
+                    if not rcmd[0] and not rcmd[1]:
+                        return ''
+                    if agent_cmds:
+                        if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
+                            return st if st in AGENT_STATUS_VALUES else 'idle'
+                        schains = metrics.get('session_cmd_chains') if isinstance(metrics, dict) else None
+                        if isinstance(schains, dict):
+                            for c_comm, c_args in schains.get(sess) or ():
+                                if _is_remote_agent_cmd(str(c_comm), str(c_args), agent_cmds):
+                                    return st if st in AGENT_STATUS_VALUES else 'idle'
+                        return ''
+            elif is_local_host(ctx['host']) and scmds:
+                # Telemetry for local zmx is active, but this newly opened session has not
+                # been polled yet; don't fall back to inspecting Kitty's `zmx attach` wrapper.
+                return st if st in AGENT_STATUS_VALUES else ''
     if not ctx['host'] or is_local_host(ctx['host']):
         if _is_local_agent_running(window, agent_cmds):
             return st if st in AGENT_STATUS_VALUES else 'idle'

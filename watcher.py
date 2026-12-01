@@ -120,9 +120,31 @@ def _clear_window_stale_alerts(boss: Boss, window: Window) -> bool:
     return changed
 
 
+def _is_window_notify_suppressed(window: Any) -> bool:
+    """Return True if `window` or any sibling pane in its tab has `notify_suppress=1`."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    uv = getattr(window, 'user_vars', None) or {}
+    if (
+        (uv.get('notify_suppress') or '').strip() == '1'
+        or (uv.get('notify_priority') or '').strip().lower() == 'none'
+    ):
+        return True
+    tabref = getattr(window, 'tabref', None)
+    tab = tabref() if callable(tabref) else None
+    if tab is not None:
+        for w in getattr(tab, 'windows', ()):
+            if getattr(w, 'destroyed', False):
+                continue
+            uv_w = getattr(w, 'user_vars', None) or {}
+            if (uv_w.get('notify_suppress') or '').strip() == '1':
+                return True
+    return False
+
+
 def _hook_notification_manager(boss: Boss) -> None:
     nm = getattr(boss, 'notification_manager', None)
-    if nm is None or getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 3:
+    if nm is None or getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 4:
         return
     orig = getattr(nm, '_kitty_mux_orig_notify_with_command', None) or nm.notify_with_command
     nm._kitty_mux_orig_notify_with_command = orig
@@ -132,7 +154,7 @@ def _hook_notification_manager(boss: Boss) -> None:
         if (
             win is not None
             and not getattr(win, 'is_focused', False)
-            and _in_shpool_attach_grace(win)
+            and (_in_shpool_attach_grace(win) or _is_window_notify_suppressed(win))
             and getattr(cmd, 'only_when', None) != OnlyWhen.always
         ):
             return None
@@ -142,7 +164,11 @@ def _hook_notification_manager(boss: Boss) -> None:
                 if win is not None and not getattr(win, 'is_focused', False):
                     # F-5: Use shared effective_agent_status (respects SESS_IDLE on remote panes).
                     agent_st = telemetry.effective_agent_status(win)
-                    if agent_st != 'running' and not _in_shpool_attach_grace(win):
+                    if (
+                        agent_st != 'running'
+                        and not _in_shpool_attach_grace(win)
+                        and not _is_window_notify_suppressed(win)
+                    ):
                         title = getattr(cmd, 'title', '') or 'Notification'
                         body = getattr(cmd, 'body', '') or ''
                         telemetry.record_notification(channel_id, title, body, kind='osc99')
@@ -150,7 +176,7 @@ def _hook_notification_manager(boss: Boss) -> None:
         return res
 
     nm.notify_with_command = _wrapped
-    nm._kitty_mux_notify_hook_rev = 3
+    nm._kitty_mux_notify_hook_rev = 4
 
 
 def _sync_local_agent_states(boss: Boss) -> bool:
@@ -688,10 +714,11 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
                     with suppress(Exception):
                         window.set_user_var('agent_status', 'idle')
             elif not getattr(window, 'is_focused', False):
-                ctx = telemetry.detect_remote_context(window)
-                label = f"{ctx['host']}:{ctx['session']}" if ctx['host'] and ctx['session'] else (ctx['host'] or 'local')
-                msg = {'needs_input': 'Needs input', 'error': 'Error'}.get(status, 'Done')
-                telemetry.record_notification(window.id, f'{msg} ({label})', '', kind=status)
+                if not _is_window_notify_suppressed(window):
+                    ctx = telemetry.detect_remote_context(window)
+                    label = f"{ctx['host']}:{ctx['session']}" if ctx['host'] and ctx['session'] else (ctx['host'] or 'local')
+                    msg = {'needs_input': 'Needs input', 'error': 'Error'}.get(status, 'Done')
+                    telemetry.record_notification(window.id, f'{msg} ({label})', '', kind=status)
             elif status == 'done':
                 with suppress(Exception):
                     window.set_user_var('agent_status', 'idle')

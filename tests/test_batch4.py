@@ -448,6 +448,104 @@ class TestF5TelemetryAndTabBar(unittest.TestCase):
         fresh_segs, _bg2 = tab_bar._build_sysstat_pill({'ok': True, 'cpu_pct': 92, 'ram_pct': 85, 'disk_pct': 70})
         self.assertTrue(any(color != tab_bar.C_SUBTEXT0 for _t, color, _b in fresh_segs))
 
+    def test_effective_agent_status_survives_child_tool_pgrp_and_direct_exec_root(self) -> None:
+        # 1. Local ps resolution: zsh -> claude -> sh -> git (child owns tpgid)
+        ps_out = (
+            '  101   100   101   300 -zsh\n'
+            '  200   101   200   300 claude --resume\n'
+            '  300   200   300   300 sh -c git status\n'
+            '  301   300   300   300 git status\n'
+            '  400     1   400   400 claude --direct\n'
+            '  500   499   500   500 -zsh\n'
+        )
+        procs = telemetry._parse_ps_procs_output(ps_out)
+        chains: dict[str, list[tuple[str, str]]] = {}
+        cmds, _argvs = telemetry._resolve_fg_cmds_from_procs(
+            [(101, 'kmux_w1_p1'), (400, 'kmux_w1_p2'), (500, 'kmux_w1_p3')],
+            procs,
+            out_chains=chains,
+        )
+        # Child tool pgrp records ancestor chain containing claude
+        self.assertEqual(cmds['kmux_w1_p1'][0], 'sh')
+        self.assertTrue(any(c == 'claude' for c, _ in chains.get('kmux_w1_p1', ())))
+        # Direct non-shell zmx root (tpgid == spgrp == spid) is NOT reported as SESS_IDLE
+        self.assertEqual(cmds['kmux_w1_p2'][0], 'claude')
+        # Idle interactive shell IS reported as SESS_IDLE
+        self.assertEqual(cmds['kmux_w1_p3'], ('', ''))
+
+        # 2. Remote SESS_CMD_JSON with ancestor chain preserves effective_agent_status='running'
+        remote_stdout = (
+            'MEM 42\nDISK 55\nLOAD 0.5\nNCPU 4\n'
+            'SESS_CMD_JSON kmux_w1_p1 {"comm":"python3","argv":["python3","test.py"],"chain":[["claude",["/opt/claude/cli"]]]}\n'
+            'SESS_CMD_JSON kmux_w1_p4 {"comm":"vim","argv":["vim","a.txt"],"chain":[["bash",["bash"]]]}\n'
+        )
+        parsed = telemetry._parse_host_metrics_output('devbox', remote_stdout)
+        self.assertIsNotNone(parsed)
+        cfg = {'statusbar': {'agent_commands': ['claude', 'codex']}}
+        w_agent = _FakeWindow(310, user_vars={'agent_status': 'running'})
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p1', 'cwd': None}), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value=parsed):
+            self.assertEqual(telemetry.effective_agent_status(w_agent), 'running')
+
+        # Non-agent chain still clears stale agent_status
+        w_vim = _FakeWindow(311, user_vars={'agent_status': 'running'})
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p4', 'cwd': None}), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value=parsed):
+            self.assertEqual(telemetry.effective_agent_status(w_vim), '')
+
+        # Brand-new local zmx session not yet in populated session_cmds keeps its status
+        w_new_local = _FakeWindow(312, user_vars={'agent_status': 'running'})
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'local', 'session': 'kmux_lw1_p9', 'cwd': '/tmp'}), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_lw1_p1': ('', '')}}), \
+             mock.patch.object(telemetry, '_is_local_agent_running', return_value=False):
+            self.assertEqual(telemetry.effective_agent_status(w_new_local), 'running')
+
+    def test_notification_pill_ignores_muted_tabs_and_windows(self) -> None:
+        try:
+            from kitty_mux import tab_bar
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+        from kitty_mux import actions_nav
+
+        w_active = _FakeWindow(320, user_vars={'agent_status': 'running'})
+        w_active.is_focused = True
+        w_muted_main = _FakeWindow(321, user_vars={'notify_suppress': '1', 'agent_status': 'done'})
+        w_muted_sib = _FakeWindow(322, user_vars={})
+        w_muted_sib.needs_attention = True  # Bell on a sibling pane in a muted tab
+
+        tab_active = types.SimpleNamespace(id=1, windows=[w_active], active_window=w_active, name='work')
+        tab_muted = types.SimpleNamespace(id=2, windows=[w_muted_main, w_muted_sib], active_window=w_muted_main, name='bg')
+        tm = types.SimpleNamespace(os_window_id=1, tabs=[tab_active, tab_muted], active_tab=tab_active, active_window=w_active)
+
+        # actions_nav._classify_alert_tab skips entire tab if any pane sets notify_suppress=1
+        self.assertEqual(actions_nav._classify_alert_tab(tab_muted), (None, None))
+
+        snap = {
+            'tm': tm,
+            'active_tab': tab_active,
+            'active_win': w_active,
+            'primary_win': w_active,
+            'active_ctx': {'host': 'local', 'session': 'kmux_w1_p1', 'cwd': '/tmp'},
+            'ws_meta': None,
+            'kb_mode': '',
+            'chip_accent': tab_bar.C_TEAL,
+            'os_windows': [w_active, w_muted_main, w_muted_sib],
+            'agent_status_by_wid': {320: 'running', 321: 'done', 322: ''},
+        }
+        with mock.patch.object(telemetry, 'get_all_notifications', return_value={321: {'title': 'Done'}, 322: {'title': 'Bell'}}), \
+             mock.patch.object(tab_bar.mux_config, 'feature_enabled', return_value=False), \
+             mock.patch.object(tab_bar.mux_plugins, 'collect_pills', return_value=[]):
+            pills = tab_bar._build_right_pills(1, snapshot=snap)
+        self.assertEqual(len(pills), 1)
+        segs, bg = pills[0]
+        # Only active running agent appears, NOT yellow alert from muted tab's bell/done/notification
+        self.assertEqual(bg, tab_bar.C_SURFACE1)
+        self.assertIn('\u27261', segs[0][0])
+        self.assertNotIn('\u2714', segs[0][0])
+
 
 class TestF6MiscFixes(unittest.TestCase):
     def test_open_url_prunes_rate_limit_and_clears_user_var(self) -> None:

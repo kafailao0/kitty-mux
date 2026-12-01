@@ -46,9 +46,10 @@ def _classify_alert_tab(cand_tab: Any) -> tuple[Any, Any]:
     high_w = None
     low_w = None
     t_title = (getattr(cand_tab, 'name', '') or getattr(cand_tab, 'title', '') or '').strip()
-    for w in getattr(cand_tab, 'windows', ()):
-        if getattr(w, 'destroyed', False):
-            continue
+    live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws):
+        return (None, None)
+    for w in live_ws:
         uv = getattr(w, 'user_vars', None) or {}
         nprio = (uv.get('notify_priority') or '').strip().lower()
         if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':

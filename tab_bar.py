@@ -751,9 +751,29 @@ def _build_right_pills(os_window_id: int, snapshot: dict[str, Any] | None = None
 
     os_windows = snap['os_windows']
     os_win_ids = {w.id for w in os_windows}
-    suppressed_win_ids: set[int] = set()
+    muted_win_ids: set[int] = set()
+    tm_obj = snap.get('tm')
+    for t in (getattr(tm_obj, 'tabs', ()) if tm_obj is not None else ()):
+        t_wins = [w for w in getattr(t, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        if any(
+            ((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1'
+            for w in t_wins
+        ):
+            for w in t_wins:
+                muted_win_ids.add(w.id)
+    for w in os_windows:
+        uv_w = getattr(w, 'user_vars', None) or {}
+        if (
+            (uv_w.get('notify_suppress') or '').strip() == '1'
+            or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+        ):
+            muted_win_ids.add(w.id)
+
+    suppressed_win_ids: set[int] = set(muted_win_ids)
     running = done = blocked = unfocused_blocked = errors = bells = 0
     for w in os_windows:
+        if w.id in muted_win_ids:
+            continue
         st = _effective_agent_status(w, snap)
         if _in_shpool_attach_grace(w):
             suppressed_win_ids.add(w.id)
