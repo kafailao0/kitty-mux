@@ -1958,7 +1958,19 @@ def handle_result(args: list[str], answer: str, target_window_id: int, boss: Bos
         )
         if ws_meta and os_wid_cur is not None:
             sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
-            shpool_mux.detach_workspace_session(boss, os_wid_cur, sname, shpool_state)
+            host_disp = mux_config.display_host_alias(ws_meta['host'])
+            ws_label = ws_meta.get('ws_name') or ws_meta.get('ws_id') or sname
+
+            def _on_confirm_detach(confirmed: bool) -> None:
+                if confirmed:
+                    shpool_mux.detach_workspace_session(boss, os_wid_cur, sname, shpool_state)
+
+            boss.confirm(
+                f"Detach workspace '{host_disp}:{ws_label}'? (Remote shells keep running)",
+                _on_confirm_detach,
+                window=window,
+                title='Detach Workspace',
+            )
         else:
             boss.close_os_window()
         return
