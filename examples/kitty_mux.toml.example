@@ -49,8 +49,12 @@ codex = "codex resume --last"
 [link_picker]
 # Fallback for hosts not matched in [link_picker.hosts]: "hints" or "none"
 fallback = "hints"
+# Default launch mode: "background" (headless command) or "overlay" (direct single-hop Kitty --type=overlay)
+mode = "background"
 [link_picker.hosts]
-# "devbox*" = "~/.local/bin/my-link-picker --kmux-session {session} {cwd}"
+# "devbox*" = "~/.local/bin/my-link-picker --direct --kmux-session {session} {cwd}"
+[link_picker.modes]
+# "devbox*" = "overlay"
 
 [open_url]
 # Per-host / per-URL-pattern browser opener (applies to mouse clicks, hints, and OSC 1337 open_url)

@@ -254,7 +254,7 @@ See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all
 - `[statusbar]`: `home_dirs`, `path_workspace_patterns` (regex with 1 capture group), `auto_hide_patterns`, `agent_commands`.
 - `[session_prefill.resume_commands]`: bare commands rewritten on restore (e.g. `agy = "agy -c"`).
 - `[resurrect]`: `enabled`, `prefill_unlisted` (prefill non-allowlisted foreground commands at the prompt on post-reboot recovery), `commands` allowlist, and `[resurrect.overrides]` (exact name or `re:<pattern>` -> relaunch command).
-- `[link_picker]`: `fallback` (`"hints"` or `"none"`) and `[link_picker.hosts]` (exact host, alias, or glob -> command template with `{session}`, `{cwd}`, `{host}`).
+- `[link_picker]`: `fallback` (`"hints"` or `"none"`), `mode` (`"background"` or `"overlay"`), `[link_picker.hosts]` (exact host, alias, or glob -> command template with `{session}`, `{cwd}`, `{host}`), and `[link_picker.modes]` (per-host launch mode override — `"overlay"` launches directly in a single-hop Kitty `--type=overlay` pane with a PTY).
 - `[open_url]`: `default`, `[open_url.hosts]`, and `[open_url.url_patterns]` to route HTTP(S) URLs to different browser profiles/openers per host or domain.
 - `[ssh]`: optional `ssh_bin` path override (or `KITTY_MUX_SSH_BIN` env var); on macOS defaults to `/usr/local/bin/ssh` when present, else `PATH` lookup.
 - `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup.

@@ -73,7 +73,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'link_picker': {
         'fallback': 'hints',
+        'mode': 'background',
         'hosts': {},
+        'modes': {},
     },
     'open_url': {
         'default': '',
@@ -638,6 +640,18 @@ def resolve_link_picker_command(host: str, alias: str = '') -> str:
     lcfg = cfg.get('link_picker') or {}
     eff_alias = alias or display_host_alias(host)
     return _match_host_table(lcfg.get('hosts'), host, eff_alias)
+
+
+def resolve_link_picker_mode(host: str, alias: str = '') -> str:
+    """Resolve link picker launch mode (`background` or `overlay`) for `host`."""
+    cfg = load_config()
+    lcfg = cfg.get('link_picker') or {}
+    eff_alias = alias or display_host_alias(host)
+    matched = _match_host_table(lcfg.get('modes'), host, eff_alias).lower()
+    if matched in ('overlay', 'background'):
+        return matched
+    default_mode = str(lcfg.get('mode', 'background') or 'background').strip().lower()
+    return default_mode if default_mode in ('overlay', 'background') else 'background'
 
 
 def get_link_picker_fallback() -> str:

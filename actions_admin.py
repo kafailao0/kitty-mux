@@ -335,30 +335,156 @@ def handle_toggle_bar(args: list[str], target_window_id: int, boss: Any, window:
         _log_error(f'kitty_mux toggle_bar failed: {err}')
 
 
+def _build_link_picker_local_script(
+    eff_cmd: str,
+    sess: str,
+    *,
+    ws_id: str = '',
+    caller_wid: int | None = None,
+) -> str:
+    parts = [
+        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+        f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}',
+    ]
+    if ws_id:
+        parts.append(f'export KMUX_WS_ID={shlex.quote(ws_id)}')
+    if caller_wid is not None:
+        parts.append(f'export KMUX_CALLER_WID={int(caller_wid)}')
+    parts.append(eff_cmd)
+    return '; '.join(parts)
+
+
+def _build_link_picker_remote_script(
+    eff_cmd: str,
+    sess: str,
+    *,
+    ws_id: str = '',
+    caller_wid: int | None = None,
+) -> str:
+    parts = [
+        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+        'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
+        (
+            'if [ -z "${KMUX_CTL_SOCK:-}" ]; then '
+            'if [ -S "$HOME/.local/state/kitty-mux/ctl/kmux-ctl.sock" ]; then '
+            'export KMUX_CTL_SOCK="$HOME/.local/state/kitty-mux/ctl/kmux-ctl.sock"; '
+            'else export KMUX_CTL_SOCK="$XDG_RUNTIME_DIR/kmux-ctl.sock"; fi; fi'
+        ),
+        f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}',
+    ]
+    if ws_id:
+        parts.append(f'export KMUX_WS_ID={shlex.quote(ws_id)}')
+    if caller_wid is not None:
+        parts.append(f'export KMUX_CALLER_WID={int(caller_wid)}')
+    parts.append(eff_cmd)
+    return '; '.join(parts)
+
+
+def _fallback_link_picker_hints(boss: Any) -> None:
+    if mux_config.get_link_picker_fallback() == 'hints':
+        with suppress(Exception):
+            boss.kitten('hints')
+
+
 def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     win = window or boss.active_window
+    if win is not None:
+        uv = getattr(win, 'user_vars', None) or {}
+        if uv.get('kmux_aux_role') == 'link_picker':
+            return
+
     ctx = shpool_state.detect_remote_context(win)
     ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
     host = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or 'local'
+    ws_id = str((ws_meta.get('ws_id') if ws_meta else '') or '').strip()
     sess = (ctx.get('session') or '').strip()
     cwd = (telemetry.resolve_window_cwd(win, ctx=ctx, host=host) or '').strip()
+    win_id_raw = getattr(win, 'id', None) if win is not None else None
+    win_id = int(win_id_raw) if isinstance(win_id_raw, int) and not isinstance(win_id_raw, bool) else None
 
     cmd_tmpl = mux_config.resolve_link_picker_command(host)
     if not cmd_tmpl:
-        if mux_config.get_link_picker_fallback() == 'hints':
-            with suppress(Exception):
-                boss.kitten('hints')
+        _fallback_link_picker_hints(boss)
+        return
+
+    lp_mode = mux_config.resolve_link_picker_mode(host)
+    if lp_mode == 'overlay' and not sess and '{session}' in cmd_tmpl:
+        _fallback_link_picker_hints(boss)
         return
 
     eff_cmd = re.sub(r'(^|\s)~/', r'\1$HOME/', cmd_tmpl)
     lp_vals = {'session': shlex.quote(sess), 'cwd': shlex.quote(cwd or '.'), 'host': shlex.quote(host)}
     eff_cmd = re.sub(r'\{(session|cwd|host)\}', lambda m: lp_vals[m.group(1)], eff_cmd)
 
+    if lp_mode == 'overlay':
+        target_tab = tab
+        if target_tab is None and win is not None:
+            tref = getattr(win, 'tabref', None)
+            if callable(tref):
+                with suppress(Exception):
+                    target_tab = tref()
+        if target_tab is None:
+            tm = getattr(boss, 'active_tab_manager', None)
+            target_tab = getattr(tm, 'active_tab', None) if tm is not None else None
+
+        launch_args: list[str] = [
+            '--type=overlay',
+            '--var=kmux_aux_pane=1',
+            '--var=kmux_aux_role=link_picker',
+            f'--var=kmux_ctl_host={host}',
+        ]
+        if win_id is not None:
+            launch_args.append(f'--next-to=id:{win_id}')
+
+        if shpool_state.is_local_host(host):
+            local_script = _build_link_picker_local_script(
+                eff_cmd, sess, ws_id=ws_id, caller_wid=win_id,
+            )
+            launch_args.extend(['sh', '-c', local_script])
+        else:
+            if not ssh_util.is_valid_host(host):
+                return
+            remote_script = _build_link_picker_remote_script(
+                eff_cmd, sess, ws_id=ws_id, caller_wid=win_id,
+            )
+            launch_args.extend(
+                ssh_util.ssh_argv(
+                    host,
+                    remote_script,
+                    force_tty=True,
+                    batch_mode=True,
+                    connect_timeout=4,
+                    options=('-q',),
+                )
+            )
+
+        with suppress(Exception):
+            new_win = ctl_server._invoke_kitty_launch(
+                boss,
+                launch_args,
+                op='overlay',
+                target_tab=target_tab,
+                orig_win=win,
+                use_os_panel=False,
+            )
+            if new_win is not None:
+                n_wid = getattr(new_win, 'id', None)
+                if n_wid is not None:
+                    registry.register_pane(
+                        n_wid,
+                        host=host,
+                        session='',
+                        ctl_host=host,
+                    )
+                tab_session = shpool_state.tab_session_name(target_tab) if target_tab is not None else ''
+                if tab_session:
+                    with suppress(Exception):
+                        new_win.created_in_session_name = tab_session
+        return
+
     if shpool_state.is_local_host(host):
-        local_script = (
-            'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
-            f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
-            f'{eff_cmd}'
+        local_script = _build_link_picker_local_script(
+            eff_cmd, sess, ws_id=ws_id, caller_wid=win_id,
         )
         with suppress(Exception):
             subprocess.Popen(
@@ -368,12 +494,10 @@ def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window
             )
         return
 
-    remote_script = (
-        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
-        'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
-        'export KMUX_CTL_SOCK="${KMUX_CTL_SOCK:-$XDG_RUNTIME_DIR/kmux-ctl.sock}"; '
-        f'export KMUX_MANAGED=1 ZMX_SESSION={shlex.quote(sess)}; '
-        f'{eff_cmd}'
+    if not ssh_util.is_valid_host(host):
+        return
+    remote_script = _build_link_picker_remote_script(
+        eff_cmd, sess, ws_id=ws_id, caller_wid=win_id,
     )
     with suppress(Exception):
         ssh_cmd = ssh_util.ssh_argv(
