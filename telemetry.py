@@ -746,10 +746,15 @@ def _collect_local_zmx_sessions(
         return (session_cwds, {}, {})
 
     if sys.platform.startswith('linux'):
+        fuse_mounts: tuple[str, ...] | None = None
         for pid, sess in pairs:
             with suppress(OSError):
                 d = os.readlink(f'/proc/{pid}/cwd')
                 if d.startswith('/'):
+                    if not os.path.isdir(d) and not d.endswith(' (deleted)'):
+                        if fuse_mounts is None:
+                            fuse_mounts = remote_context.read_fuse_mountpoints()
+                        d = remote_context.resolve_detached_fuse_cwd(d, fuse_mounts=fuse_mounts)
                     session_cwds[sess] = d
         session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(pairs, out_chains=out_chains)
         return (session_cwds, session_cmds, session_cmd_argvs)
@@ -1050,7 +1055,8 @@ def _build_metrics_probe_cmd() -> str:
         '[ -z "$os_id" ] && os_id=$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]"); '
         '[ -n "$os_id" ] && printf "OS %s\\n" "$os_id"; '
         'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
-        'ZMX=$(command -v zmx 2>/dev/null || true); '
+        + remote_context.REMOTE_FIX_DETACHED_CWD_SH
+        + 'ZMX=$(command -v zmx 2>/dev/null || true); '
         'if [ -n "$ZMX" ]; then '
         '  zout=$("$ZMX" list 2>/dev/null); '
         '  pairs=""; pids=""; '
@@ -1061,7 +1067,7 @@ def _build_metrics_probe_cmd() -> str:
         '    done; '
         '    [ -n "$s" ] && [ -n "$p" ] || continue; '
         '    d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); '
-        '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
+        '    if [ -n "$d" ]; then _fix_cwd "$d"; d="$_rcwd"; printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; fi; '
         '    pairs="${pairs}${p}=${s} "; pids="${pids:+${pids},}${p}"; '
         '  done <<EOF\n$zout\nEOF\n'
         '  if [ -n "$pairs" ]; then '
@@ -1073,7 +1079,7 @@ def _build_metrics_probe_cmd() -> str:
         '    s=$(tr "\\0" "\\n" < "$p/environ" 2>/dev/null | sed -n "/^ZMX_SESSION=/{s///p;q;}"); '
         '    [ -n "$s" ] || continue; '
         '    d=$(readlink "$p/cwd" 2>/dev/null || true); '
-        '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; '
+        '    if [ -n "$d" ]; then _fix_cwd "$d"; d="$_rcwd"; printf "SESS_CWD %s %s %s\\n" "${p#/proc/}" "$s" "$d"; fi; '
         '  done; '
         'fi; '
         'if [ -d "$HOME/.local/state/kitty-mux/workspaces" ]; then '

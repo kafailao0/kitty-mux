@@ -510,12 +510,34 @@ def _proc_session_info_macos(live: dict[str, dict[str, Any]]) -> dict[str, dict[
     return by_sess
 
 
+def _read_fuse_mountpoints(mounts_path: str = '/proc/mounts') -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        with open(mounts_path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                fstype = parts[2]
+                if fstype != 'fuse' and not fstype.startswith('fuse.'):
+                    continue
+                mp = parts[1].replace('\\040', ' ').replace('\\011', '\t').replace('\\134', '\\').rstrip('/')
+                if mp and mp.startswith('/') and mp not in seen:
+                    seen.add(mp)
+                    out.append(mp)
+    except OSError:
+        return ()
+    return tuple(out)
+
+
 def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """Best-effort scan mapping ZMX_SESSION -> {pid, cwd, cmd} (Linux `/proc` + macOS `ps`/`lsof`)."""
     if not os.path.isdir('/proc'):
         return _proc_session_info_macos(live if live is not None else _zmx_list_map())
     uid = os.getuid()
     by_sess: dict[str, dict[str, Any]] = {}
+    fuse_mounts: tuple[str, ...] | None = None
     for entry in os.listdir('/proc'):
         if not entry.isdigit():
             continue
@@ -541,6 +563,14 @@ def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[st
         cmd = ''
         try:
             cwd = os.readlink(os.path.join(pdir, 'cwd'))
+            if cwd.startswith('/') and not cwd.endswith(' (deleted)') and not os.path.isdir(cwd):
+                if fuse_mounts is None:
+                    fuse_mounts = _read_fuse_mountpoints()
+                for mp in fuse_mounts:
+                    cand = f'{mp}{cwd}'
+                    if os.path.isdir(cand):
+                        cwd = cand
+                        break
         except OSError:
             pass
         try:

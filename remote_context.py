@@ -462,6 +462,89 @@ def sanitize_cwd(raw: Any) -> str | None:
     return s
 
 
+# POSIX sh snippet (safe inside single-quoted `sh -c '...'` scripts; zero single quotes).
+# When a Linux FUSE daemon restarts/remounts, `readlink /proc/<pid>/cwd` for processes holding
+# an old detached dentry returns a mount-root-relative path (missing the mountpoint prefix).
+# When `[ ! -d "$d" ]`, re-prefix against live `fuse` / `fuse.*` mountpoints from `/proc/mounts`.
+REMOTE_FIX_DETACHED_CWD_SH = (
+    '_fmps=""; '
+    '_fix_cwd() { '
+    '_rcwd="$1"; '
+    'case "$_rcwd" in /*) ;; *) return ;; esac; '
+    '[ -d "$_rcwd" ] && return; '
+    'case "$_rcwd" in *" (deleted)") return ;; esac; '
+    'if [ -z "$_fmps" ]; then '
+    '_fmps=$(awk "(\\$3 == \\"fuse\\" || \\$3 ~ /^fuse\\./) && \\$2 != \\"/\\" {print \\$2}" "${KMUX_PROC_MOUNTS:-/proc/mounts}" 2>/dev/null || true); '
+    '[ -z "$_fmps" ] && _fmps="-"; '
+    'fi; '
+    'if [ "$_fmps" != "-" ]; then '
+    'while IFS= read -r _mp; do '
+    '[ -n "$_mp" ] || continue; '
+    'case "$_mp" in *\\\\040*) _mp=$(printf "%b" "$_mp" 2>/dev/null || printf "%s" "$_mp") ;; esac; '
+    'if [ -d "${_mp}${_rcwd}" ]; then _rcwd="${_mp}${_rcwd}"; return; fi; '
+    'done <<_KMUX_FUSE_EOF\n$_fmps\n_KMUX_FUSE_EOF\n'
+    'fi; '
+    '}; '
+)
+
+
+def read_fuse_mountpoints(mounts_path: str = '/proc/mounts') -> tuple[str, ...]:
+    """Return active non-root `fuse` / `fuse.*` mountpoint paths from `/proc/mounts`."""
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        with open(mounts_path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                fstype = parts[2]
+                if fstype != 'fuse' and not fstype.startswith('fuse.'):
+                    continue
+                mp = (
+                    parts[1]
+                    .replace('\\040', ' ')
+                    .replace('\\011', '\t')
+                    .replace('\\134', '\\')
+                    .rstrip('/')
+                )
+                if mp and mp.startswith('/') and mp not in seen:
+                    seen.add(mp)
+                    out.append(mp)
+    except OSError:
+        return ()
+    return tuple(out)
+
+
+def resolve_detached_fuse_cwd(
+    cwd: str,
+    *,
+    fuse_mounts: Sequence[str] | None = None,
+    isdir_fn: Any = os.path.isdir,
+    mounts_path: str = '/proc/mounts',
+) -> str:
+    """Re-prefix a mount-relative `/proc/<pid>/cwd` path after a FUSE remount/restart."""
+    if not cwd or not cwd.startswith('/') or cwd.endswith(' (deleted)'):
+        return cwd
+    try:
+        if isdir_fn(cwd):
+            return cwd
+    except OSError:
+        pass
+    mounts = fuse_mounts if fuse_mounts is not None else read_fuse_mountpoints(mounts_path)
+    for raw_mp in mounts:
+        mp = (raw_mp or '').rstrip('/')
+        if not mp or not mp.startswith('/'):
+            continue
+        cand = f'{mp}{cwd}'
+        try:
+            if isdir_fn(cand):
+                return cand
+        except OSError:
+            continue
+    return cwd
+
+
 def detect_remote_context(window: Any) -> dict[str, str | None]:
     """Return `{'host': str|None, 'session': str|None, 'cwd': str|None}` for a Kitty window.
 

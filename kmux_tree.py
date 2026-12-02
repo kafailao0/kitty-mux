@@ -437,7 +437,8 @@ def _parse_session_cwds_output(stdout: str) -> dict[str, str]:
 _REMOTE_CWD_PROBE_CMD = (
     'sh -c \''
     'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
-    'ZMX=$(command -v zmx 2>/dev/null || true); '
+    + mux_remote_ctx.REMOTE_FIX_DETACHED_CWD_SH
+    + 'ZMX=$(command -v zmx 2>/dev/null || true); '
     'if [ -n "$ZMX" ]; then '
     '  zout=$("$ZMX" list 2>/dev/null); '
     '  while IFS= read -r line; do '
@@ -447,6 +448,7 @@ _REMOTE_CWD_PROBE_CMD = (
     '    done; '
     '    [ -n "$s" ] && [ -n "$p" ] || continue; '
     '    d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); '
+    '    if [ -n "$d" ]; then _fix_cwd "$d"; d="$_rcwd"; fi; '
     '    [ -z "$d" ] && [ -n "$c" ] && d="$c"; '
     '    [ -n "$d" ] && printf "SESS_CWD %s %s %s\\n" "$p" "$s" "$d"; '
     '  done <<EOF\n$zout\nEOF\n'
