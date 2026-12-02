@@ -22,6 +22,7 @@ from . import registry
 from . import remote_context
 from . import ssh_util
 from . import state as _ws_state
+from . import var_schema
 from . import zmx
 
 # Telemetry polling intervals (seconds)
@@ -36,8 +37,13 @@ is_local_host = ssh_util.is_local_host
 is_control_master_alive = ssh_util.is_control_master_alive
 
 _LOCK = threading.Lock()
-# key (host or LOCAL_HOST_KEY) -> {cpu_pct, ram_pct, disk_pct, load1, os_id, session_cwds, ws_owners, updated_at, ok}
+# Volatile stats: key (host or LOCAL_HOST_KEY) -> {cpu_pct, ram_pct, disk_pct, load1, os_id, session_cwds, ws_owners, updated_at, ok}
+# Expires after TELEMETRY_STALE_AFTER (45s) so sysstat pills dim/clear on disconnect.
 _TELEMETRY: dict[str, dict[str, Any]] = {}
+# Sticky metadata: key (host or LOCAL_HOST_KEY) -> {'os_id': str|None, 'session_cwds': dict[str, str], 'updated_at': float}
+# Updated on every successful poll and survives transient SSH disconnects (>45s) so distro icons
+# and tab CWD labels never flicker during Wi-Fi drops or sleep/wake.
+_STICKY_HOST_META: dict[str, dict[str, Any]] = {}
 # host -> (prev_total, prev_idle) for exact Linux /proc/stat CPU% deltas
 _CPU_PREV: dict[str, tuple[int, int]] = {}
 _POLL_HOSTS: set[str] = set()
@@ -173,8 +179,53 @@ def get_telemetry_version() -> int:
         return _TELEMETRY_VERSION
 
 
+def _host_cache_key(host: str | None) -> str:
+    clean = (host or '').strip()
+    return clean if (clean and not is_local_host(clean)) else LOCAL_HOST_KEY
+
+
+def _update_sticky_host_meta_locked(key: str, metrics: dict[str, Any]) -> None:
+    """Update sticky per-host metadata (`os_id`, `session_cwds`) from a successful poll.
+
+    Caller MUST hold `_LOCK`. Sticky metadata survives volatile telemetry expiry (>45s).
+    """
+    prev = _STICKY_HOST_META.get(key)
+    os_id = prev.get('os_id') if isinstance(prev, dict) else None
+    raw_os = metrics.get('os_id')
+    if isinstance(raw_os, str) and raw_os.strip():
+        os_id = raw_os.strip().lower()
+
+    prev_cwds = (
+        dict(prev['session_cwds'])
+        if (isinstance(prev, dict) and isinstance(prev.get('session_cwds'), dict))
+        else {}
+    )
+    raw_cwds = metrics.get('session_cwds')
+    zmx_ok = bool(metrics.get('_zmx_cmd_ok', True))
+    if isinstance(raw_cwds, dict) and zmx_ok:
+        clean_cwds: dict[str, str] = {}
+        for raw_s, raw_d in raw_cwds.items():
+            s = (str(raw_s) if raw_s is not None else '').strip()
+            d = remote_context.sanitize_cwd(raw_d)
+            if s and d:
+                clean_cwds[s] = d
+        # Intentional heuristic: if a poll returns an empty session_cwds map (e.g. a remote
+        # probe where `zmx list` transiently returned empty without a separate `_zmx_cmd_ok`
+        # flag), retain prior sticky CWDs until the next non-empty poll or OSC `remote_cwd`.
+        session_cwds = clean_cwds if clean_cwds else prev_cwds
+    else:
+        session_cwds = prev_cwds
+
+    if os_id or session_cwds:
+        _STICKY_HOST_META[key] = {
+            'os_id': os_id,
+            'session_cwds': session_cwds,
+            'updated_at': float(metrics.get('updated_at') or time.monotonic()),
+        }
+
+
 def get_host_telemetry(host: str | None) -> dict[str, Any] | None:
-    key = host if (host and not is_local_host(host)) else LOCAL_HOST_KEY
+    key = _host_cache_key(host)
     now = time.monotonic()
     with _LOCK:
         entry = _TELEMETRY.get(key)
@@ -183,6 +234,190 @@ def get_host_telemetry(host: str | None) -> dict[str, Any] | None:
         if now - entry.get('updated_at', 0.0) > TELEMETRY_STALE_AFTER:
             return None
         return dict(entry)
+
+
+def get_sticky_host_meta(host: str | None) -> dict[str, Any] | None:
+    """Return sticky per-host metadata (`os_id`, `session_cwds`) that survives volatile expiry."""
+    key = _host_cache_key(host)
+    with _LOCK:
+        entry = _STICKY_HOST_META.get(key)
+        if isinstance(entry, dict):
+            return {
+                'os_id': entry.get('os_id'),
+                'session_cwds': dict(entry.get('session_cwds') or {}),
+                'updated_at': float(entry.get('updated_at') or 0.0),
+            }
+        # Fallback if a caller/test seeded `_TELEMETRY` directly without going through poll commit.
+        vol = _TELEMETRY.get(key)
+        if isinstance(vol, dict):
+            raw_os = vol.get('os_id')
+            os_id = raw_os.strip().lower() if isinstance(raw_os, str) and raw_os.strip() else None
+            raw_cwds = vol.get('session_cwds')
+            cwds = dict(raw_cwds) if isinstance(raw_cwds, dict) else {}
+            if os_id or cwds:
+                return {
+                    'os_id': os_id,
+                    'session_cwds': cwds,
+                    'updated_at': float(vol.get('updated_at') or 0.0),
+                }
+        return None
+
+
+def get_cached_os_id(host: str | None) -> str:
+    """Return cached lowercase OS ID for `host` (fresh telemetry first, then sticky metadata)."""
+    metrics = get_host_telemetry(host)
+    if isinstance(metrics, dict):
+        os_id = (metrics.get('os_id') or '').strip().lower()
+        if os_id:
+            return os_id
+    sticky = get_sticky_host_meta(host)
+    if isinstance(sticky, dict):
+        os_id = (sticky.get('os_id') or '').strip().lower()
+        if os_id:
+            return os_id
+    return ''
+
+
+def get_fresh_session_cwd(host: str | None, session: str | None) -> str | None:
+    """Return sanitized CWD ONLY from fresh (`ok=True`) live telemetry, never sticky fallback."""
+    sess = (session or '').strip()
+    if not sess:
+        return None
+    metrics = get_host_telemetry(host)
+    if not isinstance(metrics, dict) or not metrics.get('ok', True):
+        return None
+    scwds = metrics.get('session_cwds')
+    if not isinstance(scwds, dict):
+        return None
+    return remote_context.sanitize_cwd(scwds.get(sess))
+
+
+def note_session_cwd(host: str | None, session: str | None, cwd: str | None) -> bool:
+    """Update sticky session CWD from a pane-reported `remote_cwd` change (e.g. shell OSC 1337).
+
+    Keeps sticky metadata synchronized with live shell CWD changes when telemetry polling
+    is failing while the pane's own SSH session remains active.
+    """
+    sess = (session or '').strip()
+    clean_cwd = remote_context.sanitize_cwd(cwd)
+    if not sess or not clean_cwd:
+        return False
+    key = _host_cache_key(host)
+    now = time.monotonic()
+    with _LOCK:
+        prev = _STICKY_HOST_META.get(key)
+        if isinstance(prev, dict):
+            prev_cwds = dict(prev.get('session_cwds') or {})
+            if prev_cwds.get(sess) == clean_cwd:
+                return False
+            prev_cwds[sess] = clean_cwd
+            _STICKY_HOST_META[key] = {
+                'os_id': prev.get('os_id'),
+                'session_cwds': prev_cwds,
+                'updated_at': now,
+            }
+        else:
+            vol = _TELEMETRY.get(key)
+            os_id = None
+            if isinstance(vol, dict):
+                raw_os = vol.get('os_id')
+                if isinstance(raw_os, str) and raw_os.strip():
+                    os_id = raw_os.strip().lower()
+            _STICKY_HOST_META[key] = {
+                'os_id': os_id,
+                'session_cwds': {sess: clean_cwd},
+                'updated_at': now,
+            }
+        return True
+
+
+def get_cached_session_cwds(host: str | None) -> dict[str, str]:
+    """Return cached `{session: cwd}` map for `host` (fresh telemetry first, then sticky metadata)."""
+    metrics = get_host_telemetry(host)
+    if isinstance(metrics, dict) and metrics.get('ok', True) and isinstance(metrics.get('session_cwds'), dict):
+        scwds = metrics['session_cwds']
+        if scwds:
+            return dict(scwds)
+        if metrics.get('_zmx_cmd_ok', True):
+            return {}
+    sticky = get_sticky_host_meta(host)
+    if isinstance(sticky, dict) and isinstance(sticky.get('session_cwds'), dict):
+        return dict(sticky['session_cwds'])
+    if isinstance(metrics, dict) and isinstance(metrics.get('session_cwds'), dict):
+        return dict(metrics['session_cwds'])
+    return {}
+
+
+def get_cached_session_cwd(host: str | None, session: str | None) -> str | None:
+    """Return sanitized cached CWD for `(host, session)` (fresh telemetry first, then sticky metadata)."""
+    sess = (session or '').strip()
+    if not sess:
+        return None
+    scwds = get_cached_session_cwds(host)
+    return remote_context.sanitize_cwd(scwds.get(sess))
+
+
+def export_reload_state() -> dict[str, Any]:
+    """Snapshot in-memory telemetry, sticky host metadata, and alerts for `reload_config`."""
+    with _LOCK:
+        return {
+            'poll_hosts': set(_POLL_HOSTS),
+            'notifications': {k: dict(v) for k, v in _NOTIFICATIONS.items()},
+            'tab_bar_overrides': dict(_TAB_BAR_OVERRIDES),
+            'telemetry': {k: dict(v) for k, v in _TELEMETRY.items()},
+            'sticky_host_meta': {
+                k: {
+                    'os_id': v.get('os_id'),
+                    'session_cwds': dict(v.get('session_cwds') or {}),
+                    'updated_at': float(v.get('updated_at') or 0.0),
+                }
+                for k, v in _STICKY_HOST_META.items()
+                if isinstance(v, dict)
+            },
+            'cpu_prev': dict(_CPU_PREV),
+            'attach_grace_ts': dict(_ATTACH_GRACE_TS),
+            'active_grace_wids': set(_ACTIVE_GRACE_WIDS),
+            'version': int(_TELEMETRY_VERSION),
+        }
+
+
+def import_reload_state(state: dict[str, Any] | None) -> set[str]:
+    """Restore snapshot from `export_reload_state()` after reload; returns saved poll hosts."""
+    global _TELEMETRY_VERSION
+    if not isinstance(state, dict):
+        return set()
+    saved_hosts = set(state.get('poll_hosts') or ())
+    with _LOCK:
+        notifs = state.get('notifications')
+        if isinstance(notifs, dict):
+            _NOTIFICATIONS.update({k: dict(v) for k, v in notifs.items() if isinstance(v, dict)})
+        overrides = state.get('tab_bar_overrides')
+        if isinstance(overrides, dict):
+            _TAB_BAR_OVERRIDES.update(overrides)
+        metrics = state.get('telemetry')
+        if isinstance(metrics, dict):
+            _TELEMETRY.update({k: dict(v) for k, v in metrics.items() if isinstance(v, dict)})
+        sticky = state.get('sticky_host_meta')
+        if isinstance(sticky, dict):
+            for k, v in sticky.items():
+                if isinstance(v, dict):
+                    _STICKY_HOST_META[k] = {
+                        'os_id': v.get('os_id'),
+                        'session_cwds': dict(v.get('session_cwds') or {}),
+                        'updated_at': float(v.get('updated_at') or 0.0),
+                    }
+        cpu_prev = state.get('cpu_prev')
+        if isinstance(cpu_prev, dict):
+            _CPU_PREV.update(cpu_prev)
+        attach_ts = state.get('attach_grace_ts')
+        if isinstance(attach_ts, dict):
+            _ATTACH_GRACE_TS.update(attach_ts)
+        active_grace = state.get('active_grace_wids')
+        if isinstance(active_grace, (set, list, tuple)):
+            _ACTIVE_GRACE_WIDS.update(active_grace)
+        saved_ver = int(state.get('version') or 0)
+        _TELEMETRY_VERSION = saved_ver + 1
+    return saved_hosts
 
 
 def ensure_poller_started() -> None:
@@ -214,11 +449,13 @@ def request_telemetry_poll() -> None:
     _POLL_EVENT.set()
 
 
-def clear_telemetry_cache() -> None:
+def clear_telemetry_cache(*, clear_sticky: bool = True) -> None:
     global _TELEMETRY_VERSION
     with _LOCK:
         _TELEMETRY.clear()
         _CPU_PREV.clear()
+        if clear_sticky:
+            _STICKY_HOST_META.clear()
         _TELEMETRY_VERSION += 1
 
 
@@ -1057,22 +1294,27 @@ def _apply_remote_host_result(host: str, metrics: dict[str, Any] | None) -> bool
     global _TELEMETRY_VERSION
     now = time.monotonic()
     host_changed = False
+    key = _host_cache_key(host)
     with _LOCK:
-        prev = _TELEMETRY.get(host)
+        prev = _TELEMETRY.get(key)
         if metrics is not None:
-            _TELEMETRY[host] = metrics
+            _TELEMETRY[key] = metrics
+            _update_sticky_host_meta_locked(key, metrics)
             if _metrics_sig(prev) != _metrics_sig(metrics):
                 host_changed = True
         elif isinstance(prev, dict):
+            # Capture sticky os_id/session_cwds before volatile metrics expire or dim.
+            if key not in _STICKY_HOST_META:
+                _update_sticky_host_meta_locked(key, prev)
             # P1-3: Retain last-good metrics with ok=False on transient failure until TELEMETRY_STALE_AFTER.
             age = now - float(prev.get('updated_at') or 0.0)
             if age > TELEMETRY_STALE_AFTER:
-                del _TELEMETRY[host]
+                del _TELEMETRY[key]
                 host_changed = True
             elif prev.get('ok', True):
                 updated = dict(prev)
                 updated['ok'] = False
-                _TELEMETRY[host] = updated
+                _TELEMETRY[key] = updated
                 host_changed = True
         if host_changed:
             _TELEMETRY_VERSION += 1
@@ -1103,10 +1345,11 @@ def _telemetry_poll_once(
                     if local_metrics.get(k) is None and prev_local.get(k) is not None:
                         local_metrics[k] = prev_local[k]
                 if not local_metrics.get('_zmx_cmd_ok', True):
-                    for k in ('session_cmds', 'session_cmd_argvs', 'session_cmd_chains'):
+                    for k in ('session_cwds', 'session_cmds', 'session_cmd_argvs', 'session_cmd_chains'):
                         if not local_metrics.get(k) and prev_local.get(k):
                             local_metrics[k] = prev_local[k]
             _TELEMETRY[LOCAL_HOST_KEY] = local_metrics
+            _update_sticky_host_meta_locked(LOCAL_HOST_KEY, local_metrics)
             if _metrics_sig(prev_local) != _metrics_sig(local_metrics):
                 local_changed = True
                 _TELEMETRY_VERSION += 1
@@ -1187,60 +1430,7 @@ SHPOOL_ATTACH_ALERT_GRACE_SECONDS = 8.0
 
 _INTERNAL_NOTIF_PREFIX = 'kmux-internal:'
 
-_REMOTE_PERSIST_PANE_VARS_PY_B64 = base64.b64encode(
-    (
-        "import fcntl, json, os, sys\n"
-        "ok = {'pin_icon', 'pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'tab_name'}\n"
-        "sess = sys.argv[2].strip()\n"
-        "updates = json.loads(sys.argv[3])\n"
-        "if not sess or sess.isdigit() or not isinstance(updates, dict):\n"
-        "    sys.exit(0)\n"
-        "pdir = os.path.expanduser('~/.local/state/kitty-mux/pane-vars')\n"
-        "os.makedirs(pdir, mode=0o700, exist_ok=True)\n"
-        "try:\n"
-        "    os.chmod(pdir, 0o700)\n"
-        "except OSError:\n"
-        "    pass\n"
-        "lock_path = os.path.join(pdir, '.lock')\n"
-        "target_path = os.path.join(pdir, f'{sess}.json')\n"
-        "with open(lock_path, 'a+', encoding='utf-8') as lf:\n"
-        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
-        "    cur = {}\n"
-        "    if os.path.isfile(target_path):\n"
-        "        try:\n"
-        "            raw = json.load(open(target_path, encoding='utf-8'))\n"
-        "            if isinstance(raw, dict):\n"
-        "                cur = {str(k): str(v) for k, v in raw.items() if k in ok and isinstance(v, str) and v}\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "    for k, v in updates.items():\n"
-        "        if k not in ok:\n"
-        "            continue\n"
-        "        s = '' if v is None else str(v)\n"
-        "        if s:\n"
-        "            cur[k] = s\n"
-        "        else:\n"
-        "            cur.pop(k, None)\n"
-        "    if cur:\n"
-        "        tmp = f'{target_path}.{os.getpid()}.tmp'\n"
-        "        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-        "        try:\n"
-        "            with os.fdopen(fd, 'w', encoding='utf-8') as tf:\n"
-        "                json.dump(cur, tf, separators=(',', ':'))\n"
-        "            os.replace(tmp, target_path)\n"
-        "        except Exception:\n"
-        "            try:\n"
-        "                os.unlink(tmp)\n"
-        "            except OSError:\n"
-        "                pass\n"
-        "            raise\n"
-        "    else:\n"
-        "        try:\n"
-        "            os.unlink(target_path)\n"
-        "        except OSError:\n"
-        "            pass\n"
-    ).encode('utf-8')
-).decode('ascii')
+_REMOTE_PERSIST_PANE_VARS_PY_B64 = var_schema.build_remote_persist_py_b64()
 
 
 def persist_pane_vars(
@@ -1254,11 +1444,7 @@ def persist_pane_vars(
     sess = (session or '').strip()
     if not sess or sess.isdigit() or not zmx.is_valid_session_name(sess) or not isinstance(updates, dict):
         return False
-    filtered = {
-        str(k).strip(): ('' if v is None else str(v))
-        for k, v in updates.items()
-        if str(k).strip() in kmux_ctl.PERSISTED_PANE_VARS
-    }
+    filtered = var_schema.filter_persisted_updates(updates)
     if not filtered:
         return False
     clean_host = (host or '').strip()
@@ -1761,10 +1947,12 @@ def resolve_window_cwd(
     """Single source of truth for a Kitty pane's effective CWD.
 
     Resolution order:
-      1. Live `telemetry` `session_cwds` for the pane's managed `zmx` session
+      1. Fresh (`ok=True`) live `telemetry` `session_cwds` for the pane's managed `zmx` session
          (from `/proc/<pid>/cwd` or `lsof`, authoritative even after `cd ... && app`).
-      2. Window's reported `remote_cwd` (`ctx['cwd']`).
-      3. For local windows, `window.cwd_of_child`.
+      2. Window's reported `remote_cwd` (`ctx['cwd']`, kept synced by watcher during live polls
+         and immediately reflecting newer shell OSC updates when telemetry polling fails).
+      3. Sticky `telemetry` `session_cwds` fallback when `remote_cwd` is unset during disconnects (>45s).
+      4. For local windows, `window.cwd_of_child`.
     """
     if window is None or getattr(window, 'destroyed', False):
         return None
@@ -1772,16 +1960,16 @@ def resolve_window_cwd(
     eff_host = (host or eff_ctx.get('host') or '').strip()
     sess = (eff_ctx.get('session') or '').strip()
     if sess:
-        metrics = get_host_telemetry(eff_host or LOCAL_HOST_ALIAS)
-        if isinstance(metrics, dict):
-            scwds = metrics.get('session_cwds')
-            if isinstance(scwds, dict):
-                live = remote_context.sanitize_cwd(scwds.get(sess))
-                if live:
-                    return live
+        live = get_fresh_session_cwd(eff_host or LOCAL_HOST_ALIAS, sess)
+        if live:
+            return live
     cwd = remote_context.sanitize_cwd(eff_ctx.get('cwd'))
     if cwd:
         return cwd
+    if sess:
+        sticky_cwd = get_cached_session_cwd(eff_host or LOCAL_HOST_ALIAS, sess)
+        if sticky_cwd:
+            return sticky_cwd
     if not eff_host or is_local_host(eff_host):
         with suppress(Exception):
             child_cwd = remote_context.sanitize_cwd(getattr(window, 'cwd_of_child', None))
@@ -1805,6 +1993,6 @@ def reset_ssh_control_masters(
         hosts,
         include_all_config_hosts=include_all_config_hosts,
     )
-    clear_telemetry_cache()
+    clear_telemetry_cache(clear_sticky=False)
     _ws_state.clear_ws_owners_cache()
     return closed

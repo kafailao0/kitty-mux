@@ -45,6 +45,7 @@ if _PKG_PARENT not in sys.path:
 from kitty_mux import ctl_server
 from kitty_mux import paths
 from kitty_mux import ssh_util
+from kitty_mux import var_schema
 from kitty_mux import zmx
 
 # Backoff schedule (seconds); resets to 1s whenever a session stays up >= STABLE_UPTIME_SECS
@@ -560,7 +561,7 @@ def _resolve_local_ctl_sock(host: str) -> tuple[str, str]:
     return ('', '')
 
 
-REPLAY_PRESERVE_KEYS: tuple[str, ...] = ('pin_icon', 'tab_name')
+REPLAY_PRESERVE_KEYS: tuple[str, ...] = var_schema.STRUCTURAL_PANE_VARS
 
 
 def _build_ssh_cmd(
@@ -724,26 +725,7 @@ def _build_ssh_cmd(
     # empty clears for absent dynamic alert/badge keys so removed badges don't stick, preserve
     # manifest-backed identity vars (`pin_icon`, `tab_name`) across both attach & SSH reconnect
     # when absent from pane-vars, and terminate OSC 1337 with ST (P1-6).
-    _preserve_lit = json.dumps(list(REPLAY_PRESERVE_KEYS), separators=(',', ':'))
-    _pv_py = (
-        'import base64,json,os,sys\n'
-        'ok=("pin_icon","pin_badge","tab_badge","notify_priority","notify_suppress","tab_name")\n'
-        f'preserve=set({_preserve_lit})\n'
-        'p=sys.argv[1]\n'
-        'd={}\n'
-        'if os.path.isfile(p):\n'
-        ' try:\n'
-        '  raw=json.load(open(p,encoding="utf-8"))\n'
-        '  if isinstance(raw,dict): d=raw\n'
-        ' except Exception: pass\n'
-        'esc,st=chr(27),chr(27)+chr(92)\n'
-        'out=[]\n'
-        'for k in ok:\n'
-        ' v=d.get(k)\n'
-        ' if isinstance(v,str) and v: out.append(f"{esc}]1337;SetUserVar={k}={base64.b64encode(v.encode()).decode()}{st}")\n'
-        ' elif k not in preserve: out.append(f"{esc}]1337;SetUserVar={k}={st}")\n'
-        'sys.stdout.write("".join(out)); sys.stdout.flush()'
-    )
+    _pv_py = var_schema.build_remote_replay_py(preserve_vars=REPLAY_PRESERVE_KEYS)
     pane_vars_replay_snip = (
         '_PV_FILE="$HOME/.local/state/kitty-mux/pane-vars/$KMUX_SESSION.json"; '
         'if [ -n "${KMUX_SESSION:-}" ]; then '
@@ -1190,7 +1172,7 @@ def _replay_local_pane_vars(
             with suppress(OSError):
                 os.unlink(pv_path)
         return
-    allowed = ('pin_icon', 'pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'tab_name')
+    allowed = var_schema.PERSISTED_PANE_VARS
     data: dict[str, Any] = {}
     if os.path.isfile(pv_path):
         try:
@@ -1403,7 +1385,7 @@ def _run_child_wait(
 
 def _self_code_mtime() -> float:
     best = 0.0
-    for p in (__file__, getattr(ssh_util, '__file__', '')):
+    for p in (__file__, getattr(ssh_util, '__file__', ''), getattr(var_schema, '__file__', '')):
         if not p:
             continue
         with suppress(OSError):

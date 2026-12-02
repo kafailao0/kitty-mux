@@ -23,6 +23,7 @@ from . import plugins as mux_plugins
 from . import registry
 from . import state as mux_state
 from . import tab_bar_helper as ws_tab_helper
+from . import tab_model
 from . import telemetry
 
 # Catppuccin Mocha palette
@@ -123,10 +124,7 @@ ICON_LOCAL = _detect_local_os_icon()
 
 def get_cached_session_cwds(host: str) -> dict[str, str]:
     """Compatibility shim for external plugins: telemetry.py is the single source of truth (P1-3)."""
-    metrics = telemetry.get_host_telemetry(host)
-    if isinstance(metrics, dict) and isinstance(metrics.get('session_cwds'), dict):
-        return dict(metrics['session_cwds'])
-    return {}
+    return telemetry.get_cached_session_cwds(host)
 
 
 def get_cached_session_cmds(host: str) -> dict[str, tuple[str, str]]:
@@ -143,20 +141,13 @@ ICON_CPU = '\uf4bc'          # 
 ICON_RAM = '\U000f061a'      # 󰘚
 ICON_DISK = '\U000f02ca'     # 󰋊
 
-AGENT_ICONS = {
-    'running': '\u2726',      # ✦
-    'idle': '\u2727',         # ✧
-    'needs_input': '?',
-    'done': '\u2714',         # ✔
-    'error': '\u2716',        # ✖
-}
+AGENT_ICONS = tab_model.AGENT_ICONS
 
 _AUTO_SESSION_RE = re.compile(r'^s\d+$')
-_COMPILED_PATH_PATTERNS_CACHE: tuple[tuple[str, ...], list[re.Pattern[str]]] = ((), [])
 
 
 def _sb_cfg() -> dict[str, Any]:
-    return (mux_config.load_config().get('statusbar') or {})
+    return tab_model.statusbar_config()
 
 
 def _parse_color(spec: Any) -> int | None:
@@ -174,10 +165,7 @@ def _parse_color(spec: Any) -> int | None:
 
 
 def _display_host(host: str) -> str:
-    aliases = _sb_cfg().get('host_aliases') or {}
-    if isinstance(aliases, dict) and host in aliases:
-        return str(aliases[host])
-    return host
+    return tab_model.display_host(host)
 
 
 def _host_accent(host: str | None) -> int:
@@ -210,41 +198,12 @@ def _bar_bg(draw_data: DrawData) -> int:
 
 
 def _path_workspace_patterns() -> list[re.Pattern[str]]:
-    global _COMPILED_PATH_PATTERNS_CACHE
-    raw = tuple(str(p) for p in (_sb_cfg().get('path_workspace_patterns') or ()) if p)
-    if _COMPILED_PATH_PATTERNS_CACHE[0] == raw:
-        return _COMPILED_PATH_PATTERNS_CACHE[1]
-    compiled: list[re.Pattern[str]] = []
-    for pat in raw:
-        with suppress(re.error):
-            compiled.append(re.compile(pat))
-    _COMPILED_PATH_PATTERNS_CACHE = (raw, compiled)
-    return compiled
+    return tab_model.compile_path_workspace_patterns()
 
 
 def _workspace_or_dir(path: str | None) -> str:
-    """Resolve a path to a configured workspace match, `~`, or directory basename."""
-    if not path:
-        return ''
-    p = path.strip()
-    if not p:
-        return ''
-    if p in ('~', '~/'):
-        return '~'
-    if p == '/':
-        return '/'
-    p = p.rstrip('/')
-    for rx in _path_workspace_patterns():
-        m = rx.match(p)
-        if m and m.lastindex:
-            return m.group(1)
-    home = os.path.expanduser('~').rstrip('/')
-    extra_homes = {str(h).rstrip('/') for h in (_sb_cfg().get('home_dirs') or ()) if h}
-    if p == home or p in extra_homes:
-        return '~'
-    if p.startswith('/home/') and p.count('/') == 2:
-        return '~'
-    return os.path.basename(p) or '/'
+    """Compatibility alias delegating to `tab_model.workspace_or_dir`."""
+    return tab_model.workspace_or_dir(path)
 
 
 def _get_tab_obj(tab_id: int) -> Any:
@@ -346,250 +305,101 @@ def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
     return snap
 
 
-_SHELL_TITLE_RE = re.compile(
-    r'^(?:-?(?:bash|zsh|fish|sh)|login|kitty)(?:\s+(?:/|~(?:/|$)).*)?$',
-    re.IGNORECASE,
-)
-_USER_HOST_TITLE_RE = re.compile(r'^[^\s@]+@[^\s:]+:')
-_CMD_PATH_TITLE_RE = re.compile(r'^\S+\s+(?:/|~(?:/|$))')
+_SHELL_TITLE_RE = tab_model.SHELL_TITLE_RE
+_USER_HOST_TITLE_RE = tab_model.USER_HOST_TITLE_RE
+_CMD_PATH_TITLE_RE = tab_model.CMD_PATH_TITLE_RE
+_PIN_TITLE_COUNT_RE = tab_model.PIN_TITLE_COUNT_RE
+_VCS_UNRESOLVED_RE = tab_model.VCS_UNRESOLVED_RE
+_VCS_SUBMIT_RE = tab_model.VCS_SUBMIT_RE
 
 
 def _is_meaningful_app_title(title: str, local_cwd: str | None = None) -> bool:
-    t = (title or '').strip()
-    if not t:
-        return False
-    if t == '~' or t.startswith(('~/', '/')):
-        return False
-    if _SHELL_TITLE_RE.match(t) or _USER_HOST_TITLE_RE.match(t) or _CMD_PATH_TITLE_RE.match(t):
-        return False
-    if local_cwd and t in (local_cwd, _workspace_or_dir(local_cwd)):
-        return False
-    return True
+    """Compatibility alias delegating to `tab_model.is_meaningful_app_title`."""
+    return tab_model.is_meaningful_app_title(title, local_cwd)
 
 
 def _in_shpool_attach_grace(window: Any) -> bool:
     return bool(telemetry.is_window_in_shpool_attach_grace(window))
 
 
-_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
-_VCS_UNRESOLVED_RE = re.compile(r'\uf0e5\s*([0-9]+)')
-_VCS_SUBMIT_RE = re.compile(r'\uf427\s*([0-9]+)')
-
-
 def _extract_pane_pin_badge(window: Any, tab_obj: Any = None, tab_title: str = '') -> str:
     """Return pane `pin_badge`, with unified title-badge fallback gated on `pin_icon` (P0-3 / P2-1)."""
-    uv_w = getattr(window, 'user_vars', None) or {}
-    pb = (uv_w.get('pin_badge') or '').strip()
-    if pb:
-        return pb
-    if not (uv_w.get('pin_icon') or '').strip():
-        return ''
-    cands = [
-        (getattr(window, 'title', '') or '').strip(),
-        (getattr(tab_obj, 'name', '') or '').strip() if tab_obj is not None else '',
-        (tab_title or '').strip(),
-        (getattr(tab_obj, 'title', '') or '').strip() if tab_obj is not None else '',
-    ]
-    for raw_t in cands:
-        if not raw_t:
-            continue
-        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
-        if m_cnt:
-            return m_cnt.group(1)
-    return ''
+    return tab_model.extract_pane_pin_badge(
+        getattr(window, 'user_vars', None) or {},
+        window_title=(getattr(window, 'title', '') or '').strip(),
+        tab_name=(getattr(tab_obj, 'name', '') or '').strip() if tab_obj is not None else '',
+        tab_title=(tab_title or '').strip(),
+        extra_titles=((getattr(tab_obj, 'title', '') or '').strip(),) if tab_obj is not None else (),
+    )
+
+
+def _is_managed_window(window: Any) -> bool:
+    uv = getattr(window, 'user_vars', None) or {}
+    if uv.get('shpool_session'):
+        return True
+    ident = registry.resolve_pane_identity(window, register=False)
+    return bool(ident and ident.get('session'))
 
 
 def _primary_tab_window(tab_obj: Any) -> Any:
-    """Return the primary pane for a tab's label/host/cwd, preferring managed session panes over auxiliary splits."""
+    """Return the anchored primary pane for a tab's label/host/cwd via `tab_model.select_primary_window`."""
     if tab_obj is None:
         return None
-    live_ws = [w for w in getattr(tab_obj, 'windows', ()) if not getattr(w, 'destroyed', False)]
-    if not live_ws:
-        return getattr(tab_obj, 'active_window', None)
-    aw = getattr(tab_obj, 'active_window', None)
-    if aw is not None and not getattr(aw, 'destroyed', False):
-        uv_a = getattr(aw, 'user_vars', None) or {}
-        if not registry.is_aux_window(aw):
-            if uv_a.get('shpool_session'):
-                return aw
-            has_managed_sibling = any(
-                not registry.is_aux_window(w)
-                and bool((getattr(w, 'user_vars', None) or {}).get('shpool_session'))
-                for w in live_ws
-                if w is not aw
-            )
-            if not has_managed_sibling:
-                return aw
-    for w in live_ws:
-        uv_w = getattr(w, 'user_vars', None) or {}
-        if registry.is_aux_window(w):
-            continue
-        if uv_w.get('shpool_session'):
-            return w
-    for w in live_ws:
-        uv_w = getattr(w, 'user_vars', None) or {}
-        if registry.is_aux_window(w):
-            continue
-        if uv_w.get('remote_cwd') or uv_w.get('shpool_ws_id'):
-            return w
-    for w in live_ws:
-        if not registry.is_aux_window(w):
-            return w
-    return aw or live_ws[0]
+    return tab_model.select_primary_window(
+        getattr(tab_obj, 'windows', ()) or (),
+        getattr(tab_obj, 'active_window', None),
+        is_aux_fn=registry.is_aux_window,
+        is_managed_fn=_is_managed_window,
+    )
+
+
+def _local_window_cwd(window: Any) -> str:
+    if window is None:
+        return ''
+    with suppress(Exception):
+        return (getattr(window, 'cwd_of_child', None) or '').strip()
+    return ''
 
 
 def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     tab_obj = _get_tab_obj(tab.tab_id)
-    active_win = _primary_tab_window(tab_obj)
-    ctx = telemetry.detect_remote_context(active_win)
-
-    agent_icons: list[str] = []
-    has_alert_agent = False
-    has_unread_notif = False
-    has_bell = False
-    has_pin_alert = False
-    pin_icon = ''
-    pin_badge = ''
-    tab_badges: list[str] = []
-    has_high = False
-    has_low = False
-    has_none = False
-    notify_priority = ''
-    notify_suppress = False
-    if tab_obj is not None:
-        raw_tab_t = (tab.title or '').strip()
-        for w in tab_obj.windows:
-            if getattr(w, 'destroyed', False):
-                continue
-            uv_w = getattr(w, 'user_vars', None) or {}
-            pi_w = (uv_w.get('pin_icon') or '').strip()
-            if not pin_icon and pi_w:
-                pin_icon = pi_w
-            pb_w = (uv_w.get('pin_badge') or '').strip()
-            if pb_w and (not pin_badge or (pb_w in ('0m', 'now') and pin_badge not in ('0m', 'now'))):
-                pin_badge = pb_w
-            tb = (uv_w.get('tab_badge') or '').strip()
-            if tb and tb not in tab_badges:
-                tab_badges.append(tb)
-            np = (uv_w.get('notify_priority') or '').strip().lower()
-            if np == 'high':
-                has_high = True
-            elif np == 'low':
-                has_low = True
-            elif np == 'none':
-                has_none = True
-            if (uv_w.get('notify_suppress') or '').strip() == '1':
-                notify_suppress = True
-
-            # P1-3 / S-3: Pure read-only rendering using cached per-pass agent_status snapshot.
-            st = _effective_agent_status(w, snapshot)
-            if _in_shpool_attach_grace(w):
-                eff_st = 'idle' if st in ('done', 'error') else st
-                if eff_st in AGENT_ICONS:
-                    agent_icons.append(AGENT_ICONS[eff_st])
-                if np != 'none' and _extract_pane_pin_badge(w, tab_obj=tab_obj, tab_title=raw_tab_t) in ('0m', 'now'):
-                    has_pin_alert = True
-                continue
-            if st in AGENT_ICONS:
-                agent_icons.append(AGENT_ICONS[st])
-            # P1-2: notify_priority='none' excludes pane from bells/notifs/alert agents without dimming.
-            if np == 'none':
-                continue
-            if _extract_pane_pin_badge(w, tab_obj=tab_obj, tab_title=raw_tab_t) in ('0m', 'now'):
-                has_pin_alert = True
-            if st in ('done', 'needs_input', 'error'):
-                has_alert_agent = True
-            if st != 'running':
-                if getattr(w, 'needs_attention', False):
-                    has_bell = True
-                if telemetry.get_notification(w.id) is not None:
-                    has_unread_notif = True
-        notify_priority = 'high' if has_high else ('low' if has_low else ('none' if has_none else ''))
-    else:
-        has_bell = bool(tab.needs_attention)
-
-    is_zoomed = tab.layout_name == 'stack' and tab.num_windows > 1
-
+    windows = list(getattr(tab_obj, 'windows', ()) or ()) if tab_obj is not None else []
+    active_win = getattr(tab_obj, 'active_window', None) if tab_obj is not None else None
     explicit_name = (getattr(tab_obj, 'name', '') or '').strip() if tab_obj is not None else ''
-    script_tab_name = ''
-    if not explicit_name and active_win is not None:
-        uv_active = getattr(active_win, 'user_vars', None) or {}
-        script_tab_name = (uv_active.get('tab_name') or '').strip()
+    tab_obj_title = (getattr(tab_obj, 'title', '') or '').strip() if tab_obj is not None else ''
 
-    if explicit_name:
-        label = explicit_name
-    elif script_tab_name:
-        label = script_tab_name
-    elif ctx['host']:
-        short_host = _display_host(ctx['host'])
-        sess = (ctx['session'] or '').strip()
-        remote_cwd = _resolve_remote_session_cwd(ctx['host'], sess) if sess else None
-        if not remote_cwd:
-            remote_cwd = ctx['cwd']
-        if not remote_cwd and telemetry.is_local_host(ctx['host']) and active_win is not None:
-            with suppress(Exception):
-                remote_cwd = getattr(active_win, 'cwd_of_child', None)
-        ws = _workspace_or_dir(remote_cwd)
-        uv_active = (getattr(active_win, 'user_vars', None) or {}) if active_win is not None else {}
-        is_ws_pane = bool(uv_active.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))
-        raw_tab_title = (tab.title or '').strip()
-        if is_ws_pane:
-            if not sess and _is_meaningful_app_title(raw_tab_title, remote_cwd):
-                label = raw_tab_title
-            else:
-                label = ws or short_host
-        elif sess and ws:
-            label = sess if sess == ws else f'{sess}·{ws}'
-        elif sess:
-            label = sess
-        elif ws and ws != '~':
-            label = ws
-        else:
-            label = short_host
-    else:
-        local_cwd: str | None = None
-        if active_win is not None:
-            with suppress(Exception):
-                local_cwd = getattr(active_win, 'cwd_of_child', None)
-        if not local_cwd:
-            local_cwd = ctx['cwd']
-        raw_title = (tab.title or '').strip()
-        if _is_meaningful_app_title(raw_title, local_cwd):
-            label = raw_title
-        else:
-            label = _workspace_or_dir(local_cwd)
-            if not label:
-                if raw_title.startswith('/') or raw_title.startswith('~/') or raw_title == '~':
-                    raw_title = _workspace_or_dir(raw_title.split(':', 1)[0].strip())
-                label = raw_title or 'local'
+    def _resolve_cwd(_w: Any, ctx: dict[str, Any]) -> str:
+        h = (ctx.get('host') or '').strip()
+        s = (ctx.get('session') or '').strip()
+        if h and s:
+            live = _resolve_remote_session_cwd(h, s)
+            if live:
+                return live
+        return (ctx.get('cwd') or '').strip()
 
-    if pin_icon and not pin_badge:
-        raw_t = (getattr(tab_obj, 'name', '') or tab.title or '').strip()
-        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
-        if m_cnt:
-            pin_badge = m_cnt.group(1)
-            if pin_badge in ('0m', 'now') and notify_priority != 'none':
-                has_pin_alert = True
-
-    os_icon = _remote_host_icon(active_win, ctx['host']) if ctx['host'] else ''
-
-    return {
-        'host': ctx['host'],
-        'session': ctx['session'],
-        'os_icon': os_icon,
-        'label': label,
-        'agent_icons': ''.join(agent_icons[:3]),
-        'has_alert_agent': has_alert_agent,
-        'has_unread_notif': has_unread_notif,
-        'has_bell': has_bell,
-        'has_pin_alert': has_pin_alert,
-        'is_zoomed': is_zoomed,
-        'pin_icon': pin_icon,
-        'pin_badge': pin_badge,
-        'tab_badge': ' '.join(tab_badges[:3]),
-        'notify_priority': notify_priority,
-        'notify_suppress': notify_suppress,
-    }
+    summary = tab_model.summarize_tab(
+        windows,
+        active_window=active_win,
+        explicit_name=explicit_name,
+        raw_tab_title=(tab.title or '').strip(),
+        tab_obj_title=tab_obj_title,
+        layout_name=tab.layout_name,
+        num_windows=tab.num_windows,
+        tab_needs_attention=bool(tab.needs_attention),
+        is_aux_fn=registry.is_aux_window,
+        is_managed_fn=_is_managed_window,
+        agent_status_fn=lambda w: _effective_agent_status(w, snapshot),
+        has_notification_fn=lambda w: telemetry.get_notification(w.id) is not None,
+        in_attach_grace_fn=_in_shpool_attach_grace,
+        context_fn=telemetry.detect_remote_context,
+        resolve_cwd_fn=_resolve_cwd,
+        local_cwd_fn=_local_window_cwd,
+        is_local_host_fn=telemetry.is_local_host,
+    )
+    primary_win = summary['primary_window']
+    host = summary['host']
+    summary['os_icon'] = _remote_host_icon(primary_win, host) if host else ''
+    return summary
 
 
 def _draw_seg(screen: Screen, text: str, fg: int, bg: int, bold: bool = False) -> None:
@@ -631,13 +441,8 @@ def _draw_twotone_pill(
 
 
 def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
-    """Read remote session CWD exclusively from telemetry.py (no ad-hoc SSH probe threads, P1-3)."""
-    metrics = telemetry.get_host_telemetry(host)
-    if metrics and isinstance(metrics.get('session_cwds'), dict):
-        found = metrics['session_cwds'].get(session)
-        if found:
-            return found
-    return None
+    """Read remote session CWD from telemetry.py (fresh first, then sticky metadata; no SSH threads)."""
+    return telemetry.get_cached_session_cwd(host, session)
 
 
 def _remote_host_icon(win: Any, host: str) -> str:
@@ -646,9 +451,7 @@ def _remote_host_icon(win: Any, host: str) -> str:
     uv = (getattr(win, 'user_vars', None) or {}) if win is not None else {}
     os_id = (uv.get('remote_os') or '').strip().lower()
     if not os_id:
-        metrics = telemetry.get_host_telemetry(host)
-        if metrics:
-            os_id = (metrics.get('os_id') or '').strip().lower()
+        os_id = telemetry.get_cached_os_id(host)
     if os_id:
         if os_id in REMOTE_OS_ICONS:
             return REMOTE_OS_ICONS[os_id]
@@ -852,10 +655,7 @@ def _build_right_pills_with_meta(
     for tmi in all_tms:
         for t in getattr(tmi, 'tabs', ()) or ():
             t_wins = [w for w in (getattr(t, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
-            tab_muted = any(
-                ((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1'
-                for w in t_wins
-            )
+            tab_muted = tab_model.is_tab_muted(t_wins)
             for w in t_wins:
                 if tab_muted:
                     muted_win_ids.add(w.id)
@@ -894,20 +694,27 @@ def _build_right_pills_with_meta(
             continue
         uv_w = getattr(w, 'user_vars', None) or {}
         # P0-3: Parse VCS unresolved (\uf0e5N) and submit (\uf427N) counts from tab_badge (normal grey pill).
-        tbadge = (uv_w.get('tab_badge') or '').strip()
-        if tbadge:
-            for m_u in _VCS_UNRESOLVED_RE.finditer(tbadge):
-                vcs_unresolved += int(m_u.group(1))
-            for m_s in _VCS_SUBMIT_RE.finditer(tbadge):
-                vcs_submit += int(m_s.group(1))
-        # P0-3: Count notify_priority='high' and pin_badge in ('0m', 'now') (with pinned title fallback).
-        nprio = (uv_w.get('notify_priority') or '').strip().lower()
-        pbadge = _extract_pane_pin_badge(w, tab_obj=t_obj)
-        if nprio == 'high' or pbadge in ('0m', 'now'):
-            high_alert_win_ids.add(w.id)
+        u_cnt, s_cnt = tab_model.parse_vcs_badge_counts(uv_w.get('tab_badge') or '')
+        vcs_unresolved += u_cnt
+        vcs_submit += s_cnt
 
         st = _effective_agent_status(w, snap)
-        if _in_shpool_attach_grace(w):
+        in_grace = _in_shpool_attach_grace(w)
+        pinfo = tab_model.classify_pane_alert(
+            user_vars=uv_w,
+            agent_status=st,
+            needs_attention=bool(getattr(w, 'needs_attention', False)),
+            has_notification=False,
+            in_attach_grace=in_grace,
+            window_title=(getattr(w, 'title', '') or '').strip(),
+            tab_name=(getattr(t_obj, 'name', '') or '').strip() if t_obj is not None else '',
+            tab_title=(getattr(t_obj, 'title', '') or '').strip() if t_obj is not None else '',
+        )
+        # P0-3: Count notify_priority='high' and pin_badge in ('0m', 'now') (with pinned title fallback).
+        if pinfo['notify_priority'] == 'high' or pinfo['has_pin_alert']:
+            high_alert_win_ids.add(w.id)
+
+        if in_grace:
             suppressed_win_ids.add(w.id)
             if st == 'running':
                 running += 1
@@ -925,7 +732,7 @@ def _build_right_pills_with_meta(
             errors += 1
             if w.id not in focused_win_ids:
                 unfocused_errors += 1
-        if st != 'running' and getattr(w, 'needs_attention', False):
+        if pinfo['has_bell']:
             bells += 1
 
     notifs = {

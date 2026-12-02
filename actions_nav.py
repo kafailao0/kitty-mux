@@ -22,19 +22,14 @@ from . import paths
 from . import registry
 from . import ssh_util
 from . import state as shpool_state
+from . import tab_model
 from . import telemetry
 from . import ws_sync
 from . import zmx
 
-_BADGE_NUM_RE = re.compile(r'^[1-9][0-9]*$')
-_TITLE_BADGE_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
-_AGENT_STATUS_RANK: dict[str, int] = {
-    'needs_input': 5,
-    'error': 4,
-    'done': 3,
-    'running': 2,
-    'idle': 1,
-}
+_BADGE_NUM_RE = tab_model.BADGE_NUM_RE
+_TITLE_BADGE_RE = tab_model.PIN_TITLE_COUNT_RE
+_AGENT_STATUS_RANK: dict[str, int] = tab_model.AGENT_STATUS_RANK
 
 _PANE_VAR_PERSIST_LOCK = threading.Lock()
 _PANE_VAR_PENDING: dict[tuple[str, str], dict[str, str]] = {}
@@ -280,39 +275,29 @@ def _same_window(a: Any, b: Any) -> bool:
 
 
 def _is_tab_muted(live_ws: list[Any]) -> bool:
-    return any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws)
+    return tab_model.is_tab_muted(live_ws)
 
 
-def _classify_alert_window(w: Any, t_title: str) -> tuple[bool, bool]:
+def _is_managed_window(w: Any) -> bool:
     uv = getattr(w, 'user_vars', None) or {}
-    nprio = (uv.get('notify_priority') or '').strip().lower()
-    if (uv.get('notify_suppress') or '').strip() == '1' or nprio == 'none':
-        return (False, False)
-    st = telemetry.effective_agent_status(w)
-    in_grace = telemetry.is_window_in_shpool_attach_grace(w)
-    pin_icon = (uv.get('pin_icon') or '').strip()
-    pbadge = (uv.get('pin_badge') or '').strip()
-    if not pbadge and pin_icon:
-        w_title = (getattr(w, 'title', '') or '').strip() or t_title
-        m_tb = _TITLE_BADGE_RE.search(w_title)
-        if m_tb:
-            pbadge = m_tb.group(1)
-    tbadge = (uv.get('tab_badge') or '').strip()
+    if uv.get('shpool_session'):
+        return True
+    ident = registry.resolve_pane_identity(w, register=False)
+    return bool(ident and ident.get('session'))
 
-    is_high = False
-    is_low = False
-    if not in_grace and st != 'running':
-        if (
-            getattr(w, 'needs_attention', False)
-            or telemetry.get_notification(w.id) is not None
-            or st in ('done', 'needs_input', 'error')
-        ):
-            is_high = True
-    if pbadge in ('0m', 'now') or nprio == 'high':
-        is_high = True
-    if st == 'running' or bool(_BADGE_NUM_RE.match(pbadge)) or bool(tbadge) or nprio == 'low':
-        is_low = True
-    return (is_high, is_low)
+
+def _classify_alert_window(w: Any, t_title: str, *, tab_name: str = '') -> tuple[bool, bool]:
+    pinfo = tab_model.classify_pane_alert(
+        user_vars=getattr(w, 'user_vars', None) or {},
+        agent_status=telemetry.effective_agent_status(w),
+        needs_attention=bool(getattr(w, 'needs_attention', False)),
+        has_notification=(telemetry.get_notification(w.id) is not None),
+        in_attach_grace=telemetry.is_window_in_shpool_attach_grace(w),
+        window_title=(getattr(w, 'title', '') or '').strip(),
+        tab_name=(tab_name or '').strip(),
+        tab_title=(t_title or '').strip(),
+    )
+    return (bool(pinfo['is_high']), bool(pinfo['is_low']))
 
 
 def _classify_alert_tab(
@@ -323,7 +308,8 @@ def _classify_alert_tab(
 ) -> tuple[Any, Any]:
     high_w = None
     low_w = None
-    t_title = (getattr(cand_tab, 'name', '') or getattr(cand_tab, 'title', '') or '').strip()
+    t_name = (getattr(cand_tab, 'name', '') or '').strip()
+    t_title = (getattr(cand_tab, 'title', '') or '').strip()
     live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
     if not live_ws or _is_tab_muted(live_ws):
         return (None, None)
@@ -336,7 +322,7 @@ def _classify_alert_tab(
     for w in ordered_ws:
         if exclude_window is not None and _same_window(w, exclude_window):
             continue
-        is_high, is_low = _classify_alert_window(w, t_title)
+        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
         if is_high and high_w is None:
             high_w = w
         if is_low and low_w is None:
@@ -348,7 +334,8 @@ def _classify_alert_tab(
 
 def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, Any, Any, Any]:
     """Classify non-active split panes in `cur_tab` in a single pass, split around `cur_active_win`."""
-    t_title = (getattr(cur_tab, 'name', '') or getattr(cur_tab, 'title', '') or '').strip()
+    t_name = (getattr(cur_tab, 'name', '') or '').strip()
+    t_title = (getattr(cur_tab, 'title', '') or '').strip()
     live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
     if not live_ws or _is_tab_muted(live_ws):
         return (None, None, None, None)
@@ -370,7 +357,7 @@ def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, An
 
     after_hw = after_lw = before_hw = before_lw = None
     for w in after_ws:
-        is_high, is_low = _classify_alert_window(w, t_title)
+        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
         if is_high and after_hw is None:
             after_hw = w
         if is_low and after_lw is None:
@@ -378,7 +365,7 @@ def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, An
         if after_hw is not None and after_lw is not None:
             break
     for w in before_ws:
-        is_high, is_low = _classify_alert_window(w, t_title)
+        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
         if is_high and before_hw is None:
             before_hw = w
         if is_low and before_lw is None:
@@ -774,12 +761,17 @@ def handle_cycle_or_prev_workspace(args: list[str], target_window_id: int, boss:
             shpool_state.sync_tab_bar_filter(boss)
 
 
+def _local_window_cwd(w: Any) -> str:
+    if w is None:
+        return ''
+    with suppress(Exception):
+        return (getattr(w, 'cwd_of_child', '') or '').strip()
+    return ''
+
+
 def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
-    tbmod = sys.modules.get('kitty_mux.tab_bar')
-    host_aliases = (mux_config.load_config().get('statusbar') or {}).get('host_aliases') or {}
-    if not isinstance(host_aliases, dict):
-        host_aliases = {}
-    telemetry_by_host: dict[str, dict[str, Any] | None] = {}
+    sb_cfg = tab_model.statusbar_config()
+    cwds_by_host: dict[str, dict[str, str]] = {}
     tabs_snapshot: list[dict[str, Any]] = []
     seq = 0
     for win_num, cand_tm in enumerate(boss.all_tab_managers, start=1):
@@ -795,20 +787,58 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
             if not live_ws:
                 continue
             seq += 1
-            aw = getattr(cand_tab, 'active_window', None) or live_ws[0]
-            uv_aw = getattr(aw, 'user_vars', None) or {}
-            if registry.is_aux_window(aw) or not uv_aw.get('shpool_session'):
-                for cand_w in live_ws:
-                    uv_c = getattr(cand_w, 'user_vars', None) or {}
-                    if not registry.is_aux_window(cand_w) and uv_c.get('shpool_session'):
-                        aw = cand_w
-                        break
-            uv = getattr(aw, 'user_vars', None) or {}
-            w_ctx = shpool_state.detect_remote_context(aw)
-            ws_meta_t = shpool_state.get_workspace_for_window(aw)
-            host = (ws_meta_t.get('host') if ws_meta_t else None) or (w_ctx.get('host') or 'local')
-            host_disp = str(host_aliases.get(host, host)) if host != 'local' else 'local'
-            sess = (w_ctx.get('session') or '').strip()
+            active_w = getattr(cand_tab, 'active_window', None)
+            primary_win = tab_model.select_primary_window(
+                live_ws,
+                active_w,
+                is_aux_fn=registry.is_aux_window,
+                is_managed_fn=_is_managed_window,
+            ) or live_ws[0]
+            t_name = (getattr(cand_tab, 'name', '') or '').strip()
+            raw_cand_title = (getattr(cand_tab, 'title', '') or '').strip()
+            t_title = (getattr(primary_win, 'title', '') or raw_cand_title or '').strip()
+            if t_title in tab_model.TRANSIENT_PROCESS_TITLES:
+                t_title = ''
+
+            def _resolve_cwd(_w: Any, ctx: dict[str, Any]) -> str:
+                h = (ctx.get('host') or '').strip()
+                s = (ctx.get('session') or '').strip()
+                if h and s:
+                    if h not in cwds_by_host:
+                        cwds_by_host[h] = telemetry.get_cached_session_cwds(h)
+                    live_c = (cwds_by_host[h].get(s) or '').strip()
+                    if live_c:
+                        return live_c
+                return (ctx.get('cwd') or '').strip()
+
+            cur_layout = (
+                getattr(cand_tab, '_current_layout_name', '')
+                or getattr(getattr(cand_tab, 'current_layout', None), 'name', '')
+            )
+            summary = tab_model.summarize_tab(
+                live_ws,
+                active_window=active_w,
+                explicit_name=t_name,
+                raw_tab_title=t_title,
+                tab_obj_title=raw_cand_title,
+                layout_name=cur_layout,
+                num_windows=len(live_ws),
+                is_aux_fn=registry.is_aux_window,
+                is_managed_fn=_is_managed_window,
+                agent_status_fn=telemetry.effective_agent_status,
+                has_notification_fn=lambda w: telemetry.get_notification(w.id) is not None,
+                in_attach_grace_fn=telemetry.is_window_in_shpool_attach_grace,
+                context_fn=shpool_state.detect_remote_context,
+                resolve_cwd_fn=_resolve_cwd,
+                local_cwd_fn=_local_window_cwd,
+                is_local_host_fn=telemetry.is_local_host,
+                fallback_label=f'tab {seq}',
+                sb_cfg=sb_cfg,
+            )
+
+            ws_meta_t = shpool_state.get_workspace_for_window(primary_win)
+            host = (ws_meta_t.get('host') if ws_meta_t else None) or (summary['host'] or 'local')
+            host_disp = tab_model.display_host(host, sb_cfg=sb_cfg) if host != 'local' else 'local'
             raw_sn = shpool_state.tab_session_name(cand_tab) or '__local__'
             t_sn = raw_sn if raw_sn in ws_snames_ow else '__local__'
             ws_name = (
@@ -817,83 +847,6 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
                 else ('local' if (host == 'local' or t_sn == '__local__') else t_sn)
             )
             color = shpool_state.get_or_assign_session_color(t_sn) if t_sn != '__local__' else 'teal'
-            pin_icon = ''
-            pin_badge = ''
-            tab_badges: list[str] = []
-            notify_suppress = _is_tab_muted(live_ws)
-            notify_priority = ''
-            agent_status = ''
-            best_agent_rank = 0
-            t_name = (getattr(cand_tab, 'name', '') or '').strip()
-            t_title = (getattr(aw, 'title', '') or getattr(cand_tab, 'title', '') or '').strip()
-            if t_title in ('python3', 'python', 'ssh'):
-                t_title = ''
-            fallback_tab_title = t_name or t_title
-            has_alert = False
-            for w in live_ws:
-                uvw = getattr(w, 'user_vars', None) or {}
-                if not pin_icon:
-                    pin_icon = (uvw.get('pin_icon') or '').strip()
-                if not pin_badge:
-                    pin_badge = (uvw.get('pin_badge') or '').strip()
-                tb = (uvw.get('tab_badge') or '').strip()
-                if tb and tb not in tab_badges:
-                    tab_badges.append(tb)
-                nprio = (uvw.get('notify_priority') or '').strip().lower()
-                if nprio == 'high':
-                    notify_priority = 'high'
-                elif nprio == 'low' and notify_priority != 'high':
-                    notify_priority = 'low'
-                elif nprio == 'none' and not notify_priority:
-                    notify_priority = 'none'
-                st = telemetry.effective_agent_status(w)
-                if telemetry.is_window_in_shpool_attach_grace(w) and st in ('done', 'error'):
-                    st = 'idle'
-                rank = _AGENT_STATUS_RANK.get(st, 0)
-                if rank > best_agent_rank:
-                    best_agent_rank = rank
-                    agent_status = st
-                if not notify_suppress and not has_alert:
-                    is_high, _is_low = _classify_alert_window(w, fallback_tab_title)
-                    if is_high:
-                        has_alert = True
-            if pin_icon and not pin_badge and fallback_tab_title:
-                m_pb = _TITLE_BADGE_RE.search(fallback_tab_title)
-                if m_pb:
-                    pin_badge = m_pb.group(1)
-            cwd = ''
-            if sess:
-                if host not in telemetry_by_host:
-                    telemetry_by_host[host] = telemetry.get_host_telemetry(host)
-                tmet = telemetry_by_host[host]
-                if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
-                    cwd = (tmet['session_cwds'].get(sess) or '').strip()
-            if not cwd:
-                cwd = (w_ctx.get('cwd') or '').strip()
-            if not cwd and host == 'local':
-                with suppress(Exception):
-                    cwd = (getattr(aw, 'cwd_of_child', '') or '').strip()
-            ws_dir = ''
-            if cwd:
-                if tbmod is not None and hasattr(tbmod, '_workspace_or_dir'):
-                    ws_dir = (tbmod._workspace_or_dir(cwd) or '').strip()
-                else:
-                    ws_dir = os.path.basename(cwd.rstrip('/')) or cwd
-            script_name = (uv.get('tab_name') or '').strip()
-            if pin_icon and t_title:
-                label = t_title
-            elif t_name:
-                label = t_name
-            elif script_name:
-                label = script_name
-            elif not sess and t_title and (tbmod is None or tbmod._is_meaningful_app_title(t_title, cwd)):
-                label = t_title
-            elif ws_dir:
-                label = ws_dir
-            elif t_title:
-                label = t_title
-            else:
-                label = f'tab {seq}'
             tabs_snapshot.append({
                 'seq': seq,
                 'os_wid': ow_id,
@@ -905,14 +858,14 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
                 'host_disp': host_disp,
                 'ws_name': ws_name,
                 'color': color,
-                'pin_icon': pin_icon,
-                'pin_badge': pin_badge,
-                'tab_badge': ' '.join(tab_badges),
-                'agent_status': agent_status,
-                'has_alert': has_alert,
-                'notify_suppress': notify_suppress,
-                'notify_priority': notify_priority,
-                'label': label,
+                'pin_icon': summary['pin_icon'],
+                'pin_badge': summary['pin_badge'],
+                'tab_badge': summary['tab_badge'],
+                'agent_status': summary['agent_status'],
+                'has_alert': summary['has_alert'],
+                'notify_suppress': summary['notify_suppress'],
+                'notify_priority': summary['notify_priority'],
+                'label': summary['label'],
                 'title': t_title,
                 'is_active': (cand_tab is active_t),
             })
@@ -924,7 +877,7 @@ def handle_find_tab(args: list[str], target_window_id: int, boss: Any, window: A
     if len(args) > 2 and args[2].strip():
         q = ' '.join(args[2:]).strip()
         ql = q.lower()
-        tbmod = sys.modules.get('kitty_mux.tab_bar')
+        sb_cfg = tab_model.statusbar_config()
         best_rank: tuple[int, int, int] | None = None
         best_target: tuple[Any, Any] | None = None
         seq = 0
@@ -949,19 +902,15 @@ def handle_find_tab(args: list[str], target_window_id: int, boss: Any, window: A
                     sess = (w_ctx.get('session') or '').strip()
                     cwd = ''
                     if host and sess:
-                        tmet = telemetry.get_host_telemetry(host)
-                        if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
-                            cwd = (tmet['session_cwds'].get(sess) or '').strip()
+                        cwd = (telemetry.get_cached_session_cwd(host, sess) or '').strip()
                     if not cwd:
                         cwd = (w_ctx.get('cwd') or '').strip()
                     if not cwd and not host:
-                        with suppress(Exception):
-                            cwd = (getattr(w, 'cwd_of_child', '') or '').strip()
+                        cwd = _local_window_cwd(w)
                     if cwd:
-                        if tbmod is not None and hasattr(tbmod, '_workspace_or_dir'):
-                            ws_dir = (tbmod._workspace_or_dir(cwd) or '').strip()
-                            if ws_dir:
-                                primary_names.append(ws_dir)
+                        ws_dir = tab_model.workspace_or_dir(cwd, sb_cfg=sb_cfg).strip()
+                        if ws_dir:
+                            primary_names.append(ws_dir)
                         primary_names.append(os.path.basename(cwd.rstrip('/')) or cwd)
                     ws_nm = (uv.get('shpool_ws_name') or '').strip()
                     if ws_nm:

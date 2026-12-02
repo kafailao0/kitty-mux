@@ -27,6 +27,7 @@ from . import registry as mux_registry
 from . import remote_context as mux_remote_ctx
 from . import ssh_util as mux_ssh_util
 from . import state as shpool_state
+from . import tab_model
 
 ICON_TABS = '\U000f04e9'      # 󰓩
 ICON_PANES = '\uebc8'         # 
@@ -40,22 +41,12 @@ ICON_BELL = '\U000f009a'      # 󰂚
 ICON_MUTED = '\U000f009b'     # 󰂛
 ICON_ZOOM = '\U000f004c'      # 󰁌
 
-AGENT_ICONS: dict[str, str] = {
-    'running': '\u2726',      # ✦
-    'idle': '\u2727',         # ✧
-    'needs_input': '?',
-    'done': '\u2714',         # ✔
-    'error': '\u2716',        # ✖
-}
+AGENT_ICONS: dict[str, str] = tab_model.AGENT_ICONS
 
-_COMPILED_PATH_PATTERNS_CACHE: tuple[tuple[str, ...], list[re.Pattern[str]]] = ((), [])
-_SHELL_TITLE_RE = re.compile(
-    r'^(?:-?(?:bash|zsh|fish|sh)|login|kitty)(?:\s+(?:/|~(?:/|$)).*)?$',
-    re.IGNORECASE,
-)
-_USER_HOST_TITLE_RE = re.compile(r'^[^\s@]+@[^\s:]+:')
-_CMD_PATH_TITLE_RE = re.compile(r'^\S+\s+(?:/|~(?:/|$))')
-_PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()((?:0m|now|[1-9][0-9]*[a-z]*))\)?$')
+_SHELL_TITLE_RE = tab_model.SHELL_TITLE_RE
+_USER_HOST_TITLE_RE = tab_model.USER_HOST_TITLE_RE
+_CMD_PATH_TITLE_RE = tab_model.CMD_PATH_TITLE_RE
+_PIN_TITLE_COUNT_RE = tab_model.PIN_TITLE_COUNT_RE
 
 REMOTE_OS_ICONS = {
     'ubuntu': '\uf31b',
@@ -78,69 +69,25 @@ MAX_PASSIVE_PROBE_WORKERS = 6
 
 
 def _sb_cfg() -> dict[str, Any]:
-    return (mux_config.load_config().get('statusbar') or {})
+    return tab_model.statusbar_config()
 
 
 def display_host(host: str) -> str:
-    h = (host or '').strip()
-    if not h:
-        return ''
-    aliases = (_sb_cfg().get('host_aliases') or {})
-    if isinstance(aliases, dict) and h in aliases and aliases[h]:
-        return str(aliases[h]).strip()
-    return h
+    return tab_model.display_host(host)
 
 
 def _path_workspace_patterns() -> list[re.Pattern[str]]:
-    global _COMPILED_PATH_PATTERNS_CACHE
-    raw = tuple(str(p) for p in (_sb_cfg().get('path_workspace_patterns') or ()) if p)
-    if _COMPILED_PATH_PATTERNS_CACHE[0] == raw:
-        return _COMPILED_PATH_PATTERNS_CACHE[1]
-    compiled: list[re.Pattern[str]] = []
-    for pat in raw:
-        with suppress(re.error):
-            compiled.append(re.compile(pat))
-    _COMPILED_PATH_PATTERNS_CACHE = (raw, compiled)
-    return compiled
+    return tab_model.compile_path_workspace_patterns()
 
 
 def workspace_or_dir(path: str | None) -> str:
-    """Resolve a path to a configured workspace match, `~`, or directory basename (mirrors tab_bar.py)."""
-    if not path:
-        return ''
-    p = path.strip()
-    if not p:
-        return ''
-    if p in ('~', '~/'):
-        return '~'
-    if p == '/':
-        return '/'
-    p = p.rstrip('/')
-    for rx in _path_workspace_patterns():
-        m = rx.match(p)
-        if m and m.lastindex:
-            return m.group(1)
-    home = os.path.expanduser('~').rstrip('/')
-    extra_homes = {str(h).rstrip('/') for h in (_sb_cfg().get('home_dirs') or ()) if h}
-    if p == home or p in extra_homes:
-        return '~'
-    if p.startswith('/home/') and p.count('/') == 2:
-        return '~'
-    return os.path.basename(p) or '/'
+    """Resolve a path to a configured workspace match, `~`, or directory basename (via `tab_model`)."""
+    return tab_model.workspace_or_dir(path)
 
 
 def is_meaningful_app_title(title: str, local_cwd: str | None = None) -> bool:
-    """Return True iff `title` is a meaningful application title rather than shell/path boilerplate (mirrors tab_bar.py)."""
-    t = (title or '').strip()
-    if not t:
-        return False
-    if t == '~' or t.startswith(('~/', '/')):
-        return False
-    if _SHELL_TITLE_RE.match(t) or _USER_HOST_TITLE_RE.match(t) or _CMD_PATH_TITLE_RE.match(t):
-        return False
-    if local_cwd and t in (local_cwd, workspace_or_dir(local_cwd)):
-        return False
-    return True
+    """Return True iff `title` is a meaningful application title rather than shell/path boilerplate."""
+    return tab_model.is_meaningful_app_title(title, local_cwd)
 
 
 def short_cwd(path: str) -> str:
@@ -725,37 +672,17 @@ def _primary_ls_tab_window(
     t_wins: list[dict[str, Any]],
     reg_panes: dict[str, dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Return the primary pane for a `kitten @ ls` tab, mirroring `tab_bar._primary_tab_window`."""
+    """Return the anchored primary pane for a `kitten @ ls` tab via `tab_model.select_primary_window`."""
     live_ws = [w for w in t_wins if isinstance(w, dict)]
     if not live_ws:
         return None
     aw = next((w for w in live_ws if w.get('is_active')), live_ws[0])
-    if aw is not None and not _is_ls_aux_window(aw, reg_panes):
-        if _ls_window_has_managed_session(aw, reg_panes):
-            return aw
-        has_managed_sibling = any(
-            not _is_ls_aux_window(w, reg_panes)
-            and _ls_window_has_managed_session(w, reg_panes)
-            for w in live_ws
-            if w is not aw
-        )
-        if not has_managed_sibling:
-            return aw
-    for w in live_ws:
-        if _is_ls_aux_window(w, reg_panes):
-            continue
-        if _ls_window_has_managed_session(w, reg_panes):
-            return w
-    for w in live_ws:
-        if _is_ls_aux_window(w, reg_panes):
-            continue
-        uv_w = w.get('user_vars') or {}
-        if uv_w.get('remote_cwd') or uv_w.get('shpool_ws_id'):
-            return w
-    for w in live_ws:
-        if not _is_ls_aux_window(w, reg_panes):
-            return w
-    return aw or live_ws[0]
+    return tab_model.select_primary_window(
+        live_ws,
+        aw,
+        is_aux_fn=lambda w: _is_ls_aux_window(w, reg_panes),
+        is_managed_fn=lambda w: _ls_window_has_managed_session(w, reg_panes),
+    )
 
 
 def _ls_window_local_cwd(w: dict[str, Any] | None) -> str:
@@ -825,149 +752,54 @@ def resolve_ls_tab_summary(
 ) -> dict[str, Any]:
     """Resolve tab-bar-matching label and live alert/agent/mute/pin/badge indicators from `kitten @ ls`."""
     t_wins = [w for w in (t.get('windows') or []) if isinstance(w, dict)]
-    primary_win = _primary_ls_tab_window(t_wins, reg_panes)
-    ctx = _ls_window_remote_context(primary_win, reg_panes)
-
-    agent_statuses: list[str] = []
-    agent_icons: list[str] = []
-    has_alert_agent = False
-    has_bell = False
-    pin_icon = ''
-    pin_badge = ''
-    tab_badges: list[str] = []
-    notify_priority = ''
-    has_none_priority = False
-    notify_suppress = False
-
-    for w in t_wins:
-        uv_w = w.get('user_vars') or {}
-        if not pin_icon:
-            pin_icon = (uv_w.get('pin_icon') or '').strip()
-        if not pin_badge:
-            pin_badge = (uv_w.get('pin_badge') or '').strip()
-        tb = (uv_w.get('tab_badge') or '').strip()
-        if tb and tb not in tab_badges:
-            tab_badges.append(tb)
-        np = (uv_w.get('notify_priority') or '').strip().lower()
-        if np == 'high':
-            notify_priority = 'high'
-        elif np == 'low' and notify_priority != 'high':
-            notify_priority = 'low'
-        elif np == 'none':
-            has_none_priority = True
-        if (uv_w.get('notify_suppress') or '').strip() == '1':
-            notify_suppress = True
-
-        st = (uv_w.get('agent_status') or '').strip().lower()
-        if st in AGENT_ICONS:
-            agent_statuses.append(st)
-            agent_icons.append(AGENT_ICONS[st])
-        if st in ('done', 'needs_input', 'error'):
-            has_alert_agent = True
-        if st != 'running' and bool(w.get('needs_attention')):
-            has_bell = True
-
-    if not notify_priority and has_none_priority:
-        notify_priority = 'none'
-
+    active_win = next((w for w in t_wins if w.get('is_active')), None)
     raw_tab_title = (t.get('title') or '').strip()
     explicit_name = (t.get('name') or '').strip() or (raw_tab_title if t.get('title_overridden') else '')
-    uv_primary = (primary_win.get('user_vars') or {}) if primary_win is not None else {}
-    script_tab_name = '' if explicit_name else (uv_primary.get('tab_name') or '').strip()
 
-    if pin_icon and not pin_badge:
-        raw_t = explicit_name or raw_tab_title
-        m_cnt = _PIN_TITLE_COUNT_RE.search(raw_t)
-        if m_cnt:
-            pin_badge = m_cnt.group(1)
-
-    resolved_cwd = ctx['cwd']
-    host = ctx['host']
-    sess = ctx['session']
-    if explicit_name:
-        label = explicit_name
-    elif script_tab_name:
-        label = script_tab_name
-    elif (
-        pin_icon
-        and raw_tab_title
-        and raw_tab_title not in ('python3', 'python', 'ssh')
-        and raw_tab_title != '~'
-        and not raw_tab_title.startswith(('/', '~/'))
-    ):
-        label = raw_tab_title
-    elif host:
-        short_host = display_host(host)
-        live_cwd = ''
-        if sess and isinstance(session_cwds_by_host, dict):
-            host_cwds = session_cwds_by_host.get(host)
+    def _resolve_cwd(_w: Any, ctx: dict[str, Any]) -> str:
+        h = (ctx.get('host') or '').strip()
+        s = (ctx.get('session') or '').strip()
+        if h and s and isinstance(session_cwds_by_host, dict):
+            host_cwds = session_cwds_by_host.get(h)
             if isinstance(host_cwds, dict):
-                live_cwd = mux_remote_ctx.sanitize_cwd(host_cwds.get(sess)) or ''
-        remote_cwd = live_cwd
-        if not remote_cwd and manifest_tab_cwd:
-            remote_cwd = mux_remote_ctx.sanitize_cwd(manifest_tab_cwd) or ''
-        if not remote_cwd:
-            remote_cwd = resolved_cwd
-        if not remote_cwd and shpool_state.is_local_host(host) and primary_win is not None:
-            remote_cwd = _ls_window_local_cwd(primary_win)
-        resolved_cwd = remote_cwd
-        ws = workspace_or_dir(remote_cwd)
-        is_ws_pane = bool(ctx['ws_id'] or uv_primary.get('shpool_ws_id') or sess.startswith(('kmux_', 'ws_')))
-        if is_ws_pane:
-            if not sess and is_meaningful_app_title(raw_tab_title, remote_cwd):
-                label = raw_tab_title
-            else:
-                label = ws or short_host
-        elif sess and ws:
-            label = sess if sess == ws else f'{sess}·{ws}'
-        elif sess:
-            label = sess
-        elif ws and ws != '~':
-            label = ws
-        else:
-            label = short_host
-    else:
-        local_cwd = _ls_window_local_cwd(primary_win) or resolved_cwd
-        resolved_cwd = local_cwd
-        if is_meaningful_app_title(raw_tab_title, local_cwd):
-            label = raw_tab_title
-        else:
-            label = workspace_or_dir(local_cwd)
-            if not label:
-                cand_t = raw_tab_title
-                if cand_t.startswith('/') or cand_t.startswith('~/') or cand_t == '~':
-                    cand_t = workspace_or_dir(cand_t.split(':', 1)[0].strip())
-                label = cand_t or 'local'
+                live_c = mux_remote_ctx.sanitize_cwd(host_cwds.get(s))
+                if live_c:
+                    return live_c
+        if manifest_tab_cwd:
+            m_c = mux_remote_ctx.sanitize_cwd(manifest_tab_cwd)
+            if m_c:
+                return m_c
+        return (ctx.get('cwd') or '').strip()
 
-    if not label:
-        label = short_cwd(resolved_cwd) or f'tab {fallback_idx + 1}'
-
-    suppressed_alerts = notify_suppress or (notify_priority == 'none')
-    eff_has_bell = has_bell and not suppressed_alerts
-    eff_has_alert_agent = has_alert_agent and not suppressed_alerts
-    raw_alert = (
-        eff_has_bell
-        or eff_has_alert_agent
-        or notify_priority == 'high'
-        or (bool(pin_icon) and pin_badge in ('0m', 'now'))
+    summary = tab_model.summarize_tab(
+        t_wins,
+        active_window=active_win,
+        explicit_name=explicit_name,
+        raw_tab_title=raw_tab_title,
+        layout_name=str(t.get('layout') or ''),
+        num_windows=len(t_wins),
+        is_aux_fn=lambda w: _is_ls_aux_window(w, reg_panes),
+        is_managed_fn=lambda w: _ls_window_has_managed_session(w, reg_panes),
+        context_fn=lambda w: _ls_window_remote_context(w, reg_panes),
+        resolve_cwd_fn=_resolve_cwd,
+        local_cwd_fn=_ls_window_local_cwd,
+        is_local_host_fn=shpool_state.is_local_host,
+        fallback_label=f'tab {fallback_idx + 1}',
     )
-    has_alert = (not suppressed_alerts) and raw_alert
-    is_zoomed = (t.get('layout') == 'stack') and (len(t_wins) > 1)
-
     return {
-        'label': label,
+        'label': summary['label'],
         'raw_title': raw_tab_title,
-        'cwd': resolved_cwd,
-        'pin_icon': pin_icon,
-        'pin_badge': pin_badge,
-        'tab_badge': ' '.join(tab_badges[:3]),
-        'agent_icons': ''.join(agent_icons[:3]),
-        'agent_statuses': agent_statuses[:3],
-        'has_bell': eff_has_bell,
-        'has_alert': has_alert,
-        'notify_suppress': notify_suppress,
-        'notify_priority': notify_priority,
-        'is_zoomed': is_zoomed,
+        'cwd': summary['cwd'],
+        'pin_icon': summary['pin_icon'],
+        'pin_badge': summary['pin_badge'],
+        'tab_badge': summary['tab_badge'],
+        'agent_icons': summary['agent_icons'],
+        'agent_statuses': summary['agent_statuses'],
+        'has_bell': summary['has_bell'],
+        'has_alert': summary['has_alert'],
+        'notify_suppress': summary['notify_suppress'],
+        'notify_priority': summary['notify_priority'],
+        'is_zoomed': summary['is_zoomed'],
     }
 
 

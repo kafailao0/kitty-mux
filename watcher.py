@@ -45,6 +45,7 @@ from kitty_mux import remote_context
 from kitty_mux import session_prefill as mux_session_prefill
 from kitty_mux import state as shpool_state
 from kitty_mux import telemetry
+from kitty_mux import var_schema
 from kitty_mux import ws_sync
 from kitty_mux import zmx
 
@@ -593,13 +594,7 @@ def _sync_live_cwds_to_user_vars(boss: Boss) -> bool:
         host = (ctx.get('host') or '').strip()
         if not sess or not host:
             continue
-        metrics = telemetry.get_host_telemetry(host)
-        if not isinstance(metrics, dict):
-            continue
-        scwds = metrics.get('session_cwds')
-        if not isinstance(scwds, dict):
-            continue
-        live_cwd = remote_context.sanitize_cwd(scwds.get(sess))
+        live_cwd = telemetry.get_fresh_session_cwd(host, sess)
         if not live_cwd:
             continue
         uv = getattr(window, 'user_vars', None)
@@ -798,11 +793,15 @@ def handle_user_var_change(
                 mux_session_prefill.on_set_user_var(boss, window, {'key': key, 'value': val})
 
     # P1-8: Dirty tab bars on badge/mute/name vars regardless of workspaces feature flag.
-    if key in ('remote_cwd', 'tab_name', 'pin_icon'):
+    if key == 'remote_cwd' or key in var_schema.STRUCTURAL_PANE_VARS_SET:
+        if key == 'remote_cwd' and val_str.strip():
+            ctx = telemetry.detect_remote_context(window)
+            if ctx.get('host') and ctx.get('session'):
+                telemetry.note_session_cwd(ctx['host'], ctx['session'], val_str)
         if not from_ctl and mux_config.feature_enabled('workspaces', True):
             schedule_workspace_save(boss, _os_window_id_for_window(window), shpool_state.window_session_name(window) or None)
         _mark_all_tab_bars_dirty(boss)
-    elif key in ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress'):
+    elif key in var_schema.RUNTIME_PANE_VARS_SET:
         _mark_all_tab_bars_dirty(boss)
 
     if key == 'agent_status':

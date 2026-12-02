@@ -32,6 +32,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.paths',
     'kitty_mux.config',
     'kitty_mux.json_store',
+    'kitty_mux.var_schema',
     'kitty_mux.ssh_util',
     'kitty_mux.zmx',
     'kitty_mux.tui_term',
@@ -47,6 +48,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.mux',
     'kitty_mux.panel_proto',
     'kitty_mux.ctl_server',
+    'kitty_mux.tab_model',
     'kitty_mux.kmux_tree',
     'kitty_mux.kmux_render',
     'kitty_mux.tab_bar_helper',
@@ -96,22 +98,25 @@ def _reload_telemetry_module() -> None:
     tmod = sys.modules.get('kitty_mux.telemetry')
     if tmod is None:
         return
-    saved_hosts: set[str] = set()
-    saved_notifs: dict[int, dict[str, Any]] = {}
-    saved_overrides: dict[int, bool] = {}
-    saved_metrics: dict[str, dict[str, Any]] = {}
-    saved_attach_ts: dict[int, float] = {}
-    saved_active_grace: set[int] = set()
-    saved_ver = 0
+    saved_state: dict[str, Any] | None = None
     with suppress(Exception):
-        with tmod._LOCK:
-            saved_hosts = set(tmod._POLL_HOSTS)
-            saved_notifs = {k: dict(v) for k, v in tmod._NOTIFICATIONS.items()}
-            saved_overrides = dict(tmod._TAB_BAR_OVERRIDES)
-            saved_metrics = {k: dict(v) for k, v in tmod._TELEMETRY.items()}
-            saved_attach_ts = dict(getattr(tmod, '_ATTACH_GRACE_TS', {}) or {})
-            saved_active_grace = set(getattr(tmod, '_ACTIVE_GRACE_WIDS', set()) or set())
-            saved_ver = int(getattr(tmod, '_TELEMETRY_VERSION', 0) or 0)
+        if hasattr(tmod, 'export_reload_state'):
+            saved_state = tmod.export_reload_state()
+        else:
+            with tmod._LOCK:
+                saved_state = {
+                    'poll_hosts': set(tmod._POLL_HOSTS),
+                    'notifications': {k: dict(v) for k, v in tmod._NOTIFICATIONS.items()},
+                    'tab_bar_overrides': dict(tmod._TAB_BAR_OVERRIDES),
+                    'telemetry': {k: dict(v) for k, v in tmod._TELEMETRY.items()},
+                    'sticky_host_meta': {
+                        k: dict(v) for k, v in (getattr(tmod, '_STICKY_HOST_META', {}) or {}).items()
+                        if isinstance(v, dict)
+                    },
+                    'attach_grace_ts': dict(getattr(tmod, '_ATTACH_GRACE_TS', {}) or {}),
+                    'active_grace_wids': set(getattr(tmod, '_ACTIVE_GRACE_WIDS', set()) or set()),
+                    'version': int(getattr(tmod, '_TELEMETRY_VERSION', 0) or 0),
+                }
         old_stop = getattr(tmod, '_STOP_EVENT', None)
         old_poll = getattr(tmod, '_POLL_EVENT', None)
         if old_stop is not None:
@@ -123,15 +128,20 @@ def _reload_telemetry_module() -> None:
             old_thr.join(timeout=0.3)
     try:
         tmod = importlib.reload(tmod)
-        with tmod._LOCK:
-            tmod._NOTIFICATIONS.update(saved_notifs)
-            tmod._TAB_BAR_OVERRIDES.update(saved_overrides)
-            tmod._TELEMETRY.update(saved_metrics)
-            if hasattr(tmod, '_ATTACH_GRACE_TS'):
-                tmod._ATTACH_GRACE_TS.update(saved_attach_ts)
-            if hasattr(tmod, '_ACTIVE_GRACE_WIDS'):
-                tmod._ACTIVE_GRACE_WIDS.update(saved_active_grace)
-            tmod._TELEMETRY_VERSION = saved_ver + 1
+        if hasattr(tmod, 'import_reload_state'):
+            saved_hosts = tmod.import_reload_state(saved_state)
+        else:
+            st = saved_state or {}
+            saved_hosts = set(st.get('poll_hosts') or ())
+            with tmod._LOCK:
+                tmod._NOTIFICATIONS.update(st.get('notifications') or {})
+                tmod._TAB_BAR_OVERRIDES.update(st.get('tab_bar_overrides') or {})
+                tmod._TELEMETRY.update(st.get('telemetry') or {})
+                if hasattr(tmod, '_ATTACH_GRACE_TS'):
+                    tmod._ATTACH_GRACE_TS.update(st.get('attach_grace_ts') or {})
+                if hasattr(tmod, '_ACTIVE_GRACE_WIDS'):
+                    tmod._ACTIVE_GRACE_WIDS.update(st.get('active_grace_wids') or set())
+                tmod._TELEMETRY_VERSION = int(st.get('version') or 0) + 1
         tmod.register_poll_hosts(saved_hosts)
         tmod.request_telemetry_poll()
     except Exception as err:
