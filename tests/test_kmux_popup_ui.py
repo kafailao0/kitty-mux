@@ -960,6 +960,104 @@ class TestP24SwitcherIndicators(unittest.TestCase):
             else:
                 self.assertIn('cal-da', plain)
 
+    def test_session_rollup_aggregates_vcs_custom_and_pinned_badges(self) -> None:
+        base_tab = {
+            'kind': 'tab', 'parent_key': 'open:1:devbox:w1', 'attached_here': True,
+            'is_shpool': True, 'os_wid': 1, 'host': 'devbox', 'ws_id': 'w1',
+            'ws_name': 'dev', 'session_name': 'devbox:w1', 'panes_count': 1,
+            'is_active': False, 'notify_suppress': False, 'notify_priority': '',
+            'has_alert': False, 'has_bell': False, 'agent_statuses': [],
+            'pin_icon': '', 'pin_badge': '', 'tab_badge': '',
+        }
+        tabs = [
+            dict(base_tab, tab_id=1, tab_idx=0, title='repo-a', agent_statuses=['running'], tab_badge='\uf0e52 \uf4271'),
+            dict(base_tab, tab_id=2, tab_idx=1, title='repo-b', agent_statuses=['running', 'done'], tab_badge='\uf0e53 CI!'),
+            dict(base_tab, tab_id=3, tab_idx=2, title='mail', pin_icon='\U000f01ee', pin_badge='3'),
+            dict(base_tab, tab_id=4, tab_idx=3, title='mail-2', pin_icon='\U000f01ee', pin_badge='2'),
+            dict(base_tab, tab_id=5, tab_idx=4, title='cal', pin_icon='\U000f00ed', pin_badge='now', has_alert=True),
+            dict(base_tab, tab_id=6, tab_idx=5, title='bugs', pin_icon='\uf188', pin_badge='4'),
+            # Muted and notify_priority='none' tabs must be excluded from aggregated counts.
+            dict(
+                base_tab, tab_id=7, tab_idx=6, title='muted',
+                notify_suppress=True, agent_statuses=['error'],
+                tab_badge='\uf0e59 \uf4278 SKIP', pin_icon='\uf0c3', pin_badge='7',
+            ),
+            dict(
+                base_tab, tab_id=8, tab_idx=7, title='quiet',
+                notify_priority='none', tab_badge='\uf0e54', pin_icon='\ue729', pin_badge='6',
+            ),
+        ]
+        sess = _sample_session(ws_name='dev', tabs=tabs)
+        self.assertEqual(sess['agent_counts'], {'running': 2, 'done': 1, 'needs_input': 0, 'error': 0})
+        self.assertEqual(sess['vcs_counts'], {'unresolved': 5, 'submit': 1})
+        self.assertEqual(sess['other_tab_badges'], ['CI!'])
+        # Urgent pin ('now') comes first; duplicate mail icon numeric counts sum to 5.
+        self.assertEqual(
+            sess['pin_badges'],
+            [('\U000f00ed', 'now'), ('\U000f01ee', '5'), ('\uf188', '4')],
+        )
+
+        wide_row = kmux_render._render_tree_row(sess, False, 74)
+        wide_plain = _strip_ansi(wide_row)
+        self.assertEqual(kmux_render.vis_len(wide_row), 74)
+        for token in ('\u27262', '\u2714', '\uf0e55', '\uf4271', 'CI!', '\U000f00ednow', '\U000f01ee5', '\uf1884'):
+            self.assertIn(token, wide_plain)
+        # Excluded muted/none badges must not appear.
+        self.assertNotIn('SKIP', wide_plain)
+        self.assertNotIn('\uf0c3', wide_plain)
+        self.assertNotIn('\ue729', wide_plain)
+        # Urgent pin must appear before regular pins in priority order.
+        self.assertLess(wide_plain.index('\U000f00ednow'), wide_plain.index('\U000f01ee5'))
+
+        # Narrow rows progressively drop tail badges instead of dropping all indicators at once.
+        narrow_row = kmux_render._render_tree_row(sess, False, 36)
+        narrow_plain = _strip_ansi(narrow_row)
+        self.assertEqual(kmux_render.vis_len(narrow_row), 36)
+        self.assertIn('\u27262', narrow_plain)
+        self.assertIn('\uf0e55', narrow_plain)
+        self.assertNotIn('\uf1884', narrow_plain)
+
+        for inner_w in (26, 36, 44, 74):
+            for sel in (False, True):
+                r = kmux_render._render_tree_row(sess, sel, inner_w)
+                self.assertEqual(kmux_render.vis_len(r), inner_w, (inner_w, sel, _strip_ansi(r)))
+
+    def test_tall_popup_displays_more_than_18_tree_and_10_finder_rows(self) -> None:
+        tabs = [
+            {
+                'kind': 'tab', 'parent_key': 'open:1:devbox:w1', 'attached_here': True,
+                'is_shpool': True, 'os_wid': 1, 'host': 'devbox', 'ws_id': 'w1',
+                'ws_name': 'dev', 'session_name': 'devbox:w1', 'tab_id': i + 1, 'tab_idx': i,
+                'title': f'tab-{i + 1:02d}', 'panes_count': 1, 'is_active': (i == 0),
+                'notify_suppress': False, 'notify_priority': '', 'has_alert': False,
+                'has_bell': False, 'agent_statuses': [], 'pin_icon': '', 'pin_badge': '', 'tab_badge': '',
+            }
+            for i in range(28)
+        ]
+        sess = _sample_session(ws_name='dev', tabs=tabs)
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.host_groups = [{'host': 'devbox', 'os_id': 'linux', 'sessions': [sess]}]
+        st.expanded_sessions.add(sess['session_key'])
+        tree_plain = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        self.assertIn('tab-01', tree_plain)
+        self.assertIn('tab-28', tree_plain)
+
+        st_tabs = kmux_tree.TuiState([], None, start_in_tree=True)
+        st_tabs.view = 'tabs'
+        st_tabs.tabs_items = [
+            {
+                'seq': i + 1, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
+                'tab_id': i + 1, 'session_name': 'devbox:w1', 'host': 'devbox',
+                'host_disp': 'devbox', 'ws_name': 'dev', 'color': 'blue',
+                'pin_icon': '', 'pin_badge': '', 'label': f'find-{i + 1:02d}',
+                'title': f'find-{i + 1:02d}', 'is_active': (i == 0),
+            }
+            for i in range(22)
+        ]
+        tabs_plain = _strip_ansi(kmux_render.render_tabs_tui(st_tabs, 76, 28))
+        self.assertIn('find-01', tabs_plain)
+        self.assertIn('find-22', tabs_plain)
+
 
 if __name__ == '__main__':
     unittest.main()

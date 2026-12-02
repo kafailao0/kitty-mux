@@ -191,6 +191,16 @@ def parse_vcs_badge_counts(tab_badge: str) -> tuple[int, int]:
     return (unresolved, submit)
 
 
+def strip_vcs_badges(tab_badge: str) -> str:
+    """Return non-VCS tokens remaining in `tab_badge` after removing unresolved/submit counts."""
+    tb = (tab_badge or '').strip()
+    if not tb:
+        return ''
+    rem = VCS_UNRESOLVED_RE.sub(' ', tb)
+    rem = VCS_SUBMIT_RE.sub(' ', rem)
+    return ' '.join(rem.split())
+
+
 def _window_user_vars(w: Any) -> dict[str, Any]:
     if isinstance(w, dict):
         uv = w.get('user_vars')

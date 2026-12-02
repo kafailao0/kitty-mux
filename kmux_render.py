@@ -221,14 +221,33 @@ def _format_tab_indicators(item: dict[str, Any], bg: str, *, title_text: str = '
     return (styled, vis_len(plain))
 
 
-def _format_session_indicators(item: dict[str, Any], bg: str) -> tuple[str, int]:
-    """Return `(styled_suffix, vis_width)` for a session row's live alert/agent/mute rollup."""
+def _format_session_indicators(
+    item: dict[str, Any],
+    bg: str,
+    *,
+    max_w: int | None = None,
+) -> tuple[str, int]:
+    """Return `(styled_suffix, vis_width)` for a session row's live alert/agent/VCS/pin/mute rollup."""
     counts = item.get('agent_counts') or {}
     running = int(counts.get('running') or 0)
     done = int(counts.get('done') or 0)
     needs_input = int(counts.get('needs_input') or 0)
     error = int(counts.get('error') or 0)
+    vcs = item.get('vcs_counts') or {}
+    vcs_unresolved = int(vcs.get('unresolved') or 0)
+    vcs_submit = int(vcs.get('submit') or 0)
+    other_tab_badges = [str(b).strip() for b in (item.get('other_tab_badges') or ()) if str(b).strip()]
+    pin_badges_raw = item.get('pin_badges') or ()
+    pin_badges: list[tuple[str, str]] = []
+    for entry in pin_badges_raw:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            ic = str(entry[0] or '').strip()
+            bd = str(entry[1] or '').strip()
+            if ic and bd:
+                pin_badges.append((ic, bd))
+    has_urgent_pin = any(bd in ('0m', 'now') for _, bd in pin_badges)
     has_alert = bool(item.get('has_alert'))
+    has_bell = bool(item.get('has_bell'))
     all_muted = bool(item.get('all_muted'))
 
     pieces: list[tuple[str, str]] = []
@@ -244,13 +263,44 @@ def _format_session_indicators(item: dict[str, Any], bg: str) -> tuple[str, int]
     if error > 0:
         txt = f'\u2716{error}' if error > 1 else '\u2716'
         pieces.append((txt, f'{RST}{bg}{FG_RED}{BOLD}{txt}{RST}{bg}'))
-    if has_alert and not (done > 0 or needs_input > 0 or error > 0):
+    if vcs_unresolved > 0:
+        txt = f'\uf0e5{vcs_unresolved}'
+        pieces.append((txt, f'{RST}{bg}{FG_PEACH}{txt}{RST}{bg}'))
+    if vcs_submit > 0:
+        txt = f'\uf427{vcs_submit}'
+        pieces.append((txt, f'{RST}{bg}{FG_GREEN}{BOLD}{txt}{RST}{bg}'))
+    for ob in other_tab_badges:
+        pieces.append((ob, f'{RST}{bg}{FG_PEACH}{ob}{RST}{bg}'))
+    has_agent_alert = (done > 0 or needs_input > 0 or error > 0)
+    if (has_bell and not has_agent_alert) or (has_alert and not has_agent_alert and not has_urgent_pin):
         pieces.append((kmux_tree.ICON_BELL, f'{RST}{bg}{FG_YELLOW}{BOLD}{kmux_tree.ICON_BELL}{RST}{bg}'))
+    for ic, bd in pin_badges:
+        txt = f'{ic}{bd}'
+        if bd in ('0m', 'now'):
+            styled = f'{RST}{bg}{FG_YELLOW}{BOLD}{txt}{RST}{bg}'
+        else:
+            styled = f'{RST}{bg}{FG_LAVENDER}{ic}{FG_YELLOW}{bd}{RST}{bg}'
+        pieces.append((txt, styled))
     if all_muted:
         pieces.append((kmux_tree.ICON_MUTED, f'{RST}{bg}{FG_OVERLAY0}{kmux_tree.ICON_MUTED}{RST}{bg}'))
 
     if not pieces:
         return ('', 0)
+    if max_w is not None:
+        if max_w < 3:
+            return ('', 0)
+        fitted: list[tuple[str, str]] = []
+        used_w = 2  # leading '  '
+        for p_plain, p_styled in pieces:
+            pw = vis_len(p_plain)
+            sep_w = 1 if fitted else 0
+            if used_w + sep_w + pw > max_w:
+                break
+            fitted.append((p_plain, p_styled))
+            used_w += sep_w + pw
+        pieces = fitted
+        if not pieces:
+            return ('', 0)
     plain = '  ' + ' '.join(p for p, _ in pieces)
     styled = f'{bg}  ' + f'{bg} '.join(s for _, s in pieces)
     return (styled, vis_len(plain))
@@ -272,7 +322,7 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     else:
         st.tabs_idx = max(0, min(st.tabs_idx, n_filt - 1))
 
-    max_body = max(3, min(10, lines - 6))
+    max_body = max(3, min(24, lines - 6))
     body_h = max(3, min(max_body, max(n_filt, 3)))
     if st.tabs_idx < st.tabs_scroll:
         st.tabs_scroll = st.tabs_idx
@@ -598,7 +648,8 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     inner_avail = max(10, avail - prefix_w)
     badge_str = f' {badge}' if badge else ''
     right_total_w = vis_len(meta_cnt) + vis_len(badge_str)
-    ind_styled, ind_w = _format_session_indicators(item, bg)
+    ind_budget = max(0, inner_avail - right_total_w - min(max(4, vis_len(s_label)), 10) - 2)
+    ind_styled, ind_w = _format_session_indicators(item, bg, max_w=ind_budget)
     if ind_w > 0 and (inner_avail - right_total_w - 2) < (4 + ind_w):
         ind_styled, ind_w = '', 0
     label_max = max(4, inner_avail - right_total_w - ind_w - 2)
@@ -875,7 +926,7 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     )
     show_filter = (st.mode == 'filter') or bool(active_filter)
     overhead = 6 + (1 if show_filter else 0)
-    body_h = max(3, min(18, lines - overhead))
+    body_h = max(3, min(48, lines - overhead))
 
     if st.view == 'tree':
         card_rows, scroll_info = _render_tree_rows(st, inner_w, body_h)

@@ -32,15 +32,17 @@ _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 
 HOTKEYS_PANEL_LINES = 34
 HOTKEYS_PANEL_COLUMNS = 118
-SP_PANEL_LINES = 22
+SP_PANEL_LINES = 40
 SP_PANEL_COLUMNS = 82
-TAB_FINDER_LINES = 16
+TAB_FINDER_LINES = 28
 TAB_FINDER_COLUMNS = 76
 
 _SP_PANEL_FILES: tuple[str, ...] = (
     'kmux.py',
     'kmux_render.py',
     'kmux_tree.py',
+    'tab_model.py',
+    'var_schema.py',
     'panel_proto.py',
     'tui_term.py',
     'mux.py',

@@ -808,6 +808,11 @@ def resolve_ls_tab_summary(
 def _finalize_session_indicators(sess: dict[str, Any]) -> None:
     tabs = sess.get('tabs') or []
     running = done = needs_input = error = 0
+    vcs_unresolved = vcs_submit = 0
+    other_tab_badges: list[str] = []
+    urgent_pins: list[tuple[str, str]] = []
+    regular_pins: list[list[str]] = []  # [icon, badge]
+    pin_num_idx: dict[str, int] = {}
     has_bell = False
     has_alert = False
     muted_tabs = 0
@@ -833,12 +838,46 @@ def _finalize_session_indicators(sess: dict[str, Any]) -> None:
                 needs_input += 1
             elif st == 'error':
                 error += 1
+        tb = (tab.get('tab_badge') or '').strip()
+        if tb:
+            u_cnt, s_cnt = tab_model.parse_vcs_badge_counts(tb)
+            vcs_unresolved += u_cnt
+            vcs_submit += s_cnt
+            rem_tb = tab_model.strip_vcs_badges(tb)
+            if rem_tb:
+                for tok in rem_tb.split():
+                    if tok not in other_tab_badges and len(other_tab_badges) < 2:
+                        other_tab_badges.append(tok)
+        p_icon = (tab.get('pin_icon') or '').strip()
+        p_badge = (tab.get('pin_badge') or '').strip()
+        if p_icon and p_badge:
+            if p_badge in ('0m', 'now'):
+                pair = (p_icon, p_badge)
+                if pair not in urgent_pins:
+                    urgent_pins.append(pair)
+            elif tab_model.BADGE_NUM_RE.match(p_badge):
+                if p_icon in pin_num_idx:
+                    idx = pin_num_idx[p_icon]
+                    regular_pins[idx][1] = str(int(regular_pins[idx][1]) + int(p_badge))
+                else:
+                    pin_num_idx[p_icon] = len(regular_pins)
+                    regular_pins.append([p_icon, p_badge])
+            else:
+                pair_list = [p_icon, p_badge]
+                if pair_list not in regular_pins:
+                    regular_pins.append(pair_list)
     sess['agent_counts'] = {
         'running': running,
         'done': done,
         'needs_input': needs_input,
         'error': error,
     }
+    sess['vcs_counts'] = {
+        'unresolved': vcs_unresolved,
+        'submit': vcs_submit,
+    }
+    sess['other_tab_badges'] = other_tab_badges
+    sess['pin_badges'] = urgent_pins + [(ic, bd) for ic, bd in regular_pins]
     sess['has_alert'] = has_alert
     sess['has_bell'] = has_bell
     sess['alert_tabs'] = alert_tabs
