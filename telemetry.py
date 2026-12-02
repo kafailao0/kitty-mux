@@ -7,6 +7,7 @@ from contextlib import suppress
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ import urllib.parse
 
 from . import config as mux_config
 from . import kmux_ctl
+from . import paths
 from . import registry
 from . import remote_context
 from . import ssh_util
@@ -46,6 +48,9 @@ _TELEMETRY: dict[str, dict[str, Any]] = {}
 _STICKY_HOST_META: dict[str, dict[str, Any]] = {}
 # host -> (prev_total, prev_idle) for exact Linux /proc/stat CPU% deltas
 _CPU_PREV: dict[str, tuple[int, int]] = {}
+# host -> monotonic timestamp of last remote kmux-ctl.sock self-heal attempt
+_CTL_HEAL_LAST_TS: dict[str, float] = {}
+CTL_SOCK_HEAL_COOLDOWN_SECS = 15.0
 _POLL_HOSTS: set[str] = set()
 _REMOTE_INFLIGHT: set[str] = set()
 _TELEMETRY_VERSION = 0
@@ -1084,6 +1089,12 @@ def _build_metrics_probe_cmd() -> str:
         'fi; '
         'if [ -d "$HOME/.local/state/kitty-mux/workspaces" ]; then '
         f'  python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_WS_OWNERS_PY_B64} 2>/dev/null || true; '
+        'fi; '
+        '_rdir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        'if [ -S "$HOME/.local/state/kitty-mux/ctl/kmux-ctl.sock" ] && { [ ! -d "$_rdir" ] || [ ! -w "$_rdir" ] || [ -S "$_rdir/kmux-ctl.sock" ]; }; then '
+        '  printf "CTL_SOCK 1\\n"; '
+        'else '
+        '  printf "CTL_SOCK 0\\n"; '
         'fi'
         '\''
     )
@@ -1098,6 +1109,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     ram_pct: int | None = None
     disk_pct: int | None = None
     os_id: str | None = None
+    ctl_sock_ok: bool | None = None
     sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
     session_cmds: dict[str, tuple[str, str]] = {}
     session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
@@ -1193,6 +1205,10 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
                         for k, v in parsed_ws.items()
                         if isinstance(k, str) and k and isinstance(v, dict)
                     }
+        elif tag == 'CTL_SOCK':
+            raw_cs = rest.strip()
+            if raw_cs in ('0', '1'):
+                ctl_sock_ok = (raw_cs == '1')
 
     cpu_pct: int | None = None
     if total_jiffies is not None and idle_jiffies is not None:
@@ -1214,7 +1230,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     session_cwds = {s: d for s, (_, d) in sess_cwd_by_pid.items()}
     if isinstance(ws_owners, dict):
         _ws_state.feed_ws_owners(host, ws_owners)
-    return {
+    out_metrics: dict[str, Any] = {
         'cpu_pct': cpu_pct,
         'ram_pct': ram_pct,
         'disk_pct': disk_pct,
@@ -1228,6 +1244,127 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
         'updated_at': time.monotonic(),
         'ok': True,
     }
+    if ctl_sock_ok is not None:
+        out_metrics['ctl_sock_ok'] = ctl_sock_ok
+    return out_metrics
+
+
+def _is_valid_ctl_dir(path: str) -> bool:
+    p = (path or '').strip()
+    if not p or not p.startswith('/') or len(p) > 78:
+        return False
+    if ':' in p or any(ch.isspace() or ord(ch) < 32 for ch in p):
+        return False
+    return '..' not in p.split('/')
+
+
+def _resolve_remote_ctl_dir_mux_only(host: str) -> str:
+    stamp = os.path.join(paths.state_dir(), f'ctl-dir-{paths.safe_host_slug(host)}.ok')
+    with suppress(OSError):
+        with open(stamp, encoding='utf-8') as f:
+            cached = f.read().strip()
+        if _is_valid_ctl_dir(cached):
+            return cached
+    probe = (
+        'CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
+        'if [ "${#CTL_DIR}" -gt 72 ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then '
+        'CTL_DIR="$XDG_RUNTIME_DIR/kitty-mux-ctl"; fi; '
+        'mkdir -m 700 -p "$CTL_DIR" "$HOME/.local/state/kitty-mux/ctl" 2>/dev/null || true; '
+        'printf "%s\\n" "$CTL_DIR"'
+    )
+    try:
+        argv = ssh_util.ssh_argv(
+            host,
+            f'sh -c {shlex.quote(probe)}',
+            stdin_null=True,
+            disable_tty=True,
+            mux_only=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
+        res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3.0, check=False)
+        if res.returncode == 0:
+            lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+            cand = lines[-1] if lines else ''
+            if _is_valid_ctl_dir(cand):
+                return cand
+    except Exception:
+        pass
+    return ''
+
+
+def _maybe_heal_remote_ctl_sock(host: str, *, now: float | None = None) -> bool:
+    """Self-heal missing/dangling remote `kmux-ctl.sock` over an existing live ControlMaster."""
+    if not host or is_local_host(host) or not ssh_util.is_valid_host(host):
+        return False
+    kpid = os.getpid()
+    local_sock = paths.ctl_sock_path(host, kpid)
+    if not os.path.exists(local_sock):
+        return False
+    t_now = time.monotonic() if now is None else float(now)
+    with _LOCK:
+        last = _CTL_HEAL_LAST_TS.get(host)
+        if last is not None and (t_now - last) < CTL_SOCK_HEAL_COOLDOWN_SECS:
+            return False
+        _CTL_HEAL_LAST_TS[host] = t_now
+    if not is_control_master_alive(host):
+        return False
+    remote_ctl_dir = _resolve_remote_ctl_dir_mux_only(host)
+    if not remote_ctl_dir:
+        return False
+    remote_abs = f'{remote_ctl_dir.rstrip("/")}/kmux-ctl-{kpid}-{secrets.token_hex(6)}.sock'
+    try:
+        fwd_argv = [
+            ssh_util.get_ssh_bin(),
+            '-O', 'forward',
+            '-R', f'{remote_abs}:{local_sock}',
+            '--',
+            ssh_util.validate_host(host),
+        ]
+        fwd = subprocess.run(
+            fwd_argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if fwd.returncode != 0:
+            return False
+        q_abs = shlex.quote(remote_abs)
+        q_dir = shlex.quote(remote_ctl_dir)
+        link_script = (
+            f'CTL_DIR={q_dir}; HOME_CTL_DIR="$HOME/.local/state/kitty-mux/ctl"; '
+            'RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+            'mkdir -m 700 -p "$CTL_DIR" "$HOME_CTL_DIR" 2>/dev/null || true; '
+            f'if [ -S {q_abs} ]; then '
+            f'chmod 600 {q_abs} 2>/dev/null || true; '
+            f'ln -sfn {q_abs} "$CTL_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            f'[ "$CTL_DIR" = "$HOME_CTL_DIR" ] || ln -sfn {q_abs} "$HOME_CTL_DIR/kmux-ctl.sock" 2>/dev/null || true; '
+            f'if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; then '
+            f'ln -sfn {q_abs} "$RUN_DIR/kmux-ctl.sock" 2>/dev/null || true; fi; '
+            'exit 0; fi; exit 1'
+        )
+        lnk_argv = ssh_util.ssh_argv(
+            host,
+            f'sh -c {shlex.quote(link_script)}',
+            stdin_null=True,
+            disable_tty=True,
+            mux_only=True,
+            batch_mode=True,
+            connect_timeout=2,
+        )
+        lnk = subprocess.run(
+            lnk_argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return lnk.returncode == 0
+    except Exception:
+        return False
 
 
 def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
@@ -1254,7 +1391,12 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
         )
         if res.returncode != 0:
             return None
-        return _parse_host_metrics_output(host, res.stdout)
+        metrics = _parse_host_metrics_output(host, res.stdout)
+        if isinstance(metrics, dict) and metrics.get('ctl_sock_ok') is False:
+            with suppress(Exception):
+                if _maybe_heal_remote_ctl_sock(host):
+                    metrics['ctl_sock_ok'] = True
+        return metrics
     except Exception:
         return None
 

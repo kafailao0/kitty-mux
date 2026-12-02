@@ -659,21 +659,41 @@ def _build_ssh_cmd(
             'else export KMUX_CTL_SOCK="$HOME_CTL_DIR/kmux-ctl.sock"; fi; '
             'fi; '
         )
-        # F-4b: Probe socket liveness before re-linking and prune dead orphaned sockets.
+        # F-4b: Fail-closed socket liveness probe before re-linking and pruning dead sockets.
+        # Exit codes: 0 = live, 2 = provably dead (ECONNREFUSED/ENOENT), other = indeterminate
+        # (NEVER unlink another pane's socket on SIGHUP, timeout, missing python3, or transient errors).
+        _sock_probe_py = (
+            'import errno,socket,sys\n'
+            's=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n'
+            's.settimeout(0.5)\n'
+            'try:\n'
+            ' s.connect(sys.argv[1]); sys.exit(0)\n'
+            'except OSError as e:\n'
+            ' sys.exit(2 if e.errno in (errno.ECONNREFUSED, errno.ENOENT) else 1)\n'
+            'finally:\n'
+            ' s.close()'
+        )
         ctl_cleanup_trap = (
-            '_kmux_sock_live() { '
-            'python3 -c \'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()\' "$1" 2>/dev/null; '
-            '}; '
+            f'_kmux_sock_live() {{ python3 -c \'{_sock_probe_py}\' "$1" 2>/dev/null; }}; '
             '_kmux_ctl_cleanup() { '
-            'rm -f "$CTL_SOCK_ABS" 2>/dev/null || true; '
-            '_next=""; for _c in "$CTL_DIR"/kmux-ctl-*.sock; do '
+            'trap "" HUP INT TERM EXIT; '
+            '_next=""; _fallback=""; '
+            'for _c in "$CTL_DIR"/kmux-ctl-*.sock; do '
             '[ -S "$_c" ] || continue; '
-            'if _kmux_sock_live "$_c"; then _next="$_c"; else rm -f "$_c" 2>/dev/null || true; fi; '
+            '[ "$_c" = "$CTL_SOCK_ABS" ] && continue; '
+            '_kmux_sock_live "$_c"; _pr=$?; '
+            'if [ "$_pr" -eq 0 ]; then _next="$_c"; '
+            'elif [ "$_pr" -eq 2 ]; then rm -f "$_c" 2>/dev/null || true; '
+            'elif [ -z "$_fallback" ]; then _fallback="$_c"; fi; '
             'done; '
+            '[ -z "$_next" ] && _next="$_fallback"; '
             'for _lnk in "$CTL_DIR/kmux-ctl.sock" "$HOME_CTL_DIR/kmux-ctl.sock" "${RUN_DIR:-/nonexistent}/kmux-ctl.sock"; do '
-            'if [ -L "$_lnk" ] && [ "$(readlink "$_lnk" 2>/dev/null)" = "$CTL_SOCK_ABS" ]; then '
+            'if [ -L "$_lnk" ]; then '
+            '_tgt="$(readlink "$_lnk" 2>/dev/null || true)"; '
+            'if [ "$_tgt" = "$CTL_SOCK_ABS" ] || [ ! -S "$_lnk" ]; then '
             'if [ -n "$_next" ]; then ln -sfn "$_next" "$_lnk" 2>/dev/null || true; else rm -f "$_lnk" 2>/dev/null || true; fi; '
-            'fi; done; '
+            'fi; fi; done; '
+            'rm -f "$CTL_SOCK_ABS" 2>/dev/null || true; '
             '}; '
             'trap _kmux_ctl_cleanup EXIT HUP INT TERM; '
         )

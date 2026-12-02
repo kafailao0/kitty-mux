@@ -30,6 +30,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -192,7 +193,19 @@ def _candidate_ctl_socks() -> list[str]:
     if runtime_dir:
         _add(os.path.join(runtime_dir, 'kmux-ctl.sock'))
     # P1-2: Per-user 0700 ctl socket directory (used by ssh.py RemoteForward)
-    _add(os.path.expanduser('~/.local/state/kitty-mux/ctl/kmux-ctl.sock'))
+    home_ctl_dir = os.path.expanduser('~/.local/state/kitty-mux/ctl')
+    _add(os.path.join(home_ctl_dir, 'kmux-ctl.sock'))
+    # Fallback to direct forwarded socket files if the kmux-ctl.sock symlink is missing/dangling
+    remote_socks: list[tuple[float, str]] = []
+    for p in glob.glob(os.path.join(home_ctl_dir, 'kmux-ctl-*.sock')):
+        try:
+            st = os.stat(p)
+            if stat.S_ISSOCK(st.st_mode):
+                remote_socks.append((st.st_mtime, p))
+        except OSError:
+            continue
+    for _mt, p in sorted(remote_socks, reverse=True):
+        _add(p)
 
     # Local Kitty fallback: when KITTY_PID / KITTY_LISTEN_ON identifies a LIVE Kitty instance,
     # NEVER silently fall through to another Kitty instance's socket (D-4).
