@@ -1752,6 +1752,44 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
     return remote_context.detect_remote_context(window)
 
 
+def resolve_window_cwd(
+    window: Any,
+    *,
+    ctx: dict[str, str | None] | None = None,
+    host: str | None = None,
+) -> str | None:
+    """Single source of truth for a Kitty pane's effective CWD.
+
+    Resolution order:
+      1. Live `telemetry` `session_cwds` for the pane's managed `zmx` session
+         (from `/proc/<pid>/cwd` or `lsof`, authoritative even after `cd ... && app`).
+      2. Window's reported `remote_cwd` (`ctx['cwd']`).
+      3. For local windows, `window.cwd_of_child`.
+    """
+    if window is None or getattr(window, 'destroyed', False):
+        return None
+    eff_ctx = ctx if ctx is not None else detect_remote_context(window)
+    eff_host = (host or eff_ctx.get('host') or '').strip()
+    sess = (eff_ctx.get('session') or '').strip()
+    if sess:
+        metrics = get_host_telemetry(eff_host or LOCAL_HOST_ALIAS)
+        if isinstance(metrics, dict):
+            scwds = metrics.get('session_cwds')
+            if isinstance(scwds, dict):
+                live = remote_context.sanitize_cwd(scwds.get(sess))
+                if live:
+                    return live
+    cwd = remote_context.sanitize_cwd(eff_ctx.get('cwd'))
+    if cwd:
+        return cwd
+    if not eff_host or is_local_host(eff_host):
+        with suppress(Exception):
+            child_cwd = remote_context.sanitize_cwd(getattr(window, 'cwd_of_child', None))
+            if child_cwd:
+                return child_cwd
+    return None
+
+
 def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str]]:
     """Return `[(name, status), ...]` from local or remote `zmx list`."""
     return _ws_state.list_remote_sessions(host, timeout=timeout)

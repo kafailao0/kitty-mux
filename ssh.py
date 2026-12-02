@@ -560,6 +560,9 @@ def _resolve_local_ctl_sock(host: str) -> tuple[str, str]:
     return ('', '')
 
 
+REPLAY_PRESERVE_KEYS: tuple[str, ...] = ('pin_icon', 'tab_name')
+
+
 def _build_ssh_cmd(
     ssh_bin: str,
     host: str,
@@ -718,11 +721,15 @@ def _build_ssh_cmd(
     # Replay durable server-side pane vars (pin_badge, tab_badge, notify_priority, etc.) ONLY
     # when reattaching to an already-live zmx session. Fail closed on `zmx list --short` errors
     # (never delete pane-vars unless zmx list exits 0 and excludes the session), emit explicit
-    # empty clears for absent keys so removed badges don't stick, and terminate OSC 1337 with ST (P1-6).
+    # empty clears for absent dynamic alert/badge keys so removed badges don't stick, preserve
+    # manifest-backed identity vars (`pin_icon`, `tab_name`) across both attach & SSH reconnect
+    # when absent from pane-vars, and terminate OSC 1337 with ST (P1-6).
+    _preserve_lit = json.dumps(list(REPLAY_PRESERVE_KEYS), separators=(',', ':'))
     _pv_py = (
         'import base64,json,os,sys\n'
         'ok=("pin_icon","pin_badge","tab_badge","notify_priority","notify_suppress","tab_name")\n'
-        'p,reattach=sys.argv[1],sys.argv[2]=="1"\n'
+        f'preserve=set({_preserve_lit})\n'
+        'p=sys.argv[1]\n'
         'd={}\n'
         'if os.path.isfile(p):\n'
         ' try:\n'
@@ -734,7 +741,7 @@ def _build_ssh_cmd(
         'for k in ok:\n'
         ' v=d.get(k)\n'
         ' if isinstance(v,str) and v: out.append(f"{esc}]1337;SetUserVar={k}={base64.b64encode(v.encode()).decode()}{st}")\n'
-        ' elif reattach or k!="pin_icon": out.append(f"{esc}]1337;SetUserVar={k}={st}")\n'
+        ' elif k not in preserve: out.append(f"{esc}]1337;SetUserVar={k}={st}")\n'
         'sys.stdout.write("".join(out)); sys.stdout.flush()'
     )
     pane_vars_replay_snip = (
@@ -1268,7 +1275,7 @@ def _run_local_loop(
     except Exception:
         already_live = None
     _notify_kitty_attach()
-    _replay_local_pane_vars(eff_session, already_live, clear_missing=True, preserve_keys=('pin_icon',))
+    _replay_local_pane_vars(eff_session, already_live, clear_missing=True, preserve_keys=REPLAY_PRESERVE_KEYS)
     if exec_cmd or resurrect_cmd or prefill_cmd:
         if not already_live:
             if exec_cmd:

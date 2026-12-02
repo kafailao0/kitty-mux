@@ -331,12 +331,7 @@ def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window
     ws_meta = shpool_state.get_workspace_for_window(win) if win is not None else None
     host = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or 'local'
     sess = (ctx.get('session') or '').strip()
-    cwd = (ctx.get('cwd') or '').strip()
-    if not cwd and sess and host:
-        with suppress(Exception):
-            tmet = telemetry.get_host_telemetry(host)
-            if isinstance(tmet, dict) and isinstance(tmet.get('session_cwds'), dict):
-                cwd = (tmet['session_cwds'].get(sess) or '').strip()
+    cwd = (telemetry.resolve_window_cwd(win, ctx=ctx, host=host) or '').strip()
 
     cmd_tmpl = mux_config.resolve_link_picker_command(host)
     if not cmd_tmpl:
@@ -387,7 +382,7 @@ def handle_popup_shell(args: list[str], target_window_id: int, boss: Any, window
         boss.launch('--type=overlay', '--cwd=current')
         return
     host = ssh_util.validate_host(ctx['host'])
-    clean_cwd = manifest.sanitize_cwd(ctx['cwd'])
+    clean_cwd = manifest.sanitize_cwd(telemetry.resolve_window_cwd(window, ctx=ctx, host=host))
     launch_args = ['--type=overlay', common.PYTHON_BIN, common.SHPOOL_SSH_SCRIPT, '--auto']
     if clean_cwd:
         launch_args.append(f'--dir={clean_cwd}')

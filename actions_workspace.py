@@ -12,6 +12,7 @@ from . import mainthread
 from . import mux as shpool_mux
 from . import registry
 from . import state as shpool_state
+from . import telemetry
 
 
 def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -341,7 +342,7 @@ def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any
     )
     ctx = shpool_state.detect_remote_context(window)
     host = (ws_meta['host'] if ws_meta else None) or ctx['host']
-    cwd = ctx['cwd']
+    cwd = telemetry.resolve_window_cwd(window, ctx=ctx, host=host)
 
     if action == 'new_tab':
         if ws_meta and os_wid_cur is not None:

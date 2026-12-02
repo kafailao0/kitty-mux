@@ -906,7 +906,8 @@ class TestSshReplayKmuxCtlAndMux(unittest.TestCase):
             self.assertTrue(os.path.isfile(pv_file))
             self.assertEqual(r1.stdout, '')
 
-            # Case 2: zmx list exits 0 with session present -> ST terminator, saved key + empty clears!
+            # Case 2: zmx list exits 0 with session present -> ST terminator, saved key + empty clears
+            # for dynamic alert/badge vars while preserving pin_icon & tab_name across SSH reconnect!
             _write_fake_zmx('if [ "$1" = "list" ]; then echo "kmux_r2_p1"; exit 0; fi; exit 0')
             r2 = subprocess.run(['/bin/sh', '-c', test_script], env=base_env, capture_output=True, text=True, check=False)
             self.assertEqual(r2.returncode, 0)
@@ -915,13 +916,63 @@ class TestSshReplayKmuxCtlAndMux(unittest.TestCase):
             self.assertIn(f'\x1b]1337;SetUserVar=pin_badge={b64_7}\x1b\\', r2.stdout)
             self.assertIn('\x1b]1337;SetUserVar=tab_badge=\x1b\\', r2.stdout)
             self.assertIn('\x1b]1337;SetUserVar=notify_suppress=\x1b\\', r2.stdout)
-            self.assertIn('\x1b]1337;SetUserVar=pin_icon=\x1b\\', r2.stdout)
+            self.assertIn('\x1b]1337;SetUserVar=notify_priority=\x1b\\', r2.stdout)
+            self.assertNotIn('\x1b]1337;SetUserVar=pin_icon=\x1b\\', r2.stdout)
+            self.assertNotIn('\x1b]1337;SetUserVar=tab_name=\x1b\\', r2.stdout)
+
+            # Case 2b: when pin_icon & tab_name ARE present in pane-vars, reconnect still replays them
+            with open(pv_file, 'w', encoding='utf-8') as f:
+                json.dump({'pin_icon': '\U000f01ee', 'tab_name': 'mail', 'pin_badge': '7'}, f)
+            r2b = subprocess.run(['/bin/sh', '-c', test_script], env=base_env, capture_output=True, text=True, check=False)
+            self.assertEqual(r2b.returncode, 0)
+            b64_pin = base64.b64encode('\U000f01ee'.encode('utf-8')).decode('ascii')
+            b64_name = base64.b64encode(b'mail').decode('ascii')
+            self.assertIn(f'\x1b]1337;SetUserVar=pin_icon={b64_pin}\x1b\\', r2b.stdout)
+            self.assertIn(f'\x1b]1337;SetUserVar=tab_name={b64_name}\x1b\\', r2b.stdout)
+            self.assertIn(f'\x1b]1337;SetUserVar=pin_badge={b64_7}\x1b\\', r2b.stdout)
 
             # Case 3: zmx list exits 0 WITHOUT session -> prunes stale file!
             _write_fake_zmx('if [ "$1" = "list" ]; then echo "other_sess"; exit 0; fi; exit 0')
             r3 = subprocess.run(['/bin/sh', '-c', test_script], env=base_env, capture_output=True, text=True, check=False)
             self.assertEqual(r3.returncode, 0)
             self.assertFalse(os.path.isfile(pv_file))
+
+    def test_resolve_window_cwd_and_watcher_sync_eliminate_stale_remote_cwd(self) -> None:
+        w = _FakeWin(
+            73,
+            user_vars={'remote_cwd': '/srv/src/dev1/repo', 'shpool_session': 'kmux_ws1_p24'},
+        )
+        fake_ctx = {'host': 'devbox', 'session': 'kmux_ws1_p24', 'cwd': '/srv/src/dev1/repo'}
+        fake_metrics = {'ok': True, 'session_cwds': {'kmux_ws1_p24': '/srv/src/grad/repo'}}
+
+        with (
+            mock.patch.object(telemetry, 'detect_remote_context', return_value=fake_ctx),
+            mock.patch.object(telemetry, 'get_host_telemetry', return_value=fake_metrics),
+        ):
+            # Single canonical resolver prefers live /proc session_cwds over stale remote_cwd
+            self.assertEqual(telemetry.resolve_window_cwd(w), '/srv/src/grad/repo')
+
+            try:
+                from kitty_mux import watcher as mux_watcher
+            except ImportError:
+                mux_watcher = None
+            if mux_watcher is not None:
+                # Watcher syncs live session_cwds back into window.user_vars['remote_cwd']
+                boss = types.SimpleNamespace(all_windows=[w])
+                self.assertTrue(mux_watcher._sync_live_cwds_to_user_vars(boss))
+                self.assertEqual(w.user_vars['remote_cwd'], '/srv/src/grad/repo')
+                # Second tick with same CWD is a no-op (no unnecessary redraws)
+                self.assertFalse(mux_watcher._sync_live_cwds_to_user_vars(boss))
+            else:
+                w.user_vars['remote_cwd'] = '/srv/src/grad/repo'
+
+        # When telemetry later expires (e.g. SSH disconnect >45s), fallback reads synced grad CWD
+        synced_ctx = {'host': 'devbox', 'session': 'kmux_ws1_p24', 'cwd': w.user_vars['remote_cwd']}
+        with (
+            mock.patch.object(telemetry, 'detect_remote_context', return_value=synced_ctx),
+            mock.patch.object(telemetry, 'get_host_telemetry', return_value=None),
+        ):
+            self.assertEqual(telemetry.resolve_window_cwd(w), '/srv/src/grad/repo')
 
     def test_kmux_ctl_set_var_validation_and_shpool_session_fallback(self) -> None:
         # 1. _rpc_call forwards SHPOOL_SESSION as caller_session when ZMX_SESSION/KMUX_SESSION unset

@@ -41,6 +41,7 @@ from kitty_mux import panel_proto
 from kitty_mux import paths
 from kitty_mux import plugins as mux_plugins
 from kitty_mux import registry
+from kitty_mux import remote_context
 from kitty_mux import session_prefill as mux_session_prefill
 from kitty_mux import state as shpool_state
 from kitty_mux import telemetry
@@ -577,6 +578,39 @@ def _tick_step(label: str, fn: Any) -> Any:
         return None
 
 
+def _sync_live_cwds_to_user_vars(boss: Boss) -> bool:
+    """Sync live telemetry `session_cwds` back into each managed pane's `user_vars['remote_cwd']`.
+
+    Prevents stale `remote_cwd` drift after `cd <dir> && <app>` (where shell OSC 7 never fires)
+    so tab bar fallbacks, splits, new tabs, link-picker, and `kmux` popup all share one CWD truth.
+    """
+    changed = False
+    for window in list(getattr(boss, 'all_windows', ()) or ()):
+        if getattr(window, 'destroyed', False):
+            continue
+        ctx = telemetry.detect_remote_context(window)
+        sess = (ctx.get('session') or '').strip()
+        host = (ctx.get('host') or '').strip()
+        if not sess or not host:
+            continue
+        metrics = telemetry.get_host_telemetry(host)
+        if not isinstance(metrics, dict):
+            continue
+        scwds = metrics.get('session_cwds')
+        if not isinstance(scwds, dict):
+            continue
+        live_cwd = remote_context.sanitize_cwd(scwds.get(sess))
+        if not live_cwd:
+            continue
+        uv = getattr(window, 'user_vars', None)
+        if not isinstance(uv, dict):
+            continue
+        if uv.get('remote_cwd') != live_cwd:
+            uv['remote_cwd'] = live_cwd
+            changed = True
+    return changed
+
+
 def _periodic_tick(boss: Boss) -> None:
     """S-4: Per-step error isolation with log_error instead of one blanket suppress."""
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
@@ -601,6 +635,8 @@ def _periodic_tick(boss: Boss) -> None:
     if mux_config.feature_enabled('telemetry', True):
         _tick_step('register_poll_hosts', lambda: telemetry.register_poll_hosts(hosts))
         if _tick_step('sync_agent_states', lambda: _sync_local_agent_states(boss)):
+            dirty = True
+        if _tick_step('sync_live_cwds', lambda: _sync_live_cwds_to_user_vars(boss)):
             dirty = True
         ver = _tick_step('telemetry_version', telemetry.get_telemetry_version)
         if ver is not None and ver != _LAST_SEEN_TELEMETRY_VERSION:
