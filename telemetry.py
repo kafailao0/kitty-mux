@@ -90,42 +90,12 @@ def prune_tab_bar_overrides(active_tab_ids: set[int]) -> None:
             del _TAB_BAR_OVERRIDES[tid]
 
 
-def _auto_hide_patterns() -> tuple[str, ...]:
-    cfg = mux_config.load_config()
-    raw = ((cfg.get('statusbar') or {}).get('auto_hide_patterns') or ())
-    return tuple(str(p) for p in raw if p)
-
-
 def is_window_auto_hide_bar(window: Any) -> bool:
-    """Return True if this window explicitly opted into hide_tab_bar or matches configured patterns."""
+    """Return True if this window explicitly opted into `hide_tab_bar` (e.g. floating `os-panel` popups)."""
     if window is None or getattr(window, 'destroyed', False):
         return False
     uv = getattr(window, 'user_vars', None) or {}
-    if uv.get('hide_tab_bar') in ('1', 'true', 'yes'):
-        return True
-    patterns = _auto_hide_patterns()
-    if not patterns:
-        return False
-    child = getattr(window, 'child', None)
-    if child is None:
-        return False
-
-    def _matches(argv: list[str] | tuple[str, ...] | None) -> bool:
-        if not argv:
-            return False
-        for arg in argv:
-            s = str(arg)
-            for pat in patterns:
-                if pat in s:
-                    return True
-        return False
-
-    for proc in getattr(child, 'foreground_processes', None) or ():
-        if _matches(proc.get('cmdline')):
-            return True
-    if _matches(getattr(child, 'argv', None)):
-        return True
-    return False
+    return uv.get('hide_tab_bar') in ('1', 'true', 'yes')
 
 
 def should_hide_tab_bar_for_tab(tab: Any) -> bool:

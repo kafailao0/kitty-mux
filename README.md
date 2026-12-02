@@ -251,7 +251,7 @@ Keep machine-specific or work-specific config **completely outside** this git re
 See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all options:
 - `[features]`: toggle `workspaces`, `telemetry`, `session_prefill`, `open_url` individually.
 - `[statusbar.host_aliases]` & `[statusbar.host_colors]`: shorten long hostnames and pin Catppuccin accent colors per host.
-- `[statusbar]`: `home_dirs`, `path_workspace_patterns` (regex with 1 capture group), `auto_hide_patterns`, `agent_commands`.
+- `[statusbar]`: `home_dirs`, `path_workspace_patterns` (regex with 1 capture group), `agent_commands`.
 - `[session_prefill.resume_commands]`: bare commands rewritten on restore (e.g. `agy = "agy -c"`).
 - `[resurrect]`: `enabled`, `prefill_unlisted` (prefill non-allowlisted foreground commands at the prompt on post-reboot recovery), `commands` allowlist, and `[resurrect.overrides]` (exact name or `re:<pattern>` -> relaunch command).
 - `[link_picker]`: `fallback` (`"hints"` or `"none"`), `mode` (`"background"` or `"overlay"`), `[link_picker.hosts]` (exact host, alias, or glob -> command template with `{session}`, `{cwd}`, `{host}`), and `[link_picker.modes]` (per-host launch mode override — `"overlay"` launches directly in a single-hop Kitty `--type=overlay` pane with a PTY).

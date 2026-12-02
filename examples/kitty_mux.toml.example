@@ -14,9 +14,6 @@ home_dirs = []
 # Regex patterns (with 1 capture group) to shorten structured workspace paths
 # path_workspace_patterns = ["^/work/trees/([^/]+)(?:/.*)?$"]
 
-# Process argv substrings that automatically hide Kitty's bottom bar on that tab
-# auto_hide_patterns = ["my-fullscreen-tui"]
-
 # Local process basenames recognized as AI agents for idle badge detection
 agent_commands = ["agy", "antigravity-cli", "claude", "codex"]
 
