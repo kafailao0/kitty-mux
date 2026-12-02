@@ -634,10 +634,16 @@ def _op_focus(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]
     tm, t, w = found
     from kitty.fast_data_types import focus_os_window
     ow_id = getattr(tm, 'os_window_id', None)
+    unzoomed = telemetry.unzoom_tab_if_switching_pane(t, w)
     with suppress(Exception):
         tm.set_active_tab(t)
     with suppress(Exception):
         t.set_active_window(w)
+    if unzoomed and ow_id is not None:
+        sname = shpool_state.tab_session_name(t) or None
+        if sname:
+            with suppress(Exception):
+                ws_sync.schedule_save(boss, ow_id, session_name=sname)
     if ow_id is not None:
         with suppress(Exception):
             focus_os_window(ow_id)

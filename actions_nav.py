@@ -251,10 +251,12 @@ def handle_nav_or_swap(args: list[str], target_window_id: int, boss: Any, window
     if tab is None:
         return
     if action == 'nav':
-        cur_name = getattr(tab, '_current_layout_name', '') or getattr(
-            getattr(tab, 'current_layout', None), 'name', ''
-        )
-        if cur_name == 'stack':
+        cur_name = (
+            getattr(tab, '_current_layout_name', '')
+            or getattr(getattr(tab, 'current_layout', None), 'name', '')
+            or ''
+        ).strip().lower()
+        if cur_name == 'stack' or cur_name.startswith('stack:'):
             with suppress(Exception):
                 tab.goto_layout('splits')
         with suppress(Exception):
@@ -586,12 +588,18 @@ def _activate_matched_tab(
             shpool_state.record_session_active_tab(
                 target_ow, cur_key, getattr(cur_tab_on_tm, 'id', None)
             )
+    unzoomed = False
+    if target_win is not None:
+        unzoomed = telemetry.unzoom_tab_if_switching_pane(matched_tab, target_win)
     if cur_tab_on_tm is not matched_tab:
         with suppress(Exception):
             matched_tm.set_active_tab(matched_tab)
     if target_win is not None:
         with suppress(Exception):
             matched_tab.set_active_window(target_win)
+    if unzoomed and target_ow is not None and raw_target_sn:
+        with suppress(Exception):
+            ws_sync.schedule_save(boss, target_ow, session_name=raw_target_sn)
     if raw_target_sn and (target_key != '__local__' or not ws_snames):
         with suppress(Exception):
             from kitty.session import append_to_session_history

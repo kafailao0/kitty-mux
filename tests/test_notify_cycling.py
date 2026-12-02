@@ -85,6 +85,8 @@ class _FakeTab:
         self.title = title or name or f'tab-{tid}'
         self.created_in_session_name = session_name
         self.active_session_name = session_name
+        self._current_layout_name = 'splits'
+        self.layout_history: list[str] = []
         self._tm: Any = None
         for w in self.windows:
             w._tab = self
@@ -93,6 +95,10 @@ class _FakeTab:
 
     def tab_manager_ref(self) -> Any:
         return self._tm
+
+    def goto_layout(self, name: str) -> None:
+        self._current_layout_name = name
+        self.layout_history.append(name)
 
     def set_active_window(self, win: Any) -> None:
         if win in self.windows:
@@ -734,6 +740,92 @@ class TestBuildTabsSnapshot(_BaseNotifyTest):
 
         self.assertTrue(by_id[50]['has_alert'])
         self.assertEqual(by_id[50]['pin_badge'], 'now')
+
+
+class TestZoomUnzoomOnAlertJump(_BaseNotifyTest):
+    def test_next_alert_unzooms_stack_tab_when_jumping_from_another_tab_to_hidden_pane(self) -> None:
+        w_cur = _FakeWindow(1)
+        w_zoomed = _FakeWindow(2)
+        w_hidden_alert = _FakeWindow(3, needs_attention=True)
+
+        t_cur = _FakeTab(10, [w_cur], name='home')
+        t_zoomed = _FakeTab(20, [w_zoomed, w_hidden_alert], name='work')
+        t_zoomed._current_layout_name = 'stack'
+        t_zoomed.active_window = w_zoomed
+
+        # Record exact order: goto_layout('splits') must happen BEFORE set_active_window(w_hidden_alert)
+        events: list[tuple[str, Any]] = []
+        orig_goto = t_zoomed.goto_layout
+        orig_set_win = t_zoomed.set_active_window
+
+        def rec_goto(name: str) -> None:
+            events.append(('goto_layout', name))
+            orig_goto(name)
+
+        def rec_set_win(win: Any) -> None:
+            events.append(('set_active_window', win.id))
+            orig_set_win(win)
+
+        t_zoomed.goto_layout = rec_goto  # type: ignore[method-assign]
+        t_zoomed.set_active_window = rec_set_win  # type: ignore[method-assign]
+
+        tm = _FakeTabManager(1, [t_cur, t_zoomed], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(actions_nav.ctl_server, 'sync_servers_for_boss'):
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_cur.id, boss, w_cur, t_cur)
+
+        self.assertIs(tm.active_tab, t_zoomed)
+        self.assertIs(t_zoomed.active_window, w_hidden_alert)
+        self.assertEqual(t_zoomed._current_layout_name, 'splits')
+        self.assertEqual(events, [('goto_layout', 'splits'), ('set_active_window', w_hidden_alert.id)])
+
+    def test_next_alert_unzooms_stack_tab_when_jumping_within_same_zoomed_tab(self) -> None:
+        w_zoomed = _FakeWindow(10)
+        w_hidden_alert = _FakeWindow(11, needs_attention=True)
+        t_zoomed = _FakeTab(20, [w_zoomed, w_hidden_alert], name='work')
+        t_zoomed._current_layout_name = 'stack'
+        t_zoomed.active_window = w_zoomed
+
+        tm = _FakeTabManager(1, [t_zoomed], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(actions_nav.ctl_server, 'sync_servers_for_boss'):
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_zoomed.id, boss, w_zoomed, t_zoomed)
+
+        self.assertIs(t_zoomed.active_window, w_hidden_alert)
+        self.assertEqual(t_zoomed._current_layout_name, 'splits')
+        self.assertEqual(t_zoomed.layout_history, ['splits'])
+
+    def test_next_alert_preserves_zoom_when_alert_is_on_already_zoomed_pane(self) -> None:
+        w_cur = _FakeWindow(1)
+        w_zoomed_alert = _FakeWindow(2, needs_attention=True)
+        w_other = _FakeWindow(3)
+
+        t_cur = _FakeTab(10, [w_cur], name='home')
+        t_zoomed = _FakeTab(20, [w_zoomed_alert, w_other], name='work')
+        t_zoomed._current_layout_name = 'stack'
+        t_zoomed.active_window = w_zoomed_alert
+
+        tm = _FakeTabManager(1, [t_cur, t_zoomed], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(actions_nav.ctl_server, 'sync_servers_for_boss'):
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_cur.id, boss, w_cur, t_cur)
+
+        self.assertIs(tm.active_tab, t_zoomed)
+        self.assertIs(t_zoomed.active_window, w_zoomed_alert)
+        self.assertEqual(t_zoomed._current_layout_name, 'stack')
+        self.assertEqual(t_zoomed.layout_history, [])
 
 
 if __name__ == '__main__':
