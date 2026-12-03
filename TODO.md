@@ -23,7 +23,7 @@ Planned work and follow-ups for `kitty-mux`.
 
 ## UX & Workflow Enhancements
 - [x] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` or `l`/`→` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session on collapse/`h`/`←`).
-- [ ] **Move a pane into any target tab**: Extend pane join (`Cmd+B <` / `>`) with a target-tab picker (within the current session or across same-host sessions) so a single pane can be moved directly into any tab without breaking its `zmx` PTY or losing workspace sync.
+- [x] **Move a pane into any target tab**: `Cmd+M t` opens the fuzzy target-tab picker (`move pane → tab:`, same host across sessions and OS windows with atomic remote `transfer_panes` + final-pane confirmation), `Cmd+M 1..9` joins directly into tab 1..9 of the current session, and `Cmd+M ,`/`.` replaces `Cmd+B <`/`>` for prev/next tab join.
 - [ ] **Configurable `Cmd+G` jump table (`[goto]` in `kitty_mux.toml`)**: Define `goto` key bindings declaratively in `kitty_mux.toml` (`icon`, `title_regex`, `label`, optional launch command / action) instead of repeating verbose `map --mode goto ...` lines in `kitty.conf`, auto-populating `hotkeys_panel.py`.
 
 ## Hygiene & Polish

@@ -42,8 +42,9 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - Zero-dependency Python CLI installed to `~/.local/bin/kmux-ctl` via `kmux <host> install-ctl` over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling remote scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
   - Zero-dependency Catppuccin Mocha overlay (`Cmd+Shift+C` / `Cmd+B [` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
-- **Pane move / join / break & one-shot prefix mode (`Cmd+B`)**:
-  - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), pane join/break (`<`, `>`, `!`), resize mode (`r`), popup shell (`p`), and link picker (`o`). `Cmd+M` opens modal `move_pane` mode.
+- **Pane move / join / break & one-shot prefix mode (`Cmd+M` / `Cmd+B`)**:
+  - `Cmd+M` opens modal `move_pane` mode: `h/j/k/l` (or `H/J/K/L`) moves the pane to an outer edge, `,`/`.` (or `<`/`>`) joins into the previous/next tab, `1`–`9` joins directly into tab 1..9 of the current session, `t` opens the fuzzy target-tab picker (`move pane → tab:`, same host across sessions/OS windows with atomic workspace sync), and `!` breaks a pane into its own tab.
+  - `Cmd+B` enters a one-shot Kitty keyboard mode (highlighting the workspace chip yellow + `󰌌 prefix` on the right tray) for splits (`h/j/k/l` and `H/J/K/L`), break pane (`!`), resize mode (`r`), popup shell (`p`), and link picker (`o`).
 - **Extensible Catppuccin Mocha bottom tab/status bar**:
   - Far-left OS / workspace pill with per-session color pool accents, multi-session dots (`•◦`), distro icons, and keyboard-mode indicator.
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).

@@ -9,6 +9,7 @@ from typing import Any
 from . import actions_common as common
 from . import mainthread
 from . import mux as shpool_mux
+from . import panel_proto
 from . import registry
 from . import state as shpool_state
 from . import ws_sync
@@ -410,6 +411,524 @@ def handle_move_workspace_os_window(args: list[str], target_window_id: int, boss
         common.notify(boss, target_window_id, 'Move Workspace', f'Could not move workspace {sname}')
 
 
+def _project_pane_into_dst_payload(
+    cur_dst_tm: Any,
+    cur_dst_ws: dict[str, Any],
+    dst_tab_id: int,
+    src_win: Any,
+    cur_src_ws: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Project `src_win` joined into `dst_tab_id` inside `cur_dst_ws`'s manifest BEFORE mutating Kitty."""
+    base_dst = shpool_mux.serialize_tab_manager_to_workspace(cur_dst_tm, cur_dst_ws, shpool_state)
+    if base_dst is None or not base_dst.get('tabs'):
+        return base_dst
+    one_tab = types.SimpleNamespace(
+        id=0,
+        title='',
+        name='',
+        created_in_session_name=cur_src_ws.get('session_name', ''),
+        active_window=src_win,
+        windows=[src_win],
+        current_layout=None,
+        _current_layout_name='splits',
+    )
+    one_tm = types.SimpleNamespace(tabs=[one_tab], active_tab=one_tab)
+    src_only = shpool_mux.serialize_tab_manager_to_workspace(one_tm, cur_src_ws, shpool_state)
+    if src_only is None or not src_only.get('tabs') or not src_only['tabs'][0].get('panes'):
+        return base_dst
+
+    dst_sn = (cur_dst_ws.get('session_name') or '').strip() or shpool_state.make_kitty_session_name(
+        cur_dst_ws['host'], cur_dst_ws['ws_id']
+    )
+    dst_host = cur_dst_ws['host']
+    dst_ws_id = cur_dst_ws['ws_id']
+    dst_tab_obj = next(
+        (t for t in getattr(cur_dst_tm, 'tabs', ()) if getattr(t, 'id', None) == dst_tab_id),
+        None,
+    )
+    dst_tab_sessions = {
+        ((registry.resolve_pane_identity(w) or {}).get('session') or '').strip()
+        for w in getattr(dst_tab_obj, 'windows', ())
+        if not getattr(w, 'destroyed', False) and not registry.is_placeholder_window(w)
+    }
+    dst_tab_sessions.discard('')
+
+    target_idx: int | None = None
+    if dst_tab_sessions:
+        for idx, t_entry in enumerate(base_dst['tabs']):
+            entry_sessions = {
+                (p.get('shpool_session') or p.get('session') or '').strip()
+                for p in (t_entry.get('panes') or [])
+            }
+            if entry_sessions & dst_tab_sessions:
+                target_idx = idx
+                break
+    if target_idx is None:
+        dst_tabs_serialized = [
+            t for t in getattr(cur_dst_tm, 'tabs', ())
+            if shpool_mux._tab_belongs_to_session(t, dst_sn, dst_host, dst_ws_id, shpool_state)
+            and any(
+                not getattr(w, 'destroyed', False) and not registry.is_placeholder_window(w)
+                for w in getattr(t, 'windows', ())
+            )
+        ]
+        for idx, t in enumerate(dst_tabs_serialized):
+            if getattr(t, 'id', None) == dst_tab_id:
+                target_idx = idx
+                break
+    if target_idx is None or target_idx >= len(base_dst['tabs']):
+        return base_dst
+
+    out = dict(base_dst)
+    out_tabs = [dict(t) for t in base_dst['tabs']]
+    t_entry = dict(out_tabs[target_idx])
+    panes = [dict(p) for p in (t_entry.get('panes') or [])]
+    max_pid = max((int(p.get('id') or 0) for p in panes), default=0)
+    moved_pane = dict(src_only['tabs'][0]['panes'][0])
+    moved_pane['id'] = max_pid + 1
+    panes.append(moved_pane)
+    t_entry['panes'] = panes
+    t_entry['active_pane_id'] = moved_pane['id']
+    cur_ln = str(t_entry.get('layout_name') or '')
+    t_entry['layout_name'] = cur_ln if cur_ln.startswith('splits') else 'splits:split_axis=vertical'
+    t_entry['layout_state'] = {}
+    out_tabs[target_idx] = t_entry
+    out['tabs'] = out_tabs
+    out['active_tab_idx'] = target_idx
+    return out
+
+
+def _apply_local_pane_to_tab_move(
+    boss: Any,
+    *,
+    src_ow: int,
+    dst_ow: int,
+    src_win_id: int,
+    dst_tab_id: int,
+    cur_src_key: str,
+    dst_key: str,
+    is_final_pane_of_ws: bool,
+    cur_src_ws: dict[str, Any] | None,
+    cur_dst_ws: dict[str, Any] | None,
+) -> bool:
+    """Apply Kitty `_move_window_to` + registry rekey on the main thread."""
+    cur_src_tm = boss.os_window_map.get(src_ow)
+    cur_dst_tm = boss.os_window_map.get(dst_ow)
+    if cur_src_tm is None or cur_dst_tm is None:
+        return False
+    src_win = boss.window_id_map.get(src_win_id)
+    if src_win is None or getattr(src_win, 'destroyed', False):
+        return False
+    dst_tab = next((t for t in getattr(cur_dst_tm, 'tabs', ()) if getattr(t, 'id', None) == dst_tab_id), None)
+    if dst_tab is None:
+        return False
+    src_tab = src_win.tabref() if hasattr(src_win, 'tabref') else None
+    if src_tab is dst_tab:
+        return False
+
+    cur_dst_ws_set = _os_win_ws_set(dst_ow)
+    eff_dst_sn = (
+        cur_dst_ws['session_name']
+        if cur_dst_ws is not None
+        else _adopt_local_session_name(cur_dst_tm, cur_dst_ws_set)
+    )
+    same_session = (dst_ow == src_ow and dst_key == cur_src_key)
+
+    with suppress(Exception):
+        dst_tab.goto_layout('splits')
+    boss._move_window_to(window=src_win, target_tab_id=dst_tab.id, target_os_window_id=dst_ow)
+
+    if same_session:
+        if eff_dst_sn and (getattr(src_win, 'created_in_session_name', None) or '') != eff_dst_sn:
+            with suppress(Exception):
+                src_win.created_in_session_name = eff_dst_sn
+    else:
+        registry.transfer_panes_workspace(
+            [src_win],
+            dst_host=(cur_dst_ws['host'] if cur_dst_ws is not None else ''),
+            dst_ws_id=(cur_dst_ws['ws_id'] if cur_dst_ws is not None else ''),
+            dst_ws_name=((cur_dst_ws.get('ws_name') or cur_dst_ws['ws_id']) if cur_dst_ws is not None else ''),
+            dst_session_name=eff_dst_sn,
+            tab=None,
+        )
+        if is_final_pane_of_ws and cur_src_ws is not None:
+            ws_sync.clear_workspace(cur_src_ws['host'], cur_src_ws['ws_id'])
+            shpool_state.unregister_os_window_workspace(src_ow, cur_src_key)
+            ws_sync.save_desired_open_workspaces()
+
+    with suppress(Exception):
+        cur_dst_tm.set_active_tab(dst_tab)
+    if not getattr(src_win, 'destroyed', False):
+        with suppress(Exception):
+            boss.set_active_window(src_win)
+    if not same_session and eff_dst_sn and dst_key != registry.LOCAL_SESSION_KEY:
+        with suppress(Exception):
+            from kitty.session import append_to_session_history
+            append_to_session_history(eff_dst_sn)
+    if dst_ow != src_ow:
+        common.focus_os_window_safe(dst_ow)
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        cur_src_tm.mark_tab_bar_dirty()
+    if cur_dst_tm is not cur_src_tm:
+        with suppress(Exception):
+            cur_dst_tm.mark_tab_bar_dirty()
+    return True
+
+
+def _join_pane_into_target_tab(
+    boss: Any,
+    target_window_id: int,
+    src_win: Any,
+    dst_ow: int,
+    dst_tab_id: int,
+) -> None:
+    """Move `src_win` into `(dst_ow, dst_tab_id)` with same-host guard and atomic cross-ws transfer."""
+    if src_win is None or getattr(src_win, 'destroyed', False):
+        return
+    if registry.is_placeholder_window(src_win):
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move a taken-over/placeholder pane')
+        return
+    src_tab = src_win.tabref() if hasattr(src_win, 'tabref') else None
+    if src_tab is None:
+        return
+    src_ow = shpool_state.os_window_id_for_window(src_win) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    if src_ow is None:
+        return
+    src_tm = boss.os_window_map.get(src_ow)
+    dst_tm = boss.os_window_map.get(dst_ow)
+    if src_tm is None or dst_tm is None:
+        return
+    dst_tab = next((t for t in getattr(dst_tm, 'tabs', ()) if getattr(t, 'id', None) == dst_tab_id), None)
+    if dst_tab is None:
+        common.notify(boss, target_window_id, 'Move Pane', 'Destination tab is no longer open')
+        return
+    if dst_tab is src_tab:
+        common.notify(boss, target_window_id, 'Move Pane', 'Pane is already in that tab')
+        return
+    dst_live = [w for w in getattr(dst_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if not dst_live or any(registry.is_placeholder_window(w) for w in dst_live):
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move pane into a taken-over/placeholder tab')
+        return
+
+    src_ws_set = _os_win_ws_set(src_ow)
+    dst_ws_set = _os_win_ws_set(dst_ow)
+    src_key = registry.canonical_session_key(shpool_state.tab_session_name(src_tab), src_ws_set)
+    dst_key = registry.canonical_session_key(shpool_state.tab_session_name(dst_tab), dst_ws_set)
+    src_ws = shpool_state.get_os_window_workspace(src_ow, src_key) if src_key != registry.LOCAL_SESSION_KEY else None
+    dst_ws = shpool_state.get_os_window_workspace(dst_ow, dst_key) if dst_key != registry.LOCAL_SESSION_KEY else None
+    if (src_ws is not None and src_ws.get('detached')) or (dst_ws is not None and dst_ws.get('detached')):
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move pane across a detached/taken-over workspace')
+        return
+
+    src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
+    dst_host = (dst_ws.get('host') if dst_ws else 'local') or 'local'
+    if src_host != dst_host:
+        common.notify(boss, target_window_id, 'Move Pane', f'Cannot move pane across hosts ({src_host} → {dst_host})')
+        return
+    pane_ident = registry.resolve_pane_identity(src_win) or {}
+    pane_host = (pane_ident.get('host') or 'local').strip() or 'local'
+    pane_sess = (pane_ident.get('session') or '').strip()
+    if dst_ws is not None or src_ws is not None:
+        if pane_host != dst_host:
+            common.notify(boss, target_window_id, 'Move Pane', f'Cannot move pane across hosts ({pane_host} → {dst_host})')
+            return
+    if dst_ws is not None and not pane_sess:
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move an unmanaged local pane into a workspace')
+        return
+
+    src_win_id = getattr(src_win, 'id', None)
+    if src_win_id is None:
+        return
+
+    # Fast path: same session/workspace in the same OS window
+    if dst_ow == src_ow and dst_key == src_key:
+        if src_ws is not None:
+            shpool_state.set_os_window_detaching(src_ow, True, session_name=src_key)
+        try:
+            _apply_local_pane_to_tab_move(
+                boss,
+                src_ow=src_ow,
+                dst_ow=dst_ow,
+                src_win_id=src_win_id,
+                dst_tab_id=dst_tab_id,
+                cur_src_key=src_key,
+                dst_key=dst_key,
+                is_final_pane_of_ws=False,
+                cur_src_ws=src_ws,
+                cur_dst_ws=dst_ws,
+            )
+        finally:
+            if src_ws is not None:
+                shpool_state.set_os_window_detaching(src_ow, False, session_name=src_key)
+        if src_ws is not None:
+            ws_sync.schedule_save(boss, src_ow, session_name=src_key)
+        return
+
+    if dst_ws is not None and src_ws is not None and dst_ws['ws_id'] == src_ws['ws_id']:
+        return
+
+    src_tabs = [
+        t for t in getattr(src_tm, 'tabs', ())
+        if registry.canonical_session_key(shpool_state.tab_session_name(t), src_ws_set) == src_key
+    ]
+    live_src_tab_wins = [w for w in getattr(src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    is_final_initial = (src_ws is not None) and (len(src_tabs) <= 1) and (len(live_src_tab_wins) <= 1)
+
+    def _execute_pane_move() -> None:
+        cur_src_tm = boss.os_window_map.get(src_ow)
+        cur_dst_tm = boss.os_window_map.get(dst_ow)
+        if cur_src_tm is None or cur_dst_tm is None:
+            return
+        cur_src_win = boss.window_id_map.get(src_win_id)
+        if cur_src_win is None or getattr(cur_src_win, 'destroyed', False) or registry.is_placeholder_window(cur_src_win):
+            return
+        cur_src_tab = cur_src_win.tabref() if hasattr(cur_src_win, 'tabref') else None
+        cur_dst_tab = next((t for t in getattr(cur_dst_tm, 'tabs', ()) if getattr(t, 'id', None) == dst_tab_id), None)
+        if cur_src_tab is None or cur_dst_tab is None or cur_src_tab is cur_dst_tab:
+            return
+        cur_src_ws_set = _os_win_ws_set(src_ow)
+        cur_dst_ws_set = _os_win_ws_set(dst_ow)
+        cur_src_key = registry.canonical_session_key(shpool_state.tab_session_name(cur_src_tab), cur_src_ws_set)
+        cur_dst_key = registry.canonical_session_key(shpool_state.tab_session_name(cur_dst_tab), cur_dst_ws_set)
+        cur_src_ws = shpool_state.get_os_window_workspace(src_ow, cur_src_key) if cur_src_key != registry.LOCAL_SESSION_KEY else None
+        cur_dst_ws = shpool_state.get_os_window_workspace(dst_ow, cur_dst_key) if cur_dst_key != registry.LOCAL_SESSION_KEY else None
+        if (cur_src_ws is not None and cur_src_ws.get('detached')) or (cur_dst_ws is not None and cur_dst_ws.get('detached')):
+            common.notify(boss, target_window_id, 'Move Pane', 'Workspace became detached; move cancelled')
+            return
+        cur_src_host = (cur_src_ws.get('host') if cur_src_ws else 'local') or 'local'
+        cur_dst_host = (cur_dst_ws.get('host') if cur_dst_ws else 'local') or 'local'
+        if cur_src_host != cur_dst_host:
+            common.notify(boss, target_window_id, 'Move Pane', f'Cannot move pane across hosts ({cur_src_host} → {cur_dst_host})')
+            return
+
+        cur_src_tabs = [
+            t for t in getattr(cur_src_tm, 'tabs', ())
+            if registry.canonical_session_key(shpool_state.tab_session_name(t), cur_src_ws_set) == cur_src_key
+        ]
+        cur_live_tab_wins = [w for w in getattr(cur_src_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+        is_final_pane = (cur_src_ws is not None) and (len(cur_src_tabs) <= 1) and (len(cur_live_tab_wins) <= 1)
+        cur_sess = ((registry.resolve_pane_identity(cur_src_win) or {}).get('session') or '').strip()
+
+        if cur_src_ws is not None and cur_sess:
+            t_host = cur_src_ws['host']
+            t_src_id = cur_src_ws['ws_id']
+            t_dst_id = cur_dst_ws['ws_id'] if cur_dst_ws is not None else ''
+            t_cid = cur_src_ws['client_id']
+            projected_dst = (
+                _project_pane_into_dst_payload(cur_dst_tm, cur_dst_ws, dst_tab_id, cur_src_win, cur_src_ws)
+                if cur_dst_ws is not None
+                else None
+            )
+            shpool_state.set_os_window_detaching(src_ow, True, session_name=cur_src_key)
+            if cur_dst_ws is not None:
+                shpool_state.set_os_window_detaching(dst_ow, True, session_name=cur_dst_key)
+
+            def _on_pane_transfer_done(res: Any, exc: BaseException | None) -> None:
+                try:
+                    ok_tr = exc is None and isinstance(res, tuple) and bool(res[0])
+                    if not ok_tr:
+                        err_msg = str(exc) if exc is not None else (str(res[2]) if isinstance(res, tuple) and len(res) > 2 else 'transfer failed')
+                        common.notify(boss, target_window_id, f'Transfer failed ({t_host})', err_msg)
+                        return
+                    data = res[1] if isinstance(res[1], dict) else {}
+                    applied = _apply_local_pane_to_tab_move(
+                        boss,
+                        src_ow=src_ow,
+                        dst_ow=dst_ow,
+                        src_win_id=src_win_id,
+                        dst_tab_id=dst_tab_id,
+                        cur_src_key=cur_src_key,
+                        dst_key=cur_dst_key,
+                        is_final_pane_of_ws=is_final_pane,
+                        cur_src_ws=cur_src_ws,
+                        cur_dst_ws=cur_dst_ws,
+                    )
+                    if not applied:
+                        return
+                    ws_sync.reset_saved_sig(t_host, t_src_id)
+                    if t_dst_id:
+                        ws_sync.reset_saved_sig(t_host, t_dst_id)
+                    if not is_final_pane:
+                        if isinstance(data.get('src_rev'), int):
+                            registry.update_workspace_rev(src_ow, data['src_rev'], session_name=cur_src_key)
+                        ws_sync.schedule_save(boss, src_ow, session_name=cur_src_key)
+                    if cur_dst_ws is not None:
+                        if isinstance(data.get('dst_rev'), int):
+                            registry.update_workspace_rev(dst_ow, data['dst_rev'], session_name=cur_dst_key)
+                        ws_sync.schedule_save(boss, dst_ow, session_name=cur_dst_key)
+                finally:
+                    if cur_dst_ws is not None:
+                        shpool_state.set_os_window_detaching(dst_ow, False, session_name=cur_dst_key)
+                    if not is_final_pane or shpool_state.get_os_window_workspace(src_ow, cur_src_key) is not None:
+                        shpool_state.set_os_window_detaching(src_ow, False, session_name=cur_src_key)
+
+            mainthread.run_async(
+                lambda: shpool_mux.transfer_panes(
+                    t_host, t_src_id, t_dst_id, [cur_sess], t_cid, dst_payload=projected_dst
+                ),
+                _on_pane_transfer_done,
+                name=f'kitty-mux-pane-transfer-{t_src_id}',
+            )
+            return
+
+        # Non-remote-transfer path (e.g. unmanaged local pane across OS windows)
+        if cur_src_ws is not None:
+            shpool_state.set_os_window_detaching(src_ow, True, session_name=cur_src_key)
+        if cur_dst_ws is not None:
+            shpool_state.set_os_window_detaching(dst_ow, True, session_name=cur_dst_key)
+        try:
+            applied = _apply_local_pane_to_tab_move(
+                boss,
+                src_ow=src_ow,
+                dst_ow=dst_ow,
+                src_win_id=src_win_id,
+                dst_tab_id=dst_tab_id,
+                cur_src_key=cur_src_key,
+                dst_key=cur_dst_key,
+                is_final_pane_of_ws=is_final_pane,
+                cur_src_ws=cur_src_ws,
+                cur_dst_ws=cur_dst_ws,
+            )
+        finally:
+            if cur_dst_ws is not None:
+                shpool_state.set_os_window_detaching(dst_ow, False, session_name=cur_dst_key)
+            if cur_src_ws is not None and shpool_state.get_os_window_workspace(src_ow, cur_src_key) is not None:
+                shpool_state.set_os_window_detaching(src_ow, False, session_name=cur_src_key)
+        if not applied:
+            return
+        if is_final_pane and cur_src_ws is not None:
+            e_host, e_src_id, e_cid = cur_src_ws['host'], cur_src_ws['ws_id'], cur_src_ws['client_id']
+            mainthread.run_async(
+                lambda: shpool_mux.delete_workspace_if_owner(e_host, e_src_id, e_cid),
+                lambda _r, _e: None,
+                name=f'kitty-mux-del-empty-{e_src_id}',
+            )
+        if cur_dst_ws is not None:
+            ws_sync.schedule_save(boss, dst_ow, session_name=cur_dst_key)
+
+    if is_final_initial and src_ws is not None:
+        ws_label = src_ws.get('ws_name') or src_ws['ws_id']
+        dst_label = (dst_ws.get('ws_name') or dst_ws['ws_id']) if dst_ws else 'local'
+        boss.confirm(
+            f"Move final pane to '{dst_label}' and DELETE empty workspace '{ws_label}' on {src_host}?",
+            lambda confirmed: _execute_pane_move() if confirmed else None,
+            window=src_win,
+            title='Move Final Pane',
+        )
+        return
+    _execute_pane_move()
+
+
+def handle_join_pane_to_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Kitten action `join_pane_to_tab <src_window_id> <dst_os_wid> <dst_tab_id>`."""
+    if len(args) < 5:
+        return
+    raw_src_wid, raw_dst_ow, raw_dst_tid = args[2].strip(), args[3].strip(), args[4].strip()
+    if not (raw_src_wid.isdigit() and raw_dst_ow.isdigit() and raw_dst_tid.isdigit()):
+        return
+    src_win = boss.window_id_map.get(int(raw_src_wid)) or window
+    _join_pane_into_target_tab(boss, target_window_id, src_win, int(raw_dst_ow), int(raw_dst_tid))
+
+
+def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Open the instant floating fuzzy tab finder pre-filtered to eligible same-host target tabs."""
+    if window is None or getattr(window, 'destroyed', False):
+        return
+    if registry.is_placeholder_window(window):
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move a taken-over/placeholder pane')
+        return
+    src_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
+    if src_tab is None:
+        return
+    src_ow = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    if src_ow is None:
+        return
+    src_ws_set = _os_win_ws_set(src_ow)
+    src_key = registry.canonical_session_key(shpool_state.tab_session_name(src_tab), src_ws_set)
+    src_ws = shpool_state.get_os_window_workspace(src_ow, src_key) if src_key != registry.LOCAL_SESSION_KEY else None
+    if src_ws is not None and src_ws.get('detached'):
+        common.notify(boss, target_window_id, 'Move Pane', 'Cannot move a pane out of a detached workspace')
+        return
+    src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
+    pane_ident = registry.resolve_pane_identity(window) or {}
+    pane_host = (pane_ident.get('host') or 'local').strip() or 'local'
+    pane_sess = (pane_ident.get('session') or '').strip()
+
+    from . import actions_nav
+    all_tabs = actions_nav._build_tabs_snapshot(boss, src_ow)
+
+    # Order: (0) current session tabs first, (1) other same-host sessions in current OS window,
+    # (2) same-host sessions in other OS windows.
+    src_tab_id = getattr(src_tab, 'id', None)
+    cur_sess_tabs: list[dict[str, Any]] = []
+    same_win_other_tabs: list[dict[str, Any]] = []
+    other_win_tabs: list[dict[str, Any]] = []
+    src_label = ''
+
+    cur_tm = boss.os_window_map.get(src_ow)
+    all_vis_cur = list(getattr(cur_tm, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(cur_tm, 'tabs', ())) if cur_tm else []
+    cur_sess_pos_by_tid: dict[int, int] = {}
+    pos_i = 0
+    for vt in all_vis_cur:
+        if registry.canonical_session_key(shpool_state.tab_session_name(vt), src_ws_set) == src_key:
+            pos_i += 1
+            vt_id = getattr(vt, 'id', None)
+            if vt_id is not None:
+                cur_sess_pos_by_tid[int(vt_id)] = pos_i
+
+    for entry in all_tabs:
+        e_tid = entry.get('tab_id')
+        if e_tid == src_tab_id:
+            src_label = str(entry.get('label') or entry.get('title') or '').strip()
+            continue
+        e_ow = int(entry.get('os_wid') or 0)
+        e_sn = str(entry.get('session_name') or registry.LOCAL_SESSION_KEY)
+        cand_ws = shpool_state.get_os_window_workspace(e_ow, e_sn) if e_sn != registry.LOCAL_SESSION_KEY else None
+        if cand_ws is not None and cand_ws.get('detached'):
+            continue
+        cand_host = (cand_ws.get('host') if cand_ws else 'local') or 'local'
+        if cand_host != src_host:
+            continue
+        if cand_ws is not None and not pane_sess:
+            continue
+        if (cand_ws is not None or src_ws is not None) and pane_host != cand_host:
+            continue
+        row = dict(entry)
+        if e_ow == src_ow and e_sn == src_key:
+            row['same_session'] = True
+            if e_tid is not None and int(e_tid) in cur_sess_pos_by_tid:
+                row['tab_pos'] = cur_sess_pos_by_tid[int(e_tid)]
+            cur_sess_tabs.append(row)
+        elif e_ow == src_ow:
+            same_win_other_tabs.append(row)
+        else:
+            other_win_tabs.append(row)
+
+    eligible = cur_sess_tabs + same_win_other_tabs + other_win_tabs
+    if not eligible:
+        common.notify(boss, target_window_id, 'Move Pane', f'No other {src_host} tabs available to join')
+        return
+    for seq, row in enumerate(eligible, start=1):
+        row['seq'] = seq
+
+    cfg_dir = ''
+    with suppress(Exception):
+        from kitty.constants import config_dir
+        cfg_dir = config_dir
+    clean_lbl = (src_label or (getattr(window, 'title', '') or '').strip() or 'pane').replace('\n', ' ')[:32]
+    panel_proto.open_sp_panel(
+        boss,
+        window,
+        panel_mode='join_pane',
+        tabs_snapshot=eligible,
+        join_src_wid=int(window.id),
+        join_src_label=clean_lbl,
+        config_dir=cfg_dir,
+    )
+
+
 def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     action = args[1]
     if window is None or tab is None:
@@ -463,9 +982,8 @@ def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, wind
         _schedule_ws_save()
         return
 
-    # join_pane <prev|next>
+    # join_pane <prev|next|1..9>
     direction = (args[2] if len(args) > 2 else 'prev').strip().lower()
-    delta = 1 if direction in ('next', 'right', '+1', '>') else -1
     ws_set_j = _os_win_ws_set(os_wid_cur)
     cur_tab_key = registry.canonical_session_key(shpool_state.tab_session_name(tab), ws_set_j)
     all_vis = list(getattr(tm_cur, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(tm_cur, 'tabs', ()))
@@ -473,13 +991,24 @@ def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, wind
     if len(visible_tabs) <= 1:
         common.notify(boss, target_window_id, 'Join Pane', 'Only 1 tab in current session')
         return
-    try:
-        cur_idx = visible_tabs.index(tab)
-    except ValueError:
-        return
-    target_tab = visible_tabs[(cur_idx + delta) % len(visible_tabs)]
-    if target_tab is tab:
-        return
+    if direction.isdigit():
+        want_num = int(direction)
+        if want_num < 1 or want_num > len(visible_tabs):
+            common.notify(boss, target_window_id, 'Join Pane', f'No tab {want_num} in current session (only {len(visible_tabs)})')
+            return
+        target_tab = visible_tabs[want_num - 1]
+        if target_tab is tab:
+            common.notify(boss, target_window_id, 'Join Pane', f'Pane is already in tab {want_num}')
+            return
+    else:
+        delta = 1 if direction in ('next', 'right', '+1', '>', '.') else -1
+        try:
+            cur_idx = visible_tabs.index(tab)
+        except ValueError:
+            return
+        target_tab = visible_tabs[(cur_idx + delta) % len(visible_tabs)]
+        if target_tab is tab:
+            return
     if ws_meta and os_wid_cur is not None:
         shpool_state.set_os_window_detaching(os_wid_cur, True, session_name=sname or None)
     try:
@@ -506,4 +1035,6 @@ HANDLERS: dict[str, Any] = {
     'move_pane_edge': handle_pane_geometry,
     'break_pane': handle_pane_geometry,
     'join_pane': handle_pane_geometry,
+    'join_pane_pick': handle_join_pane_pick,
+    'join_pane_to_tab': handle_join_pane_to_tab,
 }

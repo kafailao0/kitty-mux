@@ -319,6 +319,10 @@ def move_tab_to_session_in_kitty(target_os_wid: int, target_session_name: str, t
     return _kitty_action(['move_tab_to_session', str(target_os_wid), target_session_name, str(tab_id)])
 
 
+def join_pane_to_tab_in_kitty(src_window_id: int, dst_os_wid: int, dst_tab_id: int) -> tuple[bool, str]:
+    return _kitty_action(['join_pane_to_tab', str(src_window_id), str(dst_os_wid), str(dst_tab_id)])
+
+
 def set_session_color_in_kitty(session_name: str, color: str) -> tuple[bool, str]:
     shpool_state.set_session_color(session_name, color)
     return _kitty_action(['set_session_color', session_name, color])
@@ -617,10 +621,45 @@ class _TuiController:
             st.tabs_query = ''
             st.tabs_idx = 0
             st.tabs_scroll = 0
+            st.tabs_action = 'jump'
+            st.join_src_wid = 0
+            st.join_src_label = ''
             st.mode = 'normal'
             st.input_buf = ''
             st.toast = ''
             st.view = 'tabs'
+
+    def _enter_tabs_mode_from_token(self, tok: str) -> bool:
+        """Load `__TABS__` or `__JOIN_PANE__:<src_wid>:<label>` snapshot into `tabs` view."""
+        if tok == '__TABS__':
+            action = 'jump'
+            src_wid = 0
+            src_label = ''
+        elif tok.startswith('__JOIN_PANE__:'):
+            action = 'join_pane'
+            rest = tok[len('__JOIN_PANE__:'):]
+            parts = rest.split(':', 1)
+            src_wid = int(parts[0]) if (parts and parts[0].isdigit()) else 0
+            src_label = parts[1].strip() if len(parts) > 1 else ''
+        else:
+            return False
+        tabs_snap = self.load_tabs_snapshot()
+        with self.st.lock:
+            self.st.action_gen += 1
+            self.st.tabs_items = tabs_snap
+            self.st.tabs_query = ''
+            self.st.tabs_idx = 0
+            self.st.tabs_scroll = 0
+            self.st.tabs_action = action
+            self.st.join_src_wid = src_wid
+            self.st.join_src_label = src_label
+            self.st.mode = 'normal'
+            self.st.input_buf = ''
+            self.st.busy_msg = ''
+            self.st.toast = ''
+            self.st.should_exit = False
+            self.st.view = 'tabs'
+        return True
 
     def _read_current_os_wid(self) -> int | None:
         if self.visible_flag and os.path.exists(self.visible_flag):
@@ -936,20 +975,7 @@ class _TuiController:
             with suppress(OSError):
                 with open(self.host_file, encoding='utf-8') as f:
                     new_host = f.read().strip()
-        if new_host == '__TABS__':
-            tabs_snap = self.load_tabs_snapshot()
-            with self.st.lock:
-                self.st.action_gen += 1
-                self.st.tabs_items = tabs_snap
-                self.st.tabs_query = ''
-                self.st.tabs_idx = 0
-                self.st.tabs_scroll = 0
-                self.st.mode = 'normal'
-                self.st.input_buf = ''
-                self.st.busy_msg = ''
-                self.st.toast = ''
-                self.st.should_exit = False
-                self.st.view = 'tabs'
+        if self._enter_tabs_mode_from_token(new_host):
             return
         hosts_fresh = discover_ssh_hosts()
         with self.st.lock:
@@ -1244,10 +1270,23 @@ class _TuiController:
                 st.tabs_query = q2[: sp + 1] if sp >= 0 else ''
                 st.tabs_idx, st.tabs_scroll = 0, 0
         elif ev == 'CTRL_S':
-            st.view = 'tree'
-            st.mode = 'normal'
-            self.refresh_tree(select_active=True)
-            self.start_remote_tree_sync()
+            if st.tabs_action != 'join_pane':
+                st.view = 'tree'
+                st.mode = 'normal'
+                self.refresh_tree(select_active=True)
+                self.start_remote_tree_sync()
+        elif ev.startswith('MOUSE_PRESS:'):
+            parts = ev.split(':')
+            if len(parts) == 4:
+                try:
+                    btn, col, row = int(parts[1]), int(parts[2]), int(parts[3])
+                except ValueError:
+                    btn, col, row = -1, 0, 0
+                if btn == 0 and row in st.ui_row_map and st.ui_row_cols[0] <= col <= st.ui_row_cols[1]:
+                    idx = st.ui_row_map[row]
+                    if 0 <= idx < len(t_rows):
+                        st.tabs_idx = idx
+                        return self._handle_tabs_event('ENTER')
         elif ev == 'ENTER':
             if t_rows and 0 <= st.tabs_idx < len(t_rows):
                 chosen = t_rows[st.tabs_idx]
@@ -1256,7 +1295,26 @@ class _TuiController:
                 tid = chosen.get('tab_id')
                 label = chosen.get('label') or chosen.get('title') or 'tab'
                 target_to = _KITTY_TO or os.environ.get('KMUX_KITTY_TO') or os.environ.get('SP_KITTY_TO', '')
-                if self.persistent and _direct_kitty_unix_sock(target_to):
+                if st.tabs_action == 'join_pane':
+                    src_wid = int(st.join_src_wid or 0)
+                    if not src_wid or tid is None:
+                        st.set_toast('Missing source pane or destination tab', 'err')
+                        return True
+                    if self.persistent and _direct_kitty_unix_sock(target_to):
+                        ok_jp, err_jp = join_pane_to_tab_in_kitty(src_wid, ow_id, int(tid))
+                        if ok_jp:
+                            if not self.dismiss_popup(opened=True):
+                                self.st.should_exit = True
+                                self.running = False
+                            return False
+                        st.set_toast(err_jp or f'Failed to join pane into {label}', 'err')
+                    else:
+                        self.start_action(
+                            f'Joining pane into {label}…',
+                            lambda sw=src_wid, ow=ow_id, ti=int(tid): join_pane_to_tab_in_kitty(sw, ow, ti),
+                            exit_on_ok=True,
+                        )
+                elif self.persistent and _direct_kitty_unix_sock(target_to):
                     ok_sw, err_sw = switch_session_in_kitty(ow_id, sname, tab_id=tid)
                     if ok_sw:
                         if not self.dismiss_popup(opened=True):
@@ -1861,14 +1919,8 @@ class _TuiController:
                     with suppress(OSError):
                         with open(self.host_file, encoding='utf-8') as f:
                             init_mode_tok = f.read().strip()
-                if init_mode_tok == '__TABS__':
-                    tabs_snap = self.load_tabs_snapshot()
-                    with self.st.lock:
-                        self.st.tabs_items = tabs_snap
-                        self.st.tabs_query = ''
-                        self.st.tabs_idx = 0
-                        self.st.tabs_scroll = 0
-                        self.st.view = 'tabs'
+                if self._enter_tabs_mode_from_token(init_mode_tok):
+                    pass
                 elif self.start_in_tree:
                     self.refresh_tree(select_active=True)
                     self.start_remote_tree_sync()

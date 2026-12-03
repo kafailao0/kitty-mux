@@ -722,17 +722,21 @@ def open_sp_panel(
     panel_mode: str = 'tree',
     pick_host: str = '',
     tabs_snapshot: list[dict[str, Any]] | None = None,
+    join_src_wid: int = 0,
+    join_src_label: str = '',
     config_dir: str = '',
 ) -> None:
     """Open, toggle, or switch mode on the single persistent kmux floating panel."""
     from . import registry
 
     is_tabs = panel_mode == 'tabs'
+    is_join_pane = panel_mode == 'join_pane'
+    is_tab_picker = is_tabs or is_join_pane
     registry_file = ''
     registry_token = ''
     with suppress(Exception):
-        # Tabs mode (Cmd+F) renders strictly from tabs_snapshot; skip synchronous registry disk flush.
-        if not is_tabs:
+        # Tab-picker modes (Cmd+F / Cmd+M t) render strictly from tabs_snapshot; skip synchronous registry disk flush.
+        if not is_tab_picker:
             registry.flush_registry_snapshot(force=True)
         registry_file = registry.get_registry_snapshot_path()
         registry_token = registry.get_session_token()
@@ -760,14 +764,19 @@ def open_sp_panel(
             _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
             panel_pid = None
 
-        panel_cols = TAB_FINDER_COLUMNS if is_tabs else SP_PANEL_COLUMNS
-        panel_lines = TAB_FINDER_LINES if is_tabs else SP_PANEL_LINES
+        panel_cols = TAB_FINDER_COLUMNS if is_tab_picker else SP_PANEL_COLUMNS
+        panel_lines = TAB_FINDER_LINES if is_tab_picker else SP_PANEL_LINES
         os_wid, placement = compute_centered_panel_placement(boss, panel_cols, panel_lines, window=window)
         os_wid_str = str(os_wid or '')
-        vis_token = f'{os_wid_str}:tabs' if is_tabs else os_wid_str
+        vis_token = f'{os_wid_str}:join_pane' if is_join_pane else (f'{os_wid_str}:tabs' if is_tabs else os_wid_str)
 
         def _write_panel_payload() -> None:
-            if is_tabs:
+            if is_join_pane:
+                json_store.atomic_write_json(tabs_file, tabs_snapshot or [])
+                with suppress(OSError):
+                    with open(host_file, 'w', encoding='utf-8') as f:
+                        f.write(f'__JOIN_PANE__:{int(join_src_wid)}:{join_src_label}')
+            elif is_tabs:
                 json_store.atomic_write_json(tabs_file, tabs_snapshot or [])
                 with suppress(OSError):
                     with open(host_file, 'w', encoding='utf-8') as f:

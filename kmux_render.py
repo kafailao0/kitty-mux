@@ -335,23 +335,34 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
         st.tabs_scroll = st.tabs_idx - body_h + 1
     st.tabs_scroll = max(0, min(st.tabs_scroll, max(0, n_filt - body_h)))
 
-    count_str = f' {n_filt}/{total} ' if st.tabs_query.strip() else f' {total} tabs '
+    is_join_pane = (getattr(st, 'tabs_action', 'jump') == 'join_pane')
+    base_cnt = f'{n_filt}/{total}' if st.tabs_query.strip() else f'{total} tab{"s" if total != 1 else ""}'
+    src_lbl = (getattr(st, 'join_src_label', '') or '').strip() if is_join_pane else ''
+    if is_join_pane and src_lbl and inner_w >= 42:
+        lbl_t = truncate_plain(src_lbl, max(6, inner_w - vis_len(base_cnt) - 14))
+        count_str = f' move {lbl_t} · {base_cnt} '
+    else:
+        count_str = f' {base_cnt} '
     dashes_left = max(1, inner_w - vis_len(count_str) - 1)
     top_border = f'{left_pad}{FG_SURFACE1}╭{"─" * dashes_left}{FG_OVERLAY0}{count_str}{FG_SURFACE1}─╮{RST}'
     div_border = f'{left_pad}{FG_SURFACE1}├{"─" * inner_w}┤{RST}'
     bot_border = f'{left_pad}{FG_SURFACE1}╰{"─" * inner_w}╯{RST}'
 
-    prompt_prefix = f' {FG_MAUVE}{BOLD}\uf002{RST}  {FG_SUBTEXT0}goto tab:{RST} '
+    if is_join_pane:
+        prompt_prefix = f' {FG_PEACH}{BOLD}⇢{RST}  {FG_SUBTEXT0}move pane → tab:{RST} '
+    else:
+        prompt_prefix = f' {FG_MAUVE}{BOLD}\uf002{RST}  {FG_SUBTEXT0}goto tab:{RST} '
     q_avail = max(4, inner_w - vis_len(prompt_prefix) - 2)
     q_disp = st.tabs_query[-q_avail:] if len(st.tabs_query) > q_avail else st.tabs_query
     search_row = pad_box_line(f'{prompt_prefix}{FG_TEXT}{BOLD}{q_disp}{FG_MAUVE}▏{RST}', inner_w)
 
     body_rows: list[str] = []
+    visible_tabs: list[dict[str, Any]] = []
     if not filtered:
         body_rows.append(pad_box_line(f' {FG_OVERLAY0}No matching tabs{RST}', inner_w))
     else:
-        visible = filtered[st.tabs_scroll : st.tabs_scroll + body_h]
-        for off, tab in enumerate(visible):
+        visible_tabs = filtered[st.tabs_scroll : st.tabs_scroll + body_h]
+        for off, tab in enumerate(visible_tabs):
             selected = (st.tabs_scroll + off) == st.tabs_idx
             bg = BG_SURFACE0 if selected else ''
             ptr = f'{bg}{FG_MAUVE}{BOLD}▸{RST}' if selected else f'{bg} '
@@ -385,12 +396,15 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
             right_w = vis_len(right_plain)
 
             left_budget = max(8, inner_w - right_w - 5)
+            tab_pos = tab.get('tab_pos') if is_join_pane else None
+            pos_plain = f'{int(tab_pos)} ' if (isinstance(tab_pos, int) and tab_pos > 0) else ''
+            pos_styled = f'{bg}{FG_OVERLAY0}{pos_plain}{RST}' if pos_plain else ''
             prefix_icon = f'{pin} ' if pin else ''
             notify_suppress = bool(tab.get('notify_suppress'))
             notify_priority = (tab.get('notify_priority') or '').strip().lower()
             has_alert = bool(tab.get('has_alert')) and not notify_suppress and notify_priority != 'none'
             ind_styled, ind_w = _format_tab_indicators(tab, bg, title_text=label)
-            if vis_len(prefix_icon) + ind_w + 4 > left_budget:
+            if vis_len(pos_plain) + vis_len(prefix_icon) + ind_w + 4 > left_budget:
                 ind_styled, ind_w = '', 0
             show_title = bool(
                 title
@@ -411,8 +425,8 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
             else:
                 name_fg = f'{bg}{FG_TEXT}{BOLD}' if selected else f'{bg}{FG_TEXT}'
                 pin_fg = FG_LAVENDER
-            icon_styled = f'{bg}{pin_fg}{prefix_icon}{RST}' if prefix_icon else ''
-            used_w = vis_len(prefix_icon) + ind_w
+            icon_styled = f'{pos_styled}{bg}{pin_fg}{prefix_icon}{RST}' if prefix_icon else pos_styled
+            used_w = vis_len(pos_plain) + vis_len(prefix_icon) + ind_w
             rem_w = max(4, left_budget - used_w)
 
             if show_title and rem_w > vis_len(label) + 5:
@@ -441,17 +455,31 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
         c = FG_GREEN if st.toast_kind == 'ok' else (FG_RED if st.toast_kind == 'err' else FG_SUBTEXT0)
         footer_line = f'{left_pad}{c}{truncate_plain(st.toast, box_w)}{RST}'
     else:
-        hints = [
-            ('Enter', 'jump'),
-            ('↑/↓/Tab', 'select'),
-            ('^U', 'clear'),
-            ('^S', 'sessions'),
-            ('Esc', 'close'),
-        ]
+        if is_join_pane:
+            hints = [
+                ('Enter', 'join'),
+                ('↑/↓/Tab', 'select'),
+                ('^U', 'clear'),
+                ('Esc', 'cancel'),
+            ]
+        else:
+            hints = [
+                ('Enter', 'jump'),
+                ('↑/↓/Tab', 'select'),
+                ('^U', 'clear'),
+                ('^S', 'sessions'),
+                ('Esc', 'close'),
+            ]
         footer_line = f'{left_pad} {fit_footer(hints, box_w - 1)}'
 
     total_h = 1 + 1 + 1 + len(body_rows) + 1 + 1
     top_blank = max(0, (lines - total_h) // 2)
+    if visible_tabs:
+        first_tab_row = 1 + top_blank + 3
+        for off in range(len(visible_tabs)):
+            st.ui_row_map[first_tab_row + off] = st.tabs_scroll + off
+        pad_w = len(left_pad)
+        st.ui_row_cols = (pad_w + 2, pad_w + box_w - 1)
     out: list[str] = ['\033[H\033[2J']
     out.extend(['\r\n'] * top_blank)
     out.append(top_border + '\r\n')

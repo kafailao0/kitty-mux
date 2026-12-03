@@ -1602,6 +1602,9 @@ class TuiState:
         self.tabs_query: str = ''
         self.tabs_idx: int = 0
         self.tabs_scroll: int = 0
+        self.tabs_action: str = 'jump'  # 'jump' (Cmd+F) | 'join_pane' (Cmd+M t)
+        self.join_src_wid: int = 0
+        self.join_src_label: str = ''
 
         self.mode: str = 'normal'
         self.input_buf: str = ''

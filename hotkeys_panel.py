@@ -109,7 +109,8 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py copy_mode_search': ('tools', 'Vi copy mode (direct / search)', 19),
     'kitten kitty_mux/kitten.py join_pane prev': ('splits', 'Join pane into previous tab', 60),
     'kitten kitty_mux/kitten.py join_pane next': ('splits', 'Join pane into next tab', 61),
-    'kitten kitty_mux/kitten.py break_pane': ('splits', 'Break pane into new tab', 62),
+    'kitten kitty_mux/kitten.py join_pane_pick': ('splits', 'Join pane into any target tab (picker)', 62),
+    'kitten kitty_mux/kitten.py break_pane': ('splits', 'Break pane into new tab', 63),
     # Tabs
     'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
     'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),
@@ -440,7 +441,7 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     if resize_mode_chord:
         by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
     if move_pane_mode_chord:
-        by_cat['splits'].append((63, move_pane_mode_chord, 'Move pane mode (h/j/k/l edge, </>, !)'))
+        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane mode (h/j/k/l, ,/., 1-9, t, !)'))
     for (cat, order, desc), chords in grouped.items():
         by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
 
