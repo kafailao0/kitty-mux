@@ -647,17 +647,7 @@ class _TuiController:
             self.st.snapshot_warning = snap_warn
             flat = self.st.filtered_tree()
             if select_active and flat:
-                chosen_idx = 0
-                for idx, it in enumerate(flat):
-                    if it.get('kind') == 'session' and it.get('is_focused'):
-                        chosen_idx = idx
-                        break
-                else:
-                    for idx, it in enumerate(flat):
-                        if it.get('kind') == 'session':
-                            chosen_idx = idx
-                            break
-                self.st.tree_idx = chosen_idx
+                self.st.tree_idx = kmux_tree.find_active_session_idx(flat)
                 self.st.tree_scroll = 0
             else:
                 self.st.tree_idx = kmux_tree.restore_selection_idx(flat, prev_key, prev_idx)
@@ -1320,10 +1310,19 @@ class _TuiController:
                         st.expanded_sessions.discard(skey)
                     else:
                         st.expanded_sessions.add(skey)
-                elif skey not in st.expanded_sessions:
-                    st.expanded_sessions.add(skey)
-                elif st.tree_idx + 1 < len(t_items) and t_items[st.tree_idx + 1].get('kind') == 'tab':
-                    st.tree_idx += 1
+                else:
+                    if skey not in st.expanded_sessions:
+                        st.expanded_sessions.add(skey)
+                    new_items = st.filtered_tree()
+                    tab_idx = kmux_tree.find_active_tab_idx(new_items, preferred_session_key=skey)
+                    if tab_idx is not None:
+                        st.tree_idx = tab_idx
+                    else:
+                        sess_idx = kmux_tree.restore_selection_idx(new_items, ('session', skey), st.tree_idx)
+                        if sess_idx + 1 < len(new_items) and new_items[sess_idx + 1].get('kind') == 'tab':
+                            st.tree_idx = sess_idx + 1
+                        else:
+                            st.tree_idx = sess_idx
         elif ev in ('LEFT', 'CHAR:h'):
             if cur_item:
                 if cur_item.get('kind') == 'tab':

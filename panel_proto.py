@@ -545,6 +545,14 @@ def _toggle_or_show_existing_panel(
     if callable(on_before_show):
         on_before_show()
 
+    # Write visible_flag atomically BEFORE waking the panel via SIGUSR1 so `kmux.py`'s
+    # `reload_for_wake()` always reads the calling `os_wid` on the very first refresh.
+    with suppress(OSError):
+        tmp_vis = f'{visible_flag}.tmp.{os.getpid()}'
+        with open(tmp_vis, 'w', encoding='utf-8') as f:
+            f.write(vis_token)
+        os.replace(tmp_vis, visible_flag)
+
     # Wake the already-verified panel process BEFORE showing so it loads the fresh payload
     # and writes its new frame into the PTY in parallel with Kitty unhiding the window.
     with suppress(OSError):
@@ -581,11 +589,9 @@ def _toggle_or_show_existing_panel(
 
     r2 = send_panel_rc(rc_sock, 'resize-os-window', {'action': 'show'}) if r1_ok else None
     if r1_ok and r2 and r2.get('ok'):
-        with suppress(OSError):
-            with open(visible_flag, 'w', encoding='utf-8') as f:
-                f.write(vis_token)
         start_focus_watcher(boss, watcher_attr, visible_flag, os_wid, handle_opened_token=handle_opened_token)
         return True
+    cleanup_panel_files([visible_flag])
     _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
     return False
 

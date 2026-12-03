@@ -626,6 +626,46 @@ def selection_key_for_item(item: dict[str, Any] | None) -> tuple[Any, ...] | Non
     return None
 
 
+def find_active_session_idx(flat: list[dict[str, Any]]) -> int:
+    """Return index of the focused active session (fallback: any active session, then first session)."""
+    for idx, it in enumerate(flat):
+        if it.get('kind') == 'session' and it.get('is_focused'):
+            return idx
+    for idx, it in enumerate(flat):
+        if it.get('kind') == 'session' and it.get('is_active'):
+            return idx
+    for idx, it in enumerate(flat):
+        if it.get('kind') == 'session':
+            return idx
+    return 0
+
+
+def find_active_tab_idx(
+    flat: list[dict[str, Any]],
+    *,
+    preferred_session_key: str = '',
+) -> int | None:
+    """Return index of the active tab row in `flat` (preferring `preferred_session_key`, else focused session)."""
+    if preferred_session_key:
+        for idx, it in enumerate(flat):
+            if it.get('kind') == 'tab' and it.get('parent_key') == preferred_session_key and it.get('is_active'):
+                return idx
+        return None
+    focused_keys = {
+        str(it.get('session_key') or '')
+        for it in flat
+        if it.get('kind') == 'session' and it.get('is_focused') and it.get('session_key')
+    }
+    if focused_keys:
+        for idx, it in enumerate(flat):
+            if it.get('kind') == 'tab' and it.get('parent_key') in focused_keys and it.get('is_active'):
+                return idx
+    for idx, it in enumerate(flat):
+        if it.get('kind') == 'tab' and it.get('is_active'):
+            return idx
+    return None
+
+
 def restore_selection_idx(
     flat: list[dict[str, Any]],
     prev_key: tuple[Any, ...] | None,
@@ -989,6 +1029,8 @@ def _collect_kitty_os_windows(
     win_num = 0
     manifest_map = manifest_tabs_by_ws or {}
 
+    any_os_focused = any(isinstance(o, dict) and bool(o.get('is_focused')) for o in os_windows)
+
     for ow in os_windows:
         if not isinstance(ow, dict):
             continue
@@ -999,9 +1041,12 @@ def _collect_kitty_os_windows(
         if not tabs:
             continue
         win_num += 1
-        is_current = (current_os_wid is not None and ow_id == current_os_wid) or (
-            current_os_wid is None and bool(ow.get('is_focused'))
-        )
+        if current_os_wid is not None:
+            is_current = (ow_id == current_os_wid)
+        elif any_os_focused:
+            is_current = bool(ow.get('is_focused'))
+        else:
+            is_current = bool(ow.get('is_active'))
 
         shpool_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
         shpool_meta: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1668,7 +1713,9 @@ class TuiState:
     def toggle_expand_all(self) -> bool:
         """Expand all visible sessions into tabs, or collapse all if all are already expanded.
 
-        Preserves selection on the current item (or parent session when a selected tab collapses).
+        When expanding, automatically focuses the active tab of the selected session (or the
+        globally focused session's active tab when cursor is on a header). When collapsing,
+        snaps selection cleanly back onto the parent session row.
         Returns True when sessions are now expanded, False when collapsed (or none expandable).
         """
         items = self.filtered_tree()
@@ -1691,6 +1738,19 @@ class TuiState:
             self.expanded_sessions.update(exp_keys)
             expanded_now = True
         new_items = self.filtered_tree()
+        if expanded_now:
+            cur_kind = cur_item.get('kind') if isinstance(cur_item, dict) else None
+            if cur_kind == 'session':
+                skey = str(cur_item.get('session_key') or '')
+                tab_idx = find_active_tab_idx(new_items, preferred_session_key=skey)
+                if tab_idx is not None:
+                    self.tree_idx = tab_idx
+                    return True
+            elif cur_kind != 'tab':
+                tab_idx = find_active_tab_idx(new_items)
+                if tab_idx is not None:
+                    self.tree_idx = tab_idx
+                    return True
         self.tree_idx = restore_selection_idx(new_items, prev_key, self.tree_idx)
         return expanded_now
 

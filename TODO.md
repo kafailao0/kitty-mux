@@ -4,13 +4,13 @@ Planned work and follow-ups for `kitty-mux`.
 
 ## Multiplexed Transport (`mux_bridge` + Rust `kmux-relay`)
 
-### Milestone 1 — Multiplexed Data Plane *(Implemented on `feat/mux-transport`)*
+### Milestone 1 — Multiplexed Data Plane *(Merged to `main`)*
 - [x] Implement 10-byte binary framing (`mux_proto.py`), single-tunnel user daemon (`mux_bridge.py`), lightweight per-pane shim (`mux_attach.py`), and stateless Rust `kmux-relay` (`native/kmux-relay/`) with 3-tier priority scheduling, 128 KiB credit flow control, single `-R` `kmux-ctl` forwarding, `PING`/`PONG` watchdog, and automatic reconnect.
 - [x] Add opt-in `[transport]` config (`default = "ssh"`, `[transport.hosts]`), `kmux <host> install-mux`, and `kmux mux-status`.
+- [x] Merge `feat/mux-transport` into `main`.
 - [ ] Soak-test daily workloads under `[transport]` `mux` mode (editors, TUI apps, high-throughput output, laptop sleep/wake, auth/network reconnects).
-- [ ] Merge `feat/mux-transport` into `main` once soak testing is clean.
 
-### Milestone 2 — Multiplexed Control Plane *(Implemented on `feat/mux-transport`)*
+### Milestone 2 — Multiplexed Control Plane *(Merged to `main`)*
 - [x] Extend wire protocol (`MSG_RPC_REQ` / `MSG_RPC_RESP`, 1 MiB frames, `HELLO_ACK` capability negotiation, RPC priority tier below focused PTY output and above background floods).
 - [x] Implement hybrid RPC handlers in Rust `kmux-relay`: generic bounded `exec` plus native Rust fast-paths for `metrics` (direct `/proc` + `statvfs` + workspace owners + `ctl_sock` self-heal), `session_cwds`, `zmx_list`, `zmx_kill`, and atomic `persist_pane_vars`.
 - [x] Expose passive, opportunistic control-plane helpers (`mux_bridge.rpc_call`, `ssh_util.is_host_connected`, `ssh_util.run_remote_cmd`, plus plugin `helpers`) with transparent fallback to `ssh` when no tunnel is active (never waking sleeping hosts).
@@ -22,7 +22,7 @@ Planned work and follow-ups for `kitty-mux`.
 - [ ] Add `kmux-ctl attach` interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing `kmux-ctl`'s workspace JSON + `zmx` + `/proc` introspection to show friendly names and attach directly via `zmx attach`.
 
 ## UX & Workflow Enhancements
-- [ ] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session when `Tab` collapses).
+- [x] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` or `l`/`→` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session on collapse/`h`/`←`).
 - [ ] **Move a pane into any target tab**: Extend pane join (`Cmd+B <` / `>`) with a target-tab picker (within the current session or across same-host sessions) so a single pane can be moved directly into any tab without breaking its `zmx` PTY or losing workspace sync.
 - [ ] **Configurable `Cmd+G` jump table (`[goto]` in `kitty_mux.toml`)**: Define `goto` key bindings declaratively in `kitty_mux.toml` (`icon`, `title_regex`, `label`, optional launch command / action) instead of repeating verbose `map --mode goto ...` lines in `kitty.conf`, auto-populating `hotkeys_panel.py`.
 

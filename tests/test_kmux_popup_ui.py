@@ -22,6 +22,7 @@ from kitty_mux import config as mux_config
 from kitty_mux import kmux
 from kitty_mux import kmux_render
 from kitty_mux import kmux_tree
+from kitty_mux import panel_proto
 from kitty_mux import remote_context
 from kitty_mux import tui_term
 
@@ -1259,6 +1260,175 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
             self.assertTrue(st.all_sessions_expanded())
         finally:
             ctrl.wake.close()
+
+    def test_auto_focus_current_session_and_tab_on_expand(self) -> None:
+        """Cmd+S lands on the focused session; Tab expands and lands on its active tab; Tab again snaps back."""
+        def _make_tabs(host: str, ws_id: str, ws_name: str, os_wid: int, active_idx: int | None) -> list[dict[str, Any]]:
+            sname = f'{host}:{ws_id}'
+            skey = f'open:{os_wid}:{sname}'
+            return [
+                {
+                    'kind': 'tab', 'parent_key': skey, 'attached_here': True,
+                    'snapshot_verified': True, 'is_shpool': True, 'os_wid': os_wid,
+                    'host': host, 'ws_id': ws_id, 'ws_name': ws_name, 'session_name': sname,
+                    'tab_id': os_wid * 100 + i + 1, 'tab_idx': i,
+                    'title': f'{ws_name}-t{i}', 'raw_title': f'{ws_name}-t{i}',
+                    'cwd': f'~/{ws_name}', 'panes_count': 1,
+                    'is_active': (active_idx == i), 'pin_icon': '', 'pin_badge': '',
+                    'tab_badge': '', 'agent_icons': '', 'agent_statuses': [],
+                    'has_bell': False, 'has_alert': False,
+                    'notify_suppress': False, 'notify_priority': '', 'is_zoomed': False,
+                }
+                for i in range(3)
+            ]
+
+        s_first = _sample_session(
+            host='alpha-host', ws_id='w1', ws_name='first', os_wid=1, win_num=1,
+            is_active=False, is_focused=False,
+            tabs=_make_tabs('alpha-host', 'w1', 'first', 1, active_idx=None),
+        )
+        s_curr = _sample_session(
+            host='beta-host', ws_id='w2', ws_name='current-ws', os_wid=2, win_num=2,
+            is_active=True, is_focused=True,
+            tabs=_make_tabs('beta-host', 'w2', 'current-ws', 2, active_idx=2),
+        )
+        s_inactive = _sample_session(
+            host='beta-host', ws_id='w3', ws_name='other-ws', os_wid=2, win_num=2,
+            is_active=False, is_focused=False,
+            tabs=_make_tabs('beta-host', 'w3', 'other-ws', 2, active_idx=None),
+        )
+        groups = [
+            {'host': 'alpha-host', 'os_icon': '', 'sessions': [s_first]},
+            {'host': 'beta-host', 'os_icon': '', 'sessions': [s_curr, s_inactive]},
+        ]
+
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        try:
+            with mock.patch.object(kmux, 'query_host_tree', return_value=(groups, None, '')):
+                ctrl.refresh_tree(select_active=True)
+
+            # 1. Popup open automatically focuses 'current-ws' (NOT 'first'!)
+            flat0 = ctrl.st.filtered_tree()
+            self.assertEqual(flat0[ctrl.st.tree_idx].get('kind'), 'session')
+            self.assertEqual(flat0[ctrl.st.tree_idx].get('ws_name'), 'current-ws')
+
+            # 2. Pressing Tab expands all sessions and lands directly on active tab 'current-ws-t2'
+            ctrl.handle_event('TAB')
+            flat1 = ctrl.st.filtered_tree()
+            self.assertEqual(flat1[ctrl.st.tree_idx].get('kind'), 'tab')
+            self.assertEqual(flat1[ctrl.st.tree_idx].get('title'), 'current-ws-t2')
+            self.assertTrue(flat1[ctrl.st.tree_idx].get('is_active'))
+
+            # 3. Pressing Tab again collapses and snaps cleanly back to parent 'current-ws'
+            ctrl.handle_event('TAB')
+            flat2 = ctrl.st.filtered_tree()
+            self.assertEqual(flat2[ctrl.st.tree_idx].get('kind'), 'session')
+            self.assertEqual(flat2[ctrl.st.tree_idx].get('ws_name'), 'current-ws')
+
+            # 4. When cursor is on a host header, Tab expands and jumps to the globally focused active tab
+            ctrl.st.tree_idx = 0
+            self.assertEqual(flat2[0].get('kind'), 'host_header')
+            ctrl.handle_event('TAB')
+            flat3 = ctrl.st.filtered_tree()
+            self.assertEqual(flat3[ctrl.st.tree_idx].get('kind'), 'tab')
+            self.assertEqual(flat3[ctrl.st.tree_idx].get('title'), 'current-ws-t2')
+
+            # Collapse, manually select inactive 'other-ws', press Tab -> stays anchored on 'other-ws'
+            ctrl.handle_event('TAB')
+            flat4 = ctrl.st.filtered_tree()
+            other_idx = next(i for i, it in enumerate(flat4) if it.get('ws_name') == 'other-ws')
+            ctrl.st.tree_idx = other_idx
+            ctrl.handle_event('TAB')
+            flat5 = ctrl.st.filtered_tree()
+            self.assertEqual(flat5[ctrl.st.tree_idx].get('kind'), 'session')
+            self.assertEqual(flat5[ctrl.st.tree_idx].get('ws_name'), 'other-ws')
+
+            # 5. Pressing 'l' (or RIGHT) on focused session expands it & jumps straight to active tab 'current-ws-t2';
+            #    pressing 'h' collapses it and returns to parent 'current-ws'
+            ctrl.handle_event('TAB')  # collapse all
+            flat6 = ctrl.st.filtered_tree()
+            curr_idx = next(i for i, it in enumerate(flat6) if it.get('ws_name') == 'current-ws')
+            ctrl.st.tree_idx = curr_idx
+            ctrl.handle_event('CHAR:l')
+            flat7 = ctrl.st.filtered_tree()
+            self.assertEqual(flat7[ctrl.st.tree_idx].get('kind'), 'tab')
+            self.assertEqual(flat7[ctrl.st.tree_idx].get('title'), 'current-ws-t2')
+            ctrl.handle_event('CHAR:h')
+            flat8 = ctrl.st.filtered_tree()
+            self.assertEqual(flat8[ctrl.st.tree_idx].get('kind'), 'session')
+            self.assertEqual(flat8[ctrl.st.tree_idx].get('ws_name'), 'current-ws')
+
+            # 6. Pressing 'l' on an inactive session (no is_active tab) expands and steps onto its first tab
+            other_idx2 = next(i for i, it in enumerate(flat8) if it.get('ws_name') == 'other-ws')
+            ctrl.st.tree_idx = other_idx2
+            ctrl.handle_event('RIGHT')
+            flat9 = ctrl.st.filtered_tree()
+            self.assertEqual(flat9[ctrl.st.tree_idx].get('kind'), 'tab')
+            self.assertEqual(flat9[ctrl.st.tree_idx].get('title'), 'other-ws-t0')
+        finally:
+            ctrl.wake.close()
+
+    def test_query_host_tree_falls_back_to_is_active_when_panel_steals_focus(self) -> None:
+        """When floating panel steals macOS focus (all is_focused=False), active OS window is still focused."""
+        ssh1 = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p1', '--ws-id=w1', 'devbox']
+        ssh2 = ['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w2_p1', '--ws-id=w2', 'devbox']
+        ls_payload = [
+            {
+                'id': 1, 'is_focused': False, 'is_active': False,
+                'tabs': [{
+                    'id': 10, 'is_active': True, 'title': 't1',
+                    'windows': [{'id': 100, 'is_active': True, 'cmdline': ssh1, 'user_vars': {'shpool_ws_id': 'w1', 'shpool_ws_name': 'one', 'shpool_session': 'kmux_w1_p1'}}],
+                }],
+            },
+            {
+                'id': 2, 'is_focused': False, 'is_active': True,
+                'tabs': [{
+                    'id': 20, 'is_active': True, 'title': 't2',
+                    'windows': [{'id': 200, 'is_active': True, 'cmdline': ssh2, 'user_vars': {'shpool_ws_id': 'w2', 'shpool_ws_name': 'two', 'shpool_session': 'kmux_w2_p1'}}],
+                }],
+            },
+        ]
+        fake_ls = mock.Mock(returncode=0, stdout=json.dumps(ls_payload), stderr='')
+        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+            groups, err, _ = kmux_tree.query_host_tree(current_os_wid=None)
+        self.assertIsNone(err)
+        by_name = {s['ws_name']: s for s in groups[0]['sessions']}
+        self.assertFalse(by_name['one']['is_focused'])
+        self.assertTrue(by_name['two']['is_focused'])
+
+    def test_panel_proto_writes_visible_flag_before_sigusr1(self) -> None:
+        """Persistent panel show must write visible_flag BEFORE sending SIGUSR1 so kmux reads current os_wid."""
+        with tempfile.TemporaryDirectory() as td:
+            vis_flag = os.path.join(td, 'vis.flag')
+            seen_on_kill: list[str] = []
+
+            def _fake_kill(_pid: int, _sig: int) -> None:
+                if os.path.exists(vis_flag):
+                    with open(vis_flag, encoding='utf-8') as f:
+                        seen_on_kill.append(f.read().strip())
+                else:
+                    seen_on_kill.append('<MISSING>')
+
+            with mock.patch.object(panel_proto.os, 'kill', side_effect=_fake_kill), \
+                 mock.patch.object(panel_proto, 'send_panel_rc', return_value={'ok': True}), \
+                 mock.patch.object(panel_proto, 'start_focus_watcher'):
+                ok = panel_proto._toggle_or_show_existing_panel(
+                    mock.Mock(),
+                    panel_pid=12345,
+                    rc_sock=os.path.join(td, 'rc.sock'),
+                    visible_flag=vis_flag,
+                    vis_token='2',
+                    placement={'edge': 'none', 'margin_left': 10, 'margin_top': 10},
+                    panel_lines=30,
+                    panel_cols=80,
+                    os_wid=2,
+                    watcher_attr='_sp_focus_timer_id',
+                    handle_opened_token=True,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(seen_on_kill, ['2'])
 
 
 if __name__ == '__main__':
