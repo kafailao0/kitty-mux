@@ -19,7 +19,11 @@ Planned work and follow-ups for `kitty-mux`.
 ### Milestone 3 — Distribution & Remote Access
 - [ ] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux <host> install-mux` preferring release binaries and falling back to remote `cargo build`.
 - [ ] Evaluate a persistent remote `kmux-relay` daemon socket (optional upgrade over `kmux-relay stdio` for faster reconnects).
-- [ ] Add a lightweight remote `zmx` workspace/session picker CLI for raw-SSH clients (e.g., phone/tablet without Kitty) that shows friendly workspace/tab names from workspace JSON and attaches directly via `zmx attach`.
+- [ ] Add `kmux-ctl attach` interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing `kmux-ctl`'s workspace JSON + `zmx` + `/proc` introspection to show friendly names and attach directly via `zmx attach`.
+
+## UX & Workflow Enhancements
+- [ ] **Move a pane into any target tab**: Extend pane join (`Cmd+B <` / `>`) with a target-tab picker (within the current session or across same-host sessions) so a single pane can be moved directly into any tab without breaking its `zmx` PTY or losing workspace sync.
+- [ ] **Configurable `Cmd+G` jump table (`[goto]` in `kitty_mux.toml`)**: Define `goto` key bindings declaratively in `kitty_mux.toml` (`icon`, `title_regex`, `label`, optional launch command / action) instead of repeating verbose `map --mode goto ...` lines in `kitty.conf`, auto-populating `hotkeys_panel.py`.
 
 ## Hygiene & Polish
 - [ ] Auto-reap orphaned `kitty-quick-access` panel processes when their owning Kitty PID exits (keeps persistent panels instant while preventing leaked panels across Kitty restarts).
