@@ -62,37 +62,58 @@ REMOTE_RELAY_SH = (
 )
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _cached_remote_ctl_dir(host: str) -> str:
-    """Read cached remote ctl dir stamp written by `ssh.py` if present and valid."""
+    """Read cached remote ctl dir stamp written by `ssh.py` / `telemetry.py`, falling back to `/tmp`."""
     try:
         clean = paths.safe_host_slug(host)
-        stamp = os.path.join(paths.state_dir(), f'remote-ctl-dir-{clean}.txt')
-        if os.path.isfile(stamp):
-            with open(stamp, encoding='utf-8') as f:
-                val = f.read().strip()
-            if val.startswith('/') and len(val) <= 92 and not any(c in val for c in '\r\n\t '):
-                return val
+        for fname in (f'ctl-dir-{clean}.ok', f'remote-ctl-dir-{clean}.txt'):
+            stamp = os.path.join(paths.state_dir(), fname)
+            if os.path.isfile(stamp):
+                with open(stamp, encoding='utf-8') as f:
+                    val = f.read().strip()
+                if val.startswith('/') and len(val) <= 92 and not any(c in val for c in '\r\n\t '):
+                    return val
     except OSError:
         pass
-    return ''
+    return '/tmp'
 
 
 def _resolve_local_ctl_sock(host: str, hint: str = '') -> tuple[str, str]:
     if hint and os.path.exists(hint):
         m = re.search(r'kmux-ctl-(\d+)-', os.path.basename(hint))
-        ktag = m.group(1) if m else str(os.getpid())
-        return (hint, ktag)
+        if m is None or _pid_alive(int(m.group(1))):
+            ktag = m.group(1) if m else str(os.getpid())
+            return (hint, ktag)
     try:
         clean_h = paths.safe_host_slug(host)
         state_dir = paths.state_dir()
         cands = sorted(
             glob.glob(os.path.join(state_dir, f'kmux-ctl-*-{clean_h}.sock')),
             key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0,
+            reverse=True,
         )
-        if cands and os.path.exists(cands[-1]):
-            m = re.search(r'kmux-ctl-(\d+)-', os.path.basename(cands[-1]))
+        for cand in cands:
+            if not os.path.exists(cand):
+                continue
+            m = re.search(r'kmux-ctl-(\d+)-', os.path.basename(cand))
+            if m is not None and not _pid_alive(int(m.group(1))):
+                continue
             ktag = m.group(1) if m else str(os.getpid())
-            return (cands[-1], ktag)
+            return (cand, ktag)
     except OSError:
         pass
     return ('', '')
@@ -306,6 +327,7 @@ class HostTunnel:
         self.rpc_count: int = 0
         self.focused_stream_id: int = 0
         self.local_ctl_hint: str = ''
+        self.active_local_ctl_sock: str = ''
 
         self._tx_q = TunnelPriorityQueue()
         self._next_rpc_id: int = 1
@@ -333,6 +355,21 @@ class HostTunnel:
         hint = str(client.req.get('local_ctl_sock') or '')
         if hint and os.path.exists(hint):
             self.local_ctl_hint = hint
+            # If a previous Kitty quit and a new Kitty started while this tunnel stayed warm,
+            # rotate the tunnel so `-R` rebinds to the new Kitty PID's live kmux-ctl socket.
+            if (
+                self.state == 'connected'
+                and self.active_local_ctl_sock
+                and self.active_local_ctl_sock != hint
+                and not os.path.exists(self.active_local_ctl_sock)
+            ):
+                self.active_local_ctl_sock = ''
+                proc = self._proc
+                if proc is not None and proc.returncode is None:
+                    with suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                self._retry_ev.set()
+                return
         self.ensure_running()
         if self.state == 'connected':
             self._send_attach_for_client(client, is_reconnect=client.attached_once)
@@ -512,6 +549,7 @@ class HostTunnel:
 
         ctl_remote_dir = _cached_remote_ctl_dir(self.host)
         local_ctl_sock, ktag = _resolve_local_ctl_sock(self.host, self.local_ctl_hint)
+        self.active_local_ctl_sock = local_ctl_sock
         ctl_remote_abs = ''
         if local_ctl_sock and ctl_remote_dir:
             rand_tok = secrets.token_hex(6)

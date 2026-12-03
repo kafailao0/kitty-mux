@@ -165,16 +165,58 @@ def _write_all_fd(fd: int, data: bytes) -> bool:
     return True
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kitty_pid_str() -> str:
+    kpid = (os.environ.get('KITTY_PID') or '').strip()
+    if kpid.isdigit():
+        return kpid
+    listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+    tail = listen_on.rsplit('-', 1)[-1] if '-' in listen_on else ''
+    return tail if tail.isdigit() else ''
+
+
+def _notify_kitty_pane_attach() -> None:
+    """Best-effort `pane_attach` signal to Kitty's local ctl socket (suppresses replayed alerts for 8s)."""
+    raw_wid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
+    kpid = _kitty_pid_str()
+    if not raw_wid.isdigit() or not kpid.isdigit():
+        return
+    xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
+    state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
+    sock_path = os.path.join(state_dir, f'kmux-ctl-{kpid}-local.sock')
+    if not os.path.exists(sock_path):
+        return
+    req = f'{{"op":"signal","window_id":{int(raw_wid)},"kind":"pane_attach","payload":""}}\n'.encode('utf-8')
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    try:
+        s.connect(sock_path)
+        s.sendall(req)
+        s.recv(256)
+    except OSError:
+        pass
+    finally:
+        s.close()
+
+
 def _resolve_local_ctl_sock(host: str) -> str:
     xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
     state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
     clean_h = ''.join(c if (c.isalnum() or c in '._-') else '_' for c in host) or 'host'
-    kpid = (os.environ.get('KITTY_PID') or '').strip()
-    if not kpid.isdigit():
-        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
-        tail = listen_on.rsplit('-', 1)[-1] if '-' in listen_on else ''
-        if tail.isdigit():
-            kpid = tail
+    kpid = _kitty_pid_str()
     if kpid.isdigit():
         cand = os.path.join(state_dir, f'kmux-ctl-{kpid}-{clean_h}.sock')
         if os.path.exists(cand):
@@ -186,6 +228,9 @@ def _resolve_local_ctl_sock(host: str) -> str:
         best_mt = -1.0
         for name in os.listdir(state_dir):
             if name.startswith(prefix) and name.endswith(suffix):
+                mid = name[len(prefix) : -len(suffix)]
+                if mid.isdigit() and not _pid_alive(int(mid)):
+                    continue
                 p = os.path.join(state_dir, name)
                 mt = os.path.getmtime(p)
                 if mt > best_mt:
@@ -530,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                             attached = True
                             banner_shown = False
                             is_reconnect = True
+                            _notify_kitty_pane_attach()
                             c, r = _get_term_size(stdout_fd)
                             out_buf.extend(mux_proto.encode_resize(1, c, r))
                             if pending_in:
