@@ -21,6 +21,8 @@ mkdir -p "${BIN_DIR}"
 chmod +x \
   "${SCRIPT_DIR}/kmux.py" \
   "${SCRIPT_DIR}/ssh.py" \
+  "${SCRIPT_DIR}/mux_attach.py" \
+  "${SCRIPT_DIR}/mux_bridge.py" \
   "${SCRIPT_DIR}/reattach.py" \
   "${SCRIPT_DIR}/hotkeys_panel.py" \
   "${SCRIPT_DIR}/hooks/kitty_agent_hook.py"

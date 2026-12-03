@@ -863,6 +863,15 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             tab = tabref()
     dirty = telemetry.clear_tab_alerts(boss, tab, fallback_window=window, from_draw=False)
     ctx = telemetry.detect_remote_context(window)
+    if ctx['host'] and ctx.get('session') and not ctx.get('is_local'):
+        with suppress(Exception):
+            from . import mux_bridge, mux_proto
+            if os.path.exists(mux_proto.default_bridge_sock_path()):
+                mux_bridge.notify_bridge_control(
+                    mux_proto.MSG_FOCUS_HINT,
+                    {'host': ctx['host'], 'session': ctx['session']},
+                    timeout=0.01,
+                )
     if mux_config.feature_enabled('telemetry', True) and ctx['host']:
         telemetry.register_poll_hosts(_active_remote_hosts(boss))
         if telemetry.get_host_telemetry(ctx['host']) is None:

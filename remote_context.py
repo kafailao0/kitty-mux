@@ -22,6 +22,7 @@ from . import zmx
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _SSH_SCRIPT_REALPATH = os.path.realpath(os.path.join(_PKG_DIR, 'ssh.py'))
+_MUX_ATTACH_SCRIPT_REALPATH = os.path.realpath(os.path.join(_PKG_DIR, 'mux_attach.py'))
 _REATTACH_SCRIPT_REALPATH = os.path.realpath(os.path.join(_PKG_DIR, 'reattach.py'))
 
 # Options that take a following value argument in OpenSSH `ssh` CLI
@@ -54,10 +55,11 @@ def _is_python_executable(arg0: str) -> bool:
 
 def _is_our_ssh_script(arg: str) -> bool:
     base = os.path.basename(arg)
-    if base != 'ssh.py':
+    if base not in ('ssh.py', 'mux_attach.py'):
         return False
     try:
-        return os.path.realpath(arg) == _SSH_SCRIPT_REALPATH
+        rp = os.path.realpath(arg)
+        return rp in (_SSH_SCRIPT_REALPATH, _MUX_ATTACH_SCRIPT_REALPATH)
     except OSError:
         return False
 

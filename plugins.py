@@ -164,11 +164,15 @@ def wake_host_panes(boss: Any, host: str) -> int:
         mainthread.call_on_main(lambda: wake_host_panes(boss, host))
         return 0
 
+    from . import mux_bridge
+    from . import mux_proto
     from . import paths
     from . import registry
     from . import remote_context
 
     woken = 0
+    if mux_bridge.notify_bridge_control(mux_proto.MSG_RETRY_NOW, {'host': host, 'reset': False}):
+        woken += 1
     for w in list(getattr(boss, 'all_windows', ()) or ()):
         if getattr(w, 'destroyed', False):
             continue
@@ -180,7 +184,15 @@ def wake_host_panes(boss: Any, host: str) -> int:
         child = getattr(w, 'child', None)
         pid = getattr(child, 'pid', None) if child is not None else None
         cmdline = list(getattr(child, 'cmdline', ()) or ()) if child is not None else []
-        if not pid or not any(os.path.basename(str(tok)) == 'ssh.py' for tok in cmdline):
+        if not pid:
+            continue
+        bases = {os.path.basename(str(tok)) for tok in cmdline}
+        if 'mux_attach.py' in bases:
+            with suppress(OSError):
+                os.kill(int(pid), signal.SIGUSR2)
+                woken += 1
+            continue
+        if 'ssh.py' not in bases:
             continue
         # Only signal processes actively parked in _wait_for_retry (safe for live & older ssh.py)
         wait_marker = paths.ssh_wait_marker_path(int(pid))

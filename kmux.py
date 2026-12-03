@@ -47,6 +47,7 @@ KITTEN_BIN = panel_proto.find_kitten()
 
 RESERVED_SUBCOMMANDS = frozenset({
     'ls', 'list', 'attach', 'a', 'new', 'rename', 'mv', 'kill', 'rm', 'status', 'reset',
+    'install-ctl', 'install-mux', 'prune',
 })
 
 _KITTY_TO: str = ''
@@ -106,6 +107,10 @@ def reset_control_master(host: str) -> str:
     removed = mux_ssh_util.unlink_dead_cm_sockets()
     if removed:
         parts.append(f'Removed {len(removed)} stale socket(s)')
+    with suppress(Exception):
+        from kitty_mux import mux_bridge, mux_proto
+        if mux_bridge.notify_bridge_control(mux_proto.MSG_RETRY_NOW, {'host': host, 'reset': True}):
+            parts.append('Reset mux tunnel')
     return '; '.join(parts)
 
 
@@ -454,6 +459,81 @@ def cmd_install_ctl(host: str) -> None:
         sys.exit(1)
     extra = ' + ~/.agents/skills/kmux-ctl/SKILL.md' if skill_data else ''
     print(f'Installed kmux-ctl on {host} -> ~/.local/bin/kmux-ctl{extra}')
+
+
+def cmd_install_mux(host: str) -> None:
+    relay_dir = os.path.join(_PKG_DIR, 'native', 'kmux-relay')
+    src_dir = os.path.join(relay_dir, 'src')
+    if not os.path.isdir(src_dir):
+        print(f'kmux-relay Rust source not found at {relay_dir}', file=sys.stderr)
+        sys.exit(1)
+    files_b64: dict[str, str] = {}
+    for rel in ('Cargo.toml', 'Cargo.lock'):
+        p = os.path.join(relay_dir, rel)
+        if os.path.isfile(p):
+            with open(p, 'rb') as f:
+                files_b64[rel] = base64.b64encode(f.read()).decode('ascii')
+    for name in sorted(os.listdir(src_dir)):
+        if name.endswith('.rs'):
+            with open(os.path.join(src_dir, name), 'rb') as f:
+                files_b64[f'src/{name}'] = base64.b64encode(f.read()).decode('ascii')
+    if 'Cargo.toml' not in files_b64 or 'src/main.rs' not in files_b64:
+        print(f'kmux-relay Rust source incomplete in {relay_dir}', file=sys.stderr)
+        sys.exit(1)
+
+    if shpool_mux.is_local_host(host):
+        print('Local host attaches directly to local zmx (kmux-relay is for remote SSH hosts).')
+        return
+
+    payload = json.dumps({'files': files_b64}).encode('utf-8')
+    remote_py = (
+        'import base64, json, os, shutil, subprocess, sys\n'
+        'd = json.loads(sys.stdin.read())["files"]\n'
+        'cands = [os.path.expanduser("~/.cargo/bin/cargo"), shutil.which("cargo") or "", "/usr/bin/cargo"]\n'
+        'cargo = next((c for c in cands if c and os.path.exists(c)), "")\n'
+        'assert cargo, "cargo/rustc not found on remote host (install via rustup or apt)"\n'
+        'broot = os.path.expanduser("~/.cache/kitty-mux/kmux-relay-build")\n'
+        'os.makedirs(os.path.join(broot, "src"), exist_ok=True)\n'
+        'for rel, b64 in d.items():\n'
+        ' p = os.path.join(broot, rel)\n'
+        ' os.makedirs(os.path.dirname(p), exist_ok=True)\n'
+        ' raw = base64.b64decode(b64)\n'
+        ' if not os.path.exists(p) or open(p, "rb").read() != raw:\n'
+        '  open(p, "wb").write(raw)\n'
+        'env = dict(os.environ)\n'
+        'cbin = os.path.dirname(cargo)\n'
+        'env["PATH"] = cbin + ":" + env.get("PATH", "")\n'
+        'r = subprocess.run([cargo, "build", "--release"], cwd=broot, env=env, capture_output=True, text=True)\n'
+        'if r.returncode != 0:\n'
+        ' sys.stderr.write(r.stderr or r.stdout); sys.exit(r.returncode)\n'
+        'built = os.path.join(broot, "target", "release", "kmux-relay")\n'
+        'bdir = os.path.expanduser("~/.local/bin"); os.makedirs(bdir, exist_ok=True)\n'
+        'dst = os.path.join(bdir, "kmux-relay"); tmp = dst + ".tmp"\n'
+        'shutil.copy2(built, tmp); os.chmod(tmp, 0o755); os.replace(tmp, dst)\n'
+        'vr = subprocess.run([dst, "version"], capture_output=True, text=True)\n'
+        'sys.stdout.write(vr.stdout)\n'
+    )
+    try:
+        ssh_cmd = mux_ssh_util.ssh_argv(
+            host,
+            f'python3 -c {shlex.quote(remote_py)}',
+            disable_tty=True,
+            connect_timeout=10,
+        )
+    except ValueError as err:
+        print(f'Invalid host {host!r}: {err}', file=sys.stderr)
+        sys.exit(1)
+    try:
+        res = subprocess.run(ssh_cmd, input=payload, capture_output=True, check=False, timeout=180)
+    except (OSError, subprocess.SubprocessError) as err:
+        print(f'Failed to install kmux-relay on {host}: {err}', file=sys.stderr)
+        sys.exit(1)
+    if res.returncode != 0:
+        err = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
+        print(f'Failed to build/install kmux-relay on {host}: {err or res.returncode}', file=sys.stderr)
+        sys.exit(1)
+    ver = (res.stdout.decode('utf-8', errors='replace') if res.stdout else '').strip()
+    print(f'Installed kmux-relay on {host} -> ~/.local/bin/kmux-relay' + (f' ({ver})' if ver else ''))
 
 
 def cmd_status(host: str) -> None:
@@ -1902,6 +1982,9 @@ def main() -> None:
         return
 
     first = args[0]
+    if first == 'mux-status':
+        from kitty_mux import mux_bridge
+        sys.exit(mux_bridge.main(['status']))
     if first in RESERVED_SUBCOMMANDS and first not in _known_ssh_hosts():
         print(f"kmux: host is required before '{first}' (usage: kmux <host> {first} ...)", file=sys.stderr)
         sys.exit(2)
@@ -1973,6 +2056,8 @@ def main() -> None:
             print(f'No orphaned kmux zmx sessions on {host}.')
     elif sub == 'install-ctl':
         cmd_install_ctl(host)
+    elif sub == 'install-mux':
+        cmd_install_mux(host)
     elif sub == 'reset':
         print(reset_control_master(host))
     else:

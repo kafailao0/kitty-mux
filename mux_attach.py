@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""Ultra-thin stdlib-only Kitty pane shim for kitty-mux single-tunnel transport.
+
+Designed to stay minimal (~5-7 MB RSS, ~30 ms startup on macOS Apple-signed python3)
+by importing ONLY stdlib + `mux_proto` directly (bypassing `kitty_mux/__init__.py`).
+
+Accepts the exact same CLI flags as `kitty_mux/ssh.py`, connects to `mux_bridge.py`
+(auto-starting it if needed), and falls back cleanly via `os.execv` to `ssh.py` if the
+bridge or remote `kmux-relay` binary is unavailable.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+import tty
+
+_PKG_DIR = os.path.dirname(os.path.realpath(__file__))
+if _PKG_DIR not in sys.path:
+    sys.path.insert(0, _PKG_DIR)
+
+import mux_proto  # noqa: E402
+
+
+def _parse_cli(argv: list[str]) -> dict[str, object]:
+    out: dict[str, object] = {
+        'host': '',
+        'session': '',
+        'ws_id': '',
+        'client_id': '',
+        'dir': '',
+        'exec_cmd': '',
+        'resurrect_cmd': '',
+        'prefill_cmd': '',
+        'connect_timeout': 10,
+        'auto': False,
+        'once': False,
+        'bridge_sock': mux_proto.default_bridge_sock_path(),
+        'no_autostart': False,
+        'no_fallback': False,
+    }
+    i = 0
+    n = len(argv)
+    after_dd = False
+    while i < n:
+        tok = argv[i]
+        if not after_dd and tok == '--':
+            after_dd = True
+            i += 1
+            continue
+        if after_dd:
+            if not out['host']:
+                out['host'] = tok
+            i += 1
+            continue
+        if tok == '--auto':
+            out['auto'] = True
+            i += 1
+            continue
+        if tok in ('-1', '--once'):
+            out['once'] = True
+            i += 1
+            continue
+        if tok == '--no-autostart':
+            out['no_autostart'] = True
+            i += 1
+            continue
+        if tok == '--no-fallback':
+            out['no_fallback'] = True
+            i += 1
+            continue
+        if tok.startswith('--') and '=' in tok:
+            k, v = tok.split('=', 1)
+            if k == '--session':
+                out['session'] = v
+            elif k == '--ws-id':
+                out['ws_id'] = v
+            elif k == '--client-id':
+                out['client_id'] = v
+            elif k == '--dir':
+                out['dir'] = v
+            elif k == '--exec-cmd':
+                out['exec_cmd'] = v
+            elif k == '--resurrect-cmd':
+                out['resurrect_cmd'] = v
+            elif k == '--prefill-cmd':
+                out['prefill_cmd'] = v
+            elif k == '--connect-timeout':
+                try:
+                    out['connect_timeout'] = int(v)
+                except ValueError:
+                    pass
+            elif k == '--bridge-sock':
+                out['bridge_sock'] = os.path.expanduser(v)
+            i += 1
+            continue
+        if tok in ('-s', '--session', '--ws-id', '--client-id', '-d', '--dir',
+                   '--exec-cmd', '--resurrect-cmd', '--prefill-cmd',
+                   '--connect-timeout', '--bridge-sock') and i + 1 < n:
+            v = argv[i + 1]
+            if tok in ('-s', '--session'):
+                out['session'] = v
+            elif tok == '--ws-id':
+                out['ws_id'] = v
+            elif tok == '--client-id':
+                out['client_id'] = v
+            elif tok in ('-d', '--dir'):
+                out['dir'] = v
+            elif tok == '--exec-cmd':
+                out['exec_cmd'] = v
+            elif tok == '--resurrect-cmd':
+                out['resurrect_cmd'] = v
+            elif tok == '--prefill-cmd':
+                out['prefill_cmd'] = v
+            elif tok == '--connect-timeout':
+                try:
+                    out['connect_timeout'] = int(v)
+                except ValueError:
+                    pass
+            elif tok == '--bridge-sock':
+                out['bridge_sock'] = os.path.expanduser(v)
+            i += 2
+            continue
+        if not tok.startswith('-') and not out['host']:
+            out['host'] = tok
+        i += 1
+    return out
+
+
+def _get_term_size(fd: int) -> tuple[int, int]:
+    try:
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b'\x00' * 8)
+        rows, cols, _, _ = struct.unpack('HHHH', packed)
+        if cols > 0 and rows > 0:
+            return (cols, rows)
+    except OSError:
+        pass
+    return (80, 24)
+
+
+def _write_all_fd(fd: int, data: bytes) -> bool:
+    mv = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        try:
+            n = os.write(fd, mv[written:])
+            if n <= 0:
+                return False
+            written += n
+        except BlockingIOError:
+            select.select([], [fd], [], 0.05)
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_local_ctl_sock(host: str) -> str:
+    xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
+    state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
+    clean_h = ''.join(c if (c.isalnum() or c in '._-') else '_' for c in host) or 'host'
+    kpid = (os.environ.get('KITTY_PID') or '').strip()
+    if not kpid.isdigit():
+        listen_on = os.environ.get('KITTY_LISTEN_ON', '')
+        tail = listen_on.rsplit('-', 1)[-1] if '-' in listen_on else ''
+        if tail.isdigit():
+            kpid = tail
+    if kpid.isdigit():
+        cand = os.path.join(state_dir, f'kmux-ctl-{kpid}-{clean_h}.sock')
+        if os.path.exists(cand):
+            return cand
+    try:
+        prefix = 'kmux-ctl-'
+        suffix = f'-{clean_h}.sock'
+        best = ''
+        best_mt = -1.0
+        for name in os.listdir(state_dir):
+            if name.startswith(prefix) and name.endswith(suffix):
+                p = os.path.join(state_dir, name)
+                mt = os.path.getmtime(p)
+                if mt > best_mt:
+                    best_mt = mt
+                    best = p
+        return best
+    except OSError:
+        return ''
+
+
+def _exec_ssh_py_fallback(raw_argv: list[str]) -> None:
+    ssh_py = os.path.join(_PKG_DIR, 'ssh.py')
+    if not os.path.isfile(ssh_py):
+        sys.exit(127)
+    clean_args: list[str] = []
+    i = 0
+    while i < len(raw_argv):
+        a = raw_argv[i]
+        if a in ('--no-autostart', '--no-fallback') or a.startswith('--bridge-sock='):
+            i += 1
+            continue
+        if a == '--bridge-sock':
+            i += 2
+            continue
+        clean_args.append(a)
+        i += 1
+    os.execv(sys.executable, [sys.executable, ssh_py, *clean_args])
+
+
+def _spawn_bridge(sock_path: str) -> None:
+    parent = os.path.dirname(sock_path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    bridge_py = os.path.join(_PKG_DIR, 'mux_bridge.py')
+    log_path = sock_path + '.log'
+    # Double-fork so mux_bridge.py is reparented to PID 1 and never leaves a zombie under mux_attach.py
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            pid2 = os.fork()
+            if pid2 > 0:
+                os._exit(0)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            logfd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+            os.dup2(devnull, 0)
+            os.dup2(logfd, 1)
+            os.dup2(logfd, 2)
+            if devnull > 2:
+                os.close(devnull)
+            if logfd > 2:
+                os.close(logfd)
+            os.execv(sys.executable, [sys.executable, bridge_py, 'run', '--sock', sock_path])
+        except BaseException:
+            os._exit(127)
+    try:
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+
+
+def _connect_or_start_bridge(sock_path: str, allow_autostart: bool) -> socket.socket:
+    def _try_connect() -> socket.socket:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(sock_path)
+            return s
+        except OSError:
+            s.close()
+            raise
+
+    try:
+        return _try_connect()
+    except OSError:
+        if not allow_autostart:
+            raise
+    _spawn_bridge(sock_path)
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            return _try_connect()
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.015)
+
+
+def _write_banner(stdout_fd: int, host: str, session: str, state: str, detail: str) -> None:
+    _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+    lbl = session or 'auto'
+    tail = f': {detail}' if detail else ''
+    msg = (
+        f'\r\n\x1b[38;2;249;226;175m↻\x1b[0m '
+        f'\x1b[38;2;166;173;200mkmux [{state}] '
+        f'\x1b[38;2;205;214;244m{host}\x1b[38;2;108;112;134m ({lbl}){tail}\r\n'
+        f'  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m retry · '
+        f'\x1b[38;2;180;190;254m[r]\x1b[38;2;108;112;134m reset · '
+        f'\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m\r\n'
+    )
+    _write_all_fd(stdout_fd, msg.encode('utf-8'))
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    opts = _parse_cli(raw_argv)
+    host = str(opts['host'] or '').strip()
+    if not host:
+        sys.stderr.write('mux_attach.py: missing host argument\n')
+        return 2
+    if host == 'local':
+        _exec_ssh_py_fallback(raw_argv)
+    if not mux_proto.is_valid_host(host):
+        sys.stderr.write(f'mux_attach.py: invalid host {host!r}\n')
+        return 2
+    session = str(opts['session'] or '')
+    if session and not mux_proto.is_valid_session_name(session):
+        sys.stderr.write(f'mux_attach.py: invalid session {session!r}\n')
+        return 2
+    ws_id = str(opts['ws_id'] or '')
+    if ws_id and not mux_proto.is_valid_ws_id(ws_id):
+        sys.stderr.write(f'mux_attach.py: invalid ws_id {ws_id!r}\n')
+        return 2
+
+    sock_path = str(opts['bridge_sock'])
+    allow_autostart = not bool(opts['no_autostart'])
+    allow_fallback = not bool(opts['no_fallback'])
+    once = bool(opts['once'])
+
+    try:
+        sock = _connect_or_start_bridge(sock_path, allow_autostart)
+    except OSError as exc:
+        if allow_fallback:
+            _exec_ssh_py_fallback(raw_argv)
+        sys.stderr.write(f'mux_attach.py: bridge unavailable: {exc}\n')
+        return 255
+
+    # Signal self-pipe for SIGWINCH / SIGUSR2 / SIGTERM / SIGHUP
+    sig_r, sig_w = os.pipe()
+    for pfd in (sig_r, sig_w):
+        fl = fcntl.fcntl(pfd, fcntl.F_GETFL)
+        fcntl.fcntl(pfd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+
+    def _sig_write(ch: bytes) -> None:
+        try:
+            os.write(sig_w, ch)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGWINCH, lambda _s, _f: _sig_write(b'W'))
+    signal.signal(signal.SIGUSR2, lambda _s, _f: _sig_write(b'U'))
+    signal.signal(signal.SIGTERM, lambda _s, _f: _sig_write(b'T'))
+    if hasattr(signal, 'SIGHUP'):
+        signal.signal(signal.SIGHUP, lambda _s, _f: _sig_write(b'T'))
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    is_tty = os.isatty(stdin_fd)
+    saved_termios = None
+    if is_tty:
+        try:
+            saved_termios = termios.tcgetattr(stdin_fd)
+            tty.setraw(stdin_fd)
+        except termios.error:
+            saved_termios = None
+
+    auto_key = f'{os.getpid()}_{int(time.time())}'
+    current_session = session
+    is_reconnect = False
+    exit_code = 0
+    fallback_to_ssh = False
+
+    try:
+        active_sock: socket.socket | None = sock
+        while True:
+            if active_sock is None:
+                try:
+                    active_sock = _connect_or_start_bridge(sock_path, allow_autostart)
+                except OSError as exc:
+                    _write_banner(stdout_fd, host, current_session, 'bridge-down', str(exc))
+                    if once:
+                        exit_code = 255
+                        break
+                    time.sleep(0.5)
+                    continue
+
+            active_sock.setblocking(False)
+            sock_fd = active_sock.fileno()
+            out_buf = bytearray()
+            in_buf = bytearray()
+            pending_in = bytearray()
+            unacked_rx = 0
+            attached = False
+            banner_shown = False
+
+            cols, rows = _get_term_size(stdout_fd)
+            attach_req = {
+                'host': host,
+                'session': current_session,
+                'ws_id': ws_id,
+                'client_id': str(opts['client_id'] or ''),
+                'dir': str(opts['dir'] or ''),
+                'exec_cmd': '' if is_reconnect else str(opts['exec_cmd'] or ''),
+                'resurrect_cmd': '' if is_reconnect else str(opts['resurrect_cmd'] or ''),
+                'prefill_cmd': '' if is_reconnect else str(opts['prefill_cmd'] or ''),
+                'auto': bool(opts['auto']),
+                'auto_key': auto_key,
+                'once': once,
+                'connect_timeout': int(opts['connect_timeout']),
+                'cols': cols,
+                'rows': rows,
+                'term': os.environ.get('TERM') or 'xterm-kitty',
+                'colorterm': os.environ.get('COLORTERM') or 'truecolor',
+                'kitty_window_id': os.environ.get('KITTY_WINDOW_ID') or '',
+                'local_ctl_sock': _resolve_local_ctl_sock(host),
+                'is_reconnect': is_reconnect,
+            }
+            out_buf.extend(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, attach_req))
+
+            should_exit = False
+            bridge_lost = False
+
+            while not should_exit and not bridge_lost:
+                rlist = [stdin_fd, sock_fd, sig_r]
+                wlist = [sock_fd] if out_buf else []
+                try:
+                    rdy_r, rdy_w, _ = select.select(rlist, wlist, [])
+                except InterruptedError:
+                    continue
+                except OSError:
+                    bridge_lost = True
+                    break
+
+                # 1. Signals
+                if sig_r in rdy_r:
+                    try:
+                        sbytes = os.read(sig_r, 64)
+                    except OSError:
+                        sbytes = b''
+                    for sb in sbytes:
+                        if sb == ord('W'):
+                            c, r = _get_term_size(stdout_fd)
+                            out_buf.extend(mux_proto.encode_resize(1, c, r))
+                        elif sb == ord('U'):
+                            out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                'host': host, 'reset': False,
+                            }))
+                        elif sb == ord('T'):
+                            out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
+                            _flush_best_effort(active_sock, out_buf)
+                            exit_code = 0
+                            should_exit = True
+                            break
+                    if should_exit:
+                        break
+
+                # 2. Stdin
+                if stdin_fd in rdy_r:
+                    try:
+                        data = os.read(stdin_fd, 8192)
+                    except OSError:
+                        data = b''
+                    if not data:
+                        out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
+                        _flush_best_effort(active_sock, out_buf)
+                        exit_code = 0
+                        should_exit = True
+                        break
+                    if attached:
+                        out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_PTY_IN, data))
+                    elif not banner_shown:
+                        if len(pending_in) < 65536:
+                            pending_in.extend(data[: 65536 - len(pending_in)])
+                    else:
+                        for ch in data:
+                            if ch in (13, 10):
+                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                    'host': host, 'reset': False,
+                                }))
+                            elif ch in (ord('r'), ord('R')):
+                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                    'host': host, 'reset': True,
+                                }))
+                            elif ch in (ord('q'), ord('Q'), 3):
+                                out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
+                                _flush_best_effort(active_sock, out_buf)
+                                exit_code = 0
+                                should_exit = True
+                                break
+                        if should_exit:
+                            break
+
+                # 3. Flush outgoing frames
+                if (sock_fd in rdy_w or out_buf) and out_buf:
+                    try:
+                        sent = active_sock.send(out_buf)
+                        if sent > 0:
+                            del out_buf[:sent]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        bridge_lost = True
+                        break
+
+                # 4. Read incoming frames from bridge
+                if sock_fd in rdy_r:
+                    eof = False
+                    while True:
+                        try:
+                            chunk = active_sock.recv(32768)
+                            if not chunk:
+                                eof = True
+                                break
+                            in_buf.extend(chunk)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            eof = True
+                            break
+                    try:
+                        frames = mux_proto.drain_frames(in_buf)
+                    except ValueError:
+                        bridge_lost = True
+                        break
+
+                    for _sid, mtype, _fl, payload in frames:
+                        if mtype == mux_proto.MSG_PTY_OUT:
+                            if payload:
+                                if not _write_all_fd(stdout_fd, payload):
+                                    exit_code = 0
+                                    should_exit = True
+                                    break
+                                unacked_rx += len(payload)
+                                if unacked_rx >= mux_proto.WINDOW_UPDATE_THRESHOLD:
+                                    out_buf.extend(mux_proto.encode_window_update(1, unacked_rx))
+                                    unacked_rx = 0
+                        elif mtype == mux_proto.MSG_ATTACH_OK:
+                            info = mux_proto.decode_json_payload(payload)
+                            if info.get('session'):
+                                current_session = str(info['session'])
+                            if info.get('reconnected') or banner_shown:
+                                _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+                            attached = True
+                            banner_shown = False
+                            is_reconnect = True
+                            c, r = _get_term_size(stdout_fd)
+                            out_buf.extend(mux_proto.encode_resize(1, c, r))
+                            if pending_in:
+                                mv = bytes(pending_in)
+                                pending_in.clear()
+                                for off in range(0, len(mv), mux_proto.PTY_CHUNK_MAX):
+                                    out_buf.extend(
+                                        mux_proto.encode_frame(
+                                            1,
+                                            mux_proto.MSG_PTY_IN,
+                                            mv[off : off + mux_proto.PTY_CHUNK_MAX],
+                                        )
+                                    )
+                        elif mtype == mux_proto.MSG_TUNNEL_STATE:
+                            ts = mux_proto.decode_json_payload(payload)
+                            st_str = str(ts.get('state') or '')
+                            det = str(ts.get('detail') or '')
+                            if st_str in ('disconnected', 'error', 'connecting') and (is_reconnect or st_str != 'connecting'):
+                                attached = False
+                                banner_shown = True
+                                pending_in.clear()
+                                _write_banner(stdout_fd, host, current_session, st_str, det)
+                                if once and st_str == 'error':
+                                    exit_code = 255
+                                    should_exit = True
+                                    break
+                        elif mtype == mux_proto.MSG_ATTACH_ERR:
+                            ae = mux_proto.decode_json_payload(payload)
+                            code = str(ae.get('code') or 'error')
+                            msg = str(ae.get('message') or '')
+                            retryable = bool(ae.get('retryable'))
+                            if code == 'relay_not_found' and allow_fallback and not is_reconnect:
+                                fallback_to_ssh = True
+                                should_exit = True
+                                break
+                            attached = False
+                            banner_shown = True
+                            pending_in.clear()
+                            _write_banner(stdout_fd, host, current_session, code, msg)
+                            if not retryable or once:
+                                exit_code = 1
+                                should_exit = True
+                                break
+                        elif mtype == mux_proto.MSG_EXITED:
+                            code, _reason = mux_proto.decode_exited(payload)
+                            exit_code = code
+                            should_exit = True
+                            break
+
+                    if out_buf and not should_exit:
+                        try:
+                            sent = active_sock.send(out_buf)
+                            if sent > 0:
+                                del out_buf[:sent]
+                        except (BlockingIOError, OSError):
+                            pass
+
+                    if eof and not should_exit:
+                        bridge_lost = True
+                        break
+
+            try:
+                active_sock.close()
+            except OSError:
+                pass
+            active_sock = None
+
+            if should_exit:
+                break
+            if once:
+                exit_code = 255
+                break
+            is_reconnect = True
+            _write_banner(stdout_fd, host, current_session, 'reconnecting', 'bridge connection lost')
+            time.sleep(0.2)
+    finally:
+        if saved_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, saved_termios)
+            except termios.error:
+                pass
+        for pfd in (sig_r, sig_w):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        if not fallback_to_ssh and os.isatty(stdout_fd):
+            _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+
+    if fallback_to_ssh:
+        _exec_ssh_py_fallback(raw_argv)
+    return exit_code
+
+
+def _flush_best_effort(sock: socket.socket, out_buf: bytearray) -> None:
+    deadline = time.monotonic() + 0.1
+    while out_buf and time.monotonic() < deadline:
+        try:
+            sent = sock.send(out_buf)
+            if sent > 0:
+                del out_buf[:sent]
+            else:
+                break
+        except BlockingIOError:
+            select.select([], [sock.fileno()], [], 0.02)
+        except OSError:
+            break
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

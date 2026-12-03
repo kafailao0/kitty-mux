@@ -84,6 +84,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'ssh': {
         'ssh_bin': '',
     },
+    'transport': {
+        'default': 'ssh',
+        'hosts': {},
+    },
 }
 
 
@@ -659,6 +663,18 @@ def get_link_picker_fallback() -> str:
     lcfg = cfg.get('link_picker') or {}
     val = str(lcfg.get('fallback', 'hints') or 'none').strip().lower()
     return val if val in ('hints', 'none') else 'hints'
+
+
+def resolve_transport(host: str, alias: str = '') -> str:
+    """Resolve pane transport mode (`ssh` or `mux`) for `host` from `[transport]` config."""
+    cfg = load_config()
+    tcfg = cfg.get('transport') or {}
+    eff_alias = alias or display_host_alias(host)
+    matched = _match_host_table(tcfg.get('hosts'), host, eff_alias).lower()
+    if matched in ('ssh', 'mux'):
+        return matched
+    default_mode = str(tcfg.get('default', 'ssh') or 'ssh').strip().lower()
+    return default_mode if default_mode in ('ssh', 'mux') else 'ssh'
 
 
 def resolve_open_url_program(url: str, host: str = '', alias: str = '') -> list[str] | None:

@@ -2007,7 +2007,7 @@ def _is_local_zmx_wrapper(window: Any) -> bool:
     argv = getattr(child, 'argv', None) or ()
     for tok in argv:
         base = os.path.basename(str(tok))
-        if base in ('ssh.py', 'zmx'):
+        if base in ('ssh.py', 'mux_attach.py', 'zmx'):
             return True
     for proc in getattr(child, 'foreground_processes', None) or ():
         cmd = proc.get('cmdline') or ()

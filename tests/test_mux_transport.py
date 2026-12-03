@@ -1,0 +1,501 @@
+"""Unit and integration tests for Path A single-tunnel mux transport (mux_proto, mux_bridge, mux_attach, config/manifest wiring)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+from unittest import mock
+
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _bootstrap  # noqa: F401,E402
+
+from kitty_mux import config as mux_config
+from kitty_mux import manifest
+from kitty_mux import mux_bridge
+from kitty_mux import mux_proto
+from kitty_mux import remote_context
+from kitty_mux import telemetry
+
+try:
+    from kitty_mux import actions_admin as _actions_admin
+except ImportError:
+    _actions_admin = None
+
+# Tiny mock stdio relay script speaking the exact 10-byte kmux-proto binary framing.
+_MOCK_RELAY_SCRIPT = r"""
+import json, os, struct, sys
+
+HDR = struct.Struct('>IBBI')
+MODE = sys.argv[1] if len(sys.argv) > 1 else 'echo'
+
+if MODE == 'missing':
+    sys.stderr.write('kmux-relay not found\n')
+    sys.stderr.flush()
+    sys.exit(127)
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+
+def write_f(sid, mt, payload=b''):
+    stdout.write(HDR.pack(sid, mt, 0, len(payload)) + payload)
+    stdout.flush()
+
+def read_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        ch = stdin.read(n - len(buf))
+        if not ch:
+            return None
+        buf.extend(ch)
+    return bytes(buf)
+
+sessions = {}
+while True:
+    raw = read_exact(10)
+    if raw is None:
+        break
+    sid, mt, fl, plen = HDR.unpack(raw)
+    payload = read_exact(plen) if plen else b''
+    if payload is None:
+        break
+    if mt == 0x01:  # HELLO
+        write_f(0, 0x02, json.dumps({
+            'version': 1, 'server_pid': os.getpid(), 'zmx_bin': '/usr/bin/zmx', 'ctl_sock_linked': '',
+        }).encode())
+    elif mt == 0x03:  # PING
+        if MODE != 'hang_ping':
+            write_f(0, 0x04, payload)
+    elif mt == 0x07:  # FOCUS_HINT
+        pass
+    elif mt == 0x0A:  # SHUTDOWN
+        break
+    elif mt == 0x10:  # ATTACH
+        req = json.loads(payload.decode())
+        sess = req.get('session') or 'auto1'
+        sessions[sid] = sess
+        write_f(sid, 0x11, json.dumps({
+            'session': sess, 'stream_id': sid, 'reconnected': bool(req.get('is_reconnect')),
+        }).encode())
+        tag = f"ATTACHED:{sess}:reconn={int(bool(req.get('is_reconnect')))}\n".encode()
+        write_f(sid, 0x14, tag)
+    elif mt == 0x13:  # PTY_IN
+        if payload == b'__EXIT_42__':
+            write_f(sid, 0x18, struct.pack('>i', 42) + b'bye')
+            sessions.pop(sid, None)
+        elif payload == b'__CRASH_TUNNEL__':
+            sys.exit(2)
+        else:
+            write_f(sid, 0x14, b'ECHO:' + payload)
+    elif mt == 0x15:  # RESIZE
+        cols, rows = struct.unpack('>HH', payload[:4])
+        write_f(sid, 0x14, f'RESIZED:{cols}x{rows}\n'.encode())
+    elif mt == 0x16:  # WINDOW_UPDATE
+        delta = struct.unpack('>I', payload[:4])[0]
+        write_f(sid, 0x14, f'WINUPD:{delta}\n'.encode())
+    elif mt == 0x17:  # DETACH
+        sessions.pop(sid, None)
+"""
+
+
+def _recv_until(sock: socket.socket, buf: bytearray, predicate, timeout: float = 4.0) -> list[tuple[int, int, int, bytes]]:
+    collected: list[tuple[int, int, int, bytes]] = []
+    deadline = time.monotonic() + timeout
+    sock.settimeout(0.2)
+    while time.monotonic() < deadline:
+        for f in mux_proto.drain_frames(buf):
+            collected.append(f)
+            if predicate(collected):
+                return collected
+        try:
+            chunk = sock.recv(32768)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except socket.timeout:
+            continue
+    for f in mux_proto.drain_frames(buf):
+        collected.append(f)
+    return collected
+
+
+class TestMuxProtoAndPriority(unittest.TestCase):
+    def test_frame_roundtrip_and_partial_drain(self) -> None:
+        raw = (
+            mux_proto.encode_frame(3, mux_proto.MSG_PTY_OUT, b'hello')
+            + mux_proto.encode_resize(3, 120, 40)
+            + mux_proto.encode_window_update(3, 65536)
+            + mux_proto.encode_exited(3, 7, 'done')
+        )
+        buf = bytearray()
+        got: list[tuple[int, int, int, bytes]] = []
+        # Feed 3 bytes at a time to exercise split header & split payload reassembly
+        for i in range(0, len(raw), 3):
+            buf.extend(raw[i : i + 3])
+            got.extend(mux_proto.drain_frames(buf))
+        self.assertEqual(len(buf), 0)
+        self.assertEqual(len(got), 4)
+        self.assertEqual(got[0], (3, mux_proto.MSG_PTY_OUT, 0, b'hello'))
+        self.assertEqual(mux_proto.decode_resize(got[1][3]), (120, 40))
+        self.assertEqual(mux_proto.decode_window_update(got[2][3]), 65536)
+        self.assertEqual(mux_proto.decode_exited(got[3][3]), (7, 'done'))
+
+    def test_oversized_frame_rejected(self) -> None:
+        bad_hdr = mux_proto.HEADER_STRUCT.pack(1, mux_proto.MSG_PTY_OUT, 0, mux_proto.MAX_PAYLOAD_LEN + 1)
+        with self.assertRaises(ValueError):
+            mux_proto.drain_frames(bytearray(bad_hdr))
+        with self.assertRaises(ValueError):
+            mux_proto.encode_frame(1, mux_proto.MSG_PTY_OUT, b'x' * (mux_proto.MAX_PAYLOAD_LEN + 1))
+
+    def test_validators(self) -> None:
+        self.assertTrue(mux_proto.is_valid_host('devbox.example.com'))
+        self.assertFalse(mux_proto.is_valid_host('-oProxyCommand=evil'))
+        self.assertFalse(mux_proto.is_valid_host('bad host'))
+        self.assertTrue(mux_proto.is_valid_session_name('kmux_7a083b_p1'))
+        self.assertFalse(mux_proto.is_valid_session_name('-bad'))
+        self.assertTrue(mux_proto.is_valid_ws_id('7a083b'))
+        self.assertFalse(mux_proto.is_valid_ws_id('../etc'))
+
+    def test_priority_queue_ordering_and_fair_round_robin(self) -> None:
+        q = mux_bridge.TunnelPriorityQueue()
+        q.set_focus(2)
+        q.put_stream(1, b'1a')
+        q.put_stream(1, b'1b')
+        q.put_stream(3, b'3a')
+        q.put_stream(2, b'2a')
+        q.put_control(b'ctrl')
+
+        async def _drain() -> list[bytes]:
+            out: list[bytes] = []
+            for _ in range(5):
+                item = await q.get()
+                assert item is not None
+                out.append(item)
+            return out
+
+        got = asyncio.run(_drain())
+        self.assertEqual(got, [b'ctrl', b'2a', b'1a', b'3a', b'1b'])
+
+
+class TestMuxBridgeEndToEnd(unittest.TestCase):
+    def _start_bridge_thread(
+        self,
+        sock_path: str,
+        relay_script: str,
+        mode: str = 'echo',
+        *,
+        ping_interval: float = 5.0,
+        ping_timeout: float = 2.0,
+    ) -> tuple[threading.Thread, list[int]]:
+        rc_box: list[int] = []
+
+        def _runner() -> None:
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=ping_interval,
+                ping_timeout=ping_timeout,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_script, mode],
+            )
+            rc_box.append(asyncio.run(bridge.serve()))
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 3.0
+        while not os.path.exists(sock_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(sock_path), 'bridge socket did not appear')
+        return (t, rc_box)
+
+    def test_multistream_io_resize_credits_reconnect_and_exit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'b.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            t, _ = self._start_bridge_thread(sock_path, relay_py, 'echo')
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c1.connect(sock_path)
+                c2.connect(sock_path)
+                c1.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 'kmux_w1_p1', 'cols': 80, 'rows': 24,
+                }))
+                c2.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 'kmux_w1_p2', 'cols': 100, 'rows': 30,
+                }))
+
+                b1, b2 = bytearray(), bytearray()
+                f1 = _recv_until(c1, b1, lambda fs: any(m == mux_proto.MSG_PTY_OUT for _, m, _, _ in fs))
+                f2 = _recv_until(c2, b2, lambda fs: any(m == mux_proto.MSG_PTY_OUT for _, m, _, _ in fs))
+                self.assertIn(b'ATTACHED:kmux_w1_p1:reconn=0\n', b''.join(p for _, m, _, p in f1 if m == mux_proto.MSG_PTY_OUT))
+                self.assertIn(b'ATTACHED:kmux_w1_p2:reconn=0\n', b''.join(p for _, m, _, p in f2 if m == mux_proto.MSG_PTY_OUT))
+
+                # Bridge status reports 1 shared tunnel serving 2 attached streams!
+                st = mux_bridge.query_bridge_status(sock_path)
+                self.assertIsNotNone(st)
+                assert st is not None
+                self.assertEqual(st['total_clients'], 2)
+                self.assertEqual(len(st['tunnels']), 1)
+                self.assertEqual(st['tunnels'][0]['attached_streams'], 2)
+                self.assertEqual(st['tunnels'][0]['state'], 'connected')
+                orig_remote_pid = st['tunnels'][0]['remote_pid']
+
+                # Bidirectional I/O + RESIZE + WINDOW_UPDATE credit forwarding
+                c1.sendall(mux_proto.encode_frame(1, mux_proto.MSG_PTY_IN, b'ping1'))
+                c2.sendall(mux_proto.encode_resize(1, 132, 42))
+                c2.sendall(mux_proto.encode_window_update(1, 65536))
+                r1 = _recv_until(c1, b1, lambda fs: any(b'ECHO:ping1' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT))
+                r2 = _recv_until(c2, b2, lambda fs: any(b'WINUPD:65536' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT))
+                self.assertIn(b'ECHO:ping1', b''.join(p for _, m, _, p in r1 if m == mux_proto.MSG_PTY_OUT))
+                r2_out = b''.join(p for _, m, _, p in r2 if m == mux_proto.MSG_PTY_OUT)
+                self.assertIn(b'RESIZED:132x42', r2_out)
+                self.assertIn(b'WINUPD:65536', r2_out)
+
+                # Crash the single shared tunnel -> BOTH clients auto-reattach on the new tunnel!
+                c1.sendall(mux_proto.encode_frame(1, mux_proto.MSG_PTY_IN, b'__CRASH_TUNNEL__'))
+                rec1 = _recv_until(
+                    c1, b1,
+                    lambda fs: any(b'ATTACHED:kmux_w1_p1:reconn=1' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT),
+                    timeout=5.0,
+                )
+                rec2 = _recv_until(
+                    c2, b2,
+                    lambda fs: any(b'ATTACHED:kmux_w1_p2:reconn=1' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT),
+                    timeout=5.0,
+                )
+                self.assertTrue(any(b'ATTACHED:kmux_w1_p1:reconn=1' in p for _, m, _, p in rec1 if m == mux_proto.MSG_PTY_OUT))
+                self.assertTrue(any(b'ATTACHED:kmux_w1_p2:reconn=1' in p for _, m, _, p in rec2 if m == mux_proto.MSG_PTY_OUT))
+
+                st2 = mux_bridge.query_bridge_status(sock_path)
+                assert st2 is not None
+                self.assertGreaterEqual(st2['tunnels'][0]['reconnect_count'], 1)
+                self.assertNotEqual(st2['tunnels'][0]['remote_pid'], orig_remote_pid)
+
+                # Clean remote exit propagates MSG_EXITED with exact exit code
+                c1.sendall(mux_proto.encode_frame(1, mux_proto.MSG_PTY_IN, b'__EXIT_42__'))
+                ex1 = _recv_until(c1, b1, lambda fs: any(m == mux_proto.MSG_EXITED for _, m, _, _ in fs))
+                ex_frame = next(p for _, m, _, p in ex1 if m == mux_proto.MSG_EXITED)
+                self.assertEqual(mux_proto.decode_exited(ex_frame), (42, 'bye'))
+            finally:
+                c1.close()
+                c2.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_ping_watchdog_kills_wedged_tunnel_and_missing_relay_returns_fatal_err(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_hang = os.path.join(td, 'hang.sock')
+            sock_miss = os.path.join(td, 'miss.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            # 1. Wedged relay ignoring PING triggers watchdog disconnect + reconnect
+            t1, _ = self._start_bridge_thread(
+                sock_hang, relay_py, 'hang_ping', ping_interval=0.2, ping_timeout=0.25,
+            )
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c.connect(sock_hang)
+                c.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                buf = bytearray()
+                got = _recv_until(
+                    c, buf,
+                    lambda fs: any(b'ATTACHED:s1:reconn=1' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT),
+                    timeout=5.0,
+                )
+                self.assertTrue(any(b'ATTACHED:s1:reconn=1' in p for _, m, _, p in got if m == mux_proto.MSG_PTY_OUT))
+            finally:
+                c.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_hang)
+                t1.join(timeout=3.0)
+
+            # 2. Remote host missing kmux-relay returns non-retryable relay_not_found
+            t2, _ = self._start_bridge_thread(sock_miss, relay_py, 'missing')
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c2.connect(sock_miss)
+                c2.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                buf2 = bytearray()
+                got2 = _recv_until(c2, buf2, lambda fs: any(m == mux_proto.MSG_ATTACH_ERR for _, m, _, _ in fs))
+                err_p = next(p for _, m, _, p in got2 if m == mux_proto.MSG_ATTACH_ERR)
+                err_d = mux_proto.decode_json_payload(err_p)
+                self.assertEqual(err_d['code'], 'relay_not_found')
+                self.assertFalse(err_d['retryable'])
+            finally:
+                c2.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_miss)
+                t2.join(timeout=3.0)
+
+
+class TestMuxTransportWiring(unittest.TestCase):
+    def test_config_manifest_remote_context_and_telemetry_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, 'kitty_mux.toml')
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(
+                    '[statusbar.host_aliases]\n'
+                    '"devbox.example.com" = "devbox"\n'
+                    '[transport]\n'
+                    'default = "ssh"\n'
+                    '[transport.hosts]\n'
+                    '"devbox*" = "mux"\n'
+                )
+            with mock.patch.dict(os.environ, {'KITTY_MUX_CONFIG': cfg_path}):
+                mux_config.reload_config()
+                self.assertEqual(mux_config.resolve_transport('devbox.example.com'), 'mux')
+                self.assertEqual(mux_config.resolve_transport('otherbox.example.com'), 'ssh')
+
+                # Remote host opted into mux -> uses mux_attach.py
+                mux_argv = manifest.build_managed_pane_launch_args(
+                    'devbox.example.com', 'kmux_w1_p1', ws_id='w1', ws_name='main',
+                )
+                self.assertIn(manifest.MUX_ATTACH_SCRIPT, mux_argv)
+                self.assertNotIn(manifest.SHPOOL_SSH_SCRIPT, mux_argv)
+
+                # Unmatched remote host -> still uses ssh.py
+                ssh_argv = manifest.build_managed_pane_launch_args(
+                    'otherbox.example.com', 'kmux_w1_p1', ws_id='w1', ws_name='main',
+                )
+                self.assertIn(manifest.SHPOOL_SSH_SCRIPT, ssh_argv)
+
+                # Local host -> always uses ssh.py (direct local zmx), even if default="mux"
+                local_argv = manifest.build_managed_pane_launch_args(
+                    'local', 'kmux_w1_p1', ws_id='w1', ws_name='main',
+                )
+                self.assertIn(manifest.SHPOOL_SSH_SCRIPT, local_argv)
+
+            # remote_context parses mux_attach.py launch argv identically to ssh.py
+            child_argv = [manifest.PYTHON_BIN, manifest.MUX_ATTACH_SCRIPT, '--session=kmux_w1_p1', '--ws-id=w1', '--', 'devbox.example.com']
+            ident = remote_context.extract_identity_from_cmdline(child_argv)
+            self.assertIsNotNone(ident)
+            assert ident is not None
+            self.assertEqual(ident['host'], 'devbox.example.com')
+            self.assertEqual(ident['session'], 'kmux_w1_p1')
+            self.assertEqual(ident['ws_id'], 'w1')
+
+            # telemetry recognizes mux_attach.py as a managed zmx wrapper
+            fake_win = mock.Mock(destroyed=False, child=mock.Mock(argv=child_argv, foreground_processes=[]))
+            self.assertTrue(telemetry._is_local_zmx_wrapper(fake_win))
+
+            # actions_admin reload order includes mux_proto before mux_bridge (checked when Kitty runtime present)
+            if _actions_admin is not None:
+                self.assertIn('kitty_mux.mux_proto', _actions_admin.RELOAD_MODULES)
+                self.assertIn('kitty_mux.mux_bridge', _actions_admin.RELOAD_MODULES)
+                self.assertLess(
+                    _actions_admin.RELOAD_MODULES.index('kitty_mux.mux_proto'),
+                    _actions_admin.RELOAD_MODULES.index('kitty_mux.mux_bridge'),
+                )
+            else:
+                admin_src = os.path.join(os.path.dirname(manifest.__file__), 'actions_admin.py')
+                with open(admin_src, encoding='utf-8') as f:
+                    src = f.read()
+                self.assertIn("'kitty_mux.mux_proto'", src)
+                self.assertIn("'kitty_mux.mux_bridge'", src)
+                self.assertLess(src.index("'kitty_mux.mux_proto'"), src.index("'kitty_mux.mux_bridge'"))
+
+    def test_mux_attach_cli_pty_roundtrip(self) -> None:
+        """Spawn real mux_attach.py attached to a local PTY against MuxBridge + mock relay."""
+        import pty
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'attach.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'echo'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(sock_path))
+
+            mfd, sfd = pty.openpty()
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [
+                        manifest.PYTHON_BIN,
+                        manifest.MUX_ATTACH_SCRIPT,
+                        '--session=kmux_t1_p1',
+                        '--ws-id=t1',
+                        f'--bridge-sock={sock_path}',
+                        '--no-autostart',
+                        '--no-fallback',
+                        '--',
+                        'devbox',
+                    ],
+                    stdin=sfd,
+                    stdout=sfd,
+                    stderr=sfd,
+                    close_fds=True,
+                )
+                os.close(sfd)
+                sfd = -1
+
+                import select as _sel
+                out = bytearray()
+                t_end = time.monotonic() + 4.0
+                sent_hi = False
+                sent_exit = False
+                while time.monotonic() < t_end:
+                    r, _, _ = _sel.select([mfd], [], [], 0.1)
+                    if r:
+                        try:
+                            ch = os.read(mfd, 4096)
+                            if not ch:
+                                break
+                            out.extend(ch)
+                        except OSError:
+                            break
+                    if not sent_hi and b'ATTACHED:kmux_t1_p1' in out:
+                        os.write(mfd, b'hello_pty')
+                        sent_hi = True
+                    elif sent_hi and not sent_exit and b'ECHO:hello_pty' in out:
+                        os.write(mfd, b'__EXIT_42__')
+                        sent_exit = True
+                    if proc.poll() is not None:
+                        break
+                rc = proc.wait(timeout=3.0)
+                self.assertIn(b'ATTACHED:kmux_t1_p1', bytes(out))
+                self.assertIn(b'ECHO:hello_pty', bytes(out))
+                self.assertEqual(rc, 42)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+                os.close(mfd)
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

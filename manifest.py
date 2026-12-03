@@ -25,6 +25,7 @@ import sys
 import time
 from typing import Any
 
+from . import config as mux_config
 from . import remote_context
 from . import ssh_util
 from . import zmx
@@ -37,6 +38,7 @@ MAX_EXEC_CMD_LEN = 16384
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
+MUX_ATTACH_SCRIPT = os.path.join(_PKG_DIR, 'mux_attach.py')
 REATTACH_SCRIPT = os.path.join(_PKG_DIR, 'reattach.py')
 PYTHON_BIN = (
     '/usr/bin/python3'
@@ -707,8 +709,14 @@ def build_managed_pane_launch_args(
     if clean_aux_role:
         argv.append(f'--var=kmux_aux_role={clean_aux_role}')
 
+    use_mux = (
+        not ssh_util.is_local_host(valid_host)
+        and mux_config.resolve_transport(valid_host) == 'mux'
+        and os.path.isfile(MUX_ATTACH_SCRIPT)
+    )
+    wrapper_script = MUX_ATTACH_SCRIPT if use_mux else SHPOOL_SSH_SCRIPT
     # Single-token `--flag=<value>` prevents Kitty `@selection` argv substitution (C-4)
-    argv.extend([PYTHON_BIN, SHPOOL_SSH_SCRIPT, f'--session={valid_sess}'])
+    argv.extend([PYTHON_BIN, wrapper_script, f'--session={valid_sess}'])
     if valid_ws_id:
         argv.append(f'--ws-id={valid_ws_id}')
     if clean_cid:

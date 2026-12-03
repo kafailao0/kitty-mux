@@ -70,3 +70,10 @@ mode = "background"
 # Optional explicit path to the ssh executable (or set KITTY_MUX_SSH_BIN).
 # On macOS, defaults to /usr/local/bin/ssh when present, else PATH lookup.
 # ssh_bin = "/usr/local/bin/ssh"
+
+[transport]
+# Pane transport mode: "ssh" (default per-pane ssh.py) or "mux" (single multiplexed SSH tunnel
+# via mux_bridge.py -> remote kmux-relay; deploy first with `kmux <host> install-mux`).
+default = "ssh"
+[transport.hosts]
+# "devbox*" = "mux"

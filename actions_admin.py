@@ -35,6 +35,8 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.var_schema',
     'kitty_mux.ssh_util',
     'kitty_mux.zmx',
+    'kitty_mux.mux_proto',
+    'kitty_mux.mux_bridge',
     'kitty_mux.tui_term',
     'kitty_mux.mainthread',
     'kitty_mux.registry',

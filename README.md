@@ -237,6 +237,8 @@ kmux devbox kill work             # Kill workspace and all its remote zmx sessio
 kmux devbox kill --all            # Kill all workspaces on devbox
 kmux devbox prune                 # Clean up orphaned kmux_* zmx sessions
 kmux devbox install-ctl           # Deploy kmux-ctl CLI & skill to devbox
+kmux devbox install-mux           # Build & deploy Rust kmux-relay single-tunnel daemon on devbox (requires Cargo)
+kmux mux-status                   # Show live mux_bridge single-tunnel status & RTT
 kmux devbox reset                 # Reset SSH ControlMaster & stale sockets
 ```
 
