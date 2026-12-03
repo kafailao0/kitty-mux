@@ -19,7 +19,7 @@ Planned work and follow-ups for `kitty-mux`.
 ### Milestone 3 — Distribution & Remote Access
 - [ ] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux <host> install-mux` preferring release binaries and falling back to remote `cargo build`.
 - [ ] Evaluate a persistent remote `kmux-relay` daemon socket (optional upgrade over `kmux-relay stdio` for faster reconnects).
-- [ ] Add `kmux-ctl attach` interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing `kmux-ctl`'s workspace JSON + `zmx` + `/proc` introspection to show friendly names and attach directly via `zmx attach`.
+- [x] Add `kmux-ctl attach` (alias `a`) interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing workspace JSON + persisted `pane-vars` + `zmx` + `/proc` introspection with fuzzy search, live `zmx history --screen` preview, touch/mouse click support, direct `[query]` jump, and `Ctrl+\` detach-back-to-picker loop (`--once` / `--all` / `--no-preview`).
 
 ## UX & Workflow Enhancements
 - [x] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` or `l`/`→` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session on collapse/`h`/`←`).

@@ -3,6 +3,7 @@
 
 0-RTT local server-side commands (work headless, even when detached):
   kmux-ctl ls [--all] [--json]
+  kmux-ctl attach [query] [--all] [--once] [--no-preview]
   kmux-ctl capture <session> [--ansi] [--lines N]
   kmux-ctl send <session> [--no-enter] <text...>
   kmux-ctl wait <session>
@@ -27,16 +28,23 @@ import glob
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import termios
+import threading
+import time
+import tty
 from typing import Any
+import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '2'
+KMUX_CTL_VERSION = '3'
 
 # Durable per-session pane vars persisted server-side so badges & notification
 # state survive Kitty restarts, workspace reattach, and headless background updates.
@@ -726,6 +734,1325 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return res.returncode
 
 
+# --- Interactive raw-SSH workspace/tab/pane attach picker (`kmux-ctl attach`) ---
+
+def _load_pane_vars_map(pane_vars_dir: str | None = None) -> dict[str, dict[str, str]]:
+    """Load persisted per-session pane vars (`pin_icon`, `pin_badge`, `tab_badge`, `tab_name`)."""
+    pdir = os.path.expanduser(pane_vars_dir) if pane_vars_dir else _pane_vars_dir()
+    if not os.path.isdir(pdir):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for p in glob.glob(os.path.join(pdir, '*.json')):
+        sess = os.path.splitext(os.path.basename(p))[0]
+        if not sess or sess.startswith('.'):
+            continue
+        try:
+            with open(p, encoding='utf-8') as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                out[sess] = {
+                    str(k): str(v)
+                    for k, v in raw.items()
+                    if k in PERSISTED_PANE_VARS and isinstance(v, str) and v
+                }
+        except Exception:
+            continue
+    return out
+
+
+_SHELL_NAMES: frozenset[str] = frozenset(('bash', 'zsh', 'fish', 'sh', 'dash', 'ksh', 'csh', 'tcsh', 'ash'))
+
+
+def _cmd_label(raw_cmd: str) -> str:
+    s = (raw_cmd or '').strip()
+    if not s:
+        return ''
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        toks = s.split()
+    if not toks:
+        return ''
+    # Skip leading env assignments or `exec`
+    idx = 0
+    while idx < len(toks) and (toks[idx] == 'exec' or ('=' in toks[idx] and not toks[idx].startswith('-'))):
+        idx += 1
+    if idx >= len(toks):
+        return ''
+    return os.path.basename(toks[idx].lstrip('-'))
+
+
+def _is_generic_cwd(path: str) -> bool:
+    s = (path or '').strip().rstrip('/')
+    if not s or s in ('/', '~', '/tmp', '/var/tmp'):
+        return True
+    home = os.path.expanduser('~').rstrip('/')
+    return bool(home and s == home)
+
+
+def _friendly_dir_name(path: str, *, common_leaves: set[str] | frozenset[str] = ()) -> str:
+    s = (path or '').strip()
+    if not s:
+        return ''
+    home = os.path.expanduser('~').rstrip('/')
+    norm = s.rstrip('/')
+    if not norm:
+        return '/'
+    if home and norm == home:
+        return '~'
+    leaf = os.path.basename(norm) or norm
+    if common_leaves and leaf in common_leaves:
+        parent = os.path.basename(os.path.dirname(norm).rstrip('/'))
+        if parent and parent not in ('/', 'home', 'Users', 'cloud', 'src', 'work'):
+            return parent
+    return leaf
+
+
+def _short_attach_cwd(path: str, max_len: int = 34) -> str:
+    s = (path or '').strip()
+    if not s:
+        return ''
+    home = os.path.expanduser('~').rstrip('/')
+    if home and (s == home or s.startswith(home + '/')):
+        s = '~' + s[len(home):]
+    if len(s) <= max_len:
+        return s
+    parts = [p for p in s.split('/') if p]
+    if len(parts) >= 2:
+        tail = f'…/{parts[-2]}/{parts[-1]}'
+        if len(tail) <= max_len:
+            return tail
+    return '…' + s[-(max_len - 1):]
+
+
+def _collect_attach_entries(*, include_all: bool = False) -> list[dict[str, Any]]:
+    """Build ordered workspace/tab/pane entries + unmanaged live zmx sessions for `kmux-ctl attach`."""
+    live = _zmx_list_map()
+    proc_info = _proc_session_info(live)
+    pvars_map = _load_pane_vars_map()
+    cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
+
+    ws_records: list[tuple[str, str, dict[str, Any]]] = []
+    ws_dir = _workspaces_dir()
+    if os.path.isdir(ws_dir):
+        for p in sorted(glob.glob(os.path.join(ws_dir, '*.json'))):
+            try:
+                with open(p, encoding='utf-8') as f:
+                    d = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            ws_id = str(d.get('id') or os.path.splitext(os.path.basename(p))[0]).strip()
+            ws_name = str(d.get('name') or ws_id).strip()
+            ws_records.append((ws_name.lower(), ws_id, d))
+    ws_records.sort(key=lambda item: (item[0], item[1]))
+
+    entries: list[dict[str, Any]] = []
+    seen_sessions: set[str] = set()
+
+    for _sort_name, ws_id, d in ws_records:
+        ws_name = str(d.get('name') or ws_id).strip()
+        active_tidx = int(d.get('active_tab_idx') or 0)
+        for tidx, tab in enumerate(d.get('tabs') or []):
+            if not isinstance(tab, dict):
+                continue
+            active_pid = tab.get('active_pane_id')
+            tab_panes = [pn for pn in (tab.get('panes') or []) if isinstance(pn, dict)]
+            visible_panes_in_tab = [
+                pn for pn in tab_panes
+                if str(pn.get('shpool_session') or '').strip()
+                and (include_all or (not (pn.get('aux') or pn.get('aux_role')) and str(pn.get('shpool_session') or '').strip() in live))
+            ]
+            pane_count = len(visible_panes_in_tab)
+            for pidx, pn in enumerate(tab_panes):
+                sess = str(pn.get('shpool_session') or '').strip()
+                if not sess or sess in seen_sessions:
+                    continue
+                seen_sessions.add(sess)
+                is_aux = bool(pn.get('aux') or pn.get('aux_role'))
+                is_live = sess in live
+                if not include_all and (is_aux or not is_live):
+                    continue
+                linfo = live.get(sess) or {}
+                pinfo = proc_info.get(sess) or {}
+                pv = pvars_map.get(sess) or {}
+                raw_cwd = str(pinfo.get('cwd') or linfo.get('cwd') or pn.get('cwd') or '').strip()
+                pin_icon = str(pv.get('pin_icon') or pn.get('pin_icon') or '').strip()
+                pin_badge = str(pv.get('pin_badge') or '').strip()
+                tab_badge = str(pv.get('tab_badge') or '').strip()
+                manifest_cmd = _cmd_label(str(pn.get('cmd') or pn.get('exec_cmd') or ''))
+                live_fg = str(pinfo.get('cmd') or linfo.get('cmd') or '').strip()
+                fg_cmd = manifest_cmd if (manifest_cmd and (not live_fg or live_fg.lower() in _SHELL_NAMES)) else live_fg
+                explicit_title = (
+                    str(pv.get('tab_name') or '').strip()
+                    or str(tab.get('title') or '').strip()
+                    or str(pn.get('title') or '').strip()
+                )
+                entries.append({
+                    'ws_id': ws_id,
+                    'ws_name': ws_name,
+                    'managed': True,
+                    'tab_idx': tidx,
+                    'tab_num': tidx + 1,
+                    'pane_idx': pidx,
+                    'pane_count': max(1, pane_count),
+                    'tab_title': explicit_title,
+                    '_explicit_title': bool(explicit_title),
+                    '_manifest_cmd': manifest_cmd,
+                    'session': sess,
+                    'cwd': raw_cwd,
+                    'short_cwd': _short_attach_cwd(raw_cwd),
+                    'fg_cmd': fg_cmd,
+                    'pin_icon': pin_icon,
+                    'pin_badge': pin_badge,
+                    'tab_badge': tab_badge,
+                    'aux': is_aux,
+                    'aux_role': str(pn.get('aux_role') or '').strip(),
+                    'live': is_live,
+                    'attached': bool(linfo.get('attached')),
+                    'clients': int(linfo.get('clients') or 0),
+                    'is_current': bool(cur_sess and sess == cur_sess),
+                    'is_active_tab': (tidx == active_tidx),
+                    'is_active_pane': (pn.get('id') == active_pid),
+                })
+
+    # Include any remaining live unmanaged zmx sessions not listed in workspace manifests
+    for sess in sorted(live.keys()):
+        if sess in seen_sessions:
+            continue
+        seen_sessions.add(sess)
+        linfo = live.get(sess) or {}
+        pinfo = proc_info.get(sess) or {}
+        pv = pvars_map.get(sess) or {}
+        raw_cwd = str(pinfo.get('cwd') or linfo.get('cwd') or '').strip()
+        fg_cmd = str(pinfo.get('cmd') or linfo.get('cmd') or '').strip()
+        tab_title = str(pv.get('tab_name') or '').strip() or sess
+        entries.append({
+            'ws_id': '',
+            'ws_name': 'unmanaged',
+            'managed': False,
+            'tab_idx': 0,
+            'tab_num': 0,
+            'pane_idx': 0,
+            'pane_count': 1,
+            'tab_title': tab_title,
+            '_explicit_title': True,
+            '_manifest_cmd': '',
+            'session': sess,
+            'cwd': raw_cwd,
+            'short_cwd': _short_attach_cwd(raw_cwd),
+            'fg_cmd': fg_cmd,
+            'pin_icon': str(pv.get('pin_icon') or '').strip(),
+            'pin_badge': str(pv.get('pin_badge') or '').strip(),
+            'tab_badge': str(pv.get('tab_badge') or '').strip(),
+            'aux': False,
+            'aux_role': '',
+            'live': True,
+            'attached': bool(linfo.get('attached')),
+            'clients': int(linfo.get('clients') or 0),
+            'is_current': bool(cur_sess and sess == cur_sess),
+            'is_active_tab': False,
+            'is_active_pane': False,
+        })
+
+    # Detect shared monorepo leaf dirs (e.g. multiple `.../foo/src` or `.../bar/src`) so titles use distinguishing parent dirs
+    leaf_parents: dict[str, set[str]] = {}
+    for ent in entries:
+        rc = str(ent.get('cwd') or '').strip().rstrip('/')
+        if not rc or _is_generic_cwd(rc):
+            continue
+        leaf = os.path.basename(rc)
+        parent = os.path.basename(os.path.dirname(rc).rstrip('/'))
+        if leaf and parent:
+            leaf_parents.setdefault(leaf, set()).add(parent)
+    common_leaves = {lf for lf, parents in leaf_parents.items() if len(parents) >= 2}
+
+    for ent in entries:
+        if not ent.pop('_explicit_title', False):
+            mcmd = str(ent.get('_manifest_cmd') or '')
+            fg = str(ent.get('fg_cmd') or '')
+            rc = str(ent.get('cwd') or '')
+            non_shell_fg = fg if (fg and fg.lower() not in _SHELL_NAMES) else ''
+            if ent.get('pin_icon') or _is_generic_cwd(rc):
+                ent['tab_title'] = (
+                    mcmd
+                    or non_shell_fg
+                    or _friendly_dir_name(rc, common_leaves=common_leaves)
+                    or f"tab {ent.get('tab_num') or 1}"
+                )
+            else:
+                ent['tab_title'] = (
+                    _friendly_dir_name(rc, common_leaves=common_leaves)
+                    or mcmd
+                    or non_shell_fg
+                    or f"tab {ent.get('tab_num') or 1}"
+                )
+        ent.pop('_manifest_cmd', None)
+
+    return entries
+
+
+def _fuzzy_subseq_score(token: str, text: str) -> int | None:
+    """Return fuzzy subsequence score (higher is better) or None if `token` is not a subsequence of `text`."""
+    if not token:
+        return 0
+    if not text:
+        return None
+    pos = text.find(token)
+    if pos >= 0:
+        bonus = 120 if pos == 0 else (90 if text[pos - 1] in ' /-_:.' else 60)
+        return bonus - min(pos, 40)
+    ti = 0
+    tlen = len(token)
+    score = 0
+    prev_idx = -2
+    for idx, ch in enumerate(text):
+        if ch == token[ti]:
+            if idx == 0 or text[idx - 1] in ' /-_:.' :
+                score += 12
+            elif idx == prev_idx + 1:
+                score += 8
+            else:
+                score += 2
+            prev_idx = idx
+            ti += 1
+            if ti == tlen:
+                return max(1, score)
+    return None
+
+
+def _score_attach_entry(entry: dict[str, Any], query: str) -> int | None:
+    """Score `entry` against multi-token space-separated `query`; returns None on mismatch."""
+    q = (query or '').strip().lower()
+    if not q:
+        return 0
+    tokens = q.split()
+    sess = (entry.get('session') or '').lower()
+    ws = (entry.get('ws_name') or '').lower()
+    title = (entry.get('tab_title') or '').lower()
+    fg = (entry.get('fg_cmd') or '').lower()
+    cwd = (entry.get('cwd') or '').lower()
+    dir_name = _friendly_dir_name(cwd).lower()
+    tab_ref = f"{ws}[{entry.get('tab_num')}]" if entry.get('tab_num') else ws
+    hay = ' '.join(p for p in (ws, tab_ref, title, fg, dir_name, cwd, sess, (entry.get('pin_icon') or '').lower()) if p)
+
+    total = 0
+    for tok in tokens:
+        if tok == sess:
+            total += 500
+            continue
+        if tok == title or tok == ws or tok == tab_ref:
+            total += 320
+            continue
+        best: int | None = None
+        for weight, field in (
+            (3, title),
+            (2, ws),
+            (2, dir_name),
+            (2, fg),
+            (1, sess),
+            (1, hay),
+        ):
+            sc = _fuzzy_subseq_score(tok, field)
+            if sc is not None:
+                cand = sc * weight
+                if best is None or cand > best:
+                    best = cand
+        if best is None:
+            return None
+        total += best
+    if entry.get('live'):
+        total += 5
+    return total
+
+
+def _filter_attach_entries(entries: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q = (query or '').strip()
+    if not q:
+        return list(entries)
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, ent in enumerate(entries):
+        sc = _score_attach_entry(ent, q)
+        if sc is not None:
+            scored.append((sc, idx, ent))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [ent for _, _, ent in scored]
+
+
+# --- Zero-dependency Catppuccin Mocha TUI for `kmux-ctl attach` ---
+
+_A_RST = '\033[0m'
+_A_BOLD = '\033[1m'
+_A_DIM = '\033[2m'
+_A_FG_CRUST = '\033[38;2;17;17;27m'
+_A_FG_SUB = '\033[38;2;166;173;200m'
+_A_FG_OVERLAY = '\033[38;2;108;112;134m'
+_A_FG_SURF1 = '\033[38;2;69;71;90m'
+_A_FG_TEXT = '\033[38;2;205;214;244m'
+_A_FG_BLUE = '\033[38;2;137;180;250m'
+_A_FG_MAUVE = '\033[38;2;203;166;247m'
+_A_FG_GREEN = '\033[38;2;166;227;161m'
+_A_FG_TEAL = '\033[38;2;148;226;213m'
+_A_FG_PEACH = '\033[38;2;250;179;135m'
+_A_FG_RED = '\033[38;2;243;139;168m'
+_A_BG_SEL = '\033[48;2;49;50;68m'
+_A_BG_MAUVE = '\033[48;2;203;166;247m'
+_A_BG_PEACH = '\033[48;2;250;179;135m'
+_A_BG_SURF1 = '\033[48;2;69;71;90m'
+_A_CTRL_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+_A_ANSI_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])')
+
+
+def _disp_width(text: str) -> int:
+    w = 0
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ('Mn', 'Me', 'Cf'):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        w += 2 if eaw in ('W', 'F') else 1
+    return w
+
+
+def _clip_plain(text: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ''
+    if _disp_width(text) <= max_w:
+        return text
+    if max_w == 1:
+        return '…'
+    out: list[str] = []
+    used = 0
+    limit = max_w - 1
+    for ch in text:
+        cat = unicodedata.category(ch)
+        cw = 0 if cat in ('Mn', 'Me', 'Cf') else (2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1)
+        if used + cw > limit:
+            break
+        out.append(ch)
+        used += cw
+    return ''.join(out) + '…'
+
+
+def _pad_plain(text: str, width: int) -> str:
+    clipped = _clip_plain(text, width)
+    rem = max(0, width - _disp_width(clipped))
+    return clipped + (' ' * rem)
+
+
+def _sanitize_preview_lines(raw_text: str) -> list[str]:
+    clean = _A_ANSI_RE.sub('', raw_text or '').replace('\r\n', '\n').replace('\r', '\n')
+    lines = [_A_CTRL_RE.sub('', ln.replace('\t', '  ')).rstrip() for ln in clean.split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+class _AttachPreviewCache:
+    """Async non-blocking cache of `zmx history --screen <session>` snapshots."""
+
+    def __init__(self, on_ready: Any, ttl_seconds: float = 10.0) -> None:
+        self._on_ready = on_ready
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, list[str]]] = {}
+        self._inflight: set[str] = set()
+
+    def clear(self, session: str | None = None) -> None:
+        with self._lock:
+            if session is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(session, None)
+
+    def get(self, session: str) -> tuple[str, list[str]]:
+        if not session:
+            return ('empty', [])
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(session)
+            if hit is not None and (now - hit[0]) < self._ttl:
+                return ('ready', hit[1])
+            loading = session in self._inflight
+        return ('loading' if loading else 'miss', hit[1] if hit is not None else [])
+
+    def request(self, session: str) -> None:
+        if not session:
+            return
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(session)
+            if hit is not None and (now - hit[0]) < self._ttl:
+                return
+            if session in self._inflight:
+                return
+            self._inflight.add(session)
+
+        def _worker() -> None:
+            lines: list[str] = []
+            try:
+                zbin = _find_zmx()
+                env = _zmx_env()
+                res = subprocess.run(
+                    [zbin, 'history', '--screen', session],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    env=env,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    res = subprocess.run(
+                        [zbin, 'history', session],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        env=env,
+                        check=False,
+                    )
+                if res.returncode == 0:
+                    lines = _sanitize_preview_lines(res.stdout or '')
+            except Exception:
+                lines = []
+            finally:
+                with self._lock:
+                    self._inflight.discard(session)
+                    self._cache[session] = (time.monotonic(), lines)
+                with suppress(Exception):
+                    self._on_ready()
+
+        threading.Thread(target=_worker, name=f'kmux-ctl-prev-{session}', daemon=True).start()
+
+
+def _decode_attach_bytes(buf: bytes) -> tuple[list[str], bytes]:
+    """Decode raw terminal input bytes into logical events; returns `(events, leftover)`."""
+    events: list[str] = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1B:
+            if i + 1 >= n:
+                return (events, buf[i:])
+            nxt = buf[i + 1]
+            if nxt == ord('['):
+                # CSI sequence (arrows, PgUp/PgDn, SGR mouse)
+                j = i + 2
+                while j < n and not (0x40 <= buf[j] <= 0x7E):
+                    j += 1
+                if j >= n:
+                    return (events, buf[i:])
+                seq = buf[i + 2 : j + 1].decode('ascii', errors='ignore')
+                i = j + 1
+                if seq.startswith('<') and seq[-1] in ('M', 'm'):
+                    parts = seq[1:-1].split(';')
+                    if len(parts) == 3 and all(p.isdigit() for p in parts):
+                        btn, col, row = int(parts[0]), int(parts[1]), int(parts[2])
+                        if seq[-1] == 'M':
+                            if btn == 64:
+                                events.append('WHEEL_UP')
+                            elif btn == 65:
+                                events.append('WHEEL_DOWN')
+                            elif btn == 0:
+                                events.append(f'MOUSE_CLICK:{col}:{row}')
+                elif seq == 'A':
+                    events.append('UP')
+                elif seq == 'B':
+                    events.append('DOWN')
+                elif seq == 'H' or seq == '1~':
+                    events.append('HOME')
+                elif seq == 'F' or seq == '4~':
+                    events.append('END')
+                elif seq == '5~':
+                    events.append('PGUP')
+                elif seq == '6~':
+                    events.append('PGDN')
+                continue
+            if nxt == ord('O'):
+                if i + 2 >= n:
+                    return (events, buf[i:])
+                ch2 = chr(buf[i + 2])
+                i += 3
+                if ch2 == 'A':
+                    events.append('UP')
+                elif ch2 == 'B':
+                    events.append('DOWN')
+                elif ch2 == 'H':
+                    events.append('HOME')
+                elif ch2 == 'F':
+                    events.append('END')
+                continue
+            events.append('ESC')
+            i += 1
+            continue
+        if b in (0x0D, 0x0A):
+            events.append('ENTER')
+            i += 1
+        elif b == 0x09:
+            events.append('TAB')
+            i += 1
+        elif b in (0x7F, 0x08):
+            events.append('BS')
+            i += 1
+        elif b == 0x03:
+            events.append('CTRL_C')
+            i += 1
+        elif b == 0x04:
+            events.append('CTRL_D')
+            i += 1
+        elif b == 0x01:
+            events.append('CTRL_A')
+            i += 1
+        elif b == 0x0E:
+            events.append('CTRL_N')
+            i += 1
+        elif b == 0x10:
+            events.append('CTRL_P')
+            i += 1
+        elif b == 0x12:
+            events.append('CTRL_R')
+            i += 1
+        elif b == 0x15:
+            events.append('CTRL_U')
+            i += 1
+        elif b == 0x17:
+            events.append('CTRL_W')
+            i += 1
+        elif b < 0x20:
+            i += 1
+        else:
+            # UTF-8 character
+            if b < 0x80:
+                clen = 1
+            elif (b & 0xE0) == 0xC0:
+                clen = 2
+            elif (b & 0xF0) == 0xE0:
+                clen = 3
+            elif (b & 0xF8) == 0xF0:
+                clen = 4
+            else:
+                i += 1
+                continue
+            if i + clen > n:
+                return (events, buf[i:])
+            ch = buf[i : i + clen].decode('utf-8', errors='ignore')
+            i += clen
+            if ch and ch.isprintable():
+                events.append(f'CHAR:{ch}')
+    return (events, b'')
+
+
+def _read_attach_key_events(
+    fd: int,
+    pending: bytes,
+    *,
+    wake_fd: int | None = None,
+    timeout: float | None = None,
+) -> tuple[list[str], bytes, bool]:
+    """Read key/mouse events from raw `fd`, waking cleanly on `wake_fd`."""
+    fds = [fd] + ([wake_fd] if wake_fd is not None else [])
+    try:
+        r, _, _ = select.select(fds, [], [], timeout)
+    except (InterruptedError, OSError):
+        return ([], pending, False)
+    woke = bool(wake_fd is not None and wake_fd in r)
+    if fd not in r:
+        return ([], pending, woke)
+    try:
+        chunk = os.read(fd, 512)
+    except OSError:
+        return (['EOF'], b'', woke)
+    if not chunk:
+        return (['EOF'], b'', woke)
+    buf = pending + chunk
+    events, leftover = _decode_attach_bytes(buf)
+    if leftover == b'\x1b':
+        # Peek briefly for trailing escape sequence bytes; lone ESC otherwise.
+        try:
+            r2, _, _ = select.select([fd], [], [], 0.035)
+        except (InterruptedError, OSError):
+            r2 = []
+        if r2:
+            try:
+                more = os.read(fd, 256)
+            except OSError:
+                more = b''
+            if more:
+                more_ev, leftover = _decode_attach_bytes(leftover + more)
+                events.extend(more_ev)
+        if leftover == b'\x1b':
+            events.append('ESC')
+            leftover = b''
+    return (events, leftover, woke)
+
+
+def _build_attach_display_rows(entries: list[dict[str, Any]], *, grouped: bool) -> list[dict[str, Any]]:
+    """Build renderable rows (optional workspace headers + selectable entry rows)."""
+    rows: list[dict[str, Any]] = []
+    if not grouped:
+        for idx, ent in enumerate(entries):
+            rows.append({'kind': 'entry', 'entry_idx': idx, 'entry': ent})
+        return rows
+    last_ws: tuple[bool, str, str] | None = None
+    for idx, ent in enumerate(entries):
+        ws_key = (bool(ent.get('managed')), str(ent.get('ws_name') or ''), str(ent.get('ws_id') or ''))
+        if ws_key != last_ws:
+            last_ws = ws_key
+            rows.append({
+                'kind': 'header',
+                'ws_name': str(ent.get('ws_name') or 'workspace'),
+                'managed': bool(ent.get('managed')),
+            })
+        rows.append({'kind': 'entry', 'entry_idx': idx, 'entry': ent})
+    return rows
+
+
+def _format_attach_entry_row(
+    entry: dict[str, Any],
+    width: int,
+    *,
+    selected: bool,
+    show_ws_prefix: bool,
+) -> str:
+    bg = _A_BG_SEL if selected else ''
+    arrow = f'{_A_FG_PEACH}{_A_BOLD}▸{_A_RST}{bg}' if selected else f' {bg}'
+    if entry.get('attached'):
+        dot = f'{_A_FG_GREEN}●{_A_RST}{bg}'
+    elif entry.get('live'):
+        dot = f'{_A_FG_TEAL}○{_A_RST}{bg}'
+    else:
+        dot = f'{_A_FG_RED}✕{_A_RST}{bg}'
+
+    ws_part = ''
+    ws_w = 0
+    if show_ws_prefix:
+        wname = _clip_plain(str(entry.get('ws_name') or ''), 12)
+        ws_col = _A_FG_MAUVE if entry.get('managed') else _A_FG_OVERLAY
+        ws_part = f'{ws_col}{wname}{_A_RST}{bg} '
+        ws_w = _disp_width(wname) + 1
+
+    icon = str(entry.get('pin_icon') or '').strip()
+    title = str(entry.get('tab_title') or entry.get('session') or '')
+    if entry.get('pane_count', 1) > 1 and entry.get('managed'):
+        title = f"{title}·{int(entry.get('pane_idx', 0)) + 1}"
+    if entry.get('aux'):
+        role = entry.get('aux_role') or 'aux'
+        title = f'{title} [{role}]'
+    if entry.get('is_current'):
+        title = f'{title} (here)'
+
+    fg_cmd = str(entry.get('fg_cmd') or '').strip()
+    show_cmd = bool(fg_cmd and fg_cmd.lower() != title.lower())
+    short_cwd = str(entry.get('short_cwd') or '').strip()
+
+    # Fixed prefix width: ' ' + arrow(1) + ' ' + dot(1) + ' ' + ws_w = 5 + ws_w
+    used = 5 + ws_w
+    avail = max(4, width - used - 1)
+
+    icon_str = ''
+    if icon and avail > 4:
+        icon_w = _disp_width(icon) + 1
+        icon_str = f'{_A_FG_BLUE}{icon}{_A_RST}{bg} '
+        avail = max(3, avail - icon_w)
+
+    # Reserve space for right-aligned cwd and cmd when terminal is wide enough
+    cwd_str = ''
+    cwd_w = 0
+    cmd_str = ''
+    cmd_w = 0
+    if short_cwd and avail >= 32:
+        cwd_clip = _clip_plain(short_cwd, min(26, avail // 3))
+        cwd_w = _disp_width(cwd_clip) + 2
+        cwd_str = f'  {_A_FG_OVERLAY}{cwd_clip}{_A_RST}{bg}'
+        avail -= cwd_w
+    if show_cmd and avail >= 18:
+        cmd_clip = _clip_plain(fg_cmd, min(14, avail // 3))
+        cmd_w = _disp_width(cmd_clip) + 2
+        cmd_str = f'  {_A_FG_BLUE}{cmd_clip}{_A_RST}{bg}'
+        avail -= cmd_w
+
+    title_clip = _clip_plain(title, avail)
+    title_w = _disp_width(title_clip)
+    title_style = f'{_A_FG_TEXT}{_A_BOLD}' if selected else (_A_FG_TEXT if entry.get('live') else _A_FG_OVERLAY)
+    left_s = f' {arrow} {dot} {ws_part}{icon_str}{title_style}{title_clip}{_A_RST}{bg}{cmd_str}'
+    left_w = used + (_disp_width(icon) + 1 if icon_str else 0) + title_w + cmd_w
+    pad_mid = max(0, width - left_w - cwd_w - 1)
+    return f'{bg}{left_s}{" " * pad_mid}{cwd_str} {_A_RST}'
+
+
+def _render_attach_tui(
+    entries: list[dict[str, Any]],
+    *,
+    total_count: int,
+    query: str,
+    sel_idx: int,
+    scroll: int,
+    cols: int,
+    lines: int,
+    preview_on: bool,
+    include_all: bool,
+    preview_status: str,
+    preview_lines: list[str],
+    toast: str = '',
+) -> tuple[str, int, dict[int, int], dict[str, tuple[int, int, int]]]:
+    """Render full-screen `kmux-ctl attach` TUI.
+
+    Returns `(ansi_frame, new_scroll, row_to_entry_idx, footer_hitboxes)`.
+    """
+    cols = max(36, int(cols))
+    lines = max(10, int(lines))
+    inner_w = cols - 2
+    sel_idx = max(0, min(sel_idx, len(entries) - 1)) if entries else 0
+    grouped = not bool(query.strip())
+    disp_rows = _build_attach_display_rows(entries, grouped=grouped)
+
+    # Locate selected display row
+    sel_disp_idx = 0
+    for r_i, row in enumerate(disp_rows):
+        if row['kind'] == 'entry' and row['entry_idx'] == sel_idx:
+            sel_disp_idx = r_i
+            break
+
+    # Layout selection: side-by-side (>=100 cols), stacked (>=20 lines), or list-only
+    body_h = max(3, lines - 5)  # top border, search, divider, footer, bottom border
+    layout = 'list'
+    if preview_on:
+        if cols >= 100:
+            layout = 'side'
+        elif lines >= 20:
+            layout = 'bottom'
+
+    if layout == 'side':
+        list_w = max(36, int(inner_w * 0.54))
+        prev_w = max(20, inner_w - list_w - 1)
+        list_h = body_h
+        prev_h = body_h
+    elif layout == 'bottom':
+        list_w = inner_w
+        prev_w = inner_w
+        list_h = max(4, int(body_h * 0.56))
+        prev_h = max(3, body_h - list_h - 1)
+    else:
+        list_w = inner_w
+        prev_w = 0
+        list_h = body_h
+        prev_h = 0
+
+    # Keep selected row (and its preceding group header when jumping to top of group) in view
+    max_scroll = max(0, len(disp_rows) - list_h)
+    new_scroll = max(0, min(scroll, max_scroll))
+    if sel_disp_idx < new_scroll:
+        new_scroll = sel_disp_idx
+        if new_scroll > 0 and disp_rows[new_scroll - 1]['kind'] == 'header':
+            new_scroll -= 1
+    elif sel_disp_idx >= new_scroll + list_h:
+        new_scroll = sel_disp_idx - list_h + 1
+    new_scroll = max(0, min(new_scroll, max_scroll))
+
+    # --- Top border ---
+    title_raw = ' kmux-ctl attach ' if cols >= 44 else ' kmux attach '
+    title_badge = f'{_A_BG_MAUVE}{_A_FG_CRUST}{_A_BOLD}{title_raw}{_A_RST}'
+    title_w = len(title_raw)
+    cnt_txt = f' {len(entries)}/{total_count} ' if query.strip() else f' {len(entries)} live '
+    all_badge = f' {_A_BG_PEACH}{_A_FG_CRUST}{_A_BOLD} ALL {_A_RST}' if include_all else ''
+    all_w = 6 if include_all else 0
+    right_hint = ' Ctrl+\\ detach ' if cols >= 54 else ''
+    right_w = len(right_hint)
+    fill_w = max(0, inner_w - title_w - len(cnt_txt) - all_w - right_w - 1)
+    top_line = (
+        f'{_A_FG_SURF1}╭─{_A_RST}{title_badge}'
+        f'{_A_FG_SUB}{cnt_txt}{_A_RST}{all_badge}'
+        f'{_A_FG_SURF1}{"─" * fill_w}{_A_RST}'
+        f'{_A_FG_OVERLAY}{right_hint}{_A_RST}'
+        f'{_A_FG_SURF1}╮{_A_RST}'
+    )
+
+    # --- Search bar (row 2, 1-based) ---
+    if query:
+        q_clip = _clip_plain(query, max(4, inner_w - 8))
+        q_render = f'{_A_FG_TEXT}{_A_BOLD}{q_clip}{_A_RST}{_A_FG_PEACH}█{_A_RST}'
+        q_w = _disp_width(q_clip) + 1
+    else:
+        ph = _clip_plain('type to filter workspace, tab, cwd, cmd…', max(4, inner_w - 8))
+        q_render = f'{_A_FG_OVERLAY}{ph}{_A_RST}'
+        q_w = _disp_width(ph)
+    s_pad = max(0, inner_w - 4 - q_w)
+    search_line = (
+        f'{_A_FG_SURF1}│{_A_RST} '
+        f'{_A_FG_MAUVE}{_A_BOLD}>{_A_RST}  {q_render}{" " * s_pad}'
+        f'{_A_FG_SURF1}│{_A_RST}'
+    )
+
+    # --- Divider (row 3) ---
+    if layout == 'side':
+        div_line = f'{_A_FG_SURF1}├{"─" * list_w}┬{"─" * prev_w}┤{_A_RST}'
+    else:
+        div_line = f'{_A_FG_SURF1}├{"─" * inner_w}┤{_A_RST}'
+
+    # --- Build list pane lines ---
+    row_to_entry_idx: dict[int, int] = {}
+    list_lines: list[str] = []
+    if not entries:
+        msg = f'No sessions matching "{query}"' if query.strip() else 'No live zmx sessions found (press Ctrl+A for all)'
+        msg_c = _clip_plain(msg, max(4, list_w - 4))
+        pad_l = max(0, (list_w - _disp_width(msg_c)) // 2)
+        pad_r = max(0, list_w - pad_l - _disp_width(msg_c))
+        for r in range(list_h):
+            if r == list_h // 2:
+                list_lines.append(f'{" " * pad_l}{_A_FG_OVERLAY}{msg_c}{_A_RST}{" " * pad_r}')
+            else:
+                list_lines.append(' ' * list_w)
+    else:
+        slice_rows = disp_rows[new_scroll : new_scroll + list_h]
+        for r_off in range(list_h):
+            screen_row = 4 + r_off  # 1-based terminal row
+            if r_off < len(slice_rows):
+                row = slice_rows[r_off]
+                if row['kind'] == 'header':
+                    wlabel = str(row['ws_name'])
+                    h_col = _A_FG_MAUVE if row['managed'] else _A_FG_OVERLAY
+                    hdr_txt = _clip_plain(f' {wlabel} ', max(4, list_w - 4))
+                    rule_n = max(0, list_w - 2 - _disp_width(hdr_txt))
+                    list_lines.append(
+                        f'{_A_FG_SURF1} ─{_A_RST}{h_col}{_A_BOLD}{hdr_txt}{_A_RST}{_A_FG_SURF1}{"─" * rule_n}{_A_RST}'
+                    )
+                else:
+                    eidx = int(row['entry_idx'])
+                    row_to_entry_idx[screen_row] = eidx
+                    list_lines.append(
+                        _format_attach_entry_row(
+                            row['entry'],
+                            list_w,
+                            selected=(eidx == sel_idx),
+                            show_ws_prefix=(not grouped),
+                        )
+                    )
+            else:
+                list_lines.append(' ' * list_w)
+
+    # --- Build preview pane lines ---
+    prev_out: list[str] = []
+    if layout in ('side', 'bottom'):
+        sel_ent = entries[sel_idx] if entries else None
+        if sel_ent is None:
+            prev_out = [' ' * prev_w for _ in range(prev_h)]
+        else:
+            hdr_raw = f" {sel_ent['ws_name']} · {sel_ent['tab_title']} ({sel_ent['session']})"
+            hdr_c = _pad_plain(hdr_raw, prev_w)
+            prev_out.append(f'{_A_BG_SURF1}{_A_FG_SUB}{_A_BOLD}{hdr_c}{_A_RST}')
+            content_h = max(0, prev_h - 1)
+            if not sel_ent.get('live'):
+                body_p = [' (session stopped — Enter will start a new shell)']
+            elif preview_status in ('loading', 'miss'):
+                body_p = [' Loading screen preview…']
+            elif not preview_lines:
+                body_p = [' (empty screen)']
+            else:
+                body_p = preview_lines[-content_h:] if content_h > 0 else []
+            for p_i in range(content_h):
+                raw_ln = body_p[p_i] if p_i < len(body_p) else ''
+                padded = _pad_plain(' ' + raw_ln if raw_ln and not raw_ln.startswith(' ') else raw_ln, prev_w)
+                color = _A_FG_OVERLAY if (not sel_ent.get('live') or preview_status in ('loading', 'miss') or not preview_lines) else _A_FG_SUB
+                prev_out.append(f'{color}{padded}{_A_RST}')
+
+    # --- Assemble body ---
+    body_lines: list[str] = []
+    if layout == 'side':
+        for r in range(body_h):
+            body_lines.append(
+                f'{_A_FG_SURF1}│{_A_RST}{list_lines[r]}{_A_FG_SURF1}│{_A_RST}{prev_out[r]}{_A_FG_SURF1}│{_A_RST}'
+            )
+    elif layout == 'bottom':
+        for r in range(list_h):
+            body_lines.append(f'{_A_FG_SURF1}│{_A_RST}{list_lines[r]}{_A_FG_SURF1}│{_A_RST}')
+        body_lines.append(f'{_A_FG_SURF1}├{"─" * inner_w}┤{_A_RST}')
+        for r in range(prev_h):
+            body_lines.append(f'{_A_FG_SURF1}│{_A_RST}{prev_out[r]}{_A_FG_SURF1}│{_A_RST}')
+    else:
+        for r in range(list_h):
+            body_lines.append(f'{_A_FG_SURF1}│{_A_RST}{list_lines[r]}{_A_FG_SURF1}│{_A_RST}')
+
+    # --- Footer & hitboxes (1-based row = lines - 1) ---
+    footer_row = lines - 1
+    footer_hitboxes: dict[str, tuple[int, int, int]] = {}
+    if toast:
+        t_c = _pad_plain(f' {toast}', inner_w)
+        foot_line = f'{_A_FG_SURF1}│{_A_RST}{_A_FG_PEACH}{t_c}{_A_RST}{_A_FG_SURF1}│{_A_RST}'
+    else:
+        items: list[tuple[str, str, str]] = [
+            ('attach', 'Enter', 'attach'),
+            ('preview', 'Tab', 'hide prev' if preview_on else 'preview'),
+            ('all', '^A', 'live only' if include_all else 'all'),
+            ('refresh', '^R', 'refresh'),
+            ('quit', 'Esc', 'quit'),
+        ]
+        parts_f: list[str] = [' ']
+        cur_col = 3  # 1-based col inside left border + leading space
+        for idx_i, (act_id, key_lbl, desc_lbl) in enumerate(items):
+            sep = '  ' if idx_i > 0 else ''
+            tok_w = len(sep) + len(key_lbl) + 1 + len(desc_lbl)
+            if cur_col - 2 + tok_w > inner_w:
+                break
+            if sep:
+                parts_f.append(sep)
+                cur_col += len(sep)
+            start_c = cur_col
+            parts_f.append(f'{_A_FG_MAUVE}{_A_BOLD}{key_lbl}{_A_RST} {_A_FG_SUB}{desc_lbl}{_A_RST}')
+            end_c = start_c + len(key_lbl) + 1 + len(desc_lbl) - 1
+            footer_hitboxes[act_id] = (footer_row, start_c, end_c)
+            cur_col = end_c + 1
+        rem_f = max(0, inner_w - (cur_col - 2))
+        foot_line = f'{_A_FG_SURF1}│{_A_RST}{"".join(parts_f)}{" " * rem_f}{_A_FG_SURF1}│{_A_RST}'
+
+    # --- Bottom border ---
+    if layout == 'side':
+        bot_line = f'{_A_FG_SURF1}╰{"─" * list_w}┴{"─" * prev_w}╯{_A_RST}'
+    else:
+        bot_line = f'{_A_FG_SURF1}╰{"─" * inner_w}╯{_A_RST}'
+
+    frame = '\033[?2026h\033[H' + '\r\n'.join([top_line, search_line, div_line, *body_lines, foot_line, bot_line]) + '\033[?2026l'
+    return (frame, new_scroll, row_to_entry_idx, footer_hitboxes)
+
+
+def _exec_zmx_attach(entry: dict[str, Any]) -> int:
+    """Attach interactively to `entry['session']` via `zmx attach` with `Ctrl+\\` detach enabled."""
+    sess = str(entry.get('session') or '').strip()
+    if not sess:
+        return 1
+    env = dict(os.environ)
+    env.pop('ZMX_NO_DETACH_KEY', None)
+    if sys.platform.startswith('linux'):
+        env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    run_cwd: str | None = None
+    if not entry.get('live'):
+        cand_cwd = str(entry.get('cwd') or '').strip()
+        if cand_cwd and os.path.isdir(cand_cwd):
+            run_cwd = cand_cwd
+    ws_name = str(entry.get('ws_name') or '').strip()
+    title = str(entry.get('tab_title') or sess).strip()
+    banner = f'[kmux-ctl] attaching to {ws_name} · {title} ({sess}) — press Ctrl+\\ to detach\n'
+    with suppress(OSError):
+        sys.stderr.write(banner)
+        sys.stderr.flush()
+    res = subprocess.run([_find_zmx(), 'attach', sess], env=env, cwd=run_cwd, check=False)
+    return int(res.returncode)
+
+
+def _run_attach_picker(
+    entries: list[dict[str, Any]],
+    *,
+    initial_query: str = '',
+    select_session: str = '',
+    include_all: bool = False,
+    no_preview: bool = False,
+    preview_cache: _AttachPreviewCache | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Run the interactive attach TUI; returns `(selected_entry_or_None, include_all_state)`."""
+    fd = sys.stdin.fileno()
+    out_fd = sys.stdout.fileno()
+    orig_term = termios.tcgetattr(fd)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def _wake() -> None:
+        with suppress(OSError):
+            os.write(wake_w, b'x')
+
+    def _drain_wake() -> None:
+        with suppress(OSError):
+            while os.read(wake_r, 1024):
+                pass
+
+    cache = preview_cache if preview_cache is not None else _AttachPreviewCache(_wake)
+    cache._on_ready = _wake
+
+    prev_winch = None
+    with suppress(Exception):
+        prev_winch = signal.signal(signal.SIGWINCH, lambda _s, _f: _wake())
+
+    query = initial_query
+    cur_all = bool(include_all)
+    all_entries = list(entries)
+    filtered = _filter_attach_entries(all_entries, query)
+    sel_idx = 0
+    if select_session:
+        for i, ent in enumerate(filtered):
+            if ent.get('session') == select_session:
+                sel_idx = i
+                break
+    scroll = 0
+    try:
+        sz0 = os.get_terminal_size(out_fd)
+        cols0, lines0 = sz0.columns, sz0.lines
+    except OSError:
+        cols0, lines0 = 80, 24
+    preview_on = (not no_preview) and (cols0 >= 90 or lines0 >= 24)
+    toast = ''
+    toast_until = 0.0
+    pending_bytes = b''
+    row_to_entry_idx: dict[int, int] = {}
+    footer_hitboxes: dict[str, tuple[int, int, int]] = {}
+    chosen: dict[str, Any] | None = None
+
+    try:
+        tty.setraw(fd)
+        with suppress(OSError):
+            os.write(out_fd, b'\033[?1049h\033[?25l\033[?1000h\033[?1006h')
+        need_render = True
+        while True:
+            if toast and time.monotonic() >= toast_until:
+                toast = ''
+                need_render = True
+            if need_render:
+                try:
+                    sz = os.get_terminal_size(out_fd)
+                    cols, lines = sz.columns, sz.lines
+                except OSError:
+                    cols, lines = 80, 24
+                sel_ent = filtered[sel_idx] if (0 <= sel_idx < len(filtered)) else None
+                prev_status, prev_lines = ('empty', [])
+                if preview_on and sel_ent is not None and sel_ent.get('live'):
+                    sess_p = str(sel_ent.get('session') or '')
+                    prev_status, prev_lines = cache.get(sess_p)
+                    if prev_status == 'miss':
+                        cache.request(sess_p)
+                        prev_status = 'loading'
+                frame, scroll, row_to_entry_idx, footer_hitboxes = _render_attach_tui(
+                    filtered,
+                    total_count=len(all_entries),
+                    query=query,
+                    sel_idx=sel_idx,
+                    scroll=scroll,
+                    cols=cols,
+                    lines=lines,
+                    preview_on=preview_on,
+                    include_all=cur_all,
+                    preview_status=prev_status,
+                    preview_lines=prev_lines,
+                    toast=toast,
+                )
+                with suppress(OSError):
+                    os.write(out_fd, frame.encode('utf-8'))
+                need_render = False
+
+            read_to = 0.4 if toast else None
+            events, pending_bytes, woke = _read_attach_key_events(
+                fd, pending_bytes, wake_fd=wake_r, timeout=read_to
+            )
+            if woke:
+                _drain_wake()
+                need_render = True
+            for ev in events:
+                if ev in ('EOF', 'CTRL_C'):
+                    return (None, cur_all)
+                if ev == 'CTRL_D':
+                    if not query:
+                        return (None, cur_all)
+                    query = ''
+                    filtered = _filter_attach_entries(all_entries, query)
+                    sel_idx = 0
+                    scroll = 0
+                    need_render = True
+                elif ev == 'ESC':
+                    if query:
+                        query = ''
+                        filtered = _filter_attach_entries(all_entries, query)
+                        sel_idx = 0
+                        scroll = 0
+                        need_render = True
+                    else:
+                        return (None, cur_all)
+                elif ev == 'ENTER':
+                    if 0 <= sel_idx < len(filtered):
+                        chosen = filtered[sel_idx]
+                        return (chosen, cur_all)
+                elif ev in ('UP', 'CTRL_P', 'WHEEL_UP'):
+                    if filtered:
+                        sel_idx = (sel_idx - 1) % len(filtered) if ev != 'WHEEL_UP' else max(0, sel_idx - 1)
+                        need_render = True
+                elif ev in ('DOWN', 'CTRL_N', 'WHEEL_DOWN'):
+                    if filtered:
+                        sel_idx = (sel_idx + 1) % len(filtered) if ev != 'WHEEL_DOWN' else min(len(filtered) - 1, sel_idx + 1)
+                        need_render = True
+                elif ev == 'PGUP':
+                    if filtered:
+                        sel_idx = max(0, sel_idx - 8)
+                        need_render = True
+                elif ev == 'PGDN':
+                    if filtered:
+                        sel_idx = min(len(filtered) - 1, sel_idx + 8)
+                        need_render = True
+                elif ev == 'HOME':
+                    sel_idx = 0
+                    need_render = True
+                elif ev == 'END':
+                    sel_idx = max(0, len(filtered) - 1)
+                    need_render = True
+                elif ev == 'TAB':
+                    preview_on = not preview_on
+                    need_render = True
+                elif ev == 'CTRL_A':
+                    cur_all = not cur_all
+                    cur_sel_sess = filtered[sel_idx]['session'] if (0 <= sel_idx < len(filtered)) else ''
+                    all_entries = _collect_attach_entries(include_all=cur_all)
+                    filtered = _filter_attach_entries(all_entries, query)
+                    sel_idx = next((i for i, e in enumerate(filtered) if e.get('session') == cur_sel_sess), 0)
+                    scroll = 0
+                    toast = 'Showing all panes (including aux/stopped)' if cur_all else 'Showing live panes only'
+                    toast_until = time.monotonic() + 1.5
+                    need_render = True
+                elif ev == 'CTRL_R':
+                    cur_sel_sess = filtered[sel_idx]['session'] if (0 <= sel_idx < len(filtered)) else ''
+                    cache.clear()
+                    all_entries = _collect_attach_entries(include_all=cur_all)
+                    filtered = _filter_attach_entries(all_entries, query)
+                    sel_idx = next((i for i, e in enumerate(filtered) if e.get('session') == cur_sel_sess), 0)
+                    toast = 'Refreshed'
+                    toast_until = time.monotonic() + 1.2
+                    need_render = True
+                elif ev == 'BS':
+                    if query:
+                        query = query[:-1]
+                        filtered = _filter_attach_entries(all_entries, query)
+                        sel_idx = 0
+                        scroll = 0
+                        need_render = True
+                elif ev == 'CTRL_U':
+                    if query:
+                        query = ''
+                        filtered = _filter_attach_entries(all_entries, query)
+                        sel_idx = 0
+                        scroll = 0
+                        need_render = True
+                elif ev == 'CTRL_W':
+                    if query:
+                        query = re.sub(r'\S+\s*$', '', query)
+                        filtered = _filter_attach_entries(all_entries, query)
+                        sel_idx = 0
+                        scroll = 0
+                        need_render = True
+                elif ev.startswith('CHAR:'):
+                    query += ev[5:]
+                    filtered = _filter_attach_entries(all_entries, query)
+                    sel_idx = 0
+                    scroll = 0
+                    need_render = True
+                elif ev.startswith('MOUSE_CLICK:'):
+                    parts_m = ev.split(':')
+                    if len(parts_m) == 3 and parts_m[1].isdigit() and parts_m[2].isdigit():
+                        mcol, mrow = int(parts_m[1]), int(parts_m[2])
+                        if mrow in row_to_entry_idx:
+                            clicked_idx = row_to_entry_idx[mrow]
+                            if clicked_idx == sel_idx and 0 <= clicked_idx < len(filtered):
+                                return (filtered[clicked_idx], cur_all)
+                            sel_idx = clicked_idx
+                            need_render = True
+                        else:
+                            for act_id, (frow, fc0, fc1) in footer_hitboxes.items():
+                                if mrow == frow and fc0 <= mcol <= fc1:
+                                    if act_id == 'attach' and 0 <= sel_idx < len(filtered):
+                                        return (filtered[sel_idx], cur_all)
+                                    if act_id == 'preview':
+                                        preview_on = not preview_on
+                                        need_render = True
+                                    elif act_id == 'all':
+                                        cur_all = not cur_all
+                                        all_entries = _collect_attach_entries(include_all=cur_all)
+                                        filtered = _filter_attach_entries(all_entries, query)
+                                        sel_idx = 0
+                                        scroll = 0
+                                        need_render = True
+                                    elif act_id == 'refresh':
+                                        cache.clear()
+                                        all_entries = _collect_attach_entries(include_all=cur_all)
+                                        filtered = _filter_attach_entries(all_entries, query)
+                                        sel_idx = 0
+                                        need_render = True
+                                    elif act_id == 'quit':
+                                        return (None, cur_all)
+                                    break
+    finally:
+        with suppress(OSError):
+            os.write(out_fd, b'\033[?1006l\033[?1000l\033[?25h\033[?1049l')
+        with suppress(Exception):
+            termios.tcsetattr(fd, termios.TCSADRAIN, orig_term)
+        if prev_winch is not None:
+            with suppress(Exception):
+                signal.signal(signal.SIGWINCH, prev_winch)
+        for pfd in (wake_r, wake_w):
+            with suppress(OSError):
+                os.close(pfd)
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    include_all = bool(getattr(args, 'all', False))
+    once = bool(getattr(args, 'once', False))
+    no_preview = bool(getattr(args, 'no_preview', False))
+    query = ' '.join(getattr(args, 'query', []) or []).strip()
+
+    entries = _collect_attach_entries(include_all=include_all)
+    is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    last_sess = ''
+    initial_q = ''
+
+    # Direct query resolution: exact session match or unique fuzzy match attaches immediately
+    if query:
+        exact = next((e for e in entries if e.get('session') == query), None)
+        if exact is None:
+            q_low = query.lower()
+            exact = next((e for e in entries if str(e.get('session') or '').lower() == q_low), None)
+        chosen_direct: dict[str, Any] | None = exact
+        if chosen_direct is None:
+            matches = _filter_attach_entries(entries, query)
+            if len(matches) == 1:
+                chosen_direct = matches[0]
+            elif not is_tty:
+                if not matches:
+                    sys.stderr.write(f'kmux-ctl attach: no session matching {query!r}\n')
+                else:
+                    sys.stderr.write(f'kmux-ctl attach: ambiguous query {query!r} ({len(matches)} matches):\n')
+                    for m in matches[:10]:
+                        sys.stderr.write(f"  {m['ws_name']} · {m['tab_title']}  ({m['session']})\n")
+                return 1
+            else:
+                initial_q = query
+
+        if chosen_direct is not None:
+            rc = _exec_zmx_attach(chosen_direct)
+            if once or not is_tty:
+                return rc
+            last_sess = str(chosen_direct.get('session') or '')
+            entries = _collect_attach_entries(include_all=include_all)
+
+    if not is_tty:
+        sys.stderr.write('kmux-ctl attach: interactive picker requires a TTY (pass a session query or use `kmux-ctl ls --all`)\n')
+        return 1
+
+    preview_cache = _AttachPreviewCache(lambda: None)
+    while True:
+        chosen, include_all = _run_attach_picker(
+            entries,
+            initial_query=initial_q,
+            select_session=last_sess,
+            include_all=include_all,
+            no_preview=no_preview,
+            preview_cache=preview_cache,
+        )
+        initial_q = ''
+        if chosen is None:
+            return 0
+        last_sess = str(chosen.get('session') or '')
+        rc = _exec_zmx_attach(chosen)
+        if once:
+            return rc
+        preview_cache.clear(last_sess)
+        entries = _collect_attach_entries(include_all=include_all)
+
+
 def _parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in pairs or []:
@@ -886,6 +2213,17 @@ def main(argv: list[str] | None = None) -> int:
     sp_ls.add_argument('--all', action='store_true', help='List panes across all workspaces on this host')
     sp_ls.add_argument('--json', action='store_true')
     sp_ls.set_defaults(func=cmd_ls)
+
+    sp_att = sub.add_parser(
+        'attach',
+        aliases=['a'],
+        help='Interactive workspace/tab/pane picker for raw-SSH zmx attach (0-RTT local)',
+    )
+    sp_att.add_argument('query', nargs='*', help='Optional session/workspace/tab/cwd query (attaches directly on unique match)')
+    sp_att.add_argument('--all', action='store_true', help='Include aux panes and stopped manifest panes')
+    sp_att.add_argument('--once', action='store_true', help='Exit to shell after detaching instead of returning to picker')
+    sp_att.add_argument('--no-preview', action='store_true', help='Start with live screen preview hidden')
+    sp_att.set_defaults(func=cmd_attach)
 
     sp_cap = sub.add_parser('capture', help='Capture pane history via zmx (0-RTT local)')
     sp_cap.add_argument('session')

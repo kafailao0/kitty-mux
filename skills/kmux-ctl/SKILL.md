@@ -17,6 +17,12 @@ These read workspace JSON + `zmx` + `/proc` locally on the server with zero netw
   kmux-ctl ls --all        # all workspaces on this host
   kmux-ctl ls --all --json # structured JSON (ws_id, tab_idx, session, cwd, fg_cmd, fg_pid, attached)
   ```
+- **Interactive workspace/tab/pane attach picker (for raw SSH without Kitty):**
+  ```sh
+  kmux-ctl attach              # interactive fuzzy TUI + live screen preview (Ctrl+\ loops back)
+  kmux-ctl attach dev          # attaches directly on unique match, or pre-fills filter
+  kmux-ctl a --once --all      # short alias, include aux/stopped panes, exit after detach
+  ```
 - **Capture pane screen / scrollback (`zmx history`):**
   ```sh
   kmux-ctl capture <session> --lines 40
