@@ -76,7 +76,12 @@ def launch_remote_shpool(
     ws_id: str | None = None,
     ws_name: str | None = None,
     client_id: str | None = None,
-) -> None:
+    *,
+    pin_icon: str = '',
+    title: str = '',
+    exec_cmd: str = '',
+    extra_opts: list[str] | None = None,
+) -> Any:
     valid_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(host) else ssh_util.validate_host(host)
     valid_sess = zmx.validate_session_name(session)
     with suppress(Exception):
@@ -90,9 +95,13 @@ def launch_remote_shpool(
         ws_id=ws_id or '',
         ws_name=ws_name or '',
         client_id=client_id or '',
+        pin_icon=pin_icon,
+        title=title,
+        exec_cmd=exec_cmd,
         launch_type=launch_type,
         location=location,
         add_to_session=sname,
+        extra_opts=extra_opts,
     )
     try:
         from kitty.launch import launch as kitty_launch, parse_launch_args
@@ -111,7 +120,14 @@ def launch_remote_shpool(
                 ws_id=ws_id or '',
                 ws_name=ws_name or '',
                 is_placeholder=False,
+                exec_cmd=exec_cmd,
+                pane_title=title,
             )
+        if pin_icon:
+            uv_new = getattr(new_win, 'user_vars', None)
+            if isinstance(uv_new, dict):
+                uv_new['pin_icon'] = pin_icon
         if sname and (getattr(new_win, 'created_in_session_name', None) or '') != sname:
             with suppress(Exception):
                 new_win.created_in_session_name = sname
+    return new_win

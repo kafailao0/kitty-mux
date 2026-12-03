@@ -167,10 +167,22 @@ def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
         actions.update(mux_plugins.collect_hotkey_descriptions())
     return actions
 
+
+def _load_goto_table() -> dict[str, dict[str, Any]]:
+    with suppress(Exception):
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kitty_mux import config as mux_config
+        return mux_config.get_goto_entries()
+    return {}
+
+
 CATEGORIES: list[tuple[str, str, str, str]] = [
     ('tools', 'Workspaces & Remote', FG_PEACH, BG_PEACH),
     ('splits', 'Splits & Panes', FG_BLUE, BG_BLUE),
     ('tabs', 'Tabs', FG_MAUVE, BG_MAUVE),
+    ('goto', 'Goto Shortcuts', FG_TEAL, BG_TEAL),
     ('ui', 'Scroll, View & Config', FG_GREEN, BG_GREEN),
     ('other', 'Other Configured Maps', FG_YELLOW, BG_YELLOW),
 ]
@@ -328,7 +340,7 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     raw_maps: list[tuple[str, str]] = []
     prefix_mode_raw = ''
     goto_mode_raw = ''
-    goto_mode_keys: list[str] = []
+    explicit_goto_maps: list[tuple[str, str]] = []
     resize_mode_chord = ''
     move_pane_mode_chord = ''
     kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
@@ -382,10 +394,15 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                     raw_maps.append((f'{prefix_mode_raw}>{chord_raw}', action))
                             elif len(toks) >= 4 and toks[1] == 'goto' and goto_mode_raw:
                                 chord_raw, action = _strip_map_options(rest)
-                                if chord_raw and action and action not in ('no_op', 'pop_keyboard_mode'):
+                                if (
+                                    chord_raw
+                                    and action
+                                    and action not in ('no_op', 'pop_keyboard_mode')
+                                    and not action.startswith('kitten kitty_mux/kitten.py goto_key ')
+                                ):
                                     key_disp = _format_single_chord(chord_raw, is_prefix_suffix=True)
-                                    if key_disp and key_disp not in goto_mode_keys:
-                                        goto_mode_keys.append(key_disp)
+                                    if key_disp:
+                                        explicit_goto_maps.append((key_disp, action))
                             continue
                         chord_raw, action = _strip_map_options(rest)
                         if chord_raw and action and action != 'no_op':
@@ -451,12 +468,45 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
         lo, hi = min(nums), max(nums)
         by_cat['tabs'].append((15, f'{pref}{lo}…{hi}', f'Jump directly to tab {lo}–{hi}'))
 
-    if goto_mode_raw:
-        goto_chord = _format_chord(goto_mode_raw, kitty_mod)
-        if goto_mode_keys:
-            keys_str = '/'.join(goto_mode_keys[:12])
-            by_cat['tabs'].append((18, f'{goto_chord} <key>', f'Goto pinned tab ({keys_str})'))
-        else:
+    if goto_mode_raw or explicit_goto_maps:
+        goto_chord = _format_chord(goto_mode_raw, kitty_mod) if goto_mode_raw else ('⌘G' if IS_MACOS else 'Super+G')
+        goto_rows: dict[str, tuple[int, str]] = {}
+        seq_g = 0
+
+        for gkey, gent in _load_goto_table().items():
+            g_icon = (gent.get('icon') or '').strip()
+            g_label = (gent.get('label') or '').strip()
+            g_act = (gent.get('action') or '').strip()
+            if g_icon and g_label and g_label != g_icon:
+                g_desc = f'{g_icon} {g_label}'
+            elif g_act and g_label == g_act:
+                meta_act = known_actions.get(f'kitten kitty_mux/kitten.py {g_act}')
+                g_desc = meta_act[1] if meta_act is not None else g_label
+                if g_icon and not g_desc.startswith(g_icon):
+                    g_desc = f'{g_icon} {g_desc}'
+            else:
+                g_desc = g_label or g_icon or gkey
+            goto_rows[gkey] = (seq_g, g_desc)
+            seq_g += 1
+
+        for key_disp, g_act in explicit_goto_maps:
+            if g_act.startswith('kitten kitty_mux/kitten.py goto_tab '):
+                gtoks = g_act[len('kitten kitty_mux/kitten.py goto_tab ') :].split()
+                g_ic = gtoks[0] if gtoks else ''
+                g_lbl = gtoks[2] if len(gtoks) > 2 else g_ic
+                g_desc = f'{g_ic} {g_lbl}' if (g_ic and g_lbl and g_lbl != g_ic) else (g_lbl or g_act)
+            else:
+                meta_act = known_actions.get(g_act)
+                g_desc = meta_act[1] if meta_act is not None else g_act
+            prev = goto_rows.get(key_disp)
+            goto_rows[key_disp] = (prev[0] if prev is not None else seq_g, g_desc)
+            if prev is None:
+                seq_g += 1
+
+        if goto_rows:
+            for gkey, (g_ord, g_desc) in goto_rows.items():
+                by_cat['goto'].append((g_ord, f'{goto_chord} {gkey}', g_desc))
+        elif goto_mode_raw:
             by_cat['tabs'].append((18, f'{goto_chord} <key>', 'Goto pinned tab leader'))
 
     if IS_MACOS:

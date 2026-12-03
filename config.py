@@ -88,6 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'default': 'ssh',
         'hosts': {},
     },
+    'goto': {},
 }
 
 
@@ -713,3 +714,97 @@ def resolve_open_url_program(url: str, host: str = '', alias: str = '') -> list[
     if argv[0].startswith('~'):
         argv[0] = os.path.expanduser(argv[0])
     return argv
+
+
+def resolve_host_alias(host_or_alias: str) -> str:
+    """Resolve a `[statusbar.host_aliases]` display alias back to its SSH hostname (or return as-is)."""
+    raw = (host_or_alias or '').strip()
+    if not raw or raw.lower() == 'local':
+        return raw
+    cfg = load_config()
+    aliases = (cfg.get('statusbar') or {}).get('host_aliases') or {}
+    if isinstance(aliases, dict):
+        low = raw.lower()
+        for full_host, short_alias in aliases.items():
+            fh = str(full_host or '').strip()
+            sa = str(short_alias or '').strip()
+            if fh and sa and sa.lower() == low:
+                return fh
+    return raw
+
+
+def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
+    k = str(key or '').strip()
+    if not k:
+        return None
+    if isinstance(raw, str):
+        act = raw.strip()
+        if not act:
+            return None
+        return {
+            'key': k,
+            'icon': '',
+            'title_regex': '',
+            'label': act,
+            'action': act,
+            'cmd': '',
+            'host': '',
+            'launch_type': 'tab',
+            'cwd': '',
+            'workspace': '',
+        }
+    if not isinstance(raw, dict):
+        return None
+    icon = str(raw.get('icon') or '').strip()
+    title_regex = str(raw.get('title_regex') or '').strip()
+    action = str(raw.get('action') or '').strip()
+    cmd = str(raw.get('cmd') or '').strip()
+    host = str(raw.get('host') or '').strip()
+    cwd = str(raw.get('cwd') or '').strip()
+    workspace = str(raw.get('workspace') or '').strip()
+    ltype = str(raw.get('launch_type') or raw.get('type') or 'tab').strip().lower()
+    if ltype not in ('tab', 'overlay'):
+        ltype = 'tab'
+    label = str(raw.get('label') or '').strip() or action or icon or k
+    if not (icon or title_regex or action or cmd):
+        return None
+    return {
+        'key': k,
+        'icon': icon,
+        'title_regex': title_regex,
+        'label': label,
+        'action': action,
+        'cmd': cmd,
+        'host': host,
+        'launch_type': ltype,
+        'cwd': cwd,
+        'workspace': workspace,
+    }
+
+
+def get_goto_entries() -> dict[str, dict[str, Any]]:
+    """Return ordered `[goto]` jump-table entries from `kitty_mux.toml`."""
+    cfg = load_config()
+    raw_goto = cfg.get('goto')
+    if not isinstance(raw_goto, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw_goto.items():
+        norm = _normalize_goto_entry(str(k), v)
+        if norm is not None:
+            out[norm['key']] = norm
+    return out
+
+
+def get_goto_entry(key: str) -> dict[str, Any] | None:
+    """Look up a `[goto]` entry by key (exact match first, then lowercase fallback for single uppercase keys)."""
+    k = (key or '').strip()
+    if not k:
+        return None
+    entries = get_goto_entries()
+    hit = entries.get(k)
+    if hit is not None:
+        return hit
+    if len(k) == 1 and k.isupper():
+        return entries.get(k.lower())
+    return None

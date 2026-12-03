@@ -32,7 +32,7 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - **Single-client hand-off**: Layouts persist atomically in `~/.local/state/kitty-mux/workspaces/<id>.json`; claiming from another machine transitions the previous client's session into a `"Taken over"` reconnect screen.
 - **Pinned icon tabs, dynamic badges & `goto` leader mode (`Cmd+G`)**:
   - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`none` / `low` / `high`), and `notify_suppress` (`1`) via `kmux-ctl set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
-  - Persists `pin_icon` in workspace JSON across detach/reattach; bind custom `map --mode goto <key> kitten kitty_mux/kitten.py goto_tab <icon> [title_regex] [label]` shortcuts in `kitty.conf` to jump straight to pinned tabs across all sessions and OS windows.
+  - Persists `pin_icon` in workspace JSON across detach/reattach; define `[goto]` entries in `kitty_mux.toml` (`icon`, `title_regex`, `label`, plus optional `action` or fallback `cmd`/`host`/`launch_type`/`cwd`/`workspace`) to jump straight to pinned tabs across all sessions and OS windows and auto-populate the hotkeys cheatsheet (`Cmd+B ?`).
 - **Single-tunnel multiplexed SSH transport (`[transport]` = `"mux"`, opt-in)**:
   - Runs 1 local `mux_bridge.py` daemon per user maintaining a **single** persistent SSH pipe (`kmux-relay stdio`, lightweight Rust binary deployed via `kmux <host> install-mux`) per remote host while keeping `zmx` as the crash-isolated PTY owner per pane.
   - **Multiplexed data plane**: ~4–5× faster warm tab/split opens, ~50% lower per-pane local RAM, 1 shared `-R` `kmux-ctl` forward per host, 4-tier priority scheduling with 128 KiB per-stream credit flow control, `PING`/`PONG` dead-tunnel watchdog, and automatic reconnect preserving live shells.
@@ -167,6 +167,27 @@ To multiplex all panes and background control-plane RPCs (telemetry, workspace s
    devbox = "mux"
    ```
 3. Check live tunnel status, RTT, and RPC counts anytime with `kmux mux-status` (or revert to `"ssh"` anytime with zero disruption to running `zmx` sessions).
+
+### Declarative `Cmd+G` Jump Table (`[goto]` in `kitty_mux.toml`)
+
+Define `Cmd+G <key>` shortcuts declaratively in `~/.config/kitty/kitty_mux.toml` (auto-reloaded on save and auto-populated in `hotkeys_panel.py`):
+
+```toml
+[goto]
+# Jump to a pinned tab by pin_icon or title_regex (notifies if not open)
+m = { icon = "󰇮", title_regex = "^mail([·(].*)?$", label = "mail" }
+
+# Jump if open, otherwise launch `cmd` (attaches to an open workspace on `host` for tab launches)
+n = { icon = "󰎚", title_regex = "^notes", label = "notes", cmd = "nvim ~/notes.md", host = "local", launch_type = "tab", cwd = "~" }
+
+# Launch a transient overlay directly
+t = { icon = "", label = "htop", cmd = "htop", host = "devbox", launch_type = "overlay" }
+
+# Dispatch any built-in or plugin (`kitty_mux.d/*.py`) kitten action
+p = { icon = "󰓅", label = "workspaces", action = "pick" }
+```
+
+*(Any explicit `map --mode goto <key> ...` placed below `include kitty_mux/kitty_mux.conf` in `kitty.conf` continues to work and takes precedence.)*
 
 ---
 

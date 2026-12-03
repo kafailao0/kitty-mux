@@ -7,6 +7,7 @@ from contextlib import suppress
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -968,12 +969,7 @@ def handle_find_tab(args: list[str], target_window_id: int, boss: Any, window: A
     )
 
 
-def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    if len(args) < 3:
-        return
-    icon = args[2].strip()
-    title_re_raw = args[3].strip() if len(args) > 3 else ''
-    label = (args[4].strip() if len(args) > 4 else '') or icon
+def _find_pinned_tab(boss: Any, icon: str, title_re_raw: str) -> tuple[Any, Any]:
     title_pat = None
     if title_re_raw:
         with suppress(re.error):
@@ -993,11 +989,232 @@ def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: A
         if matched_tab is not None:
             break
     if matched_tab is None:
-        matched_tm, matched_tab = fallback_tm, fallback_tab
+        return (fallback_tm, fallback_tab)
+    return (matched_tm, matched_tab)
+
+
+def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    if len(args) < 3:
+        return
+    icon = args[2].strip()
+    title_re_raw = args[3].strip() if len(args) > 3 else ''
+    label = (args[4].strip() if len(args) > 4 else '') or icon
+    matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re_raw)
     if matched_tab is None or matched_tm is None:
         common.notify(boss, target_window_id, 'Goto', f'{label} tab not found')
         return
     _activate_matched_tab(boss, matched_tm, matched_tab)
+
+
+def _dispatch_goto_action(act_str: str, target_window_id: int, boss: Any, window: Any, tab: Any) -> bool:
+    try:
+        toks = shlex.split(act_str)
+    except ValueError:
+        toks = act_str.split()
+    if not toks:
+        return False
+    act_name = toks[0]
+    if act_name == 'goto_key':
+        return False
+    act_args = ['kitten', *toks]
+
+    handler = HANDLERS.get(act_name)
+    if handler is None:
+        import importlib
+        for mod_name in ('actions_workspace', 'actions_transfer', 'actions_admin'):
+            with suppress(ImportError):
+                mod = importlib.import_module(f'{__package__}.{mod_name}')
+                handler = getattr(mod, 'HANDLERS', {}).get(act_name)
+                if handler is not None:
+                    break
+    if handler is not None:
+        handler(act_args, target_window_id, boss, window, tab)
+        return True
+
+    from . import plugins as mux_plugins
+    return bool(mux_plugins.dispatch_action(act_name, act_args, target_window_id, boss))
+
+
+def _find_open_workspace_for_host(
+    boss: Any,
+    target_host: str,
+    *,
+    preferred_workspace: str = '',
+    active_window: Any = None,
+) -> tuple[int, Any, dict[str, Any]] | None:
+    """Find an open non-detached managed workspace on `target_host` (preferring `preferred_workspace`, then active)."""
+    want_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(target_host) else target_host.strip()
+    want_ws = (preferred_workspace or '').strip().lower()
+
+    def _matches_host(meta: dict[str, Any]) -> bool:
+        if meta.get('detached'):
+            return False
+        mh = (meta.get('host') or '').strip()
+        if ssh_util.is_local_host(want_host):
+            return ssh_util.is_local_host(mh)
+        return mh == want_host
+
+    def _matches_ws_name(meta: dict[str, Any]) -> bool:
+        if not want_ws:
+            return True
+        return (
+            (meta.get('ws_name') or '').strip().lower() == want_ws
+            or (meta.get('ws_id') or '').strip().lower() == want_ws
+        )
+
+    # 1. Active workspace if it matches host (and preferred_workspace if given)
+    if active_window is not None:
+        cur_ow = shpool_state.os_window_id_for_window(active_window)
+        cur_ws = shpool_state.get_workspace_for_window(active_window)
+        if cur_ow is not None and cur_ws is not None and _matches_host(cur_ws) and _matches_ws_name(cur_ws):
+            tm = boss.os_window_map.get(cur_ow)
+            if tm is not None:
+                return (cur_ow, tm, cur_ws)
+
+    # 2. Scan all open OS windows / workspaces
+    fallback_hit: tuple[int, Any, dict[str, Any]] | None = None
+    for cand_tm in getattr(boss, 'all_tab_managers', ()):
+        ow = getattr(cand_tm, 'os_window_id', None)
+        if ow is None:
+            continue
+        for meta in shpool_state.get_workspaces_in_os_window(ow):
+            if not _matches_host(meta):
+                continue
+            if _matches_ws_name(meta):
+                return (ow, cand_tm, meta)
+            if not want_ws and fallback_hit is None:
+                fallback_hit = (ow, cand_tm, meta)
+    return fallback_hit
+
+
+def _launch_goto_fallback(boss: Any, window: Any, entry: dict[str, Any]) -> None:
+    """Launch `entry['cmd']` when a `[goto]` tab isn't open (managed workspace tab, standalone tab, or overlay)."""
+    cmd = (entry.get('cmd') or '').strip()
+    if not cmd:
+        return
+    icon = (entry.get('icon') or '').strip()
+    label = (entry.get('label') or '').strip() or icon or 'goto'
+    cwd = (entry.get('cwd') or '').strip()
+    ltype = (entry.get('launch_type') or 'tab').strip().lower()
+    raw_host = (entry.get('host') or '').strip()
+    preferred_ws = (entry.get('workspace') or '').strip()
+
+    if raw_host:
+        target_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(raw_host) else mux_config.resolve_host_alias(raw_host)
+    else:
+        ws_cur = shpool_state.get_workspace_for_window(window) if window is not None else None
+        ctx_cur = shpool_state.detect_remote_context(window) if window is not None else {}
+        target_host = ((ws_cur.get('host') if ws_cur else None) or ctx_cur.get('host') or ssh_util.LOCAL_HOST_ALIAS).strip()
+        if not target_host:
+            target_host = ssh_util.LOCAL_HOST_ALIAS
+    is_local = ssh_util.is_local_host(target_host)
+
+    if ltype == 'overlay':
+        title_str = f' {icon} {label} ' if icon else label
+        launch_args: list[str] = ['--type=overlay', f'--title={title_str}', '--var=auto_hide_bar=0']
+        if is_local:
+            if cwd:
+                launch_args.append(f'--cwd={os.path.expanduser(cwd)}')
+            launch_args.extend(['sh', '-lc', cmd])
+        else:
+            remote_script = f'cd {shlex.quote(cwd)} && {cmd}' if cwd else cmd
+            launch_args.extend([
+                f'--var=shpool_host={target_host}',
+                telemetry.SSH_BIN, '-t', '-o', 'ConnectTimeout=6',
+                target_host,
+                f'bash -lc {shlex.quote(remote_script)}',
+            ])
+        boss.launch(*launch_args)
+        return
+
+    # launch_type == 'tab': prefer attaching into an open managed workspace on target_host
+    ws_hit = _find_open_workspace_for_host(
+        boss, target_host, preferred_workspace=preferred_ws, active_window=window
+    )
+    if ws_hit is not None:
+        dst_ow, dst_tm, ws_meta = ws_hit
+        ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        cur_ow = shpool_state.os_window_id_for_window(window) if window is not None else None
+        if cur_ow != dst_ow:
+            with suppress(Exception):
+                from kitty.fast_data_types import focus_os_window
+                focus_os_window(dst_ow)
+        # Ensure an existing tab in the target workspace is active so Kitty creates the new tab in the right OS window
+        for t_cand in getattr(dst_tm, 'tabs', ()):
+            if shpool_state.tab_session_name(t_cand) == ws_sname:
+                if getattr(dst_tm, 'active_tab', None) is not t_cand:
+                    with suppress(Exception):
+                        dst_tm.set_active_tab(t_cand)
+                break
+        seq = shpool_state.allocate_next_pane_seq(dst_ow, session_name=ws_sname)
+        sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        extra_opts = [f'--tab-title={label}'] if label else None
+        new_win = common.launch_remote_shpool(
+            boss,
+            ws_meta['host'],
+            sess,
+            cwd or None,
+            'tab',
+            ws_id=ws_meta['ws_id'],
+            ws_name=ws_meta.get('ws_name'),
+            client_id=ws_meta.get('client_id'),
+            pin_icon=icon,
+            title=label,
+            exec_cmd=cmd,
+            extra_opts=extra_opts,
+        )
+        if new_win is not None and icon:
+            _persist_pane_vars_for_windows([new_win], {'pin_icon': icon})
+        ws_sync.schedule_save(boss, dst_ow, session_name=ws_sname)
+        return
+
+    # Standalone tab fallback when no managed workspace is open on target_host
+    launch_args = ['--type=tab']
+    if label:
+        launch_args.append(f'--tab-title={label}')
+    if icon:
+        launch_args.append(f'--var=pin_icon={icon}')
+    if is_local:
+        if cwd:
+            launch_args.append(f'--cwd={os.path.expanduser(cwd)}')
+        launch_args.extend(['sh', '-lc', cmd])
+    else:
+        remote_script = f'cd {shlex.quote(cwd)} && {cmd}' if cwd else cmd
+        launch_args.extend([
+            f'--var=shpool_host={target_host}',
+            telemetry.SSH_BIN, '-t', '-o', 'ConnectTimeout=6',
+            target_host,
+            f'bash -lc {shlex.quote(remote_script)}',
+        ])
+    boss.launch(*launch_args)
+
+
+def handle_goto_key(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Dispatch `Cmd+G <key>` using `[goto]` entries from `kitty_mux.toml`."""
+    if len(args) < 3:
+        return
+    key = args[2].strip()
+    if not key:
+        return
+    entry = mux_config.get_goto_entry(key)
+    if entry is None:
+        return
+    act = (entry.get('action') or '').strip()
+    if act:
+        _dispatch_goto_action(act, target_window_id, boss, window, tab)
+        return
+    icon = (entry.get('icon') or '').strip()
+    title_re = (entry.get('title_regex') or '').strip()
+    label = (entry.get('label') or '').strip() or icon or key
+    if icon or title_re:
+        matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re)
+        if matched_tab is not None and matched_tm is not None:
+            _activate_matched_tab(boss, matched_tm, matched_tab)
+            return
+    if entry.get('cmd'):
+        _launch_goto_fallback(boss, window, entry)
+        return
+    common.notify(boss, target_window_id, 'Goto', f'{label} tab not found')
 
 
 def handle_pin_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -1065,6 +1282,7 @@ HANDLERS: dict[str, Any] = {
     'prev_workspace': handle_cycle_or_prev_workspace,
     'find_tab': handle_find_tab,
     'goto_tab': handle_goto_tab,
+    'goto_key': handle_goto_key,
     'pin_tab': handle_pin_tab,
     'goto_last_tab': handle_goto_last_tab,
 }
