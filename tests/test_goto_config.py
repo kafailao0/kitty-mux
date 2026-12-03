@@ -313,6 +313,46 @@ e = { icon = "", label = "eat-dash", action = "custom_eat" }
         finally:
             td.cleanup()
 
+    def test_goto_key_matches_workspace_label_cwd_regex_and_case_sensitivity(self) -> None:
+        toml_src = """
+[statusbar]
+path_workspace_patterns = ["^/work/[^/]+/([^/]+)(?:/.*)?$"]
+
+[goto]
+d = { icon = "󰈙", title_regex = "^docs$", label = "docs" }
+D = { icon = "", title_regex = "^dev$", cwd_regex = "/dev(/|$)", label = "dev" }
+K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$)", label = "kitty_mux" }
+"""
+        td, _p, env_patch = self._with_toml(toml_src)
+        try:
+            with env_patch:
+                mux_config.reload_config()
+                t_docs = _FakeTab(1, title='docs')
+                t_dev = _FakeTab(2, title='agent')
+                t_dev1 = _FakeTab(3, title='agent')
+                t_kmux = _FakeTab(4, title='agent: kitty')
+                w1 = t_docs.add_window(_FakeWindow(101, user_vars={'pin_icon': '󰈙'}))
+                t_dev.add_window(_FakeWindow(102, title='agent', user_vars={'remote_cwd': '/work/u/dev/src'}))
+                t_dev1.add_window(_FakeWindow(103, title='agent', user_vars={'remote_cwd': '/work/u/dev1/src'}))
+                t_kmux.add_window(_FakeWindow(104, title='agent: kitty', user_vars={'remote_cwd': '/home/u/.config/kitty/kitty_mux'}))
+                tm = _FakeTabManager(1, [t_docs, t_dev1, t_dev, t_kmux])
+                boss = _FakeBoss([tm])
+
+                with mock.patch.object(actions_nav, '_activate_matched_tab') as m_act:
+                    # Lowercase 'd' hits docs; uppercase 'D' hits dev (NOT dev1) via rendered workspace label / cwd_regex
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w1, t_docs)
+                    m_act.assert_called_once_with(boss, tm, t_docs)
+
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'D'], 101, boss, w1, t_docs)
+                    m_act.assert_called_once_with(boss, tm, t_dev)
+
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'K'], 101, boss, w1, t_docs)
+                    m_act.assert_called_once_with(boss, tm, t_kmux)
+        finally:
+            td.cleanup()
+
     def test_kitty_mux_conf_binds_goto_key_dispatchers(self) -> None:
         conf_p = os.path.join(os.path.dirname(_TESTS_DIR), 'kitty_mux.conf')
         with open(conf_p, encoding='utf-8') as f:

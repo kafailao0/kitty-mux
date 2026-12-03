@@ -969,28 +969,69 @@ def handle_find_tab(args: list[str], target_window_id: int, boss: Any, window: A
     )
 
 
-def _find_pinned_tab(boss: Any, icon: str, title_re_raw: str) -> tuple[Any, Any]:
+def _resolve_pane_cwd_for_match(w: Any) -> str:
+    cwd = ''
+    with suppress(Exception):
+        cwd = (telemetry.resolve_window_cwd(w) or '').strip()
+    if not cwd:
+        uv = getattr(w, 'user_vars', None) or {}
+        cwd = (uv.get('remote_cwd') or '').strip()
+    if not cwd:
+        raw_c = getattr(w, 'cwd', None)
+        if isinstance(raw_c, str):
+            cwd = raw_c.strip()
+    if not cwd:
+        with suppress(Exception):
+            coc = getattr(w, 'cwd_of_child', None)
+            val = coc() if callable(coc) else coc
+            if isinstance(val, str):
+                cwd = val.strip()
+    return cwd
+
+
+def _find_pinned_tab(boss: Any, icon: str, title_re_raw: str, cwd_re_raw: str = '') -> tuple[Any, Any]:
     title_pat = None
     if title_re_raw:
         with suppress(re.error):
             title_pat = re.compile(title_re_raw, re.IGNORECASE)
-    matched_tm = matched_tab = fallback_tm = fallback_tab = None
+    cwd_pat = None
+    if cwd_re_raw:
+        with suppress(re.error):
+            cwd_pat = re.compile(cwd_re_raw, re.IGNORECASE)
+    matched_tm = matched_tab = title_tm = title_tab = cwd_tm = cwd_tab = None
     for cand_tm in boss.all_tab_managers:
         for cand_tab in getattr(cand_tm, 'tabs', ()):
             live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
             if icon and any(((getattr(w, 'user_vars', None) or {}).get('pin_icon') or '').strip() == icon for w in live_ws):
                 matched_tm, matched_tab = cand_tm, cand_tab
                 break
-            if fallback_tab is None and title_pat is not None:
-                t_names = [(getattr(cand_tab, 'name', '') or '').strip(), (getattr(cand_tab, 'title', '') or '').strip()]
-                t_names.extend((getattr(w, 'title', '') or '').strip() for w in live_ws)
-                if any(nm and title_pat.search(nm) for nm in t_names):
-                    fallback_tm, fallback_tab = cand_tm, cand_tab
+            if (title_tab is None and title_pat is not None) or (cwd_tab is None and cwd_pat is not None):
+                cwds = [_resolve_pane_cwd_for_match(w) for w in live_ws]
+                if title_tab is None and title_pat is not None:
+                    t_names = [(getattr(cand_tab, 'name', '') or '').strip(), (getattr(cand_tab, 'title', '') or '').strip()]
+                    for w in live_ws:
+                        uv = getattr(w, 'user_vars', None) or {}
+                        tn = (uv.get('tab_name') or '').strip()
+                        if tn:
+                            t_names.append(tn)
+                        t_names.append((getattr(w, 'title', '') or '').strip())
+                    for c in cwds:
+                        if c:
+                            lbl_c = tab_model.workspace_or_dir(c)
+                            if lbl_c:
+                                t_names.append(lbl_c)
+                    if any(nm and title_pat.search(nm) for nm in t_names):
+                        title_tm, title_tab = cand_tm, cand_tab
+                if cwd_tab is None and cwd_pat is not None:
+                    if any(c and cwd_pat.search(c) for c in cwds):
+                        cwd_tm, cwd_tab = cand_tm, cand_tab
         if matched_tab is not None:
             break
-    if matched_tab is None:
-        return (fallback_tm, fallback_tab)
-    return (matched_tm, matched_tab)
+    if matched_tab is not None:
+        return (matched_tm, matched_tab)
+    if title_tab is not None:
+        return (title_tm, title_tab)
+    return (cwd_tm, cwd_tab)
 
 
 def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -1205,9 +1246,10 @@ def handle_goto_key(args: list[str], target_window_id: int, boss: Any, window: A
         return
     icon = (entry.get('icon') or '').strip()
     title_re = (entry.get('title_regex') or '').strip()
+    cwd_re = (entry.get('cwd_regex') or '').strip()
     label = (entry.get('label') or '').strip() or icon or key
-    if icon or title_re:
-        matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re)
+    if icon or title_re or cwd_re:
+        matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re, cwd_re)
         if matched_tab is not None and matched_tm is not None:
             _activate_matched_tab(boss, matched_tm, matched_tab)
             return

@@ -745,6 +745,7 @@ def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
             'key': k,
             'icon': '',
             'title_regex': '',
+            'cwd_regex': '',
             'label': act,
             'action': act,
             'cmd': '',
@@ -757,6 +758,7 @@ def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
         return None
     icon = str(raw.get('icon') or '').strip()
     title_regex = str(raw.get('title_regex') or '').strip()
+    cwd_regex = str(raw.get('cwd_regex') or '').strip()
     action = str(raw.get('action') or '').strip()
     cmd = str(raw.get('cmd') or '').strip()
     host = str(raw.get('host') or '').strip()
@@ -766,12 +768,13 @@ def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
     if ltype not in ('tab', 'overlay'):
         ltype = 'tab'
     label = str(raw.get('label') or '').strip() or action or icon or k
-    if not (icon or title_regex or action or cmd):
+    if not (icon or title_regex or cwd_regex or action or cmd):
         return None
     return {
         'key': k,
         'icon': icon,
         'title_regex': title_regex,
+        'cwd_regex': cwd_regex,
         'label': label,
         'action': action,
         'cmd': cmd,
