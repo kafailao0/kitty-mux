@@ -905,20 +905,22 @@ class _TuiController:
                 st.host_filter, st.host_idx = '', 0
             else:
                 st.ws_filter, st.ws_idx = '', 0
-        elif ev == 'UP':
+        elif ev in ('UP', 'MOUSE_WHEEL_UP'):
             if st.view == 'tree':
                 st.tree_idx = max(0, st.tree_idx - 1)
             elif st.view == 'hosts':
                 st.host_idx = max(0, st.host_idx - 1)
             else:
                 st.ws_idx = max(0, st.ws_idx - 1)
-        elif ev == 'DOWN':
+        elif ev in ('DOWN', 'MOUSE_WHEEL_DOWN'):
             if st.view == 'tree':
                 st.tree_idx = min(max(0, len(st.filtered_tree()) - 1), st.tree_idx + 1)
             elif st.view == 'hosts':
                 st.host_idx = min(max(0, len(st.filtered_hosts()) - 1), st.host_idx + 1)
             else:
                 st.ws_idx = min(max(0, len(st.filtered_workspaces()) - 1), st.ws_idx + 1)
+        elif ev.startswith('MOUSE_PRESS:') and st.view == 'tree':
+            self._handle_tree_mouse_press(ev, st.filtered_tree(), buttons_only=True)
         elif ev.startswith('CHAR:'):
             ch = ev[5:]
             if st.view == 'tree':
@@ -1110,10 +1112,10 @@ class _TuiController:
                 if not self.dismiss_popup(opened=False):
                     self.running = False
                 return False
-        elif ev in ('UP', 'SHIFT_TAB', 'CTRL_P', 'CTRL_K'):
+        elif ev in ('UP', 'SHIFT_TAB', 'CTRL_P', 'CTRL_K', 'MOUSE_WHEEL_UP'):
             if t_rows:
                 st.tabs_idx = (st.tabs_idx - 1) % len(t_rows)
-        elif ev in ('DOWN', 'TAB', 'CTRL_N'):
+        elif ev in ('DOWN', 'TAB', 'CTRL_N', 'MOUSE_WHEEL_DOWN'):
             if t_rows:
                 st.tabs_idx = (st.tabs_idx + 1) % len(t_rows)
         elif ev == 'HOME':
@@ -1166,6 +1168,46 @@ class _TuiController:
             st.tabs_idx, st.tabs_scroll = 0, 0
         return True
 
+    def _handle_tree_mouse_press(
+        self,
+        ev: str,
+        t_items: list[dict[str, Any]],
+        *,
+        buttons_only: bool = False,
+    ) -> None:
+        parts = ev.split(':')
+        if len(parts) != 4:
+            return
+        try:
+            btn, col, row = int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            return
+        if btn != 0:
+            return
+        st = self.st
+        exp_rect = st.ui_buttons.get('expand_all')
+        if exp_rect is not None and row == exp_rect[0] and exp_rect[1] <= col <= exp_rect[2]:
+            st.toggle_expand_all()
+            return
+        if buttons_only:
+            return
+        if row in st.ui_row_map and st.ui_row_cols[0] <= col <= st.ui_row_cols[1]:
+            idx = st.ui_row_map[row]
+            if 0 <= idx < len(t_items):
+                st.tree_idx = idx
+                clicked = t_items[idx]
+                if (
+                    clicked.get('kind') == 'session'
+                    and clicked.get('_expandable')
+                    and st.ui_chevron_cols[0] <= col <= st.ui_chevron_cols[1]
+                ):
+                    skey = clicked.get('session_key') or ''
+                    if skey:
+                        if skey in st.expanded_sessions:
+                            st.expanded_sessions.discard(skey)
+                        else:
+                            st.expanded_sessions.add(skey)
+
     def _handle_tree_event(self, ev: str) -> bool:
         st = self.st
         t_items = st.filtered_tree()
@@ -1180,10 +1222,12 @@ class _TuiController:
                 if not self.dismiss_popup(opened=False):
                     self.running = False
                 return False
-        elif ev in ('UP', 'CHAR:k'):
+        elif ev in ('UP', 'CHAR:k', 'MOUSE_WHEEL_UP'):
             st.tree_idx = max(0, st.tree_idx - 1)
-        elif ev in ('DOWN', 'CHAR:j'):
+        elif ev in ('DOWN', 'CHAR:j', 'MOUSE_WHEEL_DOWN'):
             st.tree_idx = min(max(0, len(t_items) - 1), st.tree_idx + 1)
+        elif ev.startswith('MOUSE_PRESS:'):
+            self._handle_tree_mouse_press(ev, t_items)
         elif ev in ('HOME', 'CHAR:g'):
             st.tree_idx = 0
         elif ev in ('END', 'CHAR:G'):
@@ -1213,13 +1257,17 @@ class _TuiController:
                 elif cur_item.get('kind') == 'session':
                     st.expanded_sessions.discard(cur_item.get('session_key') or '')
         elif ev == 'TAB':
+            st.toggle_expand_all()
+        elif ev == 'SHIFT_TAB':
             if st.expanded_sessions:
-                st.expanded_sessions.clear()
+                prev_key = kmux_tree.selection_key_for_item(cur_item)
+                if st.tree_filter.strip():
+                    st.expanded_sessions.difference_update(st.expandable_session_keys())
+                else:
+                    st.expanded_sessions.clear()
+                st.tree_idx = kmux_tree.restore_selection_idx(st.filtered_tree(), prev_key, st.tree_idx)
             else:
-                for grp in st.host_groups:
-                    for sess in grp.get('sessions') or []:
-                        if sess.get('tabs') and sess.get('session_key'):
-                            st.expanded_sessions.add(sess['session_key'])
+                st.toggle_expand_all()
         elif ev == 'CHAR:v':
             prev_key = kmux_tree.selection_key_for_item(cur_item)
             st.group_by = 'window' if st.group_by == 'host' else 'host'
@@ -1496,9 +1544,9 @@ class _TuiController:
                 if not self.dismiss_popup(opened=False):
                     self.running = False
                 return False
-        elif ev in ('UP', 'CHAR:k'):
+        elif ev in ('UP', 'CHAR:k', 'MOUSE_WHEEL_UP'):
             st.host_idx = max(0, st.host_idx - 1)
-        elif ev in ('DOWN', 'CHAR:j'):
+        elif ev in ('DOWN', 'CHAR:j', 'MOUSE_WHEEL_DOWN'):
             st.host_idx = min(max(0, len(items) - 1), st.host_idx + 1)
         elif ev in ('HOME', 'CHAR:g'):
             st.host_idx = 0
@@ -1543,9 +1591,9 @@ class _TuiController:
                     st.ws_loading = False
                     st.ws_error = None
                     st.toast = ''
-        elif ev in ('UP', 'CHAR:k'):
+        elif ev in ('UP', 'CHAR:k', 'MOUSE_WHEEL_UP'):
             st.ws_idx = max(0, st.ws_idx - 1)
-        elif ev in ('DOWN', 'CHAR:j'):
+        elif ev in ('DOWN', 'CHAR:j', 'MOUSE_WHEEL_DOWN'):
             st.ws_idx = min(max(0, len(rows) - 1), st.ws_idx + 1)
         elif ev in ('HOME', 'CHAR:g'):
             st.ws_idx = 0
@@ -1675,7 +1723,7 @@ class _TuiController:
                     f.write(str(os.getpid()))
 
         try:
-            with tui_term.RawTerminal(fd=fd, alt_screen=True):
+            with tui_term.RawTerminal(fd=fd, alt_screen=True, mouse=True):
                 init_mode_tok = ''
                 if self.host_file and os.path.exists(self.host_file):
                     with suppress(OSError):

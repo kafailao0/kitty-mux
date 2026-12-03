@@ -204,9 +204,10 @@ class WakePipe:
 class RawTerminal:
     """Context manager entering full raw mode (ISIG cleared), alt screen, hidden cursor."""
 
-    def __init__(self, *, fd: int | None = None, alt_screen: bool = True) -> None:
+    def __init__(self, *, fd: int | None = None, alt_screen: bool = True, mouse: bool = False) -> None:
         self.fd = sys.stdin.fileno() if fd is None else fd
         self.alt_screen = alt_screen
+        self.mouse = mouse
         self._orig_termios: list[Any] | None = None
 
     def __enter__(self) -> 'RawTerminal':
@@ -217,18 +218,28 @@ class RawTerminal:
         attrs = termios.tcgetattr(self.fd)
         attrs[1] |= termios.OPOST
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        seq = b''
         if self.alt_screen:
+            seq += b'\033[?1049h\033[?25l'
+        if self.mouse:
+            seq += b'\033[?1000h\033[?1006h'
+        if seq:
             with suppress(OSError):
-                os.write(sys.stdout.fileno(), b'\033[?1049h\033[?25l')
+                os.write(sys.stdout.fileno(), seq)
         return self
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         if self._orig_termios is not None:
             with suppress(Exception):
                 termios.tcsetattr(self.fd, termios.TCSANOW, self._orig_termios)
+        seq = b''
+        if self.mouse:
+            seq += b'\033[?1006l\033[?1000l'
         if self.alt_screen:
+            seq += b'\033[?25h\033[?1049l'
+        if seq:
             with suppress(OSError):
-                os.write(sys.stdout.fileno(), b'\033[?25h\033[?1049l')
+                os.write(sys.stdout.fileno(), seq)
 
 
 # --- Signal installer ---
@@ -456,6 +467,21 @@ class IncrementalKeyDecoder:
 
     @staticmethod
     def _decode_csi(params: str, final: str) -> str | None:
+        if final in ('M', 'm') and params.startswith('<'):
+            parts = params[1:].split(';')
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                btn, col, row = int(parts[0]), int(parts[1]), int(parts[2])
+                if final == 'M':
+                    if (btn & 64) and not (btn & 32):
+                        wheel = btn & 3
+                        if wheel == 0:
+                            return 'MOUSE_WHEEL_UP'
+                        if wheel == 1:
+                            return 'MOUSE_WHEEL_DOWN'
+                        return None
+                    if (btn & (32 | 64 | 128)) == 0:
+                        return f'MOUSE_PRESS:{btn & 3}:{col}:{row}'
+            return None
         if final == 'u':
             if params == '107;7':
                 return 'SCROLL_UP_5'

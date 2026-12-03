@@ -32,6 +32,7 @@ FG_YELLOW = tui_term.FG_YELLOW
 FG_RED = tui_term.FG_RED
 
 BG_SURFACE0 = tui_term.BG_SURFACE0
+BG_SURFACE1 = tui_term.BG_SURFACE1
 BG_MAUVE = tui_term.BG_MAUVE
 
 _COLOR_FG: dict[str, str] = {
@@ -307,6 +308,10 @@ def _format_session_indicators(
 
 
 def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
+    st.ui_buttons = {}
+    st.ui_row_map = {}
+    st.ui_row_cols = (0, 0)
+    st.ui_chevron_cols = (0, 0)
     cols = max(28, cols)
     lines = max(8, lines)
     box_w = min(74, max(28, cols - 2))
@@ -459,18 +464,77 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     return ''.join(out)
 
 
-def _render_header(st: kmux_tree.TuiState, box_w: int, left_pad: str) -> str:
+def _build_expand_all_button(all_expanded: bool, max_w: int) -> str:
+    if max_w < 7:
+        return ''
+    if all_expanded:
+        bg = BG_SURFACE1
+        glyph = f'{FG_MAUVE}▴'
+        cands = (
+            f'{bg} {FG_LAVENDER}{BOLD}Tab{RST}{bg} {glyph} {FG_TEXT}Collapse all {RST}',
+            f'{bg} {FG_LAVENDER}{BOLD}Tab{RST}{bg} {glyph} {FG_TEXT}All {RST}',
+            f'{bg} {glyph} {FG_TEXT}All {RST}',
+        )
+    else:
+        bg = BG_SURFACE0
+        glyph = f'{FG_TEAL}▾'
+        cands = (
+            f'{bg} {FG_LAVENDER}{BOLD}Tab{RST}{bg} {glyph} {FG_TEXT}Expand all {RST}',
+            f'{bg} {FG_LAVENDER}{BOLD}Tab{RST}{bg} {glyph} {FG_TEXT}All {RST}',
+            f'{bg} {glyph} {FG_TEXT}All {RST}',
+        )
+    for cand in cands:
+        if vis_len(cand) <= max_w:
+            return cand
+    return ''
+
+
+def _render_header(
+    st: kmux_tree.TuiState,
+    box_w: int,
+    left_pad: str,
+) -> tuple[str, tuple[int, int] | None]:
     pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
+    pill_w = vis_len(pill)
     target_badge = f' → {st.attach_target_label}' if st.attach_target_label else ''
+    btn_styled = ''
     if st.view == 'tree':
-        right_styled = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
-        max_title = max(4, box_w - vis_len(pill) - vis_len(right_styled) - 2)
         raw_tree_t = 'Sessions · by window' if st.group_by == 'window' else 'Sessions · by host'
+        exp_keys = st.expandable_session_keys()
+        has_expandable = bool(exp_keys)
+        all_expanded = has_expandable and exp_keys.issubset(st.expanded_sessions)
+
+        pref_right_max = box_w - pill_w - 1 - vis_len(raw_tree_t) - 1
+        hard_right_max = box_w - pill_w - 1 - min(vis_len(raw_tree_t), 8) - 1
+        if has_expandable:
+            btn_styled = _build_expand_all_button(all_expanded, pref_right_max)
+            eff_right_max = pref_right_max
+            if not btn_styled:
+                btn_styled = _build_expand_all_button(all_expanded, hard_right_max)
+                eff_right_max = hard_right_max
+            if st.remote_syncing:
+                sync_full = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}'
+                sync_short = f'{FG_YELLOW}{kmux_tree.ICON_SYNC}{RST}'
+                btn_w = vis_len(btn_styled)
+                if btn_styled and vis_len(sync_full) + 2 + btn_w <= eff_right_max:
+                    right_styled = f'{sync_full}  {btn_styled}'
+                elif btn_styled and vis_len(sync_short) + 1 + btn_w <= eff_right_max:
+                    right_styled = f'{sync_short} {btn_styled}'
+                elif btn_styled:
+                    right_styled = btn_styled
+                else:
+                    right_styled = sync_full
+            else:
+                right_styled = btn_styled
+        else:
+            right_styled = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
+
+        max_title = max(4, box_w - pill_w - vis_len(right_styled) - (2 if right_styled else 1))
         title = f'{FG_TEXT}{BOLD}{truncate_plain(raw_tree_t, max_title)}{RST}'
     elif st.view == 'hosts':
         right_label = f'{len(st.hosts)} host{"s" if len(st.hosts) != 1 else ""}'
         right_styled = f'{FG_OVERLAY0}{right_label}{RST}'
-        max_title = max(4, box_w - vis_len(pill) - vis_len(right_styled) - 2)
+        max_title = max(4, box_w - pill_w - vis_len(right_styled) - 2)
         title = f'{FG_TEXT}{BOLD}{truncate_plain(f"Select Host{target_badge}", max_title)}{RST}'
     else:
         if st.ws_loading:
@@ -480,12 +544,17 @@ def _render_header(st: kmux_tree.TuiState, box_w: int, left_pad: str) -> str:
         else:
             cnt = len(st.workspaces)
             right_styled = f'{FG_OVERLAY0}{cnt} workspace{"s" if cnt != 1 else ""}{RST}'
-        max_title = max(4, box_w - vis_len(pill) - vis_len(right_styled) - 2)
+        max_title = max(4, box_w - pill_w - vis_len(right_styled) - 2)
         title = f'{FG_MAUVE}{BOLD}{truncate_plain(f"{st.host}{target_badge}", max_title)}{RST}'
 
     hdr_left = f'{pill} {title}'
-    gap = max(1, box_w - vis_len(hdr_left) - vis_len(right_styled))
-    return f'{left_pad}{hdr_left}{" " * gap}{right_styled}'
+    gap = max(1, box_w - vis_len(hdr_left) - vis_len(right_styled)) if right_styled else max(0, box_w - vis_len(hdr_left))
+    btn_cols: tuple[int, int] | None = None
+    if btn_styled:
+        btn_end = len(left_pad) + vis_len(hdr_left) + gap + vis_len(right_styled)
+        btn_start = btn_end - vis_len(btn_styled) + 1
+        btn_cols = (btn_start, btn_end)
+    return (f'{left_pad}{hdr_left}{" " * gap}{right_styled}', btn_cols)
 
 
 def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
@@ -662,12 +731,12 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     return pad_box_line(row, inner_w, bg=bg)
 
 
-def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tuple[list[str], str]:
+def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tuple[list[str], str, int]:
     card_rows: list[str] = []
     if st.tree_error:
         head = truncate_plain(f'Failed to query Kitty windows: {st.tree_error}', inner_w - 2)
         card_rows.append(pad_box_line(f' {FG_RED}{BOLD}{head}{RST}', inner_w))
-        return (card_rows, '')
+        return (card_rows, '', 0)
 
     eff_body_h = body_h
     if st.snapshot_warning:
@@ -684,7 +753,7 @@ def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tupl
         else:
             msg = 'No hosts or sessions found'
         card_rows.append(pad_box_line(f' {FG_OVERLAY0}{truncate_plain(msg, inner_w - 2)}{RST}', inner_w))
-        return (card_rows, '')
+        return (card_rows, '', 0)
 
     st.tree_idx = max(0, min(st.tree_idx, max(0, len(t_items) - 1)))
     if st.tree_idx < st.tree_scroll:
@@ -697,7 +766,7 @@ def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tupl
 
     for offset, item in enumerate(visible):
         card_rows.append(_render_tree_row(item, (st.tree_scroll + offset) == st.tree_idx, inner_w))
-    return (card_rows, scroll_info)
+    return (card_rows, scroll_info, len(visible))
 
 
 def _render_hosts_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tuple[list[str], str]:
@@ -877,7 +946,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
         if st.group_by == 'window':
             hints = [
                 ('Enter', 'jump'), ('K/J', 'reorder'), ('Space', 'expand'),
-                ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
+                ('Tab', 'all'), ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
             ]
         elif cur_kind == 'host_header':
             if cur_item and cur_item.get('disconnected'):
@@ -892,7 +961,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
                 ]
         else:
             hints = [
-                ('Enter', 'jump'), ('Space', 'expand'), ('n', 'new'),
+                ('Enter', 'jump'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
                 ('m', 'move'), ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
             ]
     elif st.view == 'hosts':
@@ -918,7 +987,7 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     inner_w = box_w - 2
     left_pad = ' ' * max(0, (cols - box_w) // 2)
 
-    header_line = _render_header(st, box_w, left_pad)
+    header_line, expand_btn_cols = _render_header(st, box_w, left_pad)
     active_filter = (
         st.tree_filter
         if st.view == 'tree'
@@ -928,8 +997,9 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     overhead = 6 + (1 if show_filter else 0)
     body_h = max(3, min(48, lines - overhead))
 
+    tree_visible_cnt = 0
     if st.view == 'tree':
-        card_rows, scroll_info = _render_tree_rows(st, inner_w, body_h)
+        card_rows, scroll_info, tree_visible_cnt = _render_tree_rows(st, inner_w, body_h)
     elif st.view == 'hosts':
         card_rows, scroll_info = _render_hosts_rows(st, inner_w, body_h)
     else:
@@ -960,6 +1030,24 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
 
     total_h = 1 + (1 if show_filter else 0) + 1 + len(card_rows) + 1 + 1 + 1
     top_blank = max(1, (lines - total_h) // 3)
+    header_row = 1 + top_blank
+
+    st.ui_buttons = {}
+    if expand_btn_cols is not None:
+        st.ui_buttons['expand_all'] = (header_row, expand_btn_cols[0], expand_btn_cols[1])
+    st.ui_row_map = {}
+    if st.view == 'tree' and tree_visible_cnt > 0:
+        first_card_row = header_row + (3 if show_filter else 2)
+        first_item_row = first_card_row + (1 if st.snapshot_warning else 0)
+        for off in range(tree_visible_cnt):
+            st.ui_row_map[first_item_row + off] = st.tree_scroll + off
+        pad_w = len(left_pad)
+        st.ui_row_cols = (pad_w + 2, pad_w + box_w - 1)
+        st.ui_chevron_cols = (pad_w + 6, pad_w + 8)
+    else:
+        st.ui_row_cols = (0, 0)
+        st.ui_chevron_cols = (0, 0)
+
     out: list[str] = ['\033[H\033[2J']
     out.extend(['\r\n'] * top_blank)
     out.append(header_line + '\r\n')

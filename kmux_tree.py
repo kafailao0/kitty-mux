@@ -1416,6 +1416,10 @@ class TuiState:
         self.tree_idx: int = 0
         self.tree_scroll: int = 0
         self.tree_filter: str = ''
+        self.ui_buttons: dict[str, tuple[int, int, int]] = {}
+        self.ui_row_map: dict[int, int] = {}
+        self.ui_row_cols: tuple[int, int] = (0, 0)
+        self.ui_chevron_cols: tuple[int, int] = (0, 0)
 
         self.attach_target: str = 'current'
         self.attach_target_label: str = ''
@@ -1631,6 +1635,48 @@ class TuiState:
                 'subtitle': entry.subtitle,
             })
         return out
+
+    def expandable_session_keys(self) -> set[str]:
+        """Return session keys for all expandable sessions currently visible in the tree."""
+        return {
+            str(it['session_key'])
+            for it in self.filtered_tree()
+            if it.get('kind') == 'session' and it.get('_expandable') and it.get('session_key')
+        }
+
+    def all_sessions_expanded(self) -> bool:
+        """Return True iff at least one expandable session exists and all of them are expanded."""
+        exp_keys = self.expandable_session_keys()
+        return bool(exp_keys) and exp_keys.issubset(self.expanded_sessions)
+
+    def toggle_expand_all(self) -> bool:
+        """Expand all visible sessions into tabs, or collapse all if all are already expanded.
+
+        Preserves selection on the current item (or parent session when a selected tab collapses).
+        Returns True when sessions are now expanded, False when collapsed (or none expandable).
+        """
+        items = self.filtered_tree()
+        cur_item = items[self.tree_idx] if (items and 0 <= self.tree_idx < len(items)) else None
+        prev_key = selection_key_for_item(cur_item)
+        exp_keys = {
+            str(it['session_key'])
+            for it in items
+            if it.get('kind') == 'session' and it.get('_expandable') and it.get('session_key')
+        }
+        if not exp_keys:
+            return False
+        if exp_keys.issubset(self.expanded_sessions):
+            if self.tree_filter.strip():
+                self.expanded_sessions.difference_update(exp_keys)
+            else:
+                self.expanded_sessions.clear()
+            expanded_now = False
+        else:
+            self.expanded_sessions.update(exp_keys)
+            expanded_now = True
+        new_items = self.filtered_tree()
+        self.tree_idx = restore_selection_idx(new_items, prev_key, self.tree_idx)
+        return expanded_now
 
     def filtered_hosts(self) -> list[HostEntry | None]:
         q = self.host_filter.strip().lower()

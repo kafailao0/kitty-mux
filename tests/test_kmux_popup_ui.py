@@ -23,6 +23,7 @@ from kitty_mux import kmux
 from kitty_mux import kmux_render
 from kitty_mux import kmux_tree
 from kitty_mux import remote_context
+from kitty_mux import tui_term
 
 _ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
 
@@ -1057,6 +1058,207 @@ class TestP24SwitcherIndicators(unittest.TestCase):
         tabs_plain = _strip_ansi(kmux_render.render_tabs_tui(st_tabs, 76, 28))
         self.assertIn('find-01', tabs_plain)
         self.assertIn('find-22', tabs_plain)
+
+
+class TestExpandAllButtonAndMouse(unittest.TestCase):
+    def _make_multi_session_groups(self) -> list[dict[str, Any]]:
+        def _tabs(host: str, ws_id: str, ws_name: str, os_wid: int | None, titles: list[str], attached: bool = True) -> list[dict[str, Any]]:
+            sname = f'{host}:{ws_id}'
+            skey = f'open:{os_wid}:{sname}' if attached else f'avail:{host}:{ws_id}'
+            return [
+                {
+                    'kind': 'tab', 'parent_key': skey, 'attached_here': attached,
+                    'snapshot_verified': True, 'is_shpool': True, 'os_wid': os_wid,
+                    'host': host, 'ws_id': ws_id, 'ws_name': ws_name, 'session_name': sname,
+                    'tab_id': (os_wid or 0) * 100 + idx + 1, 'tab_idx': idx,
+                    'title': t, 'raw_title': t, 'cwd': f'~/{t}', 'panes_count': 1,
+                    'is_active': (idx == 0), 'pin_icon': '', 'pin_badge': '', 'tab_badge': '',
+                    'agent_icons': '', 'agent_statuses': [], 'has_bell': False, 'has_alert': False,
+                    'notify_suppress': False, 'notify_priority': '', 'is_zoomed': False,
+                }
+                for idx, t in enumerate(titles)
+            ]
+
+        s1 = _sample_session(
+            host='devbox', ws_id='w1', ws_name='alpha', os_wid=1, win_num=1,
+            tabs=_tabs('devbox', 'w1', 'alpha', 1, ['a-tab-1', 'a-tab-2']),
+        )
+        s2 = _sample_session(
+            host='devbox', ws_id='w2', ws_name='beta', os_wid=1, win_num=1, is_active=False, is_focused=False,
+            tabs=_tabs('devbox', 'w2', 'beta', 1, ['b-tab-1', 'b-tab-2', 'b-tab-3']),
+        )
+        s3 = _sample_session(
+            host='devbox', ws_id='w3', ws_name='empty', os_wid=1, win_num=1, is_active=False, is_focused=False,
+            tabs=[],
+        )
+        s4 = _sample_session(
+            host='buildbox', ws_id='w4', ws_name='detached-ws', attached_here=False, os_wid=None, win_num=0,
+            is_active=False, is_focused=False,
+            tabs=_tabs('buildbox', 'w4', 'detached-ws', None, ['d-tab-1'], attached=False),
+        )
+        return [
+            {'host': 'devbox', 'os_icon': '', 'sessions': [s1, s2, s3]},
+            {'host': 'buildbox', 'os_icon': '', 'sessions': [s4]},
+        ]
+
+    def test_sgr_mouse_decoder(self) -> None:
+        dec = tui_term.IncrementalKeyDecoder()
+        # Left press, release (ignored), motion drag (ignored), vertical wheel, horizontal wheel (ignored)
+        self.assertEqual(dec.feed(b'\x1b[<0;65;5M'), ['MOUSE_PRESS:0:65:5'])
+        self.assertEqual(dec.feed(b'\x1b[<0;65;5m'), [])
+        self.assertEqual(dec.feed(b'\x1b[<32;65;5M'), [])
+        self.assertEqual(dec.feed(b'\x1b[<64;10;12M\x1b[<65;10;12M'), ['MOUSE_WHEEL_UP', 'MOUSE_WHEEL_DOWN'])
+        self.assertEqual(dec.feed(b'\x1b[<66;10;12M\x1b[<67;10;12M'), [])
+        # Split across two read() chunks
+        self.assertEqual(dec.feed(b'\x1b[<0;7'), [])
+        self.assertEqual(dec.feed(b'2;4M'), ['MOUSE_PRESS:0:72:4'])
+
+    def test_toggle_expand_all_partial_and_selection_anchor(self) -> None:
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.host_groups = self._make_multi_session_groups()
+
+        # Select session 'beta' (after 'alpha') before expanding
+        items0 = st.filtered_tree()
+        beta_idx = next(i for i, it in enumerate(items0) if it.get('kind') == 'session' and it.get('ws_name') == 'beta')
+        st.tree_idx = beta_idx
+
+        # Partially expand only 'alpha': toggle_expand_all must expand ALL remaining sessions, not collapse alpha!
+        alpha_key = 'open:1:devbox:w1'
+        st.expanded_sessions.add(alpha_key)
+        self.assertFalse(st.all_sessions_expanded())
+
+        # Re-anchor on beta after manual alpha expansion
+        items1 = st.filtered_tree()
+        st.tree_idx = next(i for i, it in enumerate(items1) if it.get('kind') == 'session' and it.get('ws_name') == 'beta')
+        self.assertTrue(st.toggle_expand_all())
+        self.assertTrue(st.all_sessions_expanded())
+        self.assertEqual(
+            st.expanded_sessions,
+            {'open:1:devbox:w1', 'open:1:devbox:w2', 'avail:buildbox:w4'},
+        )
+        # Selection stays anchored on 'beta'
+        items2 = st.filtered_tree()
+        self.assertEqual(items2[st.tree_idx].get('ws_name'), 'beta')
+
+        # Select nested tab 'b-tab-2' then collapse all -> selection lands back on parent 'beta'
+        st.tree_idx = next(i for i, it in enumerate(items2) if it.get('kind') == 'tab' and it.get('title') == 'b-tab-2')
+        self.assertFalse(st.toggle_expand_all())
+        self.assertFalse(st.all_sessions_expanded())
+        self.assertEqual(st.expanded_sessions, set())
+        items3 = st.filtered_tree()
+        self.assertEqual(items3[st.tree_idx].get('kind'), 'session')
+        self.assertEqual(items3[st.tree_idx].get('ws_name'), 'beta')
+
+        # In 'by window' mode, only attached open sessions are considered expandable
+        st.group_by = 'window'
+        self.assertTrue(st.toggle_expand_all())
+        self.assertEqual(st.expanded_sessions, {'open:1:devbox:w1', 'open:1:devbox:w2'})
+        self.assertTrue(st.all_sessions_expanded())
+
+    def test_header_button_rendering_and_exact_hitboxes(self) -> None:
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.host_groups = self._make_multi_session_groups()
+
+        for group_by in ('host', 'window'):
+            st.group_by = group_by
+            for syncing in (False, True):
+                st.remote_syncing = syncing
+                for show_flt in (False, True):
+                    st.mode = 'filter' if show_flt else 'normal'
+                    for expanded in (False, True):
+                        st.expanded_sessions.clear()
+                        if expanded:
+                            st.toggle_expand_all()
+                        for cols in (34, 50, 76, 82):
+                            frame = kmux_render.render_tui(st, cols, 30)
+                            plain = _strip_ansi(frame)
+                            screen_lines = plain.split('\r\n')
+                            self.assertIn('expand_all', st.ui_buttons)
+                            btn_row, c_start, c_end = st.ui_buttons['expand_all']
+                            # 1-based terminal row -> 0-based index into screen_lines
+                            hdr_line = screen_lines[btn_row - 1]
+                            self.assertLessEqual(kmux_render.vis_len(hdr_line), cols, (cols, group_by, syncing, hdr_line))
+                            btn_slice = hdr_line[c_start - 1 : c_end]
+                            if cols >= 76:
+                                expected = ' Tab ▴ Collapse all ' if expanded else ' Tab ▾ Expand all '
+                                self.assertEqual(btn_slice, expected, (cols, group_by, syncing, hdr_line))
+                            else:
+                                self.assertIn('▴' if expanded else '▾', btn_slice)
+                                self.assertIn('all', btn_slice.lower())
+
+        # No expandable sessions -> no dead expand_all button
+        st_empty = kmux_tree.TuiState([], None, start_in_tree=True)
+        st_empty.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(tabs=[])]}]
+        kmux_render.render_tui(st_empty, 82, 24)
+        self.assertNotIn('expand_all', st_empty.ui_buttons)
+
+    def test_controller_mouse_click_button_chevron_wheel_and_tab_key(self) -> None:
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.host_groups = self._make_multi_session_groups()
+        try:
+            # Render to populate exact button and row hitboxes (select session row to also verify footer hint)
+            st.tree_idx = 1
+            frame0 = _strip_ansi(kmux_render.render_tui(st, 82, 32))
+            self.assertIn('Tab ▾ Expand all', frame0)
+            self.assertIn('Tab all', frame0.split('\r\n')[-1])
+            self.assertNotIn('a-tab-1', frame0)
+            self.assertNotIn('b-tab-1', frame0)
+
+            # Click outside button -> no expand
+            btn_row, c_start, c_end = st.ui_buttons['expand_all']
+            ctrl.handle_event(f'MOUSE_PRESS:0:{c_start - 2}:{btn_row}')
+            self.assertEqual(st.expanded_sessions, set())
+
+            # Click directly on the Expand all button -> all sessions expand into tabs!
+            ctrl.handle_event(f'MOUSE_PRESS:0:{(c_start + c_end) // 2}:{btn_row}')
+            self.assertTrue(st.all_sessions_expanded())
+            frame1 = _strip_ansi(kmux_render.render_tui(st, 82, 32))
+            self.assertIn('Tab ▴ Collapse all', frame1)
+            self.assertIn('a-tab-1', frame1)
+            self.assertIn('b-tab-3', frame1)
+            self.assertIn('d-tab-1', frame1)
+
+            # Click Collapse all button -> collapses all sessions back
+            btn_row2, c_start2, c_end2 = st.ui_buttons['expand_all']
+            ctrl.handle_event(f'MOUSE_PRESS:0:{c_start2}:{btn_row2}')
+            self.assertFalse(st.all_sessions_expanded())
+            self.assertEqual(st.expanded_sessions, set())
+
+            # Click session chevron -> toggles only that single session
+            kmux_render.render_tui(st, 82, 32)
+            items = st.filtered_tree()
+            alpha_idx = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and it.get('ws_name') == 'alpha')
+            alpha_row = next(r for r, idx in st.ui_row_map.items() if idx == alpha_idx)
+            chev_col = (st.ui_chevron_cols[0] + st.ui_chevron_cols[1]) // 2
+            ctrl.handle_event(f'MOUSE_PRESS:0:{chev_col}:{alpha_row}')
+            self.assertEqual(st.expanded_sessions, {'open:1:devbox:w1'})
+            self.assertEqual(st.tree_idx, alpha_idx)
+
+            # Pressing TAB while partially expanded expands ALL sessions; SHIFT_TAB collapses all
+            ctrl.handle_event('TAB')
+            self.assertTrue(st.all_sessions_expanded())
+            ctrl.handle_event('SHIFT_TAB')
+            self.assertEqual(st.expanded_sessions, set())
+
+            # Mouse wheel moves selection down/up
+            st.tree_idx = 0
+            ctrl.handle_event('MOUSE_WHEEL_DOWN')
+            self.assertEqual(st.tree_idx, 1)
+            ctrl.handle_event('MOUSE_WHEEL_UP')
+            self.assertEqual(st.tree_idx, 0)
+
+            # Clicking Expand all button works even while in filter mode (without mutating filter text)
+            st.mode = 'filter'
+            st.tree_filter = 'devbox'
+            kmux_render.render_tui(st, 82, 32)
+            frow, fcs, fce = st.ui_buttons['expand_all']
+            ctrl.handle_event(f'MOUSE_PRESS:0:{(fcs + fce) // 2}:{frow}')
+            self.assertEqual(st.tree_filter, 'devbox')
+            self.assertTrue(st.all_sessions_expanded())
+        finally:
+            ctrl.wake.close()
 
 
 if __name__ == '__main__':
