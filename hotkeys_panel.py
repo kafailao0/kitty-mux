@@ -738,16 +738,7 @@ def _activate_macos_pid(pid: int) -> bool:
 
 
 def _infer_parent_pid(explicit_pid: int, pid_file: str, rc_sock: str) -> int:
-    if explicit_pid > 1:
-        return explicit_pid
-    for path in (pid_file, rc_sock):
-        m = re.search(r'-(\d+)\.(?:pid|sock)$', path or '')
-        if m:
-            try:
-                return int(m.group(1))
-            except ValueError:
-                pass
-    return 0
+    return panel_proto.infer_parent_kitty_pid(explicit_pid, pid_file, rc_sock)
 
 
 def _hide_panel_fast(rc_sock: str, parent_pid: int = 0) -> bool:
@@ -764,13 +755,7 @@ def _hide_panel_fast(rc_sock: str, parent_pid: int = 0) -> bool:
 
 
 def _parent_alive(parent_pid: int) -> bool:
-    if parent_pid <= 1:
-        return True
-    try:
-        os.kill(parent_pid, 0)
-        return True
-    except OSError:
-        return False
+    return panel_proto.is_parent_kitty_alive(parent_pid)
 
 
 def _clear_visible_flag(visible_flag: str) -> None:
@@ -796,6 +781,7 @@ def run_panel(
 
     needs_reload = False
     should_exit = False
+    parent_dead = False
 
     def _on_winch(_sig: int, _frame: Any) -> None:
         wake.wake()
@@ -810,6 +796,12 @@ def run_panel(
         should_exit = True
         wake.wake()
 
+    def _on_parent_dead() -> None:
+        nonlocal should_exit, parent_dead
+        parent_dead = True
+        should_exit = True
+        wake.wake()
+
     # P1-6: Install SIGWINCH/SIGUSR1/SIGTERM/SIGHUP BEFORE publishing pid_file!
     prev_signals = tui_term.install_panel_signals(
         on_winch=_on_winch,
@@ -817,6 +809,11 @@ def run_panel(
         on_term=_on_term,
     )
     _write_pid_file(pid_file)
+    watchdog = (
+        panel_proto.start_parent_exit_watchdog(parent_pid, _on_parent_dead)
+        if parent_pid > 1
+        else None
+    )
 
     scroll = 0
     query = ''
@@ -825,8 +822,9 @@ def run_panel(
     need_render = True
     try:
         with tui_term.RawTerminal(fd=fd, alt_screen=True):
-            while not should_exit:
+            while not should_exit and not parent_dead:
                 if persistent and not _parent_alive(parent_pid):
+                    parent_dead = True
                     return 0
                 if needs_reload:
                     needs_reload = False
@@ -849,12 +847,16 @@ def run_panel(
                         os.write(sys.stdout.fileno(), frame.encode('utf-8'))
                     need_render = False
 
-                timeout = 2.0 if persistent else None
+                timeout = (
+                    None
+                    if (watchdog is not None and watchdog.active)
+                    else (2.0 if persistent else None)
+                )
                 events, woke = tui_term.read_key_events(fd, decoder, wake_fd=wake.r_fd, timeout=timeout)
                 if woke:
                     wake.drain()
                     need_render = True
-                if should_exit:
+                if should_exit or parent_dead:
                     return 0
                 if not events:
                     continue
@@ -934,9 +936,14 @@ def run_panel(
                         need_render = True
         return 0
     finally:
+        if watchdog is not None:
+            watchdog.stop()
         tui_term.restore_panel_signals(prev_signals)
         wake.close()
-        _clear_visible_flag(visible_flag)
+        if parent_dead:
+            panel_proto.close_self_panel_rc(rc_sock, extra_files=[visible_flag])
+        else:
+            _clear_visible_flag(visible_flag)
         _remove_pid_file(pid_file)
 
 

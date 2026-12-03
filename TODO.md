@@ -27,4 +27,4 @@ Planned work and follow-ups for `kitty-mux`.
 - [ ] **Configurable `Cmd+G` jump table (`[goto]` in `kitty_mux.toml`)**: Define `goto` key bindings declaratively in `kitty_mux.toml` (`icon`, `title_regex`, `label`, optional launch command / action) instead of repeating verbose `map --mode goto ...` lines in `kitty.conf`, auto-populating `hotkeys_panel.py`.
 
 ## Hygiene & Polish
-- [ ] Auto-reap orphaned `kitty-quick-access` panel processes when their owning Kitty PID exits (keeps persistent panels instant while preventing leaked panels across Kitty restarts).
+- [x] Auto-reap orphaned `kitty-quick-access` panel processes when their owning Kitty PID exits (macOS `kqueue` `EVFILT_PROC` parent-exit watchdog + Linux polling fallback in `kmux.py`/`hotkeys_panel.py`, `atexit` panel cleanup + startup `reap_orphaned_panels()` sweep in `watcher.py`, and `close_on_child_death` / `macos_quit_when_last_window_closed` in `popup.conf`).

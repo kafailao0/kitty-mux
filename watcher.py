@@ -11,6 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 from contextlib import suppress
+import atexit
 import os
 import sys
 import threading
@@ -675,6 +676,16 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
     with suppress(Exception):
         registry.gc_stale_registry_snapshots()
         registry.flush_registry_snapshot(force=True)
+    if not getattr(boss, '_kitty_mux_atexit_registered', False):
+        with suppress(Exception):
+            boss._kitty_mux_atexit_registered = True
+        atexit.register(_cleanup_floating_panels)
+    with suppress(Exception):
+        threading.Thread(
+            target=panel_proto.reap_orphaned_panels,
+            name='kitty-mux-reap-panels',
+            daemon=True,
+        ).start()
     mux_plugins.load_plugins(force=False)
     mux_plugins.dispatch_lifecycle('on_load', boss, data)
 

@@ -118,7 +118,12 @@ def ssh_connect_paths(key: str) -> tuple[str, str]:
 
 def panel_paths(kind: str, kitty_pid: int) -> dict[str, str]:
     kpid = int(kitty_pid)
-    prefix = 'hotkeys-panel' if kind == 'hotkeys' else 'sp-panel'
+    if kind == 'hotkeys':
+        prefix = 'hotkeys-panel'
+    elif kind == 'sp' or not kind:
+        prefix = 'sp-panel'
+    else:
+        prefix = kind if kind.endswith('-panel') else f'{kind}-panel'
     return {
         'pid': state_path(f'{prefix}-{kpid}.pid'),
         'rc_sock': state_path(f'{prefix}-rc-{kpid}.sock'),

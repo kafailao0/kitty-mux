@@ -14,16 +14,20 @@ from __future__ import annotations
 
 from contextlib import suppress
 import ctypes
+import errno
 import glob
 import json
 import os
+import re
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import json_store
 from . import paths
@@ -242,16 +246,405 @@ def _close_verified_panel(panel_pid: int, pid_file: str, rc_sock: str, *, use_pe
     _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
 
 
-def close_panel_if_live(kind: str, kitty_pid: int) -> None:
-    """Safely close a persistent/non-persistent floating panel on Kitty quit using rc_sock verification."""
+def close_panel_if_live(kind: str, kitty_pid: int) -> bool:
+    """Safely close a persistent/non-persistent floating panel on Kitty quit using rc_sock verification.
+
+    Returns True if a live panel was detected and closed.
+    """
     pdict = paths.panel_paths(kind, kitty_pid)
     pid_file = pdict.get('pid', '')
     rc_sock = pdict.get('rc_sock', '')
     use_persistent = bool(rc_sock and sys.platform == 'darwin')
     panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=use_persistent)
+    closed = False
     if panel_pid is not None:
         _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
+        closed = True
+    elif use_persistent and probe_rc_sock(rc_sock):
+        # Panel RC socket is live even though pid_file is missing/unreadable; close via RC only.
+        res = send_panel_rc(rc_sock, 'close-window', {'match': 'all'}, no_response=True)
+        closed = bool(res and res.get('ok'))
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline and probe_rc_sock(rc_sock, timeout=0.05):
+            time.sleep(0.03)
     cleanup_panel_files(list(pdict.values()))
+    _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+    return closed
+
+
+# --- Parent-Kitty exit watchdog & orphaned quick-access panel reaper ---
+
+def infer_parent_kitty_pid(explicit_pid: int = 0, pid_file: str = '', rc_sock: str = '') -> int:
+    """Resolve the owning Kitty PID from an explicit value or panel state filenames."""
+    if explicit_pid > 1:
+        return int(explicit_pid)
+    for path in (pid_file, rc_sock):
+        if not path:
+            continue
+        m = re.search(r'-(\d+)(?:\.(?:pid|sock))?$', os.path.basename(path))
+        if m:
+            cand = int(m.group(1))
+            if cand > 1:
+                return cand
+    return 0
+
+
+def _normalize_unix_sock_path(addr: str) -> str:
+    s = (addr or '').strip()
+    if not s:
+        return ''
+    if s.startswith('unix:'):
+        s = s[5:]
+    if s.startswith('@'):
+        return ''
+    return s if os.path.isabs(s) else ''
+
+
+def is_parent_kitty_alive(
+    parent_pid: int,
+    *,
+    kitty_sock: str = '',
+    require_kitty_sock: bool = False,
+) -> bool:
+    """Return True if ``parent_pid`` appears alive (and its Kitty socket still exists when required)."""
+    if parent_pid <= 1:
+        return True
+    try:
+        os.kill(parent_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+    if require_kitty_sock:
+        sp = _normalize_unix_sock_path(kitty_sock)
+        if sp and not os.path.exists(sp):
+            return False
+    return True
+
+
+def close_self_panel_rc(rc_sock: str, *, extra_files: list[str] | tuple[str, ...] = ()) -> None:
+    """Ask our own hosting ``kitty-quick-access`` panel window to close and remove state files."""
+    if rc_sock and os.path.exists(rc_sock):
+        send_panel_rc(rc_sock, 'close-window', {'match': 'all'}, no_response=True, timeout=0.2)
+    cleanup_panel_files([rc_sock, *extra_files])
+    _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+
+
+class ParentExitWatchdog:
+    """Watch an owning Kitty PID and invoke ``on_parent_dead`` immediately when it exits.
+
+    Uses macOS/BSD ``kqueue`` ``EVFILT_PROC`` (``KQ_NOTE_EXIT``) for instant, zero-CPU
+    kernel notifications (immune to PID reuse once attached), falling back to a lightweight
+    polling thread on platforms without ``KQ_FILTER_PROC``.
+    """
+
+    def __init__(
+        self,
+        parent_pid: int,
+        on_parent_dead: Callable[[], None],
+        *,
+        kitty_sock: str = '',
+        poll_interval: float = 2.0,
+    ) -> None:
+        self.parent_pid = int(parent_pid)
+        self._on_parent_dead = on_parent_dead
+        self._kitty_sock = _normalize_unix_sock_path(kitty_sock)
+        self._require_kitty_sock = bool(self._kitty_sock and os.path.exists(self._kitty_sock))
+        self._poll_interval = max(0.05, float(poll_interval))
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._fired = False
+        self._stop_ev = threading.Event()
+        self._stop_r: int | None = None
+        self._stop_w: int | None = None
+        self._thread: threading.Thread | None = None
+        self.active = False
+
+    def _fire_once(self) -> None:
+        with self._lock:
+            if self._stopped or self._fired:
+                return
+            self._fired = True
+        with suppress(Exception):
+            self._on_parent_dead()
+
+    def _close_stop_pipe(self) -> None:
+        with self._lock:
+            r_fd, w_fd = self._stop_r, self._stop_w
+            self._stop_r = None
+            self._stop_w = None
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
+    def _run_kqueue(self) -> bool:
+        """Wait for ``parent_pid`` exit via ``kqueue`` ``EVFILT_PROC``. Returns True if handled."""
+        if not (
+            hasattr(select, 'kqueue')
+            and hasattr(select, 'kevent')
+            and hasattr(select, 'KQ_FILTER_PROC')
+            and hasattr(select, 'KQ_NOTE_EXIT')
+        ):
+            return False
+        if not is_parent_kitty_alive(
+            self.parent_pid,
+            kitty_sock=self._kitty_sock,
+            require_kitty_sock=self._require_kitty_sock,
+        ):
+            self._fire_once()
+            return True
+        kq = None
+        try:
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+            with self._lock:
+                if self._stopped:
+                    with suppress(OSError):
+                        os.close(r_fd)
+                    with suppress(OSError):
+                        os.close(w_fd)
+                    return True
+                self._stop_r = r_fd
+                self._stop_w = w_fd
+
+            kq = select.kqueue()
+            ev_stop = select.kevent(
+                r_fd,
+                filter=select.KQ_FILTER_READ,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            )
+            kq.control([ev_stop], 0, 0)
+            ev_proc = select.kevent(
+                self.parent_pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            try:
+                kq.control([ev_proc], 0, 0)
+            except ProcessLookupError:
+                self._fire_once()
+                return True
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    self._fire_once()
+                    return True
+                return False
+
+            while not self._stopped:
+                try:
+                    evs = kq.control(None, 2, None)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    return False
+                for ev in evs:
+                    if ev.filter == select.KQ_FILTER_READ and ev.ident == r_fd:
+                        return True
+                    if ev.filter == select.KQ_FILTER_PROC and ev.ident == self.parent_pid:
+                        self._fire_once()
+                        return True
+            return True
+        except Exception:
+            return False
+        finally:
+            if kq is not None:
+                with suppress(OSError):
+                    kq.close()
+            self._close_stop_pipe()
+
+    def _run_poll(self) -> None:
+        while not self._stop_ev.is_set():
+            if not is_parent_kitty_alive(
+                self.parent_pid,
+                kitty_sock=self._kitty_sock,
+                require_kitty_sock=self._require_kitty_sock,
+            ):
+                self._fire_once()
+                return
+            self._stop_ev.wait(self._poll_interval)
+
+    def _run(self) -> None:
+        if self._run_kqueue():
+            return
+        self._run_poll()
+
+    def start(self) -> 'ParentExitWatchdog':
+        if self.parent_pid <= 1 or self.parent_pid == os.getpid():
+            return self
+        with self._lock:
+            if self._stopped or self.active:
+                return self
+            self.active = True
+        t = threading.Thread(
+            target=self._run,
+            name=f'kitty-parent-watch-{self.parent_pid}',
+            daemon=True,
+        )
+        self._thread = t
+        t.start()
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            w_fd = self._stop_w
+        self._stop_ev.set()
+        if w_fd is not None:
+            with suppress(OSError):
+                os.write(w_fd, b'1')
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.5)
+        self._close_stop_pipe()
+
+
+def start_parent_exit_watchdog(
+    parent_pid: int,
+    on_parent_dead: Callable[[], None],
+    *,
+    kitty_sock: str = '',
+    poll_interval: float = 2.0,
+) -> ParentExitWatchdog:
+    """Create and start a ``ParentExitWatchdog`` for ``parent_pid``."""
+    return ParentExitWatchdog(
+        parent_pid,
+        on_parent_dead,
+        kitty_sock=kitty_sock,
+        poll_interval=poll_interval,
+    ).start()
+
+
+def _list_user_processes() -> list[tuple[int, str]]:
+    """Return ``(pid, command)`` rows for the current user's processes."""
+    try:
+        res = subprocess.run(
+            ['ps', '-u', str(os.getuid()), '-o', 'pid=,command='],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+    rows: list[tuple[int, str]] = []
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        rows.append((int(parts[0]), parts[1]))
+    return rows
+
+
+def reap_orphaned_panels(
+    *,
+    current_kitty_pid: int | None = None,
+    kinds: tuple[str, ...] = ('sp', 'hotkeys'),
+    scan_processes: bool = True,
+    panel_group_prefixes: tuple[str, ...] = ('kitty-sp-panel-', 'kitty-hotkeys-panel-'),
+) -> dict[str, int]:
+    """Reap orphaned persistent ``kitty-quick-access`` / ``kitten panel`` processes and stale files.
+
+    Safety invariants:
+      - Never touches panels owned by ``current_kitty_pid`` or any still-alive Kitty PID.
+      - State-dir sweep uses socket-verified ``close_panel_if_live`` (never blindly kills PIDs).
+      - Process sweep is restricted to current UID and exact ``--instance-group=<prefix><dead_pid>``
+        panel processes whose owning Kitty PID is confirmed dead (``ESRCH``).
+    """
+    my_pid = int(current_kitty_pid or os.getpid())
+    reaped_panels = 0
+    removed_files = 0
+
+    # Pass 1: Sweep stale panel state files & live RC sockets in state_dir()
+    state_root = paths.state_dir()
+    if kinds and os.path.isdir(state_root):
+        try:
+            entries = os.listdir(state_root)
+        except OSError:
+            entries = []
+        for kind in kinds:
+            if kind == 'hotkeys':
+                prefix = 'hotkeys-panel'
+            elif kind == 'sp' or not kind:
+                prefix = 'sp-panel'
+            else:
+                prefix = kind if kind.endswith('-panel') else f'{kind}-panel'
+            pat = re.compile(
+                r'^' + re.escape(prefix) + r'(?:-(?:rc|visible|host|tabs))?-(\d+)(?:\.(?:pid|sock|json))?\Z'
+            )
+            by_owner: dict[int, list[str]] = {}
+            for name in entries:
+                m = pat.match(name)
+                if not m:
+                    continue
+                owner_pid = int(m.group(1))
+                if owner_pid <= 1 or owner_pid == my_pid:
+                    continue
+                by_owner.setdefault(owner_pid, []).append(os.path.join(state_root, name))
+
+            for owner_pid, matched_paths in by_owner.items():
+                if not paths._pid_is_dead(owner_pid):
+                    continue
+                existing_before = [p for p in matched_paths if os.path.exists(p)]
+                if close_panel_if_live(kind, owner_pid):
+                    reaped_panels += 1
+                cleanup_panel_files(matched_paths)
+                for p in existing_before:
+                    if not os.path.exists(p):
+                        removed_files += 1
+
+    # Pass 2: Reap any lingering kitty-quick-access / kitten panel processes whose owner Kitty died
+    if scan_processes and panel_group_prefixes:
+        grp_alt = '|'.join(re.escape(p) for p in panel_group_prefixes)
+        grp_re = re.compile(r'--instance-group=(?:' + grp_alt + r')(\d+)(?:\s|\Z)')
+        sock_re = re.compile(r'--listen-on=unix:(\S+)')
+        for proc_pid, cmdline in _list_user_processes():
+            if proc_pid <= 1 or proc_pid == my_pid:
+                continue
+            if 'kitty-quick-access' not in cmdline and 'kitten panel' not in cmdline:
+                continue
+            m_grp = grp_re.search(cmdline)
+            if not m_grp:
+                continue
+            owner_pid = int(m_grp.group(1))
+            if owner_pid <= 1 or owner_pid == my_pid:
+                continue
+            if not paths._pid_is_dead(owner_pid):
+                continue
+
+            sock_path = ''
+            m_sock = sock_re.search(cmdline)
+            if m_sock:
+                sock_path = _normalize_unix_sock_path(m_sock.group(1))
+            if sock_path and probe_rc_sock(sock_path):
+                send_panel_rc(sock_path, 'close-window', {'match': 'all'}, no_response=True, timeout=0.25)
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline and not paths._pid_is_dead(proc_pid):
+                    time.sleep(0.03)
+            if not paths._pid_is_dead(proc_pid):
+                with suppress(OSError):
+                    os.kill(proc_pid, signal.SIGTERM)
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline and not paths._pid_is_dead(proc_pid):
+                    time.sleep(0.03)
+            reaped_panels += 1
+            if sock_path and os.path.exists(sock_path) and paths._pid_is_dead(proc_pid):
+                cleanup_panel_files([sock_path])
+                removed_files += 1
+
+    return {'reaped_panels': reaped_panels, 'removed_files': removed_files}
 
 
 # --- macOS centered placement & Kitty focus watcher ---

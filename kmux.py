@@ -579,7 +579,8 @@ class _TuiController:
     ) -> None:
         self.initial_host = initial_host
         self.remote_dir = remote_dir
-        self.parent_kitty_pid = parent_kitty_pid
+        self.parent_kitty_pid = panel_proto.infer_parent_kitty_pid(parent_kitty_pid, pid_file, rc_sock)
+        self.parent_dead = False
         self.pid_file = pid_file
         self.visible_flag = visible_flag
         self.rc_sock = rc_sock
@@ -1912,6 +1913,23 @@ class _TuiController:
                 with open(self.pid_file, 'w', encoding='utf-8') as f:
                     f.write(str(os.getpid()))
 
+        def _on_parent_dead() -> None:
+            self.parent_dead = True
+            self.should_terminate = True
+            self.running = False
+            self.notify()
+
+        kitty_sock = _KITTY_TO or os.environ.get('KITTY_LISTEN_ON', '')
+        watchdog = (
+            panel_proto.start_parent_exit_watchdog(
+                self.parent_kitty_pid,
+                _on_parent_dead,
+                kitty_sock=kitty_sock,
+            )
+            if self.parent_kitty_pid > 1
+            else None
+        )
+
         try:
             with tui_term.RawTerminal(fd=fd, alt_screen=True, mouse=True):
                 init_mode_tok = ''
@@ -1928,7 +1946,7 @@ class _TuiController:
                     self.start_fetch(self.initial_host)
 
                 need_render = True
-                while self.running and not self.should_terminate:
+                while self.running and not self.should_terminate and not self.parent_dead:
                     if need_render:
                         try:
                             sz = os.get_terminal_size()
@@ -1941,22 +1959,32 @@ class _TuiController:
                             os.write(sys.stdout.fileno(), frame.encode('utf-8'))
                         need_render = False
 
+                    read_timeout = (
+                        None
+                        if (watchdog is not None and watchdog.active)
+                        else (5.0 if self.persistent else None)
+                    )
                     events, woke = tui_term.read_key_events(
                         fd,
                         self.decoder,
                         wake_fd=self.wake.r_fd,
-                        timeout=5.0 if self.persistent else None,
+                        timeout=read_timeout,
                     )
+                    if self.parent_dead or self.should_terminate:
+                        break
                     if not events and not woke:
-                        if self.persistent and self.parent_kitty_pid > 1:
-                            try:
-                                os.kill(self.parent_kitty_pid, 0)
-                            except OSError:
-                                break
+                        if (
+                            self.persistent
+                            and self.parent_kitty_pid > 1
+                            and not panel_proto.is_parent_kitty_alive(self.parent_kitty_pid, kitty_sock=kitty_sock)
+                        ):
+                            self.parent_dead = True
+                            self.should_terminate = True
+                            break
                         continue
                     if woke:
                         self.wake.drain()
-                        if self.should_terminate:
+                        if self.should_terminate or self.parent_dead:
                             break
                         if self.wake_reload:
                             self.wake_reload = False
@@ -1977,6 +2005,8 @@ class _TuiController:
                         if not cont:
                             break
         finally:
+            if watchdog is not None:
+                watchdog.stop()
             tui_term.restore_panel_signals(prev_signals)
             self.wake.close()
             if self.pid_file:
@@ -1986,15 +2016,21 @@ class _TuiController:
                             if f.read().strip() == str(os.getpid()):
                                 os.unlink(self.pid_file)
             was_visible = bool(self.visible_flag and os.path.exists(self.visible_flag))
-            if self.visible_flag:
-                if self.st.should_exit:
-                    with suppress(OSError):
-                        with open(self.visible_flag, 'w', encoding='utf-8') as f:
-                            f.write('opened')
-                else:
-                    panel_proto.cleanup_panel_files([self.visible_flag])
-            if self.parent_kitty_pid > 1 and (not self.should_terminate or was_visible):
-                _activate_macos_pid(self.parent_kitty_pid)
+            if self.parent_dead:
+                panel_proto.close_self_panel_rc(
+                    self.rc_sock,
+                    extra_files=[self.visible_flag, self.host_file, self.tabs_file],
+                )
+            else:
+                if self.visible_flag:
+                    if self.st.should_exit:
+                        with suppress(OSError):
+                            with open(self.visible_flag, 'w', encoding='utf-8') as f:
+                                f.write('opened')
+                    else:
+                        panel_proto.cleanup_panel_files([self.visible_flag])
+                if self.parent_kitty_pid > 1 and (not self.should_terminate or was_visible):
+                    _activate_macos_pid(self.parent_kitty_pid)
 
 
 def run_tui(
