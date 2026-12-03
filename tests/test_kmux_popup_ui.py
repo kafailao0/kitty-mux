@@ -1062,6 +1062,12 @@ class TestP24SwitcherIndicators(unittest.TestCase):
 
 
 class TestExpandAllButtonAndMouse(unittest.TestCase):
+    def setUp(self) -> None:
+        kmux_tree.clear_ui_state()
+
+    def tearDown(self) -> None:
+        kmux_tree.clear_ui_state()
+
     def _make_multi_session_groups(self) -> list[dict[str, Any]]:
         def _tabs(host: str, ws_id: str, ws_name: str, os_wid: int | None, titles: list[str], attached: bool = True) -> list[dict[str, Any]]:
             sname = f'{host}:{ws_id}'
@@ -1207,9 +1213,13 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
             self.assertNotIn('a-tab-1', frame0)
             self.assertNotIn('b-tab-1', frame0)
 
-            # Click outside button -> no expand
+            # Click outside buttons (gap between buttons & left of Search button) -> no expand, stays in tree
             btn_row, c_start, c_end = st.ui_buttons['expand_all']
-            ctrl.handle_event(f'MOUSE_PRESS:0:{c_start - 2}:{btn_row}')
+            s_row, s_start, _s_end = st.ui_buttons['search_tabs']
+            self.assertEqual(s_row, btn_row)
+            ctrl.handle_event(f'MOUSE_PRESS:0:{c_start - 1}:{btn_row}')
+            ctrl.handle_event(f'MOUSE_PRESS:0:{s_start - 2}:{btn_row}')
+            self.assertEqual(st.view, 'tree')
             self.assertEqual(st.expanded_sessions, set())
 
             # Click directly on the Expand all button -> all sessions expand into tabs!
@@ -1429,6 +1439,125 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
                 )
             self.assertTrue(ok)
             self.assertEqual(seen_on_kill, ['2'])
+
+    def test_sticky_panel_view_persists_across_reopen_and_restart(self) -> None:
+        """Expanded sessions & group_by stay sticky across reload_for_wake and controller restarts."""
+        def _tabs(host: str, ws_id: str, ws_name: str, active_idx: int | None) -> list[dict[str, Any]]:
+            sname = f'{host}:{ws_id}'
+            skey = f'open:1:{sname}'
+            return [
+                {
+                    'kind': 'tab', 'parent_key': skey, 'attached_here': True,
+                    'snapshot_verified': True, 'is_shpool': True, 'os_wid': 1,
+                    'host': host, 'ws_id': ws_id, 'ws_name': ws_name, 'session_name': sname,
+                    'tab_id': 100 + i, 'tab_idx': i,
+                    'title': f'{ws_name}-t{i}', 'raw_title': f'{ws_name}-t{i}',
+                    'cwd': f'~/{ws_name}', 'panes_count': 1,
+                    'is_active': (active_idx == i), 'pin_icon': '', 'pin_badge': '',
+                    'tab_badge': '', 'agent_icons': '', 'agent_statuses': [],
+                    'has_bell': False, 'has_alert': False,
+                    'notify_suppress': False, 'notify_priority': '', 'is_zoomed': False,
+                }
+                for i in range(3)
+            ]
+
+        s_curr = _sample_session(
+            host='devbox', ws_id='w1', ws_name='dev', os_wid=1, win_num=1,
+            is_active=True, is_focused=True,
+            tabs=_tabs('devbox', 'w1', 'dev', active_idx=1),
+        )
+        groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [s_curr]}]
+
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl1 = kmux._TuiController()
+        try:
+            with mock.patch.object(kmux, 'query_host_tree', return_value=(groups, None, '')):
+                ctrl1.refresh_tree(select_active=True)
+                # Expand 'dev' via 'l' and toggle group_by to 'window'
+                ctrl1.handle_event('CHAR:l')
+                ctrl1.handle_event('CHAR:v')
+                self.assertIn('open:1:devbox:w1', ctrl1.st.expanded_sessions)
+                self.assertEqual(ctrl1.st.group_by, 'window')
+
+                # Simulate popup reopen (reload_for_wake): expanded state & group_by MUST persist,
+                # and cursor must land directly on active tab 'dev-t1' inside the sticky-expanded session!
+                with mock.patch.object(ctrl1, 'start_remote_tree_sync'):
+                    ctrl1.reload_for_wake()
+                self.assertIn('open:1:devbox:w1', ctrl1.st.expanded_sessions)
+                self.assertEqual(ctrl1.st.group_by, 'window')
+                flat1 = ctrl1.st.filtered_tree()
+                self.assertEqual(flat1[ctrl1.st.tree_idx].get('kind'), 'tab')
+                self.assertEqual(flat1[ctrl1.st.tree_idx].get('title'), 'dev-t1')
+        finally:
+            ctrl1.wake.close()
+
+        # Brand-new controller (simulating panel recycle / Kitty restart) restores persisted UI state!
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl2 = kmux._TuiController()
+        try:
+            self.assertIn('open:1:devbox:w1', ctrl2.st.expanded_sessions)
+            self.assertEqual(ctrl2.st.group_by, 'window')
+            with mock.patch.object(kmux, 'query_host_tree', return_value=(groups, None, '')):
+                ctrl2.refresh_tree(select_active=True)
+            flat2 = ctrl2.st.filtered_tree()
+            self.assertEqual(flat2[ctrl2.st.tree_idx].get('kind'), 'tab')
+            self.assertEqual(flat2[ctrl2.st.tree_idx].get('title'), 'dev-t1')
+        finally:
+            ctrl2.wake.close()
+
+    def test_search_mode_header_button_and_shortcuts(self) -> None:
+        """Clicking header Search button or pressing f/Ctrl+F/Cmd+F enters tabs search mode cleanly."""
+        dec = tui_term.IncrementalKeyDecoder()
+        self.assertEqual(dec.feed(b'\x1e'), ['TOGGLE_FIND'])
+
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.host_groups = self._make_multi_session_groups()
+        try:
+            frame = _strip_ansi(kmux_render.render_tui(st, 82, 30))
+            self.assertIn('search_tabs', st.ui_buttons)
+            self.assertIn('expand_all', st.ui_buttons)
+            s_row, s_start, s_end = st.ui_buttons['search_tabs']
+            e_row, e_start, _e_end = st.ui_buttons['expand_all']
+            self.assertEqual(s_row, e_row)
+            self.assertLess(s_end, e_start)  # Search button sits cleanly left of Expand all
+            hdr_line = frame.split('\r\n')[s_row - 1]
+            self.assertIn('Search', hdr_line[s_start - 1 : s_end])
+
+            # Click the Search button -> enters 'tabs' search view with all attached open tabs
+            ctrl.handle_event(f'MOUSE_PRESS:0:{(s_start + s_end) // 2}:{s_row}')
+            self.assertEqual(st.view, 'tabs')
+            self.assertGreaterEqual(len(st.tabs_items), 5)  # alpha(2) + beta(3); detached excluded
+            self.assertTrue(all(t['host'] == 'devbox' for t in st.tabs_items))
+            tab_frame = _strip_ansi(kmux_render.render_tui(st, 82, 30))
+            self.assertIn('goto tab:', tab_frame)
+            self.assertIn('a-tab-1', tab_frame)
+
+            # Pressing TOGGLE_FIND (Cmd+F) while already in tabs search mode dismisses popup
+            with mock.patch.object(ctrl, 'dismiss_popup', return_value=True) as m_dis:
+                cont = ctrl.handle_event('TOGGLE_FIND')
+            self.assertFalse(cont)
+            m_dis.assert_called_once_with(opened=False)
+
+            # Keyboard shortcuts 'f', 'CTRL_F', and 'TOGGLE_FIND' from tree view all enter tabs view
+            for ev in ('CHAR:f', 'CTRL_F', 'TOGGLE_FIND'):
+                st.view = 'tree'
+                st.mode = 'normal'
+                ctrl.handle_event(ev)
+                self.assertEqual(st.view, 'tabs', ev)
+
+            # Clicking Search button while in filter mode also switches cleanly into tabs search mode
+            st.view = 'tree'
+            st.mode = 'filter'
+            st.tree_filter = 'dev'
+            kmux_render.render_tui(st, 82, 30)
+            fr, fs, fe = st.ui_buttons['search_tabs']
+            ctrl.handle_event(f'MOUSE_PRESS:0:{(fs + fe) // 2}:{fr}')
+            self.assertEqual(st.view, 'tabs')
+            self.assertEqual(st.mode, 'normal')
+        finally:
+            ctrl.wake.close()
 
 
 if __name__ == '__main__':

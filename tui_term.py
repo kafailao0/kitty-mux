@@ -439,6 +439,9 @@ class IncrementalKeyDecoder:
             elif b0 == 0x1D:
                 del self._buf[:1]
                 events.append('TOGGLE_HIDE')
+            elif b0 == 0x1E:
+                del self._buf[:1]
+                events.append('TOGGLE_FIND')
             elif b0 < 0x20:
                 del self._buf[:1]
             elif b0 < 0x80:

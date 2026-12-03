@@ -589,6 +589,10 @@ class _TuiController:
         self.persistent = bool(rc_sock)
         self.start_in_tree = self.persistent or bool(visible_flag) or (not initial_host)
         self.st = _TuiState(discover_ssh_hosts(), initial_host, start_in_tree=self.start_in_tree)
+        saved_ui = kmux_tree.load_ui_state()
+        self.st.expanded_sessions.update(saved_ui.get('expanded_sessions') or ())
+        if saved_ui.get('group_by') in ('host', 'window'):
+            self.st.group_by = saved_ui['group_by']
         self.wake = tui_term.WakePipe()
         self.decoder = tui_term.IncrementalKeyDecoder()
         self.wake_reload = False
@@ -598,6 +602,25 @@ class _TuiController:
 
     def notify(self) -> None:
         self.wake.wake()
+
+    def _persist_ui_state(self) -> None:
+        kmux_tree.save_ui_state(self.st.expanded_sessions, self.st.group_by)
+
+    def enter_tabs_search_mode(self) -> None:
+        """Switch popup directly into Cmd+F tab search mode (`goto tab:`) from current tree state."""
+        st = self.st
+        with st.lock:
+            tabs_items = kmux_tree.build_tabs_from_host_groups(st.host_groups)
+            if not tabs_items:
+                tabs_items = self.load_tabs_snapshot()
+            st.tabs_items = tabs_items
+            st.tabs_query = ''
+            st.tabs_idx = 0
+            st.tabs_scroll = 0
+            st.mode = 'normal'
+            st.input_buf = ''
+            st.toast = ''
+            st.view = 'tabs'
 
     def _read_current_os_wid(self) -> int | None:
         if self.visible_flag and os.path.exists(self.visible_flag):
@@ -647,7 +670,16 @@ class _TuiController:
             self.st.snapshot_warning = snap_warn
             flat = self.st.filtered_tree()
             if select_active and flat:
-                self.st.tree_idx = kmux_tree.find_active_session_idx(flat)
+                sess_idx = kmux_tree.find_active_session_idx(flat)
+                chosen_idx = sess_idx
+                sess_item = flat[sess_idx] if 0 <= sess_idx < len(flat) else None
+                if sess_item and sess_item.get('kind') == 'session':
+                    skey = str(sess_item.get('session_key') or '')
+                    if skey and skey in self.st.expanded_sessions:
+                        tab_idx = kmux_tree.find_active_tab_idx(flat, preferred_session_key=skey)
+                        if tab_idx is not None:
+                            chosen_idx = tab_idx
+                self.st.tree_idx = chosen_idx
                 self.st.tree_scroll = 0
             else:
                 self.st.tree_idx = kmux_tree.restore_selection_idx(flat, prev_key, prev_idx)
@@ -924,7 +956,6 @@ class _TuiController:
             self.st.action_gen += 1
             self.st.hosts = hosts_fresh
             self.st.tree_filter = ''
-            self.st.expanded_sessions.clear()
             self.st.host_filter = ''
             self.st.ws_filter = ''
             self.st.mode = 'normal'
@@ -991,6 +1022,8 @@ class _TuiController:
                 st.ws_idx = min(max(0, len(st.filtered_workspaces()) - 1), st.ws_idx + 1)
         elif ev.startswith('MOUSE_PRESS:') and st.view == 'tree':
             self._handle_tree_mouse_press(ev, st.filtered_tree(), buttons_only=True)
+        elif ev in ('CTRL_F', 'TOGGLE_FIND') and st.view == 'tree':
+            self.enter_tabs_search_mode()
         elif ev.startswith('CHAR:'):
             ch = ev[5:]
             if st.view == 'tree':
@@ -1182,6 +1215,10 @@ class _TuiController:
                 if not self.dismiss_popup(opened=False):
                     self.running = False
                 return False
+        elif ev == 'TOGGLE_FIND':
+            if not self.dismiss_popup(opened=False):
+                self.running = False
+            return False
         elif ev in ('UP', 'SHIFT_TAB', 'CTRL_P', 'CTRL_K', 'MOUSE_WHEEL_UP'):
             if t_rows:
                 st.tabs_idx = (st.tabs_idx - 1) % len(t_rows)
@@ -1258,6 +1295,11 @@ class _TuiController:
         exp_rect = st.ui_buttons.get('expand_all')
         if exp_rect is not None and row == exp_rect[0] and exp_rect[1] <= col <= exp_rect[2]:
             st.toggle_expand_all()
+            self._persist_ui_state()
+            return
+        search_rect = st.ui_buttons.get('search_tabs')
+        if search_rect is not None and row == search_rect[0] and search_rect[1] <= col <= search_rect[2]:
+            self.enter_tabs_search_mode()
             return
         if buttons_only:
             return
@@ -1277,6 +1319,7 @@ class _TuiController:
                             st.expanded_sessions.discard(skey)
                         else:
                             st.expanded_sessions.add(skey)
+                        self._persist_ui_state()
 
     def _handle_tree_event(self, ev: str) -> bool:
         st = self.st
@@ -1310,9 +1353,11 @@ class _TuiController:
                         st.expanded_sessions.discard(skey)
                     else:
                         st.expanded_sessions.add(skey)
+                    self._persist_ui_state()
                 else:
                     if skey not in st.expanded_sessions:
                         st.expanded_sessions.add(skey)
+                        self._persist_ui_state()
                     new_items = st.filtered_tree()
                     tab_idx = kmux_tree.find_active_tab_idx(new_items, preferred_session_key=skey)
                     if tab_idx is not None:
@@ -1328,6 +1373,7 @@ class _TuiController:
                 if cur_item.get('kind') == 'tab':
                     pkey = cur_item.get('parent_key') or ''
                     st.expanded_sessions.discard(pkey)
+                    self._persist_ui_state()
                     new_items = st.filtered_tree()
                     for idx, it in enumerate(new_items):
                         if it.get('kind') == 'session' and it.get('session_key') == pkey:
@@ -1335,8 +1381,10 @@ class _TuiController:
                             break
                 elif cur_item.get('kind') == 'session':
                     st.expanded_sessions.discard(cur_item.get('session_key') or '')
+                    self._persist_ui_state()
         elif ev == 'TAB':
             st.toggle_expand_all()
+            self._persist_ui_state()
         elif ev == 'SHIFT_TAB':
             if st.expanded_sessions:
                 prev_key = kmux_tree.selection_key_for_item(cur_item)
@@ -1345,13 +1393,18 @@ class _TuiController:
                 else:
                     st.expanded_sessions.clear()
                 st.tree_idx = kmux_tree.restore_selection_idx(st.filtered_tree(), prev_key, st.tree_idx)
+                self._persist_ui_state()
             else:
                 st.toggle_expand_all()
+                self._persist_ui_state()
+        elif ev in ('CHAR:f', 'CTRL_F', 'TOGGLE_FIND'):
+            self.enter_tabs_search_mode()
         elif ev == 'CHAR:v':
             prev_key = kmux_tree.selection_key_for_item(cur_item)
             st.group_by = 'window' if st.group_by == 'host' else 'host'
             st.tree_idx = kmux_tree.restore_selection_idx(st.filtered_tree(), prev_key, 0)
             st.tree_scroll = 0
+            self._persist_ui_state()
         elif ev in ('CHAR:K', 'CHAR:J'):
             if st.group_by != 'window':
                 st.set_toast('Press v to switch to by-window view to reorder', 'info')

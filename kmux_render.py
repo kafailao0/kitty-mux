@@ -489,15 +489,31 @@ def _build_expand_all_button(all_expanded: bool, max_w: int) -> str:
     return ''
 
 
+def _build_search_tabs_button(max_w: int) -> str:
+    if max_w < 3:
+        return ''
+    bg = BG_SURFACE0
+    cands = (
+        f'{bg} {FG_LAVENDER}{BOLD}f{RST}{bg} {FG_BLUE}\uf002 {FG_TEXT}Search {RST}',
+        f'{bg} {FG_LAVENDER}{BOLD}f{RST}{bg} {FG_BLUE}\uf002 {RST}',
+        f'{bg} {FG_BLUE}\uf002 {RST}',
+    )
+    for cand in cands:
+        if vis_len(cand) <= max_w:
+            return cand
+    return ''
+
+
 def _render_header(
     st: kmux_tree.TuiState,
     box_w: int,
     left_pad: str,
-) -> tuple[str, tuple[int, int] | None]:
+) -> tuple[str, dict[str, tuple[int, int]]]:
     pill = f'{BG_MAUVE}{FG_CRUST}{BOLD} kmux {RST}'
     pill_w = vis_len(pill)
     target_badge = f' → {st.attach_target_label}' if st.attach_target_label else ''
-    btn_styled = ''
+    exp_styled = ''
+    search_styled = ''
     if st.view == 'tree':
         raw_tree_t = 'Sessions · by window' if st.group_by == 'window' else 'Sessions · by host'
         exp_keys = st.expandable_session_keys()
@@ -506,28 +522,43 @@ def _render_header(
 
         pref_right_max = box_w - pill_w - 1 - vis_len(raw_tree_t) - 1
         hard_right_max = box_w - pill_w - 1 - min(vis_len(raw_tree_t), 8) - 1
+        eff_right_max = pref_right_max
+
         if has_expandable:
-            btn_styled = _build_expand_all_button(all_expanded, pref_right_max)
-            eff_right_max = pref_right_max
-            if not btn_styled:
-                btn_styled = _build_expand_all_button(all_expanded, hard_right_max)
+            exp_styled = _build_expand_all_button(all_expanded, pref_right_max)
+            if not exp_styled:
+                exp_styled = _build_expand_all_button(all_expanded, hard_right_max)
                 eff_right_max = hard_right_max
-            if st.remote_syncing:
-                sync_full = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}'
-                sync_short = f'{FG_YELLOW}{kmux_tree.ICON_SYNC}{RST}'
-                btn_w = vis_len(btn_styled)
-                if btn_styled and vis_len(sync_full) + 2 + btn_w <= eff_right_max:
-                    right_styled = f'{sync_full}  {btn_styled}'
-                elif btn_styled and vis_len(sync_short) + 1 + btn_w <= eff_right_max:
-                    right_styled = f'{sync_short} {btn_styled}'
-                elif btn_styled:
-                    right_styled = btn_styled
-                else:
-                    right_styled = sync_full
+
+        exp_w = vis_len(exp_styled)
+        rem_for_search = eff_right_max - (exp_w + 1 if exp_w else 0)
+        search_styled = _build_search_tabs_button(rem_for_search)
+        if not search_styled and eff_right_max < hard_right_max:
+            search_styled = _build_search_tabs_button(hard_right_max - (exp_w + 1 if exp_w else 0))
+            if search_styled:
+                eff_right_max = hard_right_max
+
+        parts: list[str] = []
+        if search_styled:
+            parts.append(search_styled)
+        if exp_styled:
+            parts.append(exp_styled)
+        btns_joined = ' '.join(parts)
+        btns_w = vis_len(btns_joined)
+
+        if st.remote_syncing:
+            sync_full = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}'
+            sync_short = f'{FG_YELLOW}{kmux_tree.ICON_SYNC}{RST}'
+            if btns_joined and vis_len(sync_full) + 2 + btns_w <= eff_right_max:
+                right_styled = f'{sync_full}  {btns_joined}'
+            elif btns_joined and vis_len(sync_short) + 1 + btns_w <= eff_right_max:
+                right_styled = f'{sync_short} {btns_joined}'
+            elif btns_joined:
+                right_styled = btns_joined
             else:
-                right_styled = btn_styled
+                right_styled = sync_full
         else:
-            right_styled = f'{FG_YELLOW}{kmux_tree.ICON_SYNC} syncing…{RST}' if st.remote_syncing else ''
+            right_styled = btns_joined
 
         max_title = max(4, box_w - pill_w - vis_len(right_styled) - (2 if right_styled else 1))
         title = f'{FG_TEXT}{BOLD}{truncate_plain(raw_tree_t, max_title)}{RST}'
@@ -549,11 +580,16 @@ def _render_header(
 
     hdr_left = f'{pill} {title}'
     gap = max(1, box_w - vis_len(hdr_left) - vis_len(right_styled)) if right_styled else max(0, box_w - vis_len(hdr_left))
-    btn_cols: tuple[int, int] | None = None
-    if btn_styled:
-        btn_end = len(left_pad) + vis_len(hdr_left) + gap + vis_len(right_styled)
-        btn_start = btn_end - vis_len(btn_styled) + 1
-        btn_cols = (btn_start, btn_end)
+    btn_cols: dict[str, tuple[int, int]] = {}
+    right_end = len(left_pad) + vis_len(hdr_left) + gap + vis_len(right_styled)
+    cursor_end = right_end
+    if exp_styled:
+        ew = vis_len(exp_styled)
+        btn_cols['expand_all'] = (cursor_end - ew + 1, cursor_end)
+        cursor_end = cursor_end - ew - 1
+    if search_styled:
+        sw = vis_len(search_styled)
+        btn_cols['search_tabs'] = (cursor_end - sw + 1, cursor_end)
     return (f'{left_pad}{hdr_left}{" " * gap}{right_styled}', btn_cols)
 
 
@@ -987,7 +1023,7 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     inner_w = box_w - 2
     left_pad = ' ' * max(0, (cols - box_w) // 2)
 
-    header_line, expand_btn_cols = _render_header(st, box_w, left_pad)
+    header_line, header_btn_cols = _render_header(st, box_w, left_pad)
     active_filter = (
         st.tree_filter
         if st.view == 'tree'
@@ -1033,8 +1069,8 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     header_row = 1 + top_blank
 
     st.ui_buttons = {}
-    if expand_btn_cols is not None:
-        st.ui_buttons['expand_all'] = (header_row, expand_btn_cols[0], expand_btn_cols[1])
+    for btn_name, (c_start, c_end) in header_btn_cols.items():
+        st.ui_buttons[btn_name] = (header_row, c_start, c_end)
     st.ui_row_map = {}
     if st.view == 'tree' and tree_visible_cnt > 0:
         first_card_row = header_row + (3 if show_filter else 2)

@@ -626,6 +626,111 @@ def selection_key_for_item(item: dict[str, Any] | None) -> tuple[Any, ...] | Non
     return None
 
 
+def _ui_state_path() -> str:
+    env_p = (os.environ.get('KMUX_UI_STATE_FILE') or '').strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    return os.path.join(mux_paths.state_dir(), 'kmux-ui-state.json')
+
+
+def load_ui_state() -> dict[str, Any]:
+    """Load persisted kmux popup UI view state (`expanded_sessions`, `group_by`)."""
+    p = _ui_state_path()
+    if not os.path.exists(p):
+        return {'expanded_sessions': [], 'group_by': 'host'}
+    try:
+        with open(p, encoding='utf-8') as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {'expanded_sessions': [], 'group_by': 'host'}
+        exp_raw = raw.get('expanded_sessions')
+        exp = [str(k) for k in exp_raw if isinstance(k, str) and k][:256] if isinstance(exp_raw, list) else []
+        gb = str(raw.get('group_by') or 'host').strip()
+        if gb not in ('host', 'window'):
+            gb = 'host'
+        return {'expanded_sessions': exp, 'group_by': gb}
+    except Exception:
+        return {'expanded_sessions': [], 'group_by': 'host'}
+
+
+def save_ui_state(expanded_sessions: set[str] | list[str], group_by: str = 'host') -> None:
+    """Atomically persist kmux popup UI view state (`expanded_sessions`, `group_by`)."""
+    gb = group_by if group_by in ('host', 'window') else 'host'
+    exp = sorted({str(k) for k in expanded_sessions if isinstance(k, str) and k})[:256]
+    with suppress(OSError, ValueError):
+        mux_json_store.atomic_write_json(_ui_state_path(), {
+            'expanded_sessions': exp,
+            'group_by': gb,
+        })
+
+
+def clear_ui_state() -> None:
+    """Remove persisted kmux popup UI state file (mainly for tests)."""
+    with suppress(OSError):
+        p = _ui_state_path()
+        if os.path.exists(p):
+            os.unlink(p)
+
+
+def build_tabs_from_host_groups(host_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build `tabs` search view items directly from live `host_groups` (0ms in-memory switch)."""
+    raw_entries: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+    order_idx = 0
+    for grp in host_groups:
+        host = str(grp.get('host') or 'local')
+        host_disp = 'local' if host == 'local' else mux_config.display_host_alias(host)
+        for sess in grp.get('sessions') or []:
+            if not sess.get('attached_here'):
+                continue
+            ow_id = int(sess.get('os_wid') or 0)
+            win_num = int(sess.get('win_num') or 1)
+            in_cur = bool(sess.get('in_current_win'))
+            sess_focused = bool(sess.get('is_focused'))
+            ws_name = str(sess.get('ws_name') or '')
+            sname = str(sess.get('session_name') or '__local__')
+            color = str(sess.get('color') or 'teal')
+            for tab in sess.get('tabs') or []:
+                order_idx += 1
+                t_active = bool(tab.get('is_active'))
+                statuses = list(tab.get('agent_statuses') or [])
+                label = str(tab.get('title') or '').strip()
+                raw_t = str(tab.get('raw_title') or label).strip()
+                entry = {
+                    'seq': order_idx,
+                    'os_wid': ow_id,
+                    'win_num': win_num,
+                    'in_current_win': in_cur,
+                    'tab_id': tab.get('tab_id'),
+                    'session_name': sname,
+                    'host': host,
+                    'host_disp': host_disp,
+                    'ws_name': ws_name,
+                    'color': color,
+                    'pin_icon': str(tab.get('pin_icon') or ''),
+                    'pin_badge': str(tab.get('pin_badge') or ''),
+                    'tab_badge': str(tab.get('tab_badge') or ''),
+                    'label': label,
+                    'title': raw_t,
+                    'is_active': t_active,
+                    'agent_icons': str(tab.get('agent_icons') or ''),
+                    'agent_statuses': statuses,
+                    'agent_status': str(statuses[0]) if statuses else '',
+                    'has_bell': bool(tab.get('has_bell')),
+                    'has_alert': bool(tab.get('has_alert')),
+                    'notify_suppress': bool(tab.get('notify_suppress')),
+                    'notify_priority': str(tab.get('notify_priority') or ''),
+                    'is_zoomed': bool(tab.get('is_zoomed')),
+                }
+                sort_key = (0 if in_cur else 1, 0 if sess_focused else 1, win_num, order_idx)
+                raw_entries.append((sort_key, entry))
+    raw_entries.sort(key=lambda pair: pair[0])
+    out: list[dict[str, Any]] = []
+    for seq, (_, entry) in enumerate(raw_entries, start=1):
+        entry['seq'] = seq
+        out.append(entry)
+    return out
+
+
 def find_active_session_idx(flat: list[dict[str, Any]]) -> int:
     """Return index of the focused active session (fallback: any active session, then first session)."""
     for idx, it in enumerate(flat):
