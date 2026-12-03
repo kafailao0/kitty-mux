@@ -3,7 +3,7 @@
 
 Maps agent lifecycle events (PreInvocation, PreToolUse, PostToolUse, Stop) to:
 - Kitty / kitty-mux: OSC 1337 SetUserVar=agent_status (running|idle|needs_input|done|error)
-  terminated with ST (\\x1b\\\\), or `kmux-ctl set-var` in remote/detached kmux sessions,
+  terminated with ST (\\x1b\\\\), or `kmux set-var` in remote/detached kmux sessions,
   plus OSC 99 desktop notifications with o=unfocused (only notifies when unfocused) and a
   per-pane unique notification identifier (`i=agent-<session>`).
 - tmux (when $TMUX_PANE is set): pane & window @agent_status options + status refresh.
@@ -148,13 +148,12 @@ def _pane_session_id() -> str:
 
 
 def _find_kmux_ctl() -> str:
-    for name in ('kmux', 'kmux-ctl'):
-        found = shutil.which(name)
-        if found and os.path.basename(os.path.realpath(found)) != 'kmux.py':
-            return found
-        cand = os.path.expanduser(f'~/.local/bin/{name}')
-        if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.basename(os.path.realpath(cand)) != 'kmux.py':
-            return cand
+    found = shutil.which('kmux')
+    if found and os.path.basename(os.path.realpath(found)) != 'kmux.py':
+        return found
+    cand = os.path.expanduser('~/.local/bin/kmux')
+    if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.basename(os.path.realpath(cand)) != 'kmux.py':
+        return cand
     return ''
 
 
@@ -341,7 +340,7 @@ def _kitty_set_agent_status(status: str, notify_title: str = '', notify_body: st
         return
 
     # Local Kitty (including local zmx panes): fast direct PTY OSC 1337 (+ OSC 99),
-    # falling back to kmux-ctl set-var if the hook runner is detached from any PTY.
+    # falling back to `kmux set-var` if the hook runner is detached from any PTY.
     wrote = _write_kitty_seq(osc1337 + osc99)
     if not wrote and kmux_sess:
         _kmux_ctl_set_var(kmux_sess, 'agent_status', status)

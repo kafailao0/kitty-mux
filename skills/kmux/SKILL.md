@@ -1,11 +1,11 @@
 ---
 name: kmux
-description: Control and inspect kitty-mux workspaces, tabs, and zmx panes via the `kmux` CLI (backward-compatible alias `kmux-ctl`). Use when running inside a kitty-mux managed session (`KMUX_MANAGED=1` or `ZMX_SESSION=kmux_*`) or over raw SSH to list/attach panes, capture TUI output, send commands/input to panes, open splits/tabs/overlay popups in Kitty, or focus/close panes.
+description: Control and inspect kitty-mux workspaces, tabs, and zmx panes via the `kmux` CLI. Use when running inside a kitty-mux managed session (`KMUX_MANAGED=1` or `ZMX_SESSION=kmux_*`) or over raw SSH to list/attach panes, capture TUI output, send commands/input to panes, open splits/tabs/overlay popups in Kitty, or focus/close panes.
 ---
 
 # `kmux` — Kitty-Mux Pane Introspection, Attach Picker & UI Bridge
 
-Use `kmux` whenever you are inside a `kitty-mux` (`zmx`-backed) terminal session (`KMUX_MANAGED=1` or `ZMX_SESSION` set) or SSH'd into a managed host and need to inspect sibling panes, attach over raw SSH, drive/test TUI apps, or open splits/tabs/overlays in Kitty. *(A backward-compatible `kmux-ctl -> kmux` symlink is also installed for legacy scripts.)*
+Use `kmux` whenever you are inside a `kitty-mux` (`zmx`-backed) terminal session (`KMUX_MANAGED=1` or `ZMX_SESSION` set) or SSH'd into a managed host and need to inspect sibling panes, attach over raw SSH, drive/test TUI apps, or open splits/tabs/overlays in Kitty.
 
 ## 1. 0-RTT Local Server-Side Commands (Work Even Headless / Detached)
 

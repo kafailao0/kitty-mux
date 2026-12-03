@@ -734,7 +734,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return res.returncode
 
 
-# --- Interactive raw-SSH workspace/tab/pane attach picker (`kmux-ctl attach`) ---
+# --- Interactive raw-SSH workspace/tab/pane attach picker (`kmux attach`) ---
 
 def _load_pane_vars_map(pane_vars_dir: str | None = None) -> dict[str, dict[str, str]]:
     """Load persisted per-session pane vars (`pin_icon`, `pin_badge`, `tab_badge`, `tab_name`)."""
@@ -826,7 +826,7 @@ def _short_attach_cwd(path: str, max_len: int = 34) -> str:
 
 
 def _collect_attach_entries(*, include_all: bool = False) -> list[dict[str, Any]]:
-    """Build ordered workspace/tab/pane entries + unmanaged live zmx sessions for `kmux-ctl attach`."""
+    """Build ordered workspace/tab/pane entries + unmanaged live zmx sessions for `kmux attach`."""
     live = _zmx_list_map()
     proc_info = _proc_session_info(live)
     pvars_map = _load_pane_vars_map()
@@ -1080,7 +1080,7 @@ def _filter_attach_entries(entries: list[dict[str, Any]], query: str) -> list[di
     return [ent for _, _, ent in scored]
 
 
-# --- Zero-dependency Catppuccin Mocha TUI for `kmux-ctl attach` ---
+# --- Zero-dependency Catppuccin Mocha TUI for `kmux attach` ---
 
 _A_RST = '\033[0m'
 _A_BOLD = '\033[1m'
@@ -1498,7 +1498,7 @@ def _render_attach_tui(
     preview_lines: list[str],
     toast: str = '',
 ) -> tuple[str, int, dict[int, int], dict[str, tuple[int, int, int]]]:
-    """Render full-screen `kmux-ctl attach` TUI.
+    """Render full-screen `kmux attach` TUI.
 
     Returns `(ansi_frame, new_scroll, row_to_entry_idx, footer_hitboxes)`.
     """

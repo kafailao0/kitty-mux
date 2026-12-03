@@ -39,7 +39,7 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - **Multiplexed control plane**: Opportunistically routes status-bar `metrics` (native Rust `/proc` + `statvfs` + workspace owners), `session_cwds`, `zmx list`/`kill`, `pane-vars` persistence, workspace JSON sync, and external plugin `run_remote_cmd()` calls over the same single tunnel with zero background `ssh` spawns, falling back transparently to `ssh` when no tunnel is connected (never waking sleeping hosts).
   - Seamless coexistence with legacy `ssh.py` panes (even inside the same workspace/tab) and automatic fallback if `kmux-relay` isn't installed. Inspect live tunnels with `kmux-ui mux-status`.
 - **Host-scoped pane CLI & raw-SSH attach picker (`kmux`)**:
-  - Zero-dependency standalone CLI installed to `~/.local/bin/kmux` (plus a backward-compatible `kmux-ctl -> kmux` symlink) via `kmux-ui <host> install-cli`, over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
+  - Zero-dependency standalone CLI installed to `~/.local/bin/kmux` via `kmux-ui <host> install-cli`, over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
   - **Bare `kmux` / `kmux attach`** (alias `kmux a`): built-in zero-dependency fuzzy TUI with live screen preview (`zmx history --screen`) and detach-back-to-picker loop (`Ctrl+\`) for raw-SSH clients (e.g., phone/tablet without Kitty) to browse and attach to workspaces/tabs/panes by friendly name.
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
   - Zero-dependency Catppuccin Mocha overlay (`Cmd+Shift+C` / `Cmd+B [` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
@@ -56,7 +56,7 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - `Cmd+A` (`next_alert`) cycles globally across all tabs, splits, workspaces, and Kitty OS windows — prioritizing High-tier alerts (`needs_attention`, unread OSC 99 notifications, `done`/`needs_input`/`error` agents, `0m`/`now` pinned countdowns, `notify_priority=high`) before Low-tier items (`running` agents, numeric `pin_badge`, `tab_badge`, `notify_priority=low`).
   - `Cmd+Shift+A` (`toggle_notify_mode`) cycles the current tab through `regular` → `muted` (`notify_suppress=1`, immediately clearing active alerts) → `always in Cmd+A` (`notify_priority=low`) → `regular`, persisting durably to per-session `pane-vars` across Kitty restarts and SSH reconnects.
 - **Configurable Link Picker (`Cmd+O`) & Per-Host Browser Routing (`[open_url]`)**:
-  - `Cmd+O` / `Cmd+B` → `o` dispatches per-host link picker commands configured in `[link_picker.hosts]` (e.g., a remote Vimium hint overlay via `kmux-ctl`), falling back to Kitty's `kitten hints` on unmatched hosts.
+  - `Cmd+O` / `Cmd+B` → `o` dispatches per-host link picker commands configured in `[link_picker.hosts]` (e.g., a remote Vimium hint overlay via `kmux`), falling back to Kitty's `kitten hints` on unmatched hosts.
   - Hooks `boss.open_url` so mouse clicks (`Shift+click`, plain click), `kitten hints`, and `OSC 1337 SetUserVar=open_url` all route through per-host / per-URL-pattern opener commands in `[open_url]` (e.g., separate work vs. personal browser profiles).
 - **Dynamic Floating Hotkeys Cheatsheet (`Cmd+?`)**:
   - Parses `~/.config/kitty/kitty.conf` (including `include`d files and `--mode` leader tables) dynamically into a 1–2 column Catppuccin Mocha card TUI with live `/` filtering and plugin hotkey descriptions.
@@ -105,7 +105,7 @@ if config_dir not in sys.path:
 from kitty_mux.tab_bar import draw_tab  # noqa: F401
 ```
 
-And install the local `kmux` CLI (plus `kmux-ctl` compat symlink, `kmux-ui` client workspace CLI symlink, and `~/.agents/skills/kmux/SKILL.md`):
+And install the local `kmux` CLI (plus `kmux-ui` client workspace CLI symlink and `~/.agents/skills/kmux/SKILL.md`):
 
 ```bash
 python3 ~/.config/kitty/kitty_mux/kmux.py local install-cli
@@ -281,7 +281,7 @@ kmux split --dir right -- htop    # Open a split in Kitty via host-scoped UI bri
 ```bash
 kmux-ui                           # Open interactive Kitty Workspace TUI
 kmux-ui local                     # Open Workspace TUI for this machine (local zmx)
-kmux-ui local install-cli         # Install local `kmux` CLI (+ kmux-ctl symlink, kmux-ui, skill)
+kmux-ui local install-cli         # Install local `kmux` CLI, `kmux-ui` symlink, and agent skill
 kmux-ui devbox                    # Open Workspace TUI for SSH host "devbox"
 kmux-ui devbox ls                 # List workspaces on devbox
 kmux-ui devbox new work           # Create & open workspace "work" in current Kitty window (add --os-window for new)
@@ -290,7 +290,7 @@ kmux-ui devbox rename work prod   # Rename workspace "work" -> "prod"
 kmux-ui devbox kill work          # Kill workspace and all its remote zmx sessions
 kmux-ui devbox kill --all         # Kill all workspaces on devbox
 kmux-ui devbox prune              # Clean up orphaned kmux_* zmx sessions
-kmux-ui devbox install-cli        # Deploy `kmux` CLI (+ kmux-ctl symlink) & skill to devbox (alias: install-ctl)
+kmux-ui devbox install-cli        # Deploy `kmux` CLI & agent skill to devbox
 kmux-ui devbox install-mux        # Build & deploy Rust kmux-relay single-tunnel daemon on devbox (requires Cargo)
 kmux-ui mux-status                # Show live mux_bridge single-tunnel status & RTT
 kmux-ui devbox reset              # Reset SSH ControlMaster & stale sockets

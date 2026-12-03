@@ -396,8 +396,6 @@ def cmd_rename(host: str, old_ref: str, new_name: str) -> None:
 def cmd_install_ctl(host: str) -> None:
     src = os.path.join(_PKG_DIR, 'kmux_ctl.py')
     skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux', 'SKILL.md')
-    if not os.path.isfile(skill_src):
-        skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux-ctl', 'SKILL.md')
     if not os.path.isfile(src):
         print(f'kmux_ctl.py not found at {src}', file=sys.stderr)
         sys.exit(1)
@@ -419,13 +417,11 @@ def cmd_install_ctl(host: str) -> None:
         os.chmod(tmp_dst, 0o755)
         os.replace(tmp_dst, dst)
 
-        # Keep backward-compatible `kmux-ctl -> kmux` symlink for hooks/scripts/compiled tools
-        compat_link = os.path.join(dst_dir, 'kmux-ctl')
-        tmp_link = f'{compat_link}.{os.getpid()}.tmp'
-        with suppress(OSError):
-            os.unlink(tmp_link)
-        os.symlink('kmux', tmp_link)
-        os.replace(tmp_link, compat_link)
+        # Remove stale legacy `kmux-ctl` binary/symlink if present
+        old_ctl = os.path.join(dst_dir, 'kmux-ctl')
+        if os.path.lexists(old_ctl):
+            with suppress(OSError):
+                os.unlink(old_ctl)
 
         # Ensure client-side Kitty workspace CLI symlink `~/.local/bin/kmux-ui -> kmux.py`
         ui_link = os.path.join(dst_dir, 'kmux-ui')
@@ -435,7 +431,7 @@ def cmd_install_ctl(host: str) -> None:
         os.symlink(os.path.realpath(__file__), tmp_ui)
         os.replace(tmp_ui, ui_link)
 
-        msg = f'Installed local kmux -> {dst} (+ kmux-ctl compat symlink, kmux-ui -> kmux.py)'
+        msg = f'Installed local kmux -> {dst} (+ kmux-ui -> kmux.py)'
         if skill_data:
             sdir = os.path.expanduser('~/.agents/skills/kmux')
             os.makedirs(sdir, exist_ok=True)
@@ -465,9 +461,8 @@ def cmd_install_ctl(host: str) -> None:
         'bt = bp + f".{os.getpid()}.tmp"; '
         'open(bt, "wb").write(base64.b64decode(d["ctl_b64"])); '
         'os.chmod(bt, 0o755); os.replace(bt, bp); '
-        'cp = os.path.join(bdir, "kmux-ctl"); ct = cp + f".{os.getpid()}.tmp"; '
-        'os.unlink(ct) if os.path.lexists(ct) else None; '
-        'os.symlink("kmux", ct); os.replace(ct, cp); '
+        'cp = os.path.join(bdir, "kmux-ctl"); '
+        'os.unlink(cp) if os.path.lexists(cp) else None; '
         'sb = d.get("skill_b64") or ""; '
         'sdir = os.path.expanduser("~/.agents/skills/kmux"); '
         'old_sdir = os.path.expanduser("~/.agents/skills/kmux-ctl"); '
@@ -497,7 +492,7 @@ def cmd_install_ctl(host: str) -> None:
         print(f'Failed to install kmux on {host}: {err or res.returncode}', file=sys.stderr)
         sys.exit(1)
     extra = ' + ~/.agents/skills/kmux/SKILL.md' if skill_data else ''
-    print(f'Installed kmux on {host} -> ~/.local/bin/kmux (+ kmux-ctl compat symlink){extra}')
+    print(f'Installed kmux on {host} -> ~/.local/bin/kmux{extra}')
 
 
 def cmd_install_mux(host: str) -> None:
@@ -2102,7 +2097,7 @@ def main() -> None:
             'Examples:\n'
             '  kmux-ui                              Open interactive Workspace TUI\n'
             '  kmux-ui local                        Open Workspace TUI for this machine (local zmx)\n'
-            '  kmux-ui local install-cli            Install local `kmux` CLI (+ kmux-ctl symlink, kmux-ui, skill)\n'
+            '  kmux-ui local install-cli            Install local `kmux` CLI, `kmux-ui` symlink, and agent skill\n'
             '  kmux-ui devbox install-cli           Deploy `kmux` CLI & agent skill to devbox\n'
             '  kmux-ui devbox install-mux           Build & install Rust kmux-relay on devbox\n'
             '  kmux-ui mux-status                   Show active single-tunnel mux bridge status\n'

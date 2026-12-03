@@ -324,11 +324,12 @@ class TestKmuxCtlAttach(unittest.TestCase):
             fake_home = td
             bin_dir = os.path.join(fake_home, '.local', 'bin')
             os.makedirs(bin_dir, exist_ok=True)
-            # Simulate pre-existing legacy `~/.local/bin/kmux -> <dummy_kmux_py>` symlink
+            # Simulate pre-existing legacy `~/.local/bin/kmux -> <dummy_kmux_py>` and stale `kmux-ctl` symlink
             dummy_kmux_py = os.path.join(fake_home, 'dummy_kmux.py')
             with open(dummy_kmux_py, 'w', encoding='utf-8') as f:
                 f.write('# ORIGINAL KMUX PY\n')
             os.symlink(dummy_kmux_py, os.path.join(bin_dir, 'kmux'))
+            os.symlink('kmux', os.path.join(bin_dir, 'kmux-ctl'))
             # Simulate stale ~/.agents/skills/kmux-ctl/
             stale_skill = os.path.join(fake_home, '.agents', 'skills', 'kmux-ctl')
             os.makedirs(stale_skill, exist_ok=True)
@@ -345,9 +346,8 @@ class TestKmuxCtlAttach(unittest.TestCase):
             kmux_bin = os.path.join(bin_dir, 'kmux')
             self.assertTrue(os.path.isfile(kmux_bin))
             self.assertFalse(os.path.islink(kmux_bin))
-            compat_link = os.path.join(bin_dir, 'kmux-ctl')
-            self.assertTrue(os.path.islink(compat_link))
-            self.assertEqual(os.readlink(compat_link), 'kmux')
+            # Stale `kmux-ctl` symlink must be removed cleanly
+            self.assertFalse(os.path.lexists(os.path.join(bin_dir, 'kmux-ctl')))
             ui_link = os.path.join(bin_dir, 'kmux-ui')
             self.assertTrue(os.path.islink(ui_link))
             self.assertEqual(os.path.basename(os.path.realpath(ui_link)), 'kmux.py')
