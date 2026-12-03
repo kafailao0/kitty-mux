@@ -22,6 +22,7 @@ Planned work and follow-ups for `kitty-mux`.
 - [ ] Add `kmux-ctl attach` interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing `kmux-ctl`'s workspace JSON + `zmx` + `/proc` introspection to show friendly names and attach directly via `zmx attach`.
 
 ## UX & Workflow Enhancements
+- [ ] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session when `Tab` collapses).
 - [ ] **Move a pane into any target tab**: Extend pane join (`Cmd+B <` / `>`) with a target-tab picker (within the current session or across same-host sessions) so a single pane can be moved directly into any tab without breaking its `zmx` PTY or losing workspace sync.
 - [ ] **Configurable `Cmd+G` jump table (`[goto]` in `kitty_mux.toml`)**: Define `goto` key bindings declaratively in `kitty_mux.toml` (`icon`, `title_regex`, `label`, optional launch command / action) instead of repeating verbose `map --mode goto ...` lines in `kitty.conf`, auto-populating `hotkeys_panel.py`.
 
