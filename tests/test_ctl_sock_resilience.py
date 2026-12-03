@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -222,6 +223,136 @@ class CtlSocketDiscoveryAndSelfHealTests(unittest.TestCase):
                 # Past cooldown window -> allowed again
                 self.assertTrue(telemetry._maybe_heal_remote_ctl_sock(host, now=20.0))
                 self.assertEqual(mock_run.call_count, 4)
+
+    def test_cleanup_prefers_newest_ping_live_socket_over_half_open_lex_greater_zombie(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as tmp:
+            ctl_dir = os.path.join(tmp, 'ctl')
+            os.makedirs(ctl_dir, mode=0o700)
+
+            own_sock = os.path.join(ctl_dir, 'kmux-ctl-1-own.sock')
+            # Lexicographically earlier ('aaa'), newer mtime, actually replies to ping
+            live_sock = os.path.join(ctl_dir, 'kmux-ctl-1-aaa.sock')
+            # Lexicographically later ('zzz'), older mtime, accepts connect() but hangs forever (half-open)
+            zombie_sock = os.path.join(ctl_dir, 'kmux-ctl-1-zzz.sock')
+
+            srv_own = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_zombie = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stop_evt = threading.Event()
+            try:
+                srv_own.bind(own_sock)
+                srv_own.listen(2)
+                srv_live.bind(live_sock)
+                srv_live.listen(4)
+                srv_live.settimeout(0.1)
+                srv_zombie.bind(zombie_sock)
+                srv_zombie.listen(4)
+                os.utime(zombie_sock, (1000, 1000))
+                os.utime(live_sock, (2000, 2000))
+
+                def _serve() -> None:
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv_live.accept()
+                        except OSError:
+                            continue
+                        try:
+                            conn.settimeout(0.2)
+                            conn.recv(512)
+                            conn.sendall(b'{"ok":true,"host":"devbox"}\n')
+                        except OSError:
+                            pass
+                        finally:
+                            conn.close()
+
+                thr = threading.Thread(target=_serve, daemon=True)
+                thr.start()
+
+                ctl_link = os.path.join(ctl_dir, 'kmux-ctl.sock')
+                # Pre-point symlink to the half-open zombie socket to verify auto-relink too
+                os.symlink(zombie_sock, ctl_link)
+
+                snippet = _extract_cleanup_snippet(ctl_dir)
+                script = (
+                    f'CTL_DIR={shlex.quote(ctl_dir)}; '
+                    f'HOME_CTL_DIR={shlex.quote(ctl_dir)}; '
+                    'RUN_DIR=/nonexistent; '
+                    f'CTL_SOCK_ABS={shlex.quote(own_sock)}; '
+                    f'{snippet} '
+                    'exit 0'
+                )
+                subprocess.run(['sh', '-c', script], check=False)
+
+                self.assertFalse(os.path.exists(own_sock))
+                # Half-open zombie is never blindly unlinked, but symlink heals to live_sock!
+                self.assertTrue(os.path.exists(zombie_sock))
+                self.assertTrue(os.path.exists(live_sock))
+                self.assertEqual(os.readlink(ctl_link), live_sock)
+            finally:
+                stop_evt.set()
+                srv_own.close()
+                srv_live.close()
+                srv_zombie.close()
+
+    def test_kmux_ctl_rpc_failover_on_half_open_timeout_only_for_idempotent_ops(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as tmp:
+            ctl_dir = os.path.join(tmp, '.local', 'state', 'kitty-mux', 'ctl')
+            os.makedirs(ctl_dir, mode=0o700)
+            zombie_sock = os.path.join(ctl_dir, 'kmux-ctl-1-zombie.sock')
+            live_sock = os.path.join(ctl_dir, 'kmux-ctl-1-live.sock')
+
+            srv_zombie = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stop_evt = threading.Event()
+            try:
+                srv_zombie.bind(zombie_sock)
+                srv_zombie.listen(4)
+                srv_live.bind(live_sock)
+                srv_live.listen(4)
+                srv_live.settimeout(0.1)
+                os.utime(zombie_sock, (1000, 1000))
+                os.utime(live_sock, (2000, 2000))
+                # Primary symlink points to the half-open zombie socket
+                os.symlink(zombie_sock, os.path.join(ctl_dir, 'kmux-ctl.sock'))
+
+                def _serve() -> None:
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv_live.accept()
+                        except OSError:
+                            continue
+                        try:
+                            conn.settimeout(0.2)
+                            conn.recv(1024)
+                            conn.sendall(b'{"ok":true,"host":"devbox"}\n')
+                        except OSError:
+                            pass
+                        finally:
+                            conn.close()
+
+                threading.Thread(target=_serve, daemon=True).start()
+
+                env = {
+                    'HOME': tmp,
+                    'KMUX_CTL_SOCK': '',
+                    'XDG_RUNTIME_DIR': os.path.join(tmp, 'no-run'),
+                    'KITTY_MUX_STATE_DIR': os.path.join(tmp, 'no-state'),
+                    'KITTY_PID': '',
+                    'KITTY_LISTEN_ON': '',
+                }
+                with mock.patch.dict(os.environ, env):
+                    # Idempotent ping/set_var fails over from half-open zombie to live_sock
+                    res_ping = kmux_ctl._rpc_call({'op': 'ping'}, timeout=0.25)
+                    self.assertTrue(res_ping.get('ok'), res_ping)
+                    res_sv = kmux_ctl._rpc_call({'op': 'set_var', 'key': 'pin_badge', 'value': ''}, timeout=0.25)
+                    self.assertTrue(res_sv.get('ok'), res_sv)
+                    # Non-idempotent new_tab does NOT retry after post-send timeout (D-4)
+                    res_nt = kmux_ctl._rpc_call({'op': 'new_tab'}, timeout=0.2)
+                    self.assertFalse(res_nt.get('ok'), res_nt)
+            finally:
+                stop_evt.set()
+                srv_zombie.close()
+                srv_live.close()
 
 
 if __name__ == '__main__':

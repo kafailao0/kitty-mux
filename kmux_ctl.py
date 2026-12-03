@@ -282,13 +282,24 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
                 req['caller_wid'] = int(cwid)
 
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
-    last_err = 'no reachable kmux-ctl socket'
-    for path in paths_list:
-        if not os.path.exists(path):
+    idempotent = req.get('op') in ('ping', 'set_var')
+    dedup_paths: list[str] = []
+    seen_real: set[str] = set()
+    for p in paths_list:
+        if not os.path.exists(p):
             continue
+        rp = os.path.realpath(p)
+        if rp in seen_real:
+            continue
+        seen_real.add(rp)
+        dedup_paths.append(p)
+    last_err = 'no reachable kmux-ctl socket'
+    for idx, path in enumerate(dedup_paths):
+        has_more = idx + 1 < len(dedup_paths)
+        eff_timeout = min(timeout, 2.0) if (idempotent and has_more) else timeout
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            s.settimeout(timeout)
+            s.settimeout(eff_timeout)
             try:
                 s.connect(path)
             except OSError as err:
@@ -304,9 +315,15 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
                         break
                     buf += chunk
             except OSError as err:
+                if idempotent and has_more:
+                    last_err = f'{path}: {err}'
+                    continue
                 return {'ok': False, 'error': f'{path}: {err}'}
             line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
             if not line:
+                if idempotent and has_more:
+                    last_err = f'{path}: empty response from Kitty'
+                    continue
                 return {'ok': False, 'error': 'empty response from Kitty'}
             data = json.loads(line)
             return data if isinstance(data, dict) else {'ok': True, 'result': data}
