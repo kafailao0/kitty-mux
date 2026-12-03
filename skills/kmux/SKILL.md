@@ -1,0 +1,82 @@
+---
+name: kmux
+description: Control and inspect kitty-mux workspaces, tabs, and zmx panes via the `kmux` CLI (backward-compatible alias `kmux-ctl`). Use when running inside a kitty-mux managed session (`KMUX_MANAGED=1` or `ZMX_SESSION=kmux_*`) or over raw SSH to list/attach panes, capture TUI output, send commands/input to panes, open splits/tabs/overlay popups in Kitty, or focus/close panes.
+---
+
+# `kmux` — Kitty-Mux Pane Introspection, Attach Picker & UI Bridge
+
+Use `kmux` whenever you are inside a `kitty-mux` (`zmx`-backed) terminal session (`KMUX_MANAGED=1` or `ZMX_SESSION` set) or SSH'd into a managed host and need to inspect sibling panes, attach over raw SSH, drive/test TUI apps, or open splits/tabs/overlays in Kitty. *(A backward-compatible `kmux-ctl -> kmux` symlink is also installed for legacy scripts.)*
+
+## 1. 0-RTT Local Server-Side Commands (Work Even Headless / Detached)
+
+These read workspace JSON + `zmx` + `/proc` locally on the server with zero network round-trip:
+
+- **List panes in current workspace (or all workspaces on this host):**
+  ```sh
+  kmux ls              # current workspace
+  kmux ls --all        # all workspaces on this host
+  kmux ls --all --json # structured JSON (ws_id, tab_idx, session, cwd, fg_cmd, fg_pid, attached)
+  ```
+- **Interactive workspace/tab/pane attach picker (for raw SSH without Kitty):**
+  ```sh
+  kmux                 # bare `kmux` on a TTY opens the interactive attach picker (Ctrl+\ loops back)
+  kmux attach          # same as bare `kmux`
+  kmux attach dev      # attaches directly on unique match, or pre-fills filter
+  kmux a --once --all  # short alias, include aux/stopped panes, exit after detach
+  ```
+- **Capture pane screen / scrollback (`zmx history`):**
+  ```sh
+  kmux capture <session> --lines 40
+  kmux capture <session> --ansi --lines 60
+  kmux capture <session> --screen
+  kmux capture <session> --scrollback 200 --ansi
+  ```
+- **Send raw input / command to a pane (`zmx send`):**
+  ```sh
+  kmux send <session> "pytest -q"               # appends \r
+  kmux send <session> --no-enter "@path:line "  # raw bytes, no \r
+  printf '\x1b[200~hello\x1b[201~' | kmux send <session>  # stdin sent verbatim
+  ```
+- **Wait for a pane command to complete (`zmx wait`):**
+  ```sh
+  kmux wait <session>
+  ```
+
+## 2. Kitty UI Bridge Commands (Over SSH-Forwarded Unix Socket)
+
+These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR/kmux-ctl.sock`). All mutations are strictly scoped to the current host (across any session on that host).
+
+- **Check bridge connectivity:**
+  ```sh
+  kmux ping
+  ```
+- **Open a split pane:**
+  ```sh
+  kmux split --dir right --cwd "$PWD" -- nvim file.py
+  kmux split --edge top --bias 15 --dont-take-focus --ephemeral -- htop
+  kmux split --dir down --wait -- bash -lc "make test"
+  ```
+- **Open a new tab:**
+  ```sh
+  kmux new-tab --cwd "$PWD" --title "logs" -- tail -f app.log
+  ```
+- **Open a modal overlay popup (optionally blocking until it closes):**
+  ```sh
+  kmux overlay --title "Review" --wait -- bash -lc "git diff | less -R"
+  ```
+- **Focus or close a pane/session on the same host:**
+  ```sh
+  kmux focus <session_or_ws>
+  kmux close <session>
+  ```
+- **Set a Kitty `user_var` on a pane (triggers tab bar redraw):**
+  ```sh
+  kmux set-var agent_status running
+  kmux set-var agent_status done --target <session>
+  ```
+
+## Tips for Live TUI Testing
+
+1. Prefer `kmux ls --json` to discover target `<session>` names (e.g. `kmux_<ws>_p2`).
+2. To test a TUI cleanly without disturbing the user's active pane, spawn an ephemeral split or overlay (`kmux split --dir right --dont-take-focus --ephemeral -- <cmd>`) or a managed `zmx` tab (`kmux new-tab --cwd "$PWD"`), then inspect output with `kmux capture <session> --lines 40` and clean up with `kmux close <session>`.
+3. If `kmux ping` reports the socket is unavailable (e.g. client detached), 0-RTT commands (`ls`, `attach`, `capture`, `send`, `wait`) still work normally.

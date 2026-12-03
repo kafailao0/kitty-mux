@@ -28,19 +28,19 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - **Group-by-Host / Group-by-Window live picker (`Cmd+S`)**: Floating `kitten panel` TUI (`kmux`) grouping sessions by host or OS window (`v` toggle), with expandable nested tabs (`Space`/`l`/`Tab`), `/` fuzzy filter across hosts/sessions/tabs, session reorder (`K`/`J`), per-session color pool (`c`), context-sensitive move (`m`: session→OS window `1..9`/`n` or tab→session), and direct switch/attach/detach/rename/kill actions.
   - **Cross-session tab move (`Cmd+Shift+E` & `kmux` `m`)**: Move any live tab (zero-reconnect, preserving splits and pinned icon) to another session on the same host while keeping both workspace JSONs synced.
   - **Command-level post-reboot resurrect (`[resurrect]`)**: Automatically captures each `zmx` pane's root-shell CWD and foreground process; on a full host reboot wipe, auto-relaunches allowlisted/overridden commands (e.g., `nvim`, `claude --continue`, `codex resume --last`) inside an interactive login shell and prefills non-allowlisted foreground commands at the prompt via `zmx send` (never re-running on normal Kitty restarts).
-  - **Native `zmx` labels & orphan pruning**: Every pane is named `kmux_<ws_id>_p<N>` and labeled `managed_by=kmux ws_id=<ws_id>` in `zmx` (`ZMX_NO_DETACH_KEY=1`), with `kmux <host> prune` to clean up orphaned sessions.
+  - **Native `zmx` labels & orphan pruning**: Every pane is named `kmux_<ws_id>_p<N>` and labeled `managed_by=kmux ws_id=<ws_id>` in `zmx` (`ZMX_NO_DETACH_KEY=1`), with `kmux-ui <host> prune` to clean up orphaned sessions.
   - **Single-client hand-off**: Layouts persist atomically in `~/.local/state/kitty-mux/workspaces/<id>.json`; claiming from another machine transitions the previous client's session into a `"Taken over"` reconnect screen.
 - **Pinned icon tabs, dynamic badges & `goto` leader mode (`Cmd+G`)**:
-  - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`none` / `low` / `high`), and `notify_suppress` (`1`) via `kmux-ctl set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
+  - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`none` / `low` / `high`), and `notify_suppress` (`1`) via `kmux set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
   - Persists `pin_icon` in workspace JSON across detach/reattach; define `[goto]` entries in `kitty_mux.toml` (`icon`, `title_regex`, `label`, plus optional `action` or fallback `cmd`/`host`/`launch_type`/`cwd`/`workspace`) to jump straight to pinned tabs across all sessions and OS windows and auto-populate the hotkeys cheatsheet (`Cmd+B ?`).
 - **Single-tunnel multiplexed SSH transport (`[transport]` = `"mux"`, opt-in)**:
-  - Runs 1 local `mux_bridge.py` daemon per user maintaining a **single** persistent SSH pipe (`kmux-relay stdio`, lightweight Rust binary deployed via `kmux <host> install-mux`) per remote host while keeping `zmx` as the crash-isolated PTY owner per pane.
+  - Runs 1 local `mux_bridge.py` daemon per user maintaining a **single** persistent SSH pipe (`kmux-relay stdio`, lightweight Rust binary deployed via `kmux-ui <host> install-mux`) per remote host while keeping `zmx` as the crash-isolated PTY owner per pane.
   - **Multiplexed data plane**: ~4–5× faster warm tab/split opens, ~50% lower per-pane local RAM, 1 shared `-R` `kmux-ctl` forward per host, 4-tier priority scheduling with 128 KiB per-stream credit flow control, `PING`/`PONG` dead-tunnel watchdog, and automatic reconnect preserving live shells.
   - **Multiplexed control plane**: Opportunistically routes status-bar `metrics` (native Rust `/proc` + `statvfs` + workspace owners), `session_cwds`, `zmx list`/`kill`, `pane-vars` persistence, workspace JSON sync, and external plugin `run_remote_cmd()` calls over the same single tunnel with zero background `ssh` spawns, falling back transparently to `ssh` when no tunnel is connected (never waking sleeping hosts).
-  - Seamless coexistence with legacy `ssh.py` panes (even inside the same workspace/tab) and automatic fallback if `kmux-relay` isn't installed. Inspect live tunnels with `kmux mux-status`.
-- **Host-scoped remote control CLI (`kmux-ctl`)**:
-  - Zero-dependency Python CLI installed to `~/.local/bin/kmux-ctl` via `kmux <host> install-ctl` over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling remote scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
-  - **`kmux-ctl attach`** (alias `kmux-ctl a`): built-in zero-dependency fuzzy TUI with live screen preview (`zmx history --screen`) and detach-back-to-picker loop (`Ctrl+\`) for raw-SSH clients (e.g., phone/tablet without Kitty) to browse and attach to workspaces/tabs/panes by friendly name.
+  - Seamless coexistence with legacy `ssh.py` panes (even inside the same workspace/tab) and automatic fallback if `kmux-relay` isn't installed. Inspect live tunnels with `kmux-ui mux-status`.
+- **Host-scoped pane CLI & raw-SSH attach picker (`kmux`)**:
+  - Zero-dependency standalone CLI installed to `~/.local/bin/kmux` (plus a backward-compatible `kmux-ctl -> kmux` symlink) via `kmux-ui <host> install-cli`, over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
+  - **Bare `kmux` / `kmux attach`** (alias `kmux a`): built-in zero-dependency fuzzy TUI with live screen preview (`zmx history --screen`) and detach-back-to-picker loop (`Ctrl+\`) for raw-SSH clients (e.g., phone/tablet without Kitty) to browse and attach to workspaces/tabs/panes by friendly name.
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
   - Zero-dependency Catppuccin Mocha overlay (`Cmd+Shift+C` / `Cmd+B [` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
 - **Pane move / join / break & one-shot prefix mode (`Cmd+M` / `Cmd+B`)**:
@@ -105,16 +105,10 @@ if config_dir not in sys.path:
 from kitty_mux.tab_bar import draw_tab  # noqa: F401
 ```
 
-And a CLI wrapper at `dot_local/bin/executable_kmux` (and optional `executable_sp`):
+And install the local `kmux` CLI (plus `kmux-ctl` compat symlink, `kmux-ui` client workspace CLI symlink, and `~/.agents/skills/kmux/SKILL.md`):
 
-```python
-#!/usr/bin/env python3
-import os, runpy, sys
-script = os.path.expanduser('~/.config/kitty/kitty_mux/kmux.py')
-if not os.path.exists(script):
-    print(f'kmux: plugin script not found at {script}', file=sys.stderr)
-    sys.exit(1)
-runpy.run_path(script, run_name='__main__')
+```bash
+python3 ~/.config/kitty/kitty_mux/kmux.py local install-cli
 ```
 
 ---
@@ -157,7 +151,7 @@ To multiplex all panes and background control-plane RPCs (telemetry, workspace s
 
 1. Build & install the Rust relay on the remote host (requires `cargo` on the remote host):
    ```bash
-   kmux devbox install-mux
+   kmux-ui devbox install-mux
    ```
 2. Opt the host into `mux` in `~/.config/kitty/kitty_mux.toml`:
    ```toml
@@ -167,7 +161,7 @@ To multiplex all panes and background control-plane RPCs (telemetry, workspace s
    [transport.hosts]
    devbox = "mux"
    ```
-3. Check live tunnel status, RTT, and RPC counts anytime with `kmux mux-status` (or revert to `"ssh"` anytime with zero disruption to running `zmx` sessions).
+3. Check live tunnel status, RTT, and RPC counts anytime with `kmux-ui mux-status` (or revert to `"ssh"` anytime with zero disruption to running `zmx` sessions).
 
 ### Declarative `Cmd+G` Jump Table (`[goto]` in `kitty_mux.toml`)
 
@@ -269,24 +263,37 @@ Source the companion script for your shell (on both local and remote hosts) to r
 
 ---
 
-## CLI Usage (`kmux`)
+## CLI Usage (`kmux` & `kmux-ui`)
+
+### Pane Control & Raw-SSH Attach (`kmux`, available on client and remote hosts)
 
 ```bash
-kmux                              # Open interactive Workspace TUI
-kmux local                        # Open Workspace TUI for this machine (local zmx)
-kmux local ls                     # List local workspaces on this machine
-kmux devbox                       # Open Workspace TUI for SSH host "devbox"
-kmux devbox ls                    # List workspaces on devbox
-kmux devbox new work              # Create & open workspace "work" in current Kitty window (add --os-window for new)
-kmux devbox work                  # Attach (or create) workspace "work" in current Kitty window (add --os-window for new)
-kmux devbox rename work prod      # Rename workspace "work" -> "prod"
-kmux devbox kill work             # Kill workspace and all its remote zmx sessions
-kmux devbox kill --all            # Kill all workspaces on devbox
-kmux devbox prune                 # Clean up orphaned kmux_* zmx sessions
-kmux devbox install-ctl           # Deploy kmux-ctl CLI & skill to devbox
-kmux devbox install-mux           # Build & deploy Rust kmux-relay single-tunnel daemon on devbox (requires Cargo)
-kmux mux-status                   # Show live mux_bridge single-tunnel status & RTT
-kmux devbox reset                 # Reset SSH ControlMaster & stale sockets
+kmux                              # Interactive workspace/tab/pane attach picker on a TTY (Ctrl+\ loops back)
+kmux attach [query]               # Same (attaches directly on unique match; alias: `kmux a`)
+kmux ls [--all] [--json]          # List panes in current workspace (or all workspaces on this host)
+kmux capture <session> --lines 40 # Capture pane output via zmx history
+kmux send <session> "pytest -q"   # Send input to pane PTY
+kmux split --dir right -- htop    # Open a split in Kitty via host-scoped UI bridge
+```
+
+### Kitty Client Workspace & Host Admin (`kmux-ui`, Kitty client only)
+
+```bash
+kmux-ui                           # Open interactive Kitty Workspace TUI
+kmux-ui local                     # Open Workspace TUI for this machine (local zmx)
+kmux-ui local install-cli         # Install local `kmux` CLI (+ kmux-ctl symlink, kmux-ui, skill)
+kmux-ui devbox                    # Open Workspace TUI for SSH host "devbox"
+kmux-ui devbox ls                 # List workspaces on devbox
+kmux-ui devbox new work           # Create & open workspace "work" in current Kitty window (add --os-window for new)
+kmux-ui devbox work               # Attach (or create) workspace "work" in current Kitty window (add --os-window for new)
+kmux-ui devbox rename work prod   # Rename workspace "work" -> "prod"
+kmux-ui devbox kill work          # Kill workspace and all its remote zmx sessions
+kmux-ui devbox kill --all         # Kill all workspaces on devbox
+kmux-ui devbox prune              # Clean up orphaned kmux_* zmx sessions
+kmux-ui devbox install-cli        # Deploy `kmux` CLI (+ kmux-ctl symlink) & skill to devbox (alias: install-ctl)
+kmux-ui devbox install-mux        # Build & deploy Rust kmux-relay single-tunnel daemon on devbox (requires Cargo)
+kmux-ui mux-status                # Show live mux_bridge single-tunnel status & RTT
+kmux-ui devbox reset              # Reset SSH ControlMaster & stale sockets
 ```
 
 ---

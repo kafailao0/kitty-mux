@@ -251,7 +251,7 @@ class TestKmuxCtlAttach(unittest.TestCase):
             preview_on=True, include_all=False, preview_status='ready', preview_lines=['$ pytest', '286 passed'],
         )
         plain_w = _strip_ansi(frame_w)
-        self.assertIn('kmux-ctl attach', plain_w)
+        self.assertIn('kmux attach', plain_w)
         self.assertIn('backend-api', plain_w)
         self.assertIn('286 passed', plain_w)
         self.assertEqual(set(rmap_w.values()), {0, 1})
@@ -302,6 +302,57 @@ class TestKmuxCtlAttach(unittest.TestCase):
             cache.clear('kmux_w1_p1')
             st2, _ = cache.get('kmux_w1_p1')
             self.assertEqual(st2, 'miss')
+
+    def test_bare_kmux_defaults_to_attach_on_tty_and_help_on_non_tty(self) -> None:
+        with mock.patch.object(sys.stdin, 'isatty', return_value=True), \
+             mock.patch.object(sys.stdout, 'isatty', return_value=True), \
+             mock.patch.object(kmux_ctl, 'cmd_attach', return_value=0) as m_att:
+            self.assertEqual(kmux_ctl.main([]), 0)
+            m_att.assert_called_once()
+
+        out_buf = io.StringIO()
+        with mock.patch.object(sys.stdin, 'isatty', return_value=False), \
+             mock.patch.object(sys.stdout, 'isatty', return_value=False), \
+             mock.patch('sys.stdout', out_buf):
+            self.assertEqual(kmux_ctl.main([]), 2)
+            self.assertIn('usage: kmux', out_buf.getvalue())
+
+    def test_install_cli_local_replaces_legacy_symlink_without_clobbering_kmux_py(self) -> None:
+        from kitty_mux import kmux
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = td
+            bin_dir = os.path.join(fake_home, '.local', 'bin')
+            os.makedirs(bin_dir, exist_ok=True)
+            # Simulate pre-existing legacy `~/.local/bin/kmux -> <dummy_kmux_py>` symlink
+            dummy_kmux_py = os.path.join(fake_home, 'dummy_kmux.py')
+            with open(dummy_kmux_py, 'w', encoding='utf-8') as f:
+                f.write('# ORIGINAL KMUX PY\n')
+            os.symlink(dummy_kmux_py, os.path.join(bin_dir, 'kmux'))
+            # Simulate stale ~/.agents/skills/kmux-ctl/
+            stale_skill = os.path.join(fake_home, '.agents', 'skills', 'kmux-ctl')
+            os.makedirs(stale_skill, exist_ok=True)
+            with open(os.path.join(stale_skill, 'SKILL.md'), 'w', encoding='utf-8') as f:
+                f.write('old')
+
+            with mock.patch.dict(os.environ, {'HOME': fake_home}), \
+                 mock.patch('sys.stdout', new_callable=io.StringIO):
+                kmux.cmd_install_ctl('local')
+
+            # Legacy target file MUST NOT have been clobbered!
+            with open(dummy_kmux_py, encoding='utf-8') as f:
+                self.assertEqual(f.read(), '# ORIGINAL KMUX PY\n')
+            kmux_bin = os.path.join(bin_dir, 'kmux')
+            self.assertTrue(os.path.isfile(kmux_bin))
+            self.assertFalse(os.path.islink(kmux_bin))
+            compat_link = os.path.join(bin_dir, 'kmux-ctl')
+            self.assertTrue(os.path.islink(compat_link))
+            self.assertEqual(os.readlink(compat_link), 'kmux')
+            ui_link = os.path.join(bin_dir, 'kmux-ui')
+            self.assertTrue(os.path.islink(ui_link))
+            self.assertEqual(os.path.basename(os.path.realpath(ui_link)), 'kmux.py')
+            self.assertTrue(os.path.isfile(os.path.join(fake_home, '.agents', 'skills', 'kmux', 'SKILL.md')))
+            self.assertFalse(os.path.exists(stale_skill))
 
 
 if __name__ == '__main__':

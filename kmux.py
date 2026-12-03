@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kmux — Catppuccin Mocha Workspace Manager CLI & TUI for Kitty + zmx."""
+"""kmux-ui — Catppuccin Mocha Workspace Manager TUI & host admin CLI for Kitty + zmx."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -47,7 +48,7 @@ KITTEN_BIN = panel_proto.find_kitten()
 
 RESERVED_SUBCOMMANDS = frozenset({
     'ls', 'list', 'attach', 'a', 'new', 'rename', 'mv', 'kill', 'rm', 'status', 'reset',
-    'install-ctl', 'install-mux', 'prune',
+    'install-cli', 'install-ctl', 'install-mux', 'prune',
 })
 
 _KITTY_TO: str = ''
@@ -394,7 +395,9 @@ def cmd_rename(host: str, old_ref: str, new_name: str) -> None:
 
 def cmd_install_ctl(host: str) -> None:
     src = os.path.join(_PKG_DIR, 'kmux_ctl.py')
-    skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux-ctl', 'SKILL.md')
+    skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux', 'SKILL.md')
+    if not os.path.isfile(skill_src):
+        skill_src = os.path.join(_PKG_DIR, 'skills', 'kmux-ctl', 'SKILL.md')
     if not os.path.isfile(src):
         print(f'kmux_ctl.py not found at {src}', file=sys.stderr)
         sys.exit(1)
@@ -408,18 +411,44 @@ def cmd_install_ctl(host: str) -> None:
     if shpool_mux.is_local_host(host):
         dst_dir = os.path.expanduser('~/.local/bin')
         os.makedirs(dst_dir, exist_ok=True)
-        dst = os.path.join(dst_dir, 'kmux-ctl')
-        with open(dst, 'wb') as f:
+        # Write via temp file + atomic replace so replacing a legacy `~/.local/bin/kmux -> kmux.py` symlink never overwrites kmux.py!
+        dst = os.path.join(dst_dir, 'kmux')
+        tmp_dst = f'{dst}.{os.getpid()}.tmp'
+        with open(tmp_dst, 'wb') as f:
             f.write(ctl_data)
-        os.chmod(dst, 0o755)
-        msg = f'Installed local kmux-ctl -> {dst}'
+        os.chmod(tmp_dst, 0o755)
+        os.replace(tmp_dst, dst)
+
+        # Keep backward-compatible `kmux-ctl -> kmux` symlink for hooks/scripts/compiled tools
+        compat_link = os.path.join(dst_dir, 'kmux-ctl')
+        tmp_link = f'{compat_link}.{os.getpid()}.tmp'
+        with suppress(OSError):
+            os.unlink(tmp_link)
+        os.symlink('kmux', tmp_link)
+        os.replace(tmp_link, compat_link)
+
+        # Ensure client-side Kitty workspace CLI symlink `~/.local/bin/kmux-ui -> kmux.py`
+        ui_link = os.path.join(dst_dir, 'kmux-ui')
+        tmp_ui = f'{ui_link}.{os.getpid()}.tmp'
+        with suppress(OSError):
+            os.unlink(tmp_ui)
+        os.symlink(os.path.realpath(__file__), tmp_ui)
+        os.replace(tmp_ui, ui_link)
+
+        msg = f'Installed local kmux -> {dst} (+ kmux-ctl compat symlink, kmux-ui -> kmux.py)'
         if skill_data:
-            sdir = os.path.expanduser('~/.agents/skills/kmux-ctl')
+            sdir = os.path.expanduser('~/.agents/skills/kmux')
             os.makedirs(sdir, exist_ok=True)
             sdst = os.path.join(sdir, 'SKILL.md')
-            with open(sdst, 'wb') as f:
+            tmp_s = f'{sdst}.{os.getpid()}.tmp'
+            with open(tmp_s, 'wb') as f:
                 f.write(skill_data)
-            os.chmod(sdst, 0o644)
+            os.chmod(tmp_s, 0o644)
+            os.replace(tmp_s, sdst)
+            old_sdir = os.path.expanduser('~/.agents/skills/kmux-ctl')
+            if os.path.isdir(old_sdir) and os.path.realpath(old_sdir) != os.path.realpath(sdir):
+                with suppress(OSError):
+                    shutil.rmtree(old_sdir)
             msg += f' + skill -> {sdst}'
         print(msg)
         return
@@ -429,18 +458,24 @@ def cmd_install_ctl(host: str) -> None:
         'skill_b64': base64.b64encode(skill_data).decode('ascii') if skill_data else '',
     }).encode('utf-8')
     remote_py = (
-        'import base64, json, os, sys; '
+        'import base64, json, os, shutil, sys; '
         'd = json.loads(sys.stdin.read()); '
         'bdir = os.path.expanduser("~/.local/bin"); os.makedirs(bdir, exist_ok=True); '
-        'bp = os.path.join(bdir, "kmux-ctl"); '
-        'open(bp + ".tmp", "wb").write(base64.b64decode(d["ctl_b64"])); '
-        'os.chmod(bp + ".tmp", 0o755); os.replace(bp + ".tmp", bp); '
+        'bp = os.path.join(bdir, "kmux"); '
+        'bt = bp + f".{os.getpid()}.tmp"; '
+        'open(bt, "wb").write(base64.b64decode(d["ctl_b64"])); '
+        'os.chmod(bt, 0o755); os.replace(bt, bp); '
+        'cp = os.path.join(bdir, "kmux-ctl"); ct = cp + f".{os.getpid()}.tmp"; '
+        'os.unlink(ct) if os.path.lexists(ct) else None; '
+        'os.symlink("kmux", ct); os.replace(ct, cp); '
         'sb = d.get("skill_b64") or ""; '
-        'sdir = os.path.expanduser("~/.agents/skills/kmux-ctl"); '
+        'sdir = os.path.expanduser("~/.agents/skills/kmux"); '
+        'old_sdir = os.path.expanduser("~/.agents/skills/kmux-ctl"); '
         '(os.makedirs(sdir, exist_ok=True), '
         'open(os.path.join(sdir, "SKILL.md.tmp"), "wb").write(base64.b64decode(sb)), '
         'os.chmod(os.path.join(sdir, "SKILL.md.tmp"), 0o644), '
-        'os.replace(os.path.join(sdir, "SKILL.md.tmp"), os.path.join(sdir, "SKILL.md"))) if sb else None'
+        'os.replace(os.path.join(sdir, "SKILL.md.tmp"), os.path.join(sdir, "SKILL.md")), '
+        'shutil.rmtree(old_sdir, ignore_errors=True) if os.path.isdir(old_sdir) else None) if sb else None'
     )
     try:
         ssh_cmd = mux_ssh_util.ssh_argv(
@@ -455,14 +490,14 @@ def cmd_install_ctl(host: str) -> None:
     try:
         res = subprocess.run(ssh_cmd, input=payload, capture_output=True, check=False, timeout=15)
     except (OSError, subprocess.SubprocessError) as err:
-        print(f'Failed to install kmux-ctl on {host}: {err}', file=sys.stderr)
+        print(f'Failed to install kmux on {host}: {err}', file=sys.stderr)
         sys.exit(1)
     if res.returncode != 0:
         err = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
-        print(f'Failed to install kmux-ctl on {host}: {err or res.returncode}', file=sys.stderr)
+        print(f'Failed to install kmux on {host}: {err or res.returncode}', file=sys.stderr)
         sys.exit(1)
-    extra = ' + ~/.agents/skills/kmux-ctl/SKILL.md' if skill_data else ''
-    print(f'Installed kmux-ctl on {host} -> ~/.local/bin/kmux-ctl{extra}')
+    extra = ' + ~/.agents/skills/kmux/SKILL.md' if skill_data else ''
+    print(f'Installed kmux on {host} -> ~/.local/bin/kmux (+ kmux-ctl compat symlink){extra}')
 
 
 def cmd_install_mux(host: str) -> None:
@@ -2061,20 +2096,22 @@ def run_tui(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        prog='kmux',
-        description='Window-level local & remote workspace manager for Kitty + zmx.',
+        prog='kmux-ui',
+        description='Kitty client workspace manager, floating popup TUI & host admin CLI for kitty-mux.',
         epilog=(
             'Examples:\n'
-            '  kmux                              Open interactive Workspace TUI\n'
-            '  kmux local                        Open Workspace TUI for this machine (local zmx)\n'
-            '  kmux local ls                     List local workspaces on this machine\n'
-            '  kmux devbox                       Open Workspace TUI for devbox\n'
-            '  kmux devbox ls                    List workspaces on devbox\n'
-            '  kmux devbox new work              Create & open workspace "work" in current Kitty window (add --os-window for new window)\n'
-            '  kmux devbox work                  Attach (or create) workspace "work" in current Kitty window (add --os-window for new window)\n'
-            '  kmux devbox rename work prod      Rename workspace "work" -> "prod"\n'
-            '  kmux devbox kill work|--all       Kill workspace(s) and all their remote shells\n'
-            '  kmux devbox reset                 Reset SSH ControlMaster & stale sockets'
+            '  kmux-ui                              Open interactive Workspace TUI\n'
+            '  kmux-ui local                        Open Workspace TUI for this machine (local zmx)\n'
+            '  kmux-ui local install-cli            Install local `kmux` CLI (+ kmux-ctl symlink, kmux-ui, skill)\n'
+            '  kmux-ui devbox install-cli           Deploy `kmux` CLI & agent skill to devbox\n'
+            '  kmux-ui devbox install-mux           Build & install Rust kmux-relay on devbox\n'
+            '  kmux-ui mux-status                   Show active single-tunnel mux bridge status\n'
+            '  kmux-ui devbox ls                    List workspaces on devbox\n'
+            '  kmux-ui devbox new work              Create & open workspace "work" in current Kitty window (add --os-window for new window)\n'
+            '  kmux-ui devbox work                  Attach (or create) workspace "work" in current Kitty window (add --os-window for new window)\n'
+            '  kmux-ui devbox rename work prod      Rename workspace "work" -> "prod"\n'
+            '  kmux-ui devbox kill work|--all       Kill workspace(s) and all their remote shells\n'
+            '  kmux-ui devbox reset                 Reset SSH ControlMaster & stale sockets'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -2126,7 +2163,7 @@ def main() -> None:
         from kitty_mux import mux_bridge
         sys.exit(mux_bridge.main(['status']))
     if first in RESERVED_SUBCOMMANDS and first not in _known_ssh_hosts():
-        print(f"kmux: host is required before '{first}' (usage: kmux <host> {first} ...)", file=sys.stderr)
+        print(f"kmux-ui: host is required before '{first}' (usage: kmux-ui <host> {first} ...)", file=sys.stderr)
         sys.exit(2)
 
     host = first
@@ -2194,7 +2231,7 @@ def main() -> None:
             print(f'Pruned {len(pruned)} orphaned kmux zmx session(s) on {host}: {", ".join(pruned)}')
         else:
             print(f'No orphaned kmux zmx sessions on {host}.')
-    elif sub == 'install-ctl':
+    elif sub in ('install-cli', 'install-ctl'):
         cmd_install_ctl(host)
     elif sub == 'install-mux':
         cmd_install_mux(host)

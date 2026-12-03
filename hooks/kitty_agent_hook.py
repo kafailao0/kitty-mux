@@ -148,12 +148,13 @@ def _pane_session_id() -> str:
 
 
 def _find_kmux_ctl() -> str:
-    found = shutil.which('kmux-ctl')
-    if found:
-        return found
-    cand = os.path.expanduser('~/.local/bin/kmux-ctl')
-    if os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return cand
+    for name in ('kmux', 'kmux-ctl'):
+        found = shutil.which(name)
+        if found and os.path.basename(os.path.realpath(found)) != 'kmux.py':
+            return found
+        cand = os.path.expanduser(f'~/.local/bin/{name}')
+        if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.basename(os.path.realpath(cand)) != 'kmux.py':
+            return cand
     return ''
 
 

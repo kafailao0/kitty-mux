@@ -6,7 +6,7 @@ Planned work and follow-ups for `kitty-mux`.
 
 ### Milestone 1 — Multiplexed Data Plane *(Merged to `main`)*
 - [x] Implement 10-byte binary framing (`mux_proto.py`), single-tunnel user daemon (`mux_bridge.py`), lightweight per-pane shim (`mux_attach.py`), and stateless Rust `kmux-relay` (`native/kmux-relay/`) with 3-tier priority scheduling, 128 KiB credit flow control, single `-R` `kmux-ctl` forwarding, `PING`/`PONG` watchdog, and automatic reconnect.
-- [x] Add opt-in `[transport]` config (`default = "ssh"`, `[transport.hosts]`), `kmux <host> install-mux`, and `kmux mux-status`.
+- [x] Add opt-in `[transport]` config (`default = "ssh"`, `[transport.hosts]`), `kmux-ui <host> install-mux`, and `kmux-ui mux-status`.
 - [x] Merge `feat/mux-transport` into `main`.
 - [ ] Soak-test daily workloads under `[transport]` `mux` mode (editors, TUI apps, high-throughput output, laptop sleep/wake, auth/network reconnects).
 
@@ -17,9 +17,9 @@ Planned work and follow-ups for `kitty-mux`.
 - [x] Wire `telemetry.py`, `mux.py`, `state.py`, `kmux_tree.py`, `actions_nav.py`, `watcher.py`, `ctl_server.py`, and external plugin helpers to eliminate background `ssh` / `ssh -O check` subprocess spawns while a `mux` tunnel is live.
 
 ### Milestone 3 — Distribution & Remote Access
-- [ ] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux <host> install-mux` preferring release binaries and falling back to remote `cargo build`.
+- [ ] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux-ui <host> install-mux` preferring release binaries and falling back to remote `cargo build`.
 - [ ] Evaluate a persistent remote `kmux-relay` daemon socket (optional upgrade over `kmux-relay stdio` for faster reconnects).
-- [x] Add `kmux-ctl attach` (alias `a`) interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing workspace JSON + persisted `pane-vars` + `zmx` + `/proc` introspection with fuzzy search, live `zmx history --screen` preview, touch/mouse click support, direct `[query]` jump, and `Ctrl+\` detach-back-to-picker loop (`--once` / `--all` / `--no-preview`).
+- [x] Add `kmux` / `kmux attach` (alias `a`; backward-compat `kmux-ctl` symlink) interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing workspace JSON + persisted `pane-vars` + `zmx` + `/proc` introspection with fuzzy search, live `zmx history --screen` preview, touch/mouse click support, direct `[query]` jump, and `Ctrl+\` detach-back-to-picker loop (`--once` / `--all` / `--no-preview`), and rename client workspace/admin CLI to `kmux-ui`.
 
 ## UX & Workflow Enhancements
 - [x] **`kmux` popup auto-focus on current session & active tab**: On `kmux` popup open (including persistent panel re-show), always focus and scroll to the currently active session; when `Tab` or `l`/`→` expands sessions, automatically jump selection to the active tab (and land cleanly back on the parent session on collapse/`h`/`←`).

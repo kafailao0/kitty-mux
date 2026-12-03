@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""kmux-ctl — Server-side CLI & Kitty UI bridge for kitty-mux.
+"""kmux — Server-side CLI, raw-SSH attach picker & Kitty UI bridge for kitty-mux.
 
 0-RTT local server-side commands (work headless, even when detached):
-  kmux-ctl ls [--all] [--json]
-  kmux-ctl attach [query] [--all] [--once] [--no-preview]
-  kmux-ctl capture <session> [--ansi] [--lines N]
-  kmux-ctl send <session> [--no-enter] <text...>
-  kmux-ctl wait <session>
+  kmux [attach|a] [query] [--all] [--once] [--no-preview]
+  kmux ls [--all] [--json]
+  kmux capture <session> [--ansi] [--lines N]
+  kmux send <session> [--no-enter] <text...>
+  kmux wait <session>
 
 Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
-  kmux-ctl ping [--json]
-  kmux-ctl new-tab [--cwd DIR] [--title TITLE] [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
-  kmux-ctl split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
-                 [--cwd DIR] [--title TITLE] [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
-  kmux-ctl overlay [--cwd DIR] [--title TITLE] [--wait] [-- CMD...]
-  kmux-ctl focus <session_or_ws>
-  kmux-ctl close [session]
-  kmux-ctl set-var <key> <value> [--target SESSION]
+  kmux ping [--json]
+  kmux new-tab [--cwd DIR] [--title TITLE] [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
+  kmux split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
+             [--cwd DIR] [--title TITLE] [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
+  kmux overlay [--cwd DIR] [--title TITLE] [--wait] [-- CMD...]
+  kmux focus <session_or_ws>
+  kmux close [session]
+  kmux set-var <key> <value> [--target SESSION]
 """
 
 from __future__ import annotations
@@ -1553,7 +1553,7 @@ def _render_attach_tui(
     new_scroll = max(0, min(new_scroll, max_scroll))
 
     # --- Top border ---
-    title_raw = ' kmux-ctl attach ' if cols >= 44 else ' kmux attach '
+    title_raw = ' kmux attach '
     title_badge = f'{_A_BG_MAUVE}{_A_FG_CRUST}{_A_BOLD}{title_raw}{_A_RST}'
     title_w = len(title_raw)
     cnt_txt = f' {len(entries)}/{total_count} ' if query.strip() else f' {len(entries)} live '
@@ -1733,7 +1733,7 @@ def _exec_zmx_attach(entry: dict[str, Any]) -> int:
             run_cwd = cand_cwd
     ws_name = str(entry.get('ws_name') or '').strip()
     title = str(entry.get('tab_title') or sess).strip()
-    banner = f'[kmux-ctl] attaching to {ws_name} · {title} ({sess}) — press Ctrl+\\ to detach\n'
+    banner = f'[kmux] attaching to {ws_name} · {title} ({sess}) — press Ctrl+\\ to detach\n'
     with suppress(OSError):
         sys.stderr.write(banner)
         sys.stderr.flush()
@@ -2012,9 +2012,9 @@ def cmd_attach(args: argparse.Namespace) -> int:
                 chosen_direct = matches[0]
             elif not is_tty:
                 if not matches:
-                    sys.stderr.write(f'kmux-ctl attach: no session matching {query!r}\n')
+                    sys.stderr.write(f'kmux attach: no session matching {query!r}\n')
                 else:
-                    sys.stderr.write(f'kmux-ctl attach: ambiguous query {query!r} ({len(matches)} matches):\n')
+                    sys.stderr.write(f'kmux attach: ambiguous query {query!r} ({len(matches)} matches):\n')
                     for m in matches[:10]:
                         sys.stderr.write(f"  {m['ws_name']} · {m['tab_title']}  ({m['session']})\n")
                 return 1
@@ -2029,7 +2029,7 @@ def cmd_attach(args: argparse.Namespace) -> int:
             entries = _collect_attach_entries(include_all=include_all)
 
     if not is_tty:
-        sys.stderr.write('kmux-ctl attach: interactive picker requires a TTY (pass a session query or use `kmux-ctl ls --all`)\n')
+        sys.stderr.write('kmux attach: interactive picker requires a TTY (pass a session query or use `kmux ls --all`)\n')
         return 1
 
     preview_cache = _AttachPreviewCache(lambda: None)
@@ -2067,7 +2067,7 @@ def _print_rpc_result(res: dict[str, Any], as_json: bool) -> int:
     if as_json:
         print(json.dumps(res))
     elif not res.get('ok'):
-        sys.stderr.write(f"kmux-ctl: {res.get('error', 'unknown error')}\n")
+        sys.stderr.write(f"kmux: {res.get('error', 'unknown error')}\n")
     if not res.get('ok'):
         return 1
     if 'waited' in res:
@@ -2086,7 +2086,7 @@ def cmd_ping(args: argparse.Namespace) -> int:
     elif res.get('ok'):
         print(f"ok host={res.get('host')} kitty_pid={res.get('kitty_pid')} windows={res.get('windows')}")
     else:
-        sys.stderr.write(f"kmux-ctl: {res.get('error')}\n")
+        sys.stderr.write(f"kmux: {res.get('error')}\n")
     return 0 if res.get('ok') else 1
 
 
@@ -2205,9 +2205,12 @@ def cmd_set_var(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog='kmux-ctl', description='kitty-mux server-side CLI & UI bridge')
-    p.add_argument('--version', action='version', version=f'kmux-ctl {KMUX_CTL_VERSION}')
-    sub = p.add_subparsers(dest='subcmd', required=True)
+    p = argparse.ArgumentParser(
+        prog='kmux',
+        description='kitty-mux server-side CLI, raw-SSH attach picker & UI bridge (bare `kmux` opens attach picker on a TTY)',
+    )
+    p.add_argument('--version', action='version', version=f'kmux {KMUX_CTL_VERSION}')
+    sub = p.add_subparsers(dest='subcmd', required=False)
 
     sp_ls = sub.add_parser('ls', help='List panes in current workspace (0-RTT local)')
     sp_ls.add_argument('--all', action='store_true', help='List panes across all workspaces on this host')
@@ -2300,6 +2303,11 @@ def main(argv: list[str] | None = None) -> int:
     sp_var.set_defaults(func=cmd_set_var)
 
     args = p.parse_args(argv)
+    if not args.subcmd:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return cmd_attach(argparse.Namespace(query=[], all=False, once=False, no_preview=False))
+        p.print_help()
+        return 2
     return int(args.func(args))
 
 
