@@ -6,7 +6,7 @@ maintaining a single multiplexed SSH pipe (`ssh -T -e none ... kmux-relay stdio`
 remote host for all `mux_attach.py` Kitty panes:
 
 - Rides `~/.ssh/config` `ControlMaster` with `BatchMode=yes` (zero surprise key taps,
-  seamless with external gcert/auth plugins); `[r]` reset breaks past wedged masters.
+  seamless with external auth plugins); `[r]` reset breaks past wedged masters.
 - Carries ONE `-R` `kmux-ctl` reverse-forward per host tunnel instead of N competing ones.
 - 5s `PING` / 2.5s `PONG` dead-tunnel watchdog + backoff reconnect + automatic re-attach
   of all active panes over the new pipe.
@@ -32,6 +32,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 from typing import Any
 
@@ -112,15 +113,17 @@ async def _read_frame_async(reader: asyncio.StreamReader) -> tuple[int, int, int
 
 
 class TunnelPriorityQueue:
-    """3-tier priority frame queue for the bridge -> relay SSH pipe.
+    """4-tier priority frame queue for the bridge -> relay SSH pipe.
 
     - P0: control frames (`HELLO`, `PING`, `FOCUS_HINT`, `ATTACH`, `DETACH`, `RESIZE`, `WINDOW_UPDATE`)
     - P1: `PTY_IN` for the currently focused stream
-    - P2: fair round-robin across remaining streams
+    - P2a: control-plane `MSG_RPC_REQ` frames
+    - P2b: fair round-robin across remaining streams
     """
 
     def __init__(self) -> None:
         self._p0: deque[bytes] = deque()
+        self._rpc: deque[bytes] = deque()
         self._streams: dict[int, deque[bytes]] = {}
         self._rr: deque[int] = deque()
         self._focused: int = 0
@@ -142,6 +145,13 @@ class TunnelPriorityQueue:
         if self._wake is not None:
             self._wake.set()
 
+    def put_rpc(self, raw_frame: bytes) -> None:
+        if self._closed:
+            return
+        self._rpc.append(raw_frame)
+        if self._wake is not None:
+            self._wake.set()
+
     def put_stream(self, stream_id: int, raw_frame: bytes) -> None:
         if self._closed:
             return
@@ -159,6 +169,7 @@ class TunnelPriorityQueue:
 
     def clear_and_reopen(self) -> None:
         self._p0.clear()
+        self._rpc.clear()
         self._streams.clear()
         self._rr.clear()
         self._closed = False
@@ -171,7 +182,7 @@ class TunnelPriorityQueue:
             self._wake.set()
 
     def has_pending(self) -> bool:
-        return bool(self._p0 or self._streams)
+        return bool(self._p0 or self._rpc or self._streams)
 
     def _pop_nowait(self) -> bytes | None:
         if self._p0:
@@ -183,6 +194,8 @@ class TunnelPriorityQueue:
                 if not fq:
                     del self._streams[self._focused]
                 return item
+        if self._rpc:
+            return self._rpc.popleft()
         while self._rr:
             sid = self._rr.popleft()
             q = self._streams.get(sid)
@@ -289,10 +302,14 @@ class HostTunnel:
         self.bytes_rx: int = 0
         self.ssh_pid: int | None = None
         self.remote_pid: int | None = None
+        self.remote_caps: set[str] = set()
+        self.rpc_count: int = 0
         self.focused_stream_id: int = 0
         self.local_ctl_hint: str = ''
 
         self._tx_q = TunnelPriorityQueue()
+        self._next_rpc_id: int = 1
+        self._pending_rpcs: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._retry_ev = asyncio.Event()
         self._force_reset = False
         self._stop = False
@@ -383,6 +400,8 @@ class HostTunnel:
             'state': self.state,
             'ssh_pid': self.ssh_pid,
             'remote_pid': self.remote_pid,
+            'caps': sorted(self.remote_caps),
+            'rpc_count': self.rpc_count,
             'attached_streams': len(self.clients),
             'reconnect_count': self.reconnect_count,
             'last_rtt_ms': self.last_rtt_ms,
@@ -391,9 +410,55 @@ class HostTunnel:
             'last_error': self.last_error,
         }
 
+    def _fail_pending_rpcs(self, reason: str) -> None:
+        if not self._pending_rpcs:
+            return
+        pending = list(self._pending_rpcs.items())
+        self._pending_rpcs.clear()
+        for rid, fut in pending:
+            if not fut.done():
+                fut.set_result({'id': rid, 'ok': False, 'error': reason})
+
+    async def call_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        if self.state != 'connected':
+            return {'ok': False, 'error': 'tunnel_not_connected'}
+        if 'rpc' not in self.remote_caps:
+            return {'ok': False, 'error': 'rpc_unsupported'}
+        rid = self._next_rpc_id
+        self._next_rpc_id = (rid % 0x7FFFFFFF) + 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpcs[rid] = fut
+        timeout_s = max(0.1, min(60.0, float(timeout)))
+        try:
+            frame = mux_proto.encode_json_frame(0, mux_proto.MSG_RPC_REQ, {
+                'id': rid,
+                'method': method,
+                'params': params,
+                'timeout_ms': int(timeout_s * 1000),
+            })
+        except ValueError as exc:
+            self._pending_rpcs.pop(rid, None)
+            return {'ok': False, 'error': f'rpc_encode_error: {exc}'}
+        self.rpc_count += 1
+        self._tx_q.put_rpc(frame)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_s + 0.5)
+        except asyncio.TimeoutError:
+            return {'ok': False, 'error': 'rpc_timeout'}
+        finally:
+            self._pending_rpcs.pop(rid, None)
+
     async def shutdown(self) -> None:
         self._stop = True
         self._retry_ev.set()
+        self._fail_pending_rpcs('tunnel_disconnected')
         self._tx_q.close()
         proc = self._proc
         if proc is not None and proc.returncode is None:
@@ -531,7 +596,7 @@ class HostTunnel:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                limit=512 * 1024,
+                limit=2 * 1024 * 1024,
             )
         except OSError as exc:
             return (f'failed to spawn ssh: {exc}', '')
@@ -539,6 +604,7 @@ class HostTunnel:
         self._proc = proc
         self.ssh_pid = proc.pid
         self.remote_pid = None
+        self.remote_caps.clear()
         self._hello_ack_ev.clear()
         self._tx_q.clear_and_reopen()
 
@@ -633,6 +699,8 @@ class HostTunnel:
 
         # Wait for reader EOF or process exit
         await reader_task
+        self.remote_caps.clear()
+        self._fail_pending_rpcs('tunnel_disconnected')
         watchdog_task.cancel()
         self._tx_q.close()
         writer_task.cancel()
@@ -667,6 +735,8 @@ class HostTunnel:
         if mtype == mux_proto.MSG_HELLO_ACK:
             ack = mux_proto.decode_json_payload(payload)
             self.remote_pid = int(ack.get('server_pid') or 0) or None
+            raw_caps = ack.get('caps')
+            self.remote_caps = {str(c) for c in raw_caps} if isinstance(raw_caps, list) else set()
             self.state = 'connected'
             self.last_error = ''
             self._hello_ack_ev.set()
@@ -681,6 +751,14 @@ class HostTunnel:
             if payload == self._pending_ping_id:
                 self.last_rtt_ms = max(0, int((time.monotonic() - self._pending_ping_sent) * 1000))
                 self._pong_ev.set()
+            return
+
+        if mtype == mux_proto.MSG_RPC_RESP:
+            resp = mux_proto.decode_json_payload(payload)
+            rid = int(resp.get('id') or 0)
+            fut = self._pending_rpcs.pop(rid, None)
+            if fut is not None and not fut.done():
+                fut.set_result(resp)
             return
 
         cl = self.clients.get(sid)
@@ -773,6 +851,26 @@ class MuxBridge:
 
                 if mtype == mux_proto.MSG_STATUS_REQ:
                     writer.write(mux_proto.encode_json_frame(0, mux_proto.MSG_STATUS_RESP, self.status_payload()))
+                    await writer.drain()
+                    break
+
+                if mtype == mux_proto.MSG_RPC_REQ:
+                    req = mux_proto.decode_json_payload(payload)
+                    req_id = int(req.get('id') or 0)
+                    host = str(req.get('host') or '').strip()
+                    method = str(req.get('method') or '').strip()
+                    params = req.get('params')
+                    if not isinstance(params, dict):
+                        params = {}
+                    timeout_ms = int(req.get('timeout_ms') or 5000)
+                    timeout_s = max(0.1, min(60.0, timeout_ms / 1000.0))
+                    t = self.tunnels.get(host) if host else None
+                    if t is None or t.state != 'connected':
+                        resp: dict[str, Any] = {'id': req_id, 'ok': False, 'error': 'tunnel_not_connected'}
+                    else:
+                        resp = await t.call_rpc(method, params, timeout=timeout_s)
+                        resp['id'] = req_id
+                    writer.write(mux_proto.encode_json_frame(0, mux_proto.MSG_RPC_RESP, resp))
                     await writer.drain()
                     break
 
@@ -895,7 +993,7 @@ class MuxBridge:
         server = await asyncio.start_unix_server(
             self.handle_local_client,
             path=self.sock_path,
-            limit=512 * 1024,
+            limit=2 * 1024 * 1024,
         )
         with suppress(OSError):
             os.chmod(self.sock_path, 0o600)
@@ -958,6 +1056,144 @@ def query_bridge_status(sock_path: str | None = None, *, timeout: float = 1.5) -
     return None
 
 
+RPC_FALLBACK_ERRORS: frozenset[str] = frozenset((
+    'bridge_unavailable',
+    'tunnel_not_connected',
+    'rpc_unsupported',
+    'tunnel_disconnected',
+))
+
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, tuple[float, dict[str, tuple[str, frozenset[str]]]]] = {}
+
+
+def _get_cached_tunnel_states(
+    sock_path: str | None = None,
+    *,
+    cache_ttl: float = 0.75,
+) -> dict[str, tuple[str, frozenset[str]]]:
+    path = sock_path or mux_proto.default_bridge_sock_path()
+    if not os.path.exists(path):
+        with _STATUS_CACHE_LOCK:
+            _STATUS_CACHE.pop(path, None)
+        return {}
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        hit = _STATUS_CACHE.get(path)
+        if hit is not None and (now - hit[0]) < cache_ttl:
+            return hit[1]
+    data = query_bridge_status(path, timeout=0.5)
+    states: dict[str, tuple[str, frozenset[str]]] = {}
+    if isinstance(data, dict):
+        for t in data.get('tunnels') or []:
+            if isinstance(t, dict) and t.get('host'):
+                caps = frozenset(str(c) for c in (t.get('caps') or []))
+                states[str(t['host'])] = (str(t.get('state') or ''), caps)
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[path] = (time.monotonic(), states)
+    return states
+
+
+def invalidate_tunnel_status_cache(sock_path: str | None = None) -> None:
+    with _STATUS_CACHE_LOCK:
+        if sock_path is None:
+            _STATUS_CACHE.clear()
+        else:
+            _STATUS_CACHE.pop(sock_path, None)
+
+
+def is_host_tunnel_connected(
+    host: str,
+    *,
+    sock_path: str | None = None,
+    cache_ttl: float = 0.75,
+) -> bool:
+    """Return True if `mux_bridge.py` currently holds a live connected tunnel for `host`."""
+    if not host:
+        return False
+    info = _get_cached_tunnel_states(sock_path=sock_path, cache_ttl=cache_ttl).get(host)
+    return bool(info is not None and info[0] == 'connected')
+
+
+def has_host_rpc_tunnel(
+    host: str,
+    *,
+    sock_path: str | None = None,
+    cache_ttl: float = 0.75,
+) -> bool:
+    """Return True if `host` has a live connected tunnel advertising `rpc` capability."""
+    if not host:
+        return False
+    info = _get_cached_tunnel_states(sock_path=sock_path, cache_ttl=cache_ttl).get(host)
+    return bool(info is not None and info[0] == 'connected' and 'rpc' in info[1])
+
+
+def rpc_call(
+    host: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 5.0,
+    sock_path: str | None = None,
+    require_cached_tunnel: bool = False,
+) -> tuple[bool, Any, str]:
+    """Execute a synchronous control-plane RPC over an active `mux_bridge` tunnel.
+
+    Strictly passive: never auto-starts `mux_bridge` or opens a new host tunnel.
+    Returns ``(ok, result, error)``. When ``error in RPC_FALLBACK_ERRORS`` the caller
+    should fall back to the legacy SSH path.
+    """
+    if not host or not method:
+        return (False, None, 'invalid_rpc_args')
+    path = sock_path or mux_proto.default_bridge_sock_path()
+    if not os.path.exists(path):
+        return (False, None, 'bridge_unavailable')
+    if require_cached_tunnel and not has_host_rpc_tunnel(host, sock_path=path):
+        return (False, None, 'tunnel_not_connected')
+
+    timeout_s = max(0.1, min(60.0, float(timeout)))
+    req_payload = {
+        'id': 1,
+        'host': host,
+        'method': method,
+        'params': params or {},
+        'timeout_ms': int(timeout_s * 1000),
+    }
+    try:
+        raw_req = mux_proto.encode_json_frame(0, mux_proto.MSG_RPC_REQ, req_payload)
+    except ValueError as exc:
+        return (False, None, f'rpc_encode_error: {exc}')
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout_s + 1.0)
+    try:
+        s.connect(path)
+        s.sendall(raw_req)
+        buf = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            frames = mux_proto.drain_frames(buf)
+            for _sid, mtype, _fl, payload in frames:
+                if mtype == mux_proto.MSG_RPC_RESP:
+                    resp = mux_proto.decode_json_payload(payload)
+                    ok = bool(resp.get('ok'))
+                    err = str(resp.get('error') or '')
+                    if not ok and err in ('tunnel_not_connected', 'tunnel_disconnected'):
+                        invalidate_tunnel_status_cache(path)
+                    return (ok, resp.get('result'), err)
+        return (False, None, 'tunnel_disconnected')
+    except socket.timeout:
+        return (False, None, 'rpc_timeout')
+    except (OSError, ValueError):
+        invalidate_tunnel_status_cache(path)
+        return (False, None, 'bridge_unavailable')
+    finally:
+        s.close()
+
+
 def notify_bridge_control(
     msg_type: int,
     payload_obj: dict[str, Any],
@@ -1017,7 +1253,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  {t['host']}: {t['state']} streams={t['attached_streams']} "
                 f"ssh_pid={t.get('ssh_pid')} remote_pid={t.get('remote_pid')} "
-                f"rtt={rtt} reconnects={t['reconnect_count']} "
+                f"rtt={rtt} rpcs={t.get('rpc_count', 0)} reconnects={t['reconnect_count']} "
                 f"tx={t['bytes_tx']}B rx={t['bytes_rx']}B{err}"
             )
         return 0

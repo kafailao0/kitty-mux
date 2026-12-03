@@ -475,8 +475,24 @@ def probe_local_session_cwds() -> dict[str, str]:
 
 
 def probe_remote_session_cwds_passive(host: str) -> dict[str, str] | None:
-    """Probe live remote zmx session CWDs ONLY if ControlMaster is alive (never wakes sleeping hosts)."""
+    """Probe live remote zmx session CWDs ONLY if tunnel/ControlMaster is alive (never wakes sleeping hosts)."""
     if not host or shpool_state.is_local_host(host):
+        return None
+    from . import mux_bridge
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'session_cwds',
+        {},
+        timeout=2.5,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict) and isinstance(res_rpc.get('cwds'), dict):
+        return {
+            str(k): str(v)
+            for k, v in res_rpc['cwds'].items()
+            if isinstance(k, str) and isinstance(v, str) and k and v.startswith('/')
+        }
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
         return None
     if not shpool_state.is_control_master_alive(host):
         return None
@@ -545,10 +561,10 @@ def probe_all_session_cwds_passive(
 
 
 def list_remote_workspaces_passive(host: str) -> tuple[list[dict[str, Any]] | None, str]:
-    """List remote workspaces ONLY if ControlMaster is already alive (never wakes sleeping hosts)."""
+    """List remote workspaces ONLY if mux tunnel or ControlMaster is already alive (never wakes sleeping hosts)."""
     if not host or shpool_state.is_local_host(host):
         return (None, '')
-    if not shpool_state.is_control_master_alive(host):
+    if not shpool_state.is_host_connected(host):
         return (None, '')
     ok, data, _err = shpool_mux._run_remote_mux(
         host,

@@ -10,11 +10,13 @@ that:
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import dataclass
 import errno
 import fcntl
 import glob
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -260,6 +262,153 @@ def is_control_master_alive(host: str, timeout: float = 1.0, ssh_bin: str | None
         return res.returncode == 0
     except Exception:
         return False
+
+
+def is_host_connected(host: str, timeout: float = 1.0, ssh_bin: str | None = None) -> bool:
+    """Return True if `host` is reachable via an active `mux_bridge` tunnel OR ControlMaster.
+
+    Checks `mux_bridge` first (zero `ssh -O check` subprocess spawn when a mux tunnel is live),
+    and falls back to `is_control_master_alive(host)` otherwise. Never wakes sleeping hosts.
+    """
+    if not host:
+        return False
+    if is_local_host(host):
+        return is_control_master_alive(host, timeout=timeout, ssh_bin=ssh_bin)
+    if not is_valid_host(host):
+        return False
+    from . import mux_bridge
+    if mux_bridge.is_host_tunnel_connected(host):
+        return True
+    return is_control_master_alive(host, timeout=timeout, ssh_bin=ssh_bin)
+
+
+@dataclass(frozen=True)
+class RemoteCmdResult:
+    returncode: int
+    stdout: str = ''
+    stderr: str = ''
+    transport: str = 'ssh'  # 'mux' | 'ssh' | 'offline'
+    timed_out: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+
+def run_remote_cmd(
+    host: str,
+    cmd: str | Sequence[str],
+    *,
+    input_text: str | None = None,
+    timeout: float = 5.0,
+    mux_only: bool = True,
+    batch_mode: bool = True,
+    connect_timeout: int = 2,
+    ssh_bin: str | None = None,
+    bridge_sock: str | None = None,
+) -> RemoteCmdResult:
+    """Run a control-plane command on `host`, preferring an active `mux_bridge` RPC tunnel.
+
+    Strictly passive: if `mux_bridge` holds a live connected tunnel advertising `rpc`,
+    executes via `MSG_RPC_REQ` (`exec`) with zero SSH subprocess spawns. Otherwise falls
+    back transparently to `ssh_argv()` + `subprocess.run()` (respecting `mux_only` so
+    sleeping hosts are never woken).
+    """
+    if not host or is_local_host(host):
+        return RemoteCmdResult(returncode=2, stderr='invalid remote host', transport='offline')
+    try:
+        clean_host = validate_host(host)
+    except ValueError as err:
+        return RemoteCmdResult(returncode=2, stderr=str(err), transport='offline')
+
+    from . import mux_bridge
+
+    params: dict[str, object] = {'timeout_ms': max(100, int(float(timeout) * 1000))}
+    if isinstance(cmd, str):
+        if not cmd:
+            return RemoteCmdResult(returncode=2, stderr='empty command', transport='offline')
+        params['cmd'] = cmd
+        ssh_remote_cmd = cmd
+    else:
+        argv_list = [str(a) for a in cmd]
+        if not argv_list or not argv_list[0]:
+            return RemoteCmdResult(returncode=2, stderr='empty argv', transport='offline')
+        params['argv'] = argv_list
+        ssh_remote_cmd = ' '.join(shlex.quote(a) for a in argv_list)
+    if input_text is not None:
+        params['stdin'] = input_text
+
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        clean_host,
+        'exec',
+        params,
+        timeout=timeout,
+        sock_path=bridge_sock,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict):
+        return RemoteCmdResult(
+            returncode=int(res_rpc.get('exit_code', 1)),
+            stdout=str(res_rpc.get('stdout') or ''),
+            stderr=str(res_rpc.get('stderr') or ''),
+            transport='mux',
+            timed_out=bool(res_rpc.get('timed_out')),
+        )
+    if not ok_rpc and err_rpc == 'rpc_timeout':
+        return RemoteCmdResult(
+            returncode=124,
+            stdout='',
+            stderr='rpc timeout',
+            transport='mux',
+            timed_out=True,
+        )
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+        return RemoteCmdResult(returncode=1, stdout='', stderr=err_rpc, transport='mux')
+
+    # Fallback to legacy SSH path
+    if mux_only and not is_control_master_alive(clean_host, ssh_bin=ssh_bin):
+        return RemoteCmdResult(returncode=255, stderr='control master offline', transport='offline')
+
+    try:
+        argv = ssh_argv(
+            clean_host,
+            ssh_remote_cmd,
+            ssh_bin=ssh_bin,
+            stdin_null=(input_text is None),
+            disable_tty=True,
+            mux_only=mux_only,
+            batch_mode=batch_mode,
+            connect_timeout=connect_timeout,
+        )
+    except ValueError as err:
+        return RemoteCmdResult(returncode=2, stderr=str(err), transport='offline')
+
+    try:
+        res = subprocess.run(
+            argv,
+            input=input_text,
+            stdin=(subprocess.DEVNULL if input_text is None else None),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return RemoteCmdResult(
+            returncode=res.returncode,
+            stdout=res.stdout or '',
+            stderr=res.stderr or '',
+            transport='ssh',
+        )
+    except subprocess.TimeoutExpired as exc:
+        return RemoteCmdResult(
+            returncode=124,
+            stdout=(exc.stdout.decode('utf-8', 'replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')),
+            stderr='ssh timeout',
+            transport='ssh',
+            timed_out=True,
+        )
+    except Exception as err:
+        return RemoteCmdResult(returncode=255, stderr=str(err), transport='ssh')
 
 
 def get_control_master_config(

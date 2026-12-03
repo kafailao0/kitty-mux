@@ -1243,16 +1243,14 @@ def _resolve_remote_ctl_dir_mux_only(host: str) -> str:
         'printf "%s\\n" "$CTL_DIR"'
     )
     try:
-        argv = ssh_util.ssh_argv(
+        res = ssh_util.run_remote_cmd(
             host,
             f'sh -c {shlex.quote(probe)}',
-            stdin_null=True,
-            disable_tty=True,
+            timeout=3.0,
             mux_only=True,
             batch_mode=True,
             connect_timeout=2,
         )
-        res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3.0, check=False)
         if res.returncode == 0:
             lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
             cand = lines[-1] if lines else ''
@@ -1338,7 +1336,25 @@ def _maybe_heal_remote_ctl_sock(host: str, *, now: float | None = None) -> bool:
 
 
 def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
-    """Fetch CPU %, RAM %, Disk %, OS ID, session CWDs, and workspace owners over existing ControlMaster."""
+    """Fetch CPU %, RAM %, Disk %, OS ID, session CWDs, and workspace owners.
+
+    Uses the active `mux_bridge` native Rust `metrics` RPC when connected (zero SSH
+    or remote Python spawns), falling back transparently to the SSH ControlMaster probe.
+    """
+    from . import mux_bridge
+
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'metrics',
+        {},
+        timeout=3.0,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict) and isinstance(res_rpc.get('raw_lines'), str):
+        return _parse_host_metrics_output(host, res_rpc['raw_lines'])
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+        return None
+
     if not is_control_master_alive(host):
         return None
     try:
@@ -1579,6 +1595,18 @@ def persist_pane_vars(
 
     def _run_remote() -> bool:
         try:
+            from . import mux_bridge
+            ok_rpc, _res_rpc, err_rpc = mux_bridge.rpc_call(
+                clean_host,
+                'persist_pane_vars',
+                {'batch': {sess: filtered}},
+                timeout=3.0,
+                require_cached_tunnel=True,
+            )
+            if ok_rpc:
+                return True
+            if err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+                return False
             argv = ssh_util.ssh_argv(
                 clean_host,
                 remote_cmd,

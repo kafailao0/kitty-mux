@@ -33,6 +33,11 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
 - **Pinned icon tabs, dynamic badges & `goto` leader mode (`Cmd+G`)**:
   - Set `pin_icon`, `pin_badge`, `tab_badge`, `notify_priority` (`none` / `low` / `high`), and `notify_suppress` (`1`) via `kmux-ctl set-var` or `OSC 1337 SetUserVar` to render compact Nerd Font icon pills with live unread/countdown badges and close-confirmation protection (`Cmd+W`).
   - Persists `pin_icon` in workspace JSON across detach/reattach; bind custom `map --mode goto <key> kitten kitty_mux/kitten.py goto_tab <icon> [title_regex] [label]` shortcuts in `kitty.conf` to jump straight to pinned tabs across all sessions and OS windows.
+- **Single-tunnel multiplexed SSH transport (`[transport]` = `"mux"`, opt-in)**:
+  - Runs 1 local `mux_bridge.py` daemon per user maintaining a **single** persistent SSH pipe (`kmux-relay stdio`, lightweight Rust binary deployed via `kmux <host> install-mux`) per remote host while keeping `zmx` as the crash-isolated PTY owner per pane.
+  - **Multiplexed data plane**: ~4–5× faster warm tab/split opens, ~50% lower per-pane local RAM, 1 shared `-R` `kmux-ctl` forward per host, 4-tier priority scheduling with 128 KiB per-stream credit flow control, `PING`/`PONG` dead-tunnel watchdog, and automatic reconnect preserving live shells.
+  - **Multiplexed control plane**: Opportunistically routes status-bar `metrics` (native Rust `/proc` + `statvfs` + workspace owners), `session_cwds`, `zmx list`/`kill`, `pane-vars` persistence, workspace JSON sync, and external plugin `run_remote_cmd()` calls over the same single tunnel with zero background `ssh` spawns, falling back transparently to `ssh` when no tunnel is connected (never waking sleeping hosts).
+  - Seamless coexistence with legacy `ssh.py` panes (even inside the same workspace/tab) and automatic fallback if `kmux-relay` isn't installed. Inspect live tunnels with `kmux mux-status`.
 - **Host-scoped remote control CLI (`kmux-ctl`)**:
   - Zero-dependency Python CLI installed to `~/.local/bin/kmux-ctl` via `kmux <host> install-ctl` over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling remote scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab`, `split`, `overlay --wait`, `focus`, `close`, `set-var`).
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
@@ -143,6 +148,24 @@ Host devbox
     ControlPersist 10m
     ServerAliveInterval 15
 ```
+
+### Opt-In Single-Tunnel Multiplexed Transport (`mux`)
+
+To multiplex all panes and background control-plane RPCs (telemetry, workspace sync, `zmx` ops, plugin probes) for a host over a single SSH pipe:
+
+1. Build & install the Rust relay on the remote host (requires `cargo` on the remote host):
+   ```bash
+   kmux devbox install-mux
+   ```
+2. Opt the host into `mux` in `~/.config/kitty/kitty_mux.toml`:
+   ```toml
+   [transport]
+   default = "ssh"
+
+   [transport.hosts]
+   devbox = "mux"
+   ```
+3. Check live tunnel status, RTT, and RPC counts anytime with `kmux mux-status` (or revert to `"ssh"` anytime with zero disruption to running `zmx` sessions).
 
 ---
 
@@ -259,6 +282,7 @@ See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all
 - `[link_picker]`: `fallback` (`"hints"` or `"none"`), `mode` (`"background"` or `"overlay"`), `[link_picker.hosts]` (exact host, alias, or glob -> command template with `{session}`, `{cwd}`, `{host}`), and `[link_picker.modes]` (per-host launch mode override — `"overlay"` launches directly in a single-hop Kitty `--type=overlay` pane with a PTY).
 - `[open_url]`: `default`, `[open_url.hosts]`, and `[open_url.url_patterns]` to route HTTP(S) URLs to different browser profiles/openers per host or domain.
 - `[ssh]`: optional `ssh_bin` path override (or `KITTY_MUX_SSH_BIN` env var); on macOS defaults to `/usr/local/bin/ssh` when present, else `PATH` lookup.
+- `[transport]`: opt-in single-tunnel multiplexed transport (`default = "ssh"`, `[transport.hosts]` exact/alias/glob map to `"mux"` or `"ssh"`).
 - `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup.
 
 ### 2. External Python Plugins: `~/.config/kitty/kitty_mux.d/*.py`
@@ -276,7 +300,7 @@ Drop any `.py` file into `~/.config/kitty/kitty_mux.d/` (loaded in alphabetical 
 | `handle_action(action, args, target_window_id, boss)` | Handle custom `kitten kitty_mux/kitten.py <action>` shortcuts. Return `True` if handled. |
 | `HOTKEY_DESCRIPTIONS` | `dict[str, tuple[category, description, sort_order]]` merged into `hotkeys_panel.py`. |
 
-`ctx` passed to `get_right_pills` / `get_left_pills` includes `os_window_id`, `active_window`, `remote_host`, `is_local`, `telemetry`, `palette` (Catppuccin Mocha `as_rgb` color map), `config`, and `helpers` (`as_rgb`, `ssh_bin`, `is_control_master_alive`). Background threads can trigger redraws safely via `kitty_mux.plugins.mark_tab_bars_dirty()`.
+`ctx` passed to `get_right_pills` / `get_left_pills` includes `os_window_id`, `active_window`, `remote_host`, `is_local`, `telemetry`, `palette` (Catppuccin Mocha `as_rgb` color map), `config`, and `helpers` (`as_rgb`, `ssh_bin`, `is_control_master_alive`, `is_host_connected`, `run_remote_cmd`). Background threads can trigger redraws safely via `kitty_mux.plugins.mark_tab_bars_dirty()`, and plugins can run remote probes over active `mux` tunnels (with automatic SSH `ControlMaster` fallback) via `helpers['run_remote_cmd'](host, cmd, mux_only=True)`.
 
 See [`examples/custom_chip_plugin.py`](examples/custom_chip_plugin.py) for a complete, ready-to-adapt template (async local/SSH poller + statusbar chip + custom refresh action).
 

@@ -73,6 +73,7 @@ clear_ws_owners_cache = registry.clear_ws_owners_cache
 
 detect_remote_context = remote_context.detect_remote_context
 is_control_master_alive = ssh_util.is_control_master_alive
+is_host_connected = ssh_util.is_host_connected
 
 
 def all_os_window_workspaces() -> dict[int, dict[str, Any]]:
@@ -218,7 +219,23 @@ def list_remote_sessions(host: str, timeout: float = 0.8) -> list[tuple[str, str
             return zmx.parse_zmx_list(res.stdout)
         except Exception:
             return []
-    if not ssh_util.is_valid_host(host) or not ssh_util.is_control_master_alive(host):
+    if not ssh_util.is_valid_host(host):
+        return []
+    from . import mux_bridge
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'zmx_list',
+        {},
+        timeout=timeout,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict):
+        if int(res_rpc.get('exit_code', 1)) != 0:
+            return []
+        return zmx.parse_zmx_list(str(res_rpc.get('stdout') or ''))
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+        return []
+    if not ssh_util.is_control_master_alive(host):
         return []
     remote_body = zmx.REMOTE_ZMX_FIND_SH + '; [ -n "$ZMX" ] && exec "$ZMX" list'
     remote_cmd = f'sh -c {shlex.quote(remote_body)} 2>/dev/null'
@@ -297,6 +314,24 @@ def kill_remote_sessions(host: str, sessions: list[str], timeout: float = 4.0) -
         if 'not found' in err.lower() or 'no session' in err.lower():
             return (True, '')
         return (False, err or f'zmx kill exited {res.returncode}')
+    from . import mux_bridge
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'zmx_kill',
+        {'sessions': clean},
+        timeout=timeout,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict):
+        rc = int(res_rpc.get('exit_code', 1))
+        if rc == 0:
+            return (True, '')
+        err = (str(res_rpc.get('stderr') or '') or str(res_rpc.get('stdout') or '')).strip()
+        if ('not found' in err.lower() or 'no session' in err.lower()) and 'zmx not found' not in err.lower():
+            return (True, '')
+        return (False, err or f'zmx kill exited {rc}')
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+        return (False, err_rpc)
     try:
         quoted = ' '.join(shlex.quote(s) for s in clean)
         remote_body = (

@@ -6,14 +6,16 @@
 mod pane_vars;
 mod proto;
 mod pty;
+mod rpc;
 
 use pane_vars::{build_pane_vars_replay_seq, pane_vars_file_path};
 use proto::{
     is_valid_session_name, is_valid_ws_id, read_frame_async, write_frame_async, AttachErr,
-    AttachOk, AttachReq, FocusHint, Frame, Hello, HelloAck, PriorityWriter, INITIAL_STREAM_WINDOW,
-    MAX_PTY_CHUNK, MAX_STREAM_WINDOW, MSG_ATTACH, MSG_ATTACH_ERR, MSG_ATTACH_OK, MSG_DETACH,
-    MSG_FOCUS_HINT, MSG_HELLO, MSG_HELLO_ACK, MSG_PING, MSG_PONG, MSG_PTY_IN, MSG_PTY_OUT,
-    MSG_RESIZE, MSG_SHUTDOWN, MSG_WINDOW_UPDATE, PROTO_VERSION,
+    AttachOk, AttachReq, FocusHint, Frame, Hello, HelloAck, PriorityWriter, RpcReq, RpcResp,
+    INITIAL_STREAM_WINDOW, MAX_PTY_CHUNK, MAX_STREAM_WINDOW, MSG_ATTACH, MSG_ATTACH_ERR,
+    MSG_ATTACH_OK, MSG_DETACH, MSG_FOCUS_HINT, MSG_HELLO, MSG_HELLO_ACK, MSG_PING, MSG_PONG,
+    MSG_PTY_IN, MSG_PTY_OUT, MSG_RESIZE, MSG_RPC_REQ, MSG_RPC_RESP, MSG_SHUTDOWN,
+    MSG_WINDOW_UPDATE, PROTO_VERSION,
 };
 use pty::{dup_slave_stdio, open_pty, pty_read, pty_write_all, set_pty_size};
 
@@ -32,9 +34,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CONCURRENT_RPCS: usize = 16;
 
 struct CreditState {
     credits: i64,
@@ -108,18 +111,20 @@ impl PaneStream {
 
 struct CtlLinkState {
     remote_abs: String,
+    remote_dir: String,
     links: Vec<PathBuf>,
     sock_env: String,
 }
 
-struct Relay {
+pub(crate) struct Relay {
     pw: Arc<PriorityWriter>,
-    home_dir: PathBuf,
-    xdg_runtime: String,
+    pub(crate) home_dir: PathBuf,
+    pub(crate) xdg_runtime: String,
     zmx_bin: Mutex<String>,
     ctl: Mutex<CtlLinkState>,
     streams: Mutex<HashMap<u32, Arc<PaneStream>>>,
     auto_alloc: Mutex<HashMap<String, String>>,
+    rpc_sem: Arc<Semaphore>,
 }
 
 impl Relay {
@@ -129,6 +134,10 @@ impl Relay {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
+        Self::new_with_home(home_dir)
+    }
+
+    pub(crate) fn new_with_home(home_dir: PathBuf) -> Arc<Self> {
         let mut xdg_runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_default().trim().to_string();
         if xdg_runtime.is_empty() && cfg!(target_os = "linux") {
             xdg_runtime = format!("/run/user/{}", unsafe { libc::getuid() });
@@ -141,15 +150,17 @@ impl Relay {
             zmx_bin: Mutex::new(zmx),
             ctl: Mutex::new(CtlLinkState {
                 remote_abs: String::new(),
+                remote_dir: String::new(),
                 links: Vec::new(),
                 sock_env: String::new(),
             }),
             streams: Mutex::new(HashMap::new()),
             auto_alloc: Mutex::new(HashMap::new()),
+            rpc_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS)),
         })
     }
 
-    fn get_zmx_bin(&self) -> String {
+    pub(crate) fn get_zmx_bin(&self) -> String {
         let mut g = self.zmx_bin.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_empty() {
             *g = find_zmx_bin(&self.home_dir);
@@ -157,7 +168,7 @@ impl Relay {
         g.clone()
     }
 
-    fn apply_zmx_env(&self, cmd: &mut Command, extra: &[(&str, &str)]) {
+    pub(crate) fn apply_zmx_env(&self, cmd: &mut Command, extra: &[(&str, &str)]) {
         if !self.xdg_runtime.is_empty() && env::var_os("XDG_RUNTIME_DIR").is_none() {
             cmd.env("XDG_RUNTIME_DIR", &self.xdg_runtime);
         }
@@ -233,10 +244,59 @@ impl Relay {
 
         if let Ok(mut g) = self.ctl.lock() {
             g.remote_abs = remote_abs.to_string();
+            g.remote_dir = remote_dir.to_string();
             g.links = links;
             g.sock_env = preferred.clone();
         }
         preferred
+    }
+
+    pub(crate) fn relink_ctl_links_if_live(&self) -> bool {
+        let (remote_abs, remote_dir) = match self.ctl.lock() {
+            Ok(g) => (g.remote_abs.clone(), g.remote_dir.clone()),
+            Err(_) => return false,
+        };
+        if remote_abs.is_empty() {
+            return false;
+        }
+        let abs_path = Path::new(&remote_abs);
+        let live = fs::metadata(abs_path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false);
+        if !live {
+            return false;
+        }
+        let home_ctl_dir = self.home_dir.join(".local/state/kitty-mux/ctl");
+        let _ = fs::create_dir_all(&home_ctl_dir);
+        let _ = fs::set_permissions(&home_ctl_dir, fs::Permissions::from_mode(0o700));
+        let mut links = Vec::new();
+        let mut link_in_dir = |dir: &Path| {
+            let _ = fs::create_dir_all(dir);
+            let dst = dir.join("kmux-ctl.sock");
+            let tmp = dir.join(format!("kmux-ctl.sock.{}.tmp", process::id()));
+            let _ = fs::remove_file(&tmp);
+            if std::os::unix::fs::symlink(abs_path, &tmp).is_ok() {
+                if fs::rename(&tmp, &dst).is_ok() {
+                    links.push(dst);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        };
+        if !remote_dir.is_empty() && Path::new(&remote_dir) != home_ctl_dir {
+            link_in_dir(Path::new(&remote_dir));
+        }
+        link_in_dir(&home_ctl_dir);
+        if !self.xdg_runtime.is_empty() {
+            let run_p = Path::new(&self.xdg_runtime);
+            if run_p.is_dir() {
+                link_in_dir(run_p);
+            }
+        }
+        if let Ok(mut g) = self.ctl.lock() {
+            g.links = links;
+        }
+        true
     }
 
     fn cleanup_ctl_links(&self) {
@@ -715,11 +775,60 @@ impl Relay {
                             server_pid: process::id(),
                             zmx_bin,
                             ctl_sock_linked: linked,
+                            caps: vec![
+                                "rpc".to_string(),
+                                "exec".to_string(),
+                                "metrics".to_string(),
+                                "session_cwds".to_string(),
+                                "zmx".to_string(),
+                                "pane_vars".to_string(),
+                            ],
                         },
                     ) {
                         self.pw.enqueue_control(ack);
                     }
                 }
+                MSG_RPC_REQ => match serde_json::from_slice::<RpcReq>(&f.payload) {
+                    Ok(req) => {
+                        let relay_c = Arc::clone(&self);
+                        tokio::spawn(async move {
+                            let _permit = match relay_c.rpc_sem.clone().acquire_owned().await {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            };
+                            let req_id = req.id;
+                            let resp = rpc::dispatch_rpc(Arc::clone(&relay_c), req).await;
+                            let frame = Frame::json(0, MSG_RPC_RESP, &resp).unwrap_or_else(|e| {
+                                Frame::json(
+                                    0,
+                                    MSG_RPC_RESP,
+                                    &RpcResp {
+                                        id: req_id,
+                                        ok: false,
+                                        result: None,
+                                        error: format!("rpc response too large: {e}"),
+                                    },
+                                )
+                                .unwrap_or_else(|_| Frame::new(0, MSG_RPC_RESP, Vec::new()))
+                            });
+                            relay_c.pw.enqueue_rpc(frame);
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(fr) = Frame::json(
+                            0,
+                            MSG_RPC_RESP,
+                            &RpcResp {
+                                id: 0,
+                                ok: false,
+                                result: None,
+                                error: format!("invalid rpc request: {e}"),
+                            },
+                        ) {
+                            self.pw.enqueue_rpc(fr);
+                        }
+                    }
+                },
                 MSG_PING => {
                     self.pw.enqueue_control(Frame::new(0, MSG_PONG, f.payload));
                 }

@@ -733,21 +733,13 @@ def _kill_standalone_zmx_session(host: str, session: str) -> tuple[bool, str]:
         f'rm -f "$HOME/.local/state/kitty-mux/pane-vars/{session}.json" 2>/dev/null || true'
     )
     try:
-        argv = ssh_util.ssh_argv(
+        res = ssh_util.run_remote_cmd(
             host,
             remote_cmd,
-            stdin_null=True,
-            disable_tty=True,
+            mux_only=False,
             batch_mode=True,
             connect_timeout=4,
-        )
-        res = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             timeout=5.0,
-            check=False,
         )
     except Exception as exc:
         return (False, str(exc))

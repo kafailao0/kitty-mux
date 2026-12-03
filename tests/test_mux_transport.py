@@ -21,16 +21,25 @@ if _TESTS_DIR not in sys.path:
 import _bootstrap  # noqa: F401,E402
 
 from kitty_mux import config as mux_config
+from kitty_mux import kmux_tree
 from kitty_mux import manifest
+from kitty_mux import mux as shpool_mux
 from kitty_mux import mux_bridge
 from kitty_mux import mux_proto
 from kitty_mux import remote_context
+from kitty_mux import ssh_util
+from kitty_mux import state as shpool_state
 from kitty_mux import telemetry
 
 try:
     from kitty_mux import actions_admin as _actions_admin
 except ImportError:
     _actions_admin = None
+
+try:
+    from kitty_mux import actions_nav as _actions_nav
+except ImportError:
+    _actions_nav = None
 
 # Tiny mock stdio relay script speaking the exact 10-byte kmux-proto binary framing.
 _MOCK_RELAY_SCRIPT = r"""
@@ -70,9 +79,15 @@ while True:
     if payload is None:
         break
     if mt == 0x01:  # HELLO
-        write_f(0, 0x02, json.dumps({
-            'version': 1, 'server_pid': os.getpid(), 'zmx_bin': '/usr/bin/zmx', 'ctl_sock_linked': '',
-        }).encode())
+        ack = {
+            'version': 1,
+            'server_pid': os.getpid(),
+            'zmx_bin': '/usr/bin/zmx',
+            'ctl_sock_linked': '',
+        }
+        if MODE != 'no_rpc':
+            ack['caps'] = ['rpc', 'exec', 'metrics', 'session_cwds', 'zmx', 'pane_vars']
+        write_f(0, 0x02, json.dumps(ack).encode())
     elif mt == 0x03:  # PING
         if MODE != 'hang_ping':
             write_f(0, 0x04, payload)
@@ -80,6 +95,55 @@ while True:
         pass
     elif mt == 0x0A:  # SHUTDOWN
         break
+    elif mt == 0x0B:  # RPC_REQ
+        req = json.loads(payload.decode())
+        rid = req.get('id', 0)
+        method = req.get('method', '')
+        params = req.get('params') or {}
+        if method == 'exec':
+            argv = params.get('argv')
+            cmd = params.get('cmd', '')
+            sin = params.get('stdin', '')
+            if argv and len(argv) >= 4 and argv[0] == 'python3' and argv[3] == 'list':
+                res = {
+                    'exit_code': 0,
+                    'stdout': json.dumps({'ok': True, 'workspaces': [{'id': 'w1', 'name': 'demo'}], 'os_id': 'linux'}) + '\n',
+                    'stderr': '',
+                    'timed_out': False,
+                }
+            else:
+                res = {
+                    'exit_code': 0,
+                    'stdout': f'RPC_EXEC:{cmd or argv}|STDIN:{sin}',
+                    'stderr': '',
+                    'timed_out': False,
+                }
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': res}).encode())
+        elif method == 'metrics':
+            raw_lines = '\n'.join([
+                'STAT 1000 400',
+                'LOAD 0.50',
+                'NCPU 4',
+                'MEM 42',
+                'DISK 33',
+                'OS debian',
+                'SESS_CWD 1234 kmux_w1_p1 /home/user/proj',
+                'SESS_IDLE kmux_w1_p1',
+                'WS_OWNERS {"w1":{"owner_client_id":"c1","owner_host":"mac","name":"demo","generation":2}}',
+                'CTL_SOCK 1',
+            ])
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': {'raw_lines': raw_lines, 'ctl_sock_ok': True}}).encode())
+        elif method == 'session_cwds':
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': {'cwds': {'kmux_w1_p1': '/home/user/proj'}}}).encode())
+        elif method == 'zmx_list':
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': {'exit_code': 0, 'stdout': 'name=kmux_w1_p1\tpid=1234\tclients=1\n'}}).encode())
+        elif method == 'zmx_kill':
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': {'exit_code': 0, 'stdout': '', 'stderr': ''}}).encode())
+        elif method == 'persist_pane_vars':
+            batch = params.get('batch') or {}
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': True, 'result': {'updated': len(batch)}}).encode())
+        else:
+            write_f(0, 0x0C, json.dumps({'id': rid, 'ok': False, 'error': f'unknown:{method}'}).encode())
     elif mt == 0x10:  # ATTACH
         req = json.loads(payload.decode())
         sess = req.get('session') or 'auto1'
@@ -493,6 +557,163 @@ class TestMuxTransportWiring(unittest.TestCase):
                 if proc is not None and proc.poll() is None:
                     proc.terminate()
                     proc.wait(timeout=2.0)
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_priority_queue_places_rpc_between_focused_and_background(self) -> None:
+        q = mux_bridge.TunnelPriorityQueue()
+        q.set_focus(2)
+        q.put_stream(1, b'bg1')
+        q.put_rpc(b'rpc1')
+        q.put_stream(2, b'foc1')
+        q.put_control(b'ctl1')
+        got = [q._pop_nowait() for _ in range(4)]
+        self.assertEqual(got, [b'ctl1', b'foc1', b'rpc1', b'bg1'])
+
+    def test_control_plane_rpc_routing_and_passive_fallback(self) -> None:
+        """Milestone 2: control-plane ops ride active mux tunnel with zero SSH spawns and stay passive when offline."""
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'rpc.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'echo'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(sock_path))
+
+            c1 = None
+            try:
+                with mock.patch.dict(os.environ, {'KMUX_BRIDGE_SOCK': sock_path}):
+                    mux_bridge.invalidate_tunnel_status_cache()
+
+                    # 1. Strictly passive before any pane attaches: must NOT spawn a tunnel
+                    ok0, _res0, err0 = mux_bridge.rpc_call('devbox', 'metrics', {}, sock_path=sock_path)
+                    self.assertFalse(ok0)
+                    self.assertEqual(err0, 'tunnel_not_connected')
+                    st0 = mux_bridge.query_bridge_status(sock_path)
+                    self.assertEqual(st0['tunnels'], [])
+
+                    # 2. Attach one pane so the 'devbox' tunnel connects
+                    c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    c1.connect(sock_path)
+                    c1.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                        'host': 'devbox', 'session': 'kmux_w1_p1', 'cols': 80, 'rows': 24,
+                    }))
+                    b1 = bytearray()
+                    _recv_until(c1, b1, lambda fs: any(f[1] == mux_proto.MSG_ATTACH_OK for f in fs))
+                    mux_bridge.invalidate_tunnel_status_cache()
+
+                    # 3. All control-plane helpers must succeed with ZERO subprocess.run (SSH) spawns!
+                    with mock.patch.object(subprocess, 'run', side_effect=AssertionError('SSH subprocess should not be spawned!')):
+                        self.assertTrue(ssh_util.is_host_connected('devbox'))
+
+                        r_exec = ssh_util.run_remote_cmd('devbox', 'echo hi', input_text='IN')
+                        self.assertTrue(r_exec.ok)
+                        self.assertEqual(r_exec.transport, 'mux')
+                        self.assertEqual(r_exec.stdout, 'RPC_EXEC:echo hi|STDIN:IN')
+
+                        metrics = telemetry._fetch_host_metrics('devbox')
+                        self.assertIsNotNone(metrics)
+                        assert metrics is not None
+                        self.assertEqual(metrics['ram_pct'], 42)
+                        self.assertEqual(metrics['disk_pct'], 33)
+                        self.assertEqual(metrics['os_id'], 'debian')
+                        self.assertEqual(metrics['session_cwds'], {'kmux_w1_p1': '/home/user/proj'})
+                        self.assertTrue(metrics['ctl_sock_ok'])
+
+                        cwds = kmux_tree.probe_remote_session_cwds_passive('devbox')
+                        self.assertEqual(cwds, {'kmux_w1_p1': '/home/user/proj'})
+
+                        zlist = shpool_state.list_remote_sessions('devbox')
+                        self.assertEqual(zlist, [('kmux_w1_p1', 'attached')])
+
+                        kill_ok, kill_err = shpool_state.kill_remote_sessions('devbox', ['kmux_w1_p1'])
+                        self.assertTrue(kill_ok, kill_err)
+
+                        ws_ok, ws_data, ws_err = shpool_mux._run_remote_mux('devbox', ['list'])
+                        self.assertTrue(ws_ok, ws_err)
+                        self.assertEqual(ws_data['workspaces'][0]['id'], 'w1')
+
+                        self.assertTrue(telemetry.persist_pane_vars('devbox', 'kmux_w1_p1', {'pin_icon': 'X'}, background=False))
+                        if _actions_nav is not None:
+                            _actions_nav._write_remote_pane_vars_batch('devbox', {'kmux_w1_p1': {'pin_badge': '2'}})
+
+                    st1 = mux_bridge.query_bridge_status(sock_path)
+                    self.assertIsNotNone(st1)
+                    assert st1 is not None
+                    self.assertGreaterEqual(st1['tunnels'][0]['rpc_count'], 7)
+                    self.assertIn('rpc', st1['tunnels'][0]['caps'])
+            finally:
+                if c1 is not None:
+                    c1.close()
+                mux_bridge.invalidate_tunnel_status_cache()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_rpc_unsupported_relay_falls_back_to_ssh(self) -> None:
+        """Older kmux-relay without 'rpc' cap returns rpc_unsupported and run_remote_cmd falls back cleanly."""
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'norpc.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'no_rpc'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            c1 = None
+            try:
+                with mock.patch.dict(os.environ, {'KMUX_BRIDGE_SOCK': sock_path}):
+                    mux_bridge.invalidate_tunnel_status_cache()
+                    c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    c1.connect(sock_path)
+                    c1.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                        'host': 'devbox', 'session': 'kmux_w1_p1', 'cols': 80, 'rows': 24,
+                    }))
+                    b1 = bytearray()
+                    _recv_until(c1, b1, lambda fs: any(f[1] == mux_proto.MSG_ATTACH_OK for f in fs))
+                    mux_bridge.invalidate_tunnel_status_cache()
+
+                    self.assertTrue(mux_bridge.is_host_tunnel_connected('devbox'))
+                    self.assertFalse(mux_bridge.has_host_rpc_tunnel('devbox'))
+                    ok, _res, err = mux_bridge.rpc_call('devbox', 'exec', {'cmd': 'echo hi'})
+                    self.assertFalse(ok)
+                    self.assertEqual(err, 'rpc_unsupported')
+
+                    fake_ssh_res = mock.Mock(returncode=0, stdout='FROM_SSH', stderr='')
+                    with mock.patch.object(ssh_util, 'is_control_master_alive', return_value=True), \
+                         mock.patch.object(subprocess, 'run', return_value=fake_ssh_res) as m_run:
+                        r = ssh_util.run_remote_cmd('devbox', 'echo hi')
+                        self.assertTrue(r.ok)
+                        self.assertEqual(r.transport, 'ssh')
+                        self.assertEqual(r.stdout, 'FROM_SSH')
+                        self.assertEqual(m_run.call_count, 1)
+            finally:
+                if c1 is not None:
+                    c1.close()
+                mux_bridge.invalidate_tunnel_status_cache()
                 mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
                 t.join(timeout=3.0)
 

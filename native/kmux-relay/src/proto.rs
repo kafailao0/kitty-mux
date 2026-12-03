@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 pub const PROTO_VERSION: u32 = 1;
 pub const FRAME_HEADER_LEN: usize = 10;
-pub const MAX_PAYLOAD_LEN: usize = 256 * 1024;
+pub const MAX_PAYLOAD_LEN: usize = 1024 * 1024;
 pub const MAX_PTY_CHUNK: usize = 16 * 1024;
 pub const INITIAL_STREAM_WINDOW: i64 = 128 * 1024;
 pub const MAX_STREAM_WINDOW: i64 = 1024 * 1024;
@@ -24,6 +24,8 @@ pub const MSG_PING: u8 = 0x03;
 pub const MSG_PONG: u8 = 0x04;
 pub const MSG_FOCUS_HINT: u8 = 0x07;
 pub const MSG_SHUTDOWN: u8 = 0x0A;
+pub const MSG_RPC_REQ: u8 = 0x0B;
+pub const MSG_RPC_RESP: u8 = 0x0C;
 
 // Per-pane stream (stream_id >= 1)
 pub const MSG_ATTACH: u8 = 0x10;
@@ -176,6 +178,30 @@ pub struct HelloAck {
     pub server_pid: u32,
     pub zmx_bin: String,
     pub ctl_sock_linked: String,
+    #[serde(default)]
+    pub caps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RpcReq {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResp {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -244,15 +270,17 @@ pub struct AttachErr {
     pub retryable: bool,
 }
 
-// --- 3-tier async PriorityWriter ---
+// --- 4-tier async PriorityWriter ---
 // P0: Control frames (HELLO_ACK, PONG, ATTACH_OK/ERR, EXITED)
 // P1: Focused stream PTY_OUT
-// P2: Fair round-robin PTY_OUT across non-focused streams
+// P2a: Control-plane RPC responses (MSG_RPC_RESP — never starved by background floods)
+// P2b: Fair round-robin PTY_OUT across non-focused streams
 
 struct PwInner {
     closed: bool,
     focused_id: u32,
     p0: VecDeque<Frame>,
+    p_rpc: VecDeque<Frame>,
     streams: HashMap<u32, VecDeque<Frame>>,
     rr: VecDeque<u32>,
 }
@@ -269,6 +297,7 @@ impl PriorityWriter {
                 closed: false,
                 focused_id: 0,
                 p0: VecDeque::new(),
+                p_rpc: VecDeque::new(),
                 streams: HashMap::new(),
                 rr: VecDeque::new(),
             }),
@@ -286,6 +315,15 @@ impl PriorityWriter {
         if let Ok(mut g) = self.inner.lock() {
             if !g.closed {
                 g.p0.push_back(f);
+                self.notify.notify_one();
+            }
+        }
+    }
+
+    pub fn enqueue_rpc(&self, f: Frame) {
+        if let Ok(mut g) = self.inner.lock() {
+            if !g.closed {
+                g.p_rpc.push_back(f);
                 self.notify.notify_one();
             }
         }
@@ -322,7 +360,7 @@ impl PriorityWriter {
 
     pub fn has_pending(&self) -> bool {
         if let Ok(g) = self.inner.lock() {
-            !g.p0.is_empty() || !g.streams.is_empty()
+            !g.p0.is_empty() || !g.p_rpc.is_empty() || !g.streams.is_empty()
         } else {
             false
         }
@@ -346,7 +384,11 @@ impl PriorityWriter {
                 }
             }
         }
-        // P2: fair round-robin across remaining streams
+        // P2a: control-plane RPC responses (below interactive focus, above background floods)
+        if let Some(f) = g.p_rpc.pop_front() {
+            return Some(Some(f));
+        }
+        // P2b: fair round-robin across remaining streams
         while let Some(sid) = g.rr.pop_front() {
             if let Some(q) = g.streams.get_mut(&sid) {
                 if let Some(f) = q.pop_front() {

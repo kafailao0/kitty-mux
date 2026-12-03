@@ -4,7 +4,7 @@ Wire format (10-byte big-endian fixed header):
     [stream_id: u32][msg_type: u8][flags: u8][payload_len: u32][payload: payload_len bytes]
 
 - ``stream_id == 0``: Control plane (HELLO, PING/PONG, TUNNEL_STATE, RETRY_NOW, FOCUS_HINT,
-  STATUS_REQ/RESP, SHUTDOWN).
+  STATUS_REQ/RESP, SHUTDOWN, RPC_REQ/RESP).
 - ``stream_id >= 1``: Per-pane bidirectional stream (ATTACH, ATTACH_OK/ERR, PTY_IN, PTY_OUT,
   RESIZE, WINDOW_UPDATE, DETACH, EXITED).
 
@@ -24,7 +24,7 @@ PROTO_VERSION = 1
 HEADER_STRUCT = struct.Struct('>IBBI')
 FRAME_HEADER_LEN = HEADER_STRUCT.size  # 10 bytes
 
-MAX_PAYLOAD_LEN = 256 * 1024          # 256 KiB hard frame limit
+MAX_PAYLOAD_LEN = 1024 * 1024         # 1 MiB hard frame limit (fits control-plane RPCs)
 MAX_PTY_CHUNK = 16 * 1024             # 16 KiB per PTY_OUT frame
 INITIAL_STREAM_WINDOW = 128 * 1024    # 128 KiB initial credit window per stream
 WINDOW_UPDATE_THRESHOLD = 64 * 1024   # Send credit grant once 64 KiB consumed
@@ -43,6 +43,8 @@ MSG_FOCUS_HINT = 0x07
 MSG_STATUS_REQ = 0x08
 MSG_STATUS_RESP = 0x09
 MSG_SHUTDOWN = 0x0A
+MSG_RPC_REQ = 0x0B
+MSG_RPC_RESP = 0x0C
 
 # Per-pane stream (stream_id >= 1)
 MSG_ATTACH = 0x10

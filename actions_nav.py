@@ -131,6 +131,16 @@ def _persist_local_pane_vars(session: str, updates: dict[str, str]) -> None:
 def _write_remote_pane_vars_batch(host: str, batch: dict[str, dict[str, str]]) -> None:
     if not batch or not ssh_util.is_valid_host(host) or ssh_util.is_local_host(host):
         return
+    from . import mux_bridge
+    ok_rpc, _res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'persist_pane_vars',
+        {'batch': batch},
+        timeout=3.0,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc or (err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS):
+        return
     remote_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{_REMOTE_PERSIST_PANE_VARS_B64}\"))'"
     try:
         argv = ssh_util.ssh_argv(

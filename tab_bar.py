@@ -21,6 +21,7 @@ from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb
 from . import config as mux_config
 from . import plugins as mux_plugins
 from . import registry
+from . import ssh_util
 from . import state as mux_state
 from . import tab_bar_helper as ws_tab_helper
 from . import tab_model
@@ -563,6 +564,8 @@ def _plugin_context(
             'as_rgb': as_rgb,
             'ssh_bin': telemetry.SSH_BIN,
             'is_control_master_alive': telemetry.is_control_master_alive,
+            'is_host_connected': ssh_util.is_host_connected,
+            'run_remote_cmd': ssh_util.run_remote_cmd,
         },
     }
 

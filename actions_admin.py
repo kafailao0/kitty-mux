@@ -519,7 +519,9 @@ def handle_popup_shell(args: list[str], target_window_id: int, boss: Any, window
         return
     host = ssh_util.validate_host(ctx['host'])
     clean_cwd = manifest.sanitize_cwd(telemetry.resolve_window_cwd(window, ctx=ctx, host=host))
-    launch_args = ['--type=overlay', common.PYTHON_BIN, common.SHPOOL_SSH_SCRIPT, '--auto']
+    use_mux = (mux_config.resolve_transport(host) == 'mux' and os.path.isfile(manifest.MUX_ATTACH_SCRIPT))
+    attach_script = manifest.MUX_ATTACH_SCRIPT if use_mux else common.SHPOOL_SSH_SCRIPT
+    launch_args = ['--type=overlay', common.PYTHON_BIN, attach_script, '--auto']
     if clean_cwd:
         launch_args.append(f'--dir={clean_cwd}')
     launch_args.extend(['--', host])

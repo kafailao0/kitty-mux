@@ -263,7 +263,7 @@ def _fallback_poll_host_owners(host: str) -> None:
 
     def _worker() -> None:
         try:
-            if not shpool_state.is_control_master_alive(host):
+            if not shpool_state.is_host_connected(host):
                 return
             rows, err = shpool_mux.list_workspaces(host, mux_only=True)
             if err is None and isinstance(rows, list):

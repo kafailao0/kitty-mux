@@ -145,6 +145,39 @@ def _run_remote_mux(
         except Exception as err:
             return (False, {}, f'invalid json: {err}')
 
+    helper_src = _load_remote_helper_src()
+    from . import mux_bridge
+    rpc_params: dict[str, Any] = {
+        'argv': ['python3', '-c', helper_src, *op_args],
+        'timeout_ms': max(500, int(float(timeout) * 1000)),
+    }
+    if inp:
+        rpc_params['stdin'] = inp
+    ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
+        host,
+        'exec',
+        rpc_params,
+        timeout=timeout,
+        require_cached_tunnel=True,
+    )
+    if ok_rpc and isinstance(res_rpc, dict):
+        rc = int(res_rpc.get('exit_code', 1))
+        stdout_s = str(res_rpc.get('stdout') or '')
+        stderr_s = str(res_rpc.get('stderr') or '')
+        if rc != 0:
+            err = (stderr_s or stdout_s or '').strip()
+            return (False, {}, err or f'remote mux exited {rc}')
+        raw = stdout_s.strip()
+        if not raw:
+            return (False, {}, 'empty response from remote')
+        try:
+            data = json.loads(raw.splitlines()[-1])
+            return (bool(data.get('ok', False)), data, str(data.get('error') or ''))
+        except Exception as err:
+            return (False, {}, f'invalid json: {err}')
+    if not ok_rpc and err_rpc and err_rpc not in mux_bridge.RPC_FALLBACK_ERRORS:
+        return (False, {}, err_rpc)
+
     eff_mux_only = batch_mode if mux_only is None else bool(mux_only)
     if allow_wake and not batch_mode and not eff_mux_only:
         maybe_wake_host(host, quiet=True)
@@ -160,7 +193,6 @@ def _run_remote_mux(
             if not cm_ok:
                 return (False, {}, 'control master bootstrap failed')
             use_mux_only = True
-    helper_src = _load_remote_helper_src()
     quoted_args = ' '.join(shlex.quote(a) for a in op_args)
     remote_cmd = f'python3 -c {shlex.quote(helper_src)} {quoted_args}'
     try:
