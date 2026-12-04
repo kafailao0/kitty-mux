@@ -263,34 +263,275 @@ class TestDisconnectedHostsInline(unittest.TestCase):
             self.assertEqual(reset_calls, ['archbox'])
             orig_notify = ctrl.notify
 
-            # Pressing Enter on disconnected host enters workspaces view & caches fetched rows
-            fetched = threading.Event()
+            # Pressing Enter on disconnected host stays in main tree, wakes inline & expands sessions
+            gate = threading.Event()
+            done_conn = threading.Event()
+            remote_rows = [
+                {'id': 'ws9', 'name': 'lab', 'tabs_count': 1, 'panes_count': 1, 'attached_panes': 0},
+                {'id': 'ws10', 'name': 'ops', 'tabs_count': 2, 'panes_count': 2, 'attached_panes': 0},
+            ]
 
-            def _notify_fetch() -> None:
+            def _fake_list_ws(h: str) -> tuple[list[dict[str, Any]], str | None]:
+                gate.wait(timeout=2.0)
+                return (remote_rows, None)
+
+            def _fake_query_tree(**kwargs: Any) -> tuple[list[dict[str, Any]], None, None]:
+                r_cache = kwargs.get('remote_ws_by_host') or {}
+                groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+                if r_cache.get('archbox'):
+                    groups.append({
+                        'host': 'archbox',
+                        'os_icon': '',
+                        'sessions': [
+                            _sample_session(
+                                host='archbox',
+                                ws_id=r['id'],
+                                ws_name=r['name'],
+                                attached_here=False,
+                                detached=True,
+                                os_wid=None,
+                                win_num=0,
+                                in_current_win=False,
+                                is_active=False,
+                            )
+                            for r in r_cache['archbox']
+                        ],
+                    })
+                return (groups, None, None)
+
+            def _notify_conn() -> None:
                 orig_notify()
-                if not st.ws_loading:
-                    fetched.set()
+                if 'archbox' not in st.connecting_hosts:
+                    done_conn.set()
 
-            ctrl.notify = _notify_fetch
-            remote_rows = [{'id': 'ws9', 'name': 'lab', 'tabs_count': 1, 'panes_count': 1, 'attached_panes': 0}]
-            with mock.patch.object(kmux.shpool_mux, 'list_workspaces', return_value=(remote_rows, None)), \
+            ctrl.notify = _notify_conn
+            with mock.patch.object(kmux.shpool_mux, 'list_workspaces', side_effect=_fake_list_ws), \
+                 mock.patch.object(kmux, 'query_host_tree', side_effect=_fake_query_tree), \
                  mock.patch.object(kmux_tree, 'save_remote_ws_cache'):
                 ctrl._handle_tree_event('ENTER')
-                self.assertEqual(st.view, 'workspaces')
-                self.assertEqual(st.host, 'archbox')
-                self.assertTrue(fetched.wait(timeout=2.0))
-            self.assertEqual(st.workspaces, remote_rows)
+                # Must stay on main tree (no workspaces submenu) with inline 'connecting…' badge
+                self.assertEqual(st.view, 'tree')
+                self.assertIn('archbox', st.connecting_hosts)
+                frame_conn = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+                self.assertIn('connecting…', frame_conn)
+                # Non-blocking: second Enter while connecting shows toast instead of spawning duplicate
+                ctrl._handle_tree_event('ENTER')
+                self.assertIn('Already connecting', st.toast)
+                gate.set()
+                self.assertTrue(done_conn.wait(timeout=2.0))
+
+            self.assertEqual(st.view, 'tree')
+            self.assertNotIn('archbox', st.connecting_hosts)
             self.assertEqual(st.remote_ws_cache.get('archbox'), remote_rows)
             self.assertIn('archbox', st.remote_fetched_at)
+            after_items = st.filtered_tree()
+            # Cursor automatically moved from archbox host_header to its first expanded session ('lab')
+            self.assertEqual(after_items[st.tree_idx]['kind'], 'session')
+            self.assertEqual(after_items[st.tree_idx]['host'], 'archbox')
+            self.assertEqual(after_items[st.tree_idx]['ws_name'], 'lab')
             ctrl.notify = orig_notify
+        finally:
+            ctrl.wake.close()
 
-            # Pressing Esc from workspaces returns directly to tree view (NOT 'hosts' submenu!)
-            with mock.patch.object(ctrl, 'refresh_tree') as m_ref, \
-                 mock.patch.object(ctrl, 'start_remote_tree_sync') as m_sync:
-                ctrl._handle_workspaces_event('ESC')
-            self.assertEqual(st.view, 'tree')
-            m_ref.assert_called_once_with(select_active=False)
-            m_sync.assert_called_once()
+    def test_inline_connect_preserves_cursor_when_user_navigates_away_and_handles_empty_error_and_custom_host(self) -> None:
+        hosts = [
+            kmux_tree.HostEntry(alias='devbox'),
+            kmux_tree.HostEntry(alias='archbox', user='alice'),
+        ]
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=hosts):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+        try:
+            # 1. Navigate away while archbox connects -> cursor stays on devbox session, toast announces connection
+            gate = threading.Event()
+            done_c = threading.Event()
+            orig_notify = ctrl.notify
+
+            def _notify_c() -> None:
+                orig_notify()
+                if 'archbox' not in st.connecting_hosts:
+                    done_c.set()
+
+            ctrl.notify = _notify_c
+            remote_rows = [{'id': 'ws1', 'name': 'work', 'tabs_count': 1, 'panes_count': 1, 'attached_panes': 0}]
+
+            def _fake_q(**kwargs: Any) -> tuple[list[dict[str, Any]], None, None]:
+                r_cache = kwargs.get('remote_ws_by_host') or {}
+                groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+                if r_cache.get('archbox'):
+                    groups.append({
+                        'host': 'archbox',
+                        'os_icon': '',
+                        'sessions': [
+                            _sample_session(
+                                host='archbox', ws_id='ws1', ws_name='work',
+                                attached_here=False, detached=True, os_wid=None, win_num=0,
+                                in_current_win=False, is_active=False,
+                            )
+                        ],
+                    })
+                return (groups, None, None)
+
+            items = st.filtered_tree()
+            st.tree_idx = next(i for i, it in enumerate(items) if it.get('host') == 'archbox')
+            with mock.patch.object(kmux.shpool_mux, 'list_workspaces', side_effect=lambda _h: (gate.wait(2.0), (remote_rows, None))[1]), \
+                 mock.patch.object(kmux, 'query_host_tree', side_effect=_fake_q), \
+                 mock.patch.object(kmux_tree, 'save_remote_ws_cache'):
+                ctrl._handle_tree_event('ENTER')
+                # Move cursor up to devbox session while archbox is still waking
+                st.tree_idx = 1
+                self.assertEqual(st.filtered_tree()[st.tree_idx]['host'], 'devbox')
+                gate.set()
+                self.assertTrue(done_c.wait(timeout=2.0))
+            self.assertEqual(st.filtered_tree()[st.tree_idx]['host'], 'devbox')
+            self.assertIn('Connected to archbox', st.toast)
+
+            # 2. Error connecting keeps host disconnected and sets error toast
+            done_err = threading.Event()
+            ctrl.notify = lambda: (orig_notify(), done_err.set() if 'custombox' not in st.connecting_hosts else None)
+            st.group_by = 'window'
+            st.mode = 'prompt_host'
+            st.input_buf = 'custombox'
+            with mock.patch.object(kmux.shpool_mux, 'list_workspaces', return_value=([], 'ssh timeout')):
+                ctrl._handle_prompt_event('ENTER')
+                self.assertEqual(st.view, 'tree')
+                self.assertEqual(st.group_by, 'host')
+                self.assertIn('custombox', st.custom_hosts)
+                self.assertTrue(done_err.wait(timeout=2.0))
+            self.assertEqual(st.toast_kind, 'err')
+            self.assertIn('ssh timeout', st.toast)
+
+            # 3. Connected 0-workspace host + Enter opens prompt_new
+            st.remote_fetched_at['custombox'] = time.time()
+            st.remote_ws_cache['custombox'] = []
+            items3 = st.filtered_tree()
+            st.tree_idx = next(i for i, it in enumerate(items3) if it.get('kind') == 'host_header' and it.get('host') == 'custombox')
+            ctrl._handle_tree_event('ENTER')
+            self.assertEqual(st.mode, 'prompt_new')
+            self.assertEqual(st.host, 'custombox')
+            ctrl.notify = orig_notify
+        finally:
+            ctrl.wake.close()
+
+    def test_attach_and_move_unified_window_picker(self) -> None:
+        hosts = [kmux_tree.HostEntry(alias='devbox'), kmux_tree.HostEntry(alias='archbox')]
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=hosts):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        w1_sess = _sample_session(host='devbox', ws_id='ws1', ws_name='main', os_wid=10, win_num=1, in_current_win=False, is_active=True)
+        w2_sess = _sample_session(host='devbox', ws_id='ws2', ws_name='docs', os_wid=20, win_num=2, in_current_win=True, is_active=True)
+        det_tab = {
+            'kind': 'tab',
+            'parent_key': 'avail:archbox:ws9',
+            'attached_here': False,
+            'is_shpool': True,
+            'os_wid': None,
+            'host': 'archbox',
+            'ws_id': 'ws9',
+            'ws_name': 'lab',
+            'session_name': 'archbox-ws9',
+            'tab_id': None,
+            'tab_idx': 2,
+            'title': 'editor',
+            'raw_title': 'editor',
+            'cwd': '~/lab',
+            'panes_count': 1,
+            'is_active': False,
+        }
+        det_sess = _sample_session(
+            host='archbox', ws_id='ws9', ws_name='lab',
+            attached_here=False, detached=True, os_wid=None, win_num=0,
+            in_current_win=False, is_active=False, tabs=[det_tab],
+        )
+        det_sess['session_key'] = 'avail:archbox:ws9'
+        st.host_groups = [
+            {'host': 'devbox', 'os_icon': '', 'sessions': [w1_sess, w2_sess]},
+            {'host': 'archbox', 'os_icon': '', 'sessions': [det_sess]},
+        ]
+        try:
+            # 1. Detached session + Enter opens Attach picker with current window (W2, os_wid=20) pre-selected
+            items = st.filtered_tree()
+            det_idx = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and it.get('ws_id') == 'ws9')
+            st.tree_idx = det_idx
+            with mock.patch.object(ctrl, '_read_current_os_wid', return_value=20):
+                ctrl._handle_tree_event('ENTER')
+            self.assertEqual(st.mode, 'move_win')
+            self.assertEqual(st.move_win_action, 'attach')
+            self.assertEqual(st.move_win_idx, 1)  # Window 2 (current)
+            frame_pick = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+            self.assertIn('Attach lab to:', frame_pick)
+            self.assertIn('[1]', frame_pick)
+            self.assertIn('[2]', frame_pick)
+            self.assertIn('[n] new', frame_pick)
+
+            # Pressing Enter confirms highlighted current window (os_wid=20) with force_move=False
+            open_calls: list[tuple[Any, ...]] = []
+            done_ev = threading.Event()
+
+            def _fake_open(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+                open_calls.append((args, kwargs))
+                done_ev.set()
+                return (True, '')
+
+            with mock.patch.object(kmux, 'open_workspace_in_kitty', side_effect=_fake_open):
+                ctrl._handle_modal_event('ENTER')
+                self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertEqual(open_calls[-1][0], ('archbox', 'ws9'))
+            self.assertEqual(open_calls[-1][1]['target_os_wid'], '20')
+            self.assertFalse(open_calls[-1][1]['force_move'])
+            self.assertIsNone(open_calls[-1][1]['focus_tab_idx'])
+
+            # 2. Arrow right from W2 (idx 1) moves to [n] new (idx 2); Enter attaches in new window
+            st.busy_msg = ''
+            st.should_exit = False
+            done_ev.clear()
+            with mock.patch.object(ctrl, '_read_current_os_wid', return_value=20):
+                ctrl._handle_tree_event('ENTER')
+            ctrl._handle_modal_event('RIGHT')
+            self.assertEqual(st.move_win_idx, 2)  # [n] new
+            with mock.patch.object(kmux, 'open_workspace_in_kitty', side_effect=_fake_open):
+                ctrl._handle_modal_event('ENTER')
+                self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertEqual(open_calls[-1][1]['target_os_wid'], 'new')
+            self.assertFalse(open_calls[-1][1]['force_move'])
+
+            # 3. Detached tab + Enter opens Attach picker and passes focus_tab_idx=2 to chosen window (key '1')
+            st.busy_msg = ''
+            st.should_exit = False
+            done_ev.clear()
+            st.expanded_sessions.add('avail:archbox:ws9')
+            items_exp = st.filtered_tree()
+            st.tree_idx = next(i for i, it in enumerate(items_exp) if it.get('kind') == 'tab' and it.get('ws_id') == 'ws9')
+            with mock.patch.object(ctrl, '_read_current_os_wid', return_value=20):
+                ctrl._handle_tree_event('ENTER')
+            self.assertEqual(st.mode, 'move_win')
+            self.assertEqual(st.target_tab_idx, 2)
+            with mock.patch.object(kmux, 'open_workspace_in_kitty', side_effect=_fake_open):
+                ctrl._handle_modal_event('CHAR:1')
+                self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertEqual(open_calls[-1][1]['target_os_wid'], '10')
+            self.assertEqual(open_calls[-1][1]['focus_tab_idx'], 2)
+            self.assertFalse(open_calls[-1][1]['force_move'])
+
+            # 4. Attached session + 'm' opens Move picker pre-selecting first OTHER window (W1 for W2 session)
+            st.busy_msg = ''
+            st.should_exit = False
+            done_ev.clear()
+            st.tree_idx = next(i for i, it in enumerate(items_exp) if it.get('kind') == 'session' and it.get('ws_id') == 'ws2')
+            with mock.patch.object(ctrl, '_read_current_os_wid', return_value=20):
+                ctrl._handle_tree_event('CHAR:m')
+            self.assertEqual(st.mode, 'move_win')
+            self.assertEqual(st.move_win_action, 'move')
+            self.assertEqual(st.move_win_idx, 0)  # Window 1 (other than source Window 2)
+            frame_mv = _strip_ansi(kmux_render.render_tui(st, 80, 24))
+            self.assertIn('Move session to:', frame_mv)
+            with mock.patch.object(kmux, 'open_workspace_in_kitty', side_effect=_fake_open):
+                ctrl._handle_modal_event('ENTER')
+                self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertEqual(open_calls[-1][1]['target_os_wid'], '10')
+            self.assertTrue(open_calls[-1][1]['force_move'])
+            self.assertEqual(open_calls[-1][1]['src_os_wid'], 20)
         finally:
             ctrl.wake.close()
 

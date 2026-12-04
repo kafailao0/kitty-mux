@@ -1207,6 +1207,118 @@ class _TuiController:
             self.st.toast = ''
         self.start_fetch(host)
 
+    def start_host_connect_inline(self, host: str, *, add_custom: bool = False) -> None:
+        """Wake/connect `host` in the background and expand its sessions inline in the main tree."""
+        target_host = (host or '').strip()
+        if not target_host:
+            return
+        switched_group = False
+        with self.st.lock:
+            if add_custom:
+                known = {(e.alias or '').strip() for e in self.st.hosts}
+                if target_host not in known and target_host not in self.st.custom_hosts:
+                    self.st.custom_hosts.append(target_host)
+                if self.st.group_by != 'host':
+                    self.st.group_by = 'host'
+                    switched_group = True
+            already = target_host in self.st.connecting_hosts
+            if already:
+                self.st.set_toast(f'Already connecting to {_display_host(target_host)}…', 'info')
+            else:
+                self.st.connecting_hosts.add(target_host)
+                self.st.toast = ''
+            if add_custom:
+                flat_now = self.st.filtered_tree()
+                self.st.tree_idx = kmux_tree.restore_selection_idx(
+                    flat_now, ('host_header', target_host), self.st.tree_idx
+                )
+        if switched_group:
+            self._persist_ui_state()
+        self.notify()
+        if already:
+            return
+
+        def worker() -> None:
+            try:
+                rows, err = shpool_mux.list_workspaces(target_host)
+            except Exception as exc:
+                rows, err = ([], str(exc))
+
+            now = time.time()
+            cache_to_save = None
+            still_on_host = False
+            with self.st.lock:
+                self.st.connecting_hosts.discard(target_host)
+                if err is not None:
+                    first_line = str(err).strip().splitlines()[0] if str(err).strip() else 'connection failed'
+                    self.st.set_toast(f'{_display_host(target_host)}: {first_line}', 'err')
+                else:
+                    cur_flat = self.st.filtered_tree()
+                    cur_it = (
+                        cur_flat[self.st.tree_idx]
+                        if (cur_flat and 0 <= self.st.tree_idx < len(cur_flat))
+                        else None
+                    )
+                    still_on_host = bool(
+                        cur_it and cur_it.get('kind') == 'host_header' and cur_it.get('host') == target_host
+                    )
+                    if not shpool_mux.is_local_host(target_host):
+                        self.st.remote_ws_cache[target_host] = list(rows)
+                        self.st.remote_fetched_at[target_host] = now
+                        cache_to_save = (
+                            {h: list(r) for h, r in self.st.remote_ws_cache.items()},
+                            dict(self.st.remote_os_cache),
+                            dict(self.st.remote_fetched_at),
+                            {h: dict(m) for h, m in self.st.session_cwds_cache.items()},
+                            dict(self.st.session_cwds_fetched_at),
+                        )
+
+            if err is not None:
+                self.notify()
+                return
+
+            if cache_to_save is not None:
+                kmux_tree.save_remote_ws_cache(
+                    cache_to_save[0],
+                    cache_to_save[1],
+                    cache_to_save[2],
+                    session_cwds_by_host=cache_to_save[3],
+                    cwds_fetched_at_by_host=cache_to_save[4],
+                )
+            self.refresh_tree(select_active=False)
+            with self.st.lock:
+                new_flat = self.st.filtered_tree()
+                first_sess_idx = next(
+                    (
+                        i
+                        for i, it in enumerate(new_flat)
+                        if it.get('kind') == 'session' and it.get('host') == target_host
+                    ),
+                    None,
+                )
+                disp = _display_host(target_host)
+                if first_sess_idx is not None:
+                    if still_on_host and self.st.view == 'tree' and self.st.mode == 'normal':
+                        self.st.tree_idx = first_sess_idx
+                    else:
+                        cnt = len(rows)
+                        self.st.set_toast(
+                            f"Connected to {disp} ({cnt} workspace{'s' if cnt != 1 else ''})",
+                            'ok',
+                        )
+                else:
+                    if still_on_host and self.st.view == 'tree' and self.st.mode == 'normal':
+                        self.st.tree_idx = kmux_tree.restore_selection_idx(
+                            new_flat, ('host_header', target_host), self.st.tree_idx
+                        )
+                    self.st.set_toast(
+                        f'{disp} connected (no workspaces — press Enter or n to create)',
+                        'info',
+                    )
+            self.notify()
+
+        threading.Thread(target=worker, name=f'kmux-connect-{target_host}', daemon=True).start()
+
     def dismiss_popup(self, opened: bool = False) -> bool:
         """Hide persistent popup and return True if staying resident, False to exit."""
         with self.st.lock:
@@ -1337,7 +1449,10 @@ class _TuiController:
             st.input_buf = ''
             if mode == 'prompt_host':
                 if val:
-                    self.enter_host(val)
+                    if st.view == 'tree':
+                        self.start_host_connect_inline(val, add_custom=True)
+                    else:
+                        self.enter_host(val)
             elif mode == 'prompt_new':
                 host = st.host
                 wname = val or 'main'
@@ -1436,36 +1551,59 @@ class _TuiController:
                 )
             return True
         if st.mode == 'move_win':
+            targets = st.move_targets[:9]
+            total_opts = len(targets) + 1  # last slot is [n] new window
+            chosen_new = False
+            chosen_win: dict[str, Any] | None = None
             if ev == 'ESC':
                 st.mode = 'normal'
+            elif ev in ('LEFT', 'CHAR:h', 'UP', 'CHAR:k', 'SHIFT_TAB'):
+                st.move_win_idx = (st.move_win_idx - 1) % total_opts
+            elif ev in ('RIGHT', 'CHAR:l', 'DOWN', 'CHAR:j', 'TAB', 'CHAR:m'):
+                st.move_win_idx = (st.move_win_idx + 1) % total_opts
+            elif ev == 'ENTER':
+                if st.move_win_idx >= len(targets):
+                    chosen_new = True
+                else:
+                    chosen_win = targets[st.move_win_idx]
             elif ev in ('CHAR:n', 'CHAR:N'):
-                host, wid, wname = st.target_host, st.target_ws_id, st.target_ws_name
-                f_idx, src_ow, sname = st.target_tab_idx, st.target_src_os_wid, st.target_session_name
-                st.mode = 'normal'
-                if host and wid:
-                    self.start_action(
-                        f'Moving {host}:{wname} to new window…',
-                        lambda h=host, w=wid, fi=f_idx, sow=src_ow, sn=sname: open_workspace_in_kitty(
-                            h, w, target_os_wid='new', focus_tab_idx=fi, force_move=True,
-                            src_os_wid=sow, session_name=sn,
-                        ),
-                        exit_on_ok=True,
-                    )
+                chosen_new = True
             elif ev.startswith('CHAR:') and ev[5:] in '123456789':
                 want_num = int(ev[5:])
-                match_w = next((w for w in st.move_targets if w['win_num'] == want_num), None)
-                st.mode = 'normal'
+                match_w = next((w for w in targets if w['win_num'] == want_num), None)
                 if match_w is None:
+                    st.mode = 'normal'
                     st.set_toast(f'Window {want_num} not found', 'info')
                 else:
-                    host, wid, wname = st.target_host, st.target_ws_id, st.target_ws_name
-                    f_idx, src_ow, sname = st.target_tab_idx, st.target_src_os_wid, st.target_session_name
-                    dest_wid = str(match_w['os_wid'])
-                    if host and wid:
+                    chosen_win = match_w
+
+            if chosen_new or chosen_win is not None:
+                host, wid, wname = st.target_host, st.target_ws_id, st.target_ws_name
+                f_idx, src_ow, sname = st.target_tab_idx, st.target_src_os_wid, st.target_session_name
+                is_move = (
+                    st.move_win_action == 'move'
+                    and src_ow is not None
+                    and bool(sname)
+                )
+                verb = 'Moving' if is_move else 'Attaching'
+                st.mode = 'normal'
+                if host and wid:
+                    if chosen_new:
                         self.start_action(
-                            f'Moving {host}:{wname} to Window {want_num}…',
-                            lambda h=host, w=wid, tw=dest_wid, fi=f_idx, sow=src_ow, sn=sname: open_workspace_in_kitty(
-                                h, w, target_os_wid=tw, focus_tab_idx=fi, force_move=True,
+                            f'{verb} {host}:{wname} to new window…',
+                            lambda h=host, w=wid, fi=f_idx, fm=is_move, sow=src_ow, sn=sname: open_workspace_in_kitty(
+                                h, w, target_os_wid='new', focus_tab_idx=fi, force_move=fm,
+                                src_os_wid=sow, session_name=sn,
+                            ),
+                            exit_on_ok=True,
+                        )
+                    elif chosen_win is not None:
+                        dest_wid = str(chosen_win['os_wid'])
+                        want_num = chosen_win['win_num']
+                        self.start_action(
+                            f'{verb} {host}:{wname} to Window {want_num}…',
+                            lambda h=host, w=wid, tw=dest_wid, fi=f_idx, fm=is_move, sow=src_ow, sn=sname: open_workspace_in_kitty(
+                                h, w, target_os_wid=tw, focus_tab_idx=fi, force_move=fm,
                                 src_os_wid=sow, session_name=sn,
                             ),
                             exit_on_ok=True,
@@ -1835,24 +1973,44 @@ class _TuiController:
         st.move_tab_idx = 0
         st.mode = 'move_tab'
 
-    def _prepare_move_win(self, cur_item: dict[str, Any] | None) -> None:
+    def _prepare_move_win(self, cur_item: dict[str, Any] | None, *, action: str = 'move') -> None:
         st = self.st
-        if not (cur_item and cur_item.get('kind') == 'session'):
+        is_detached_tab = bool(
+            action == 'attach'
+            and cur_item
+            and cur_item.get('kind') == 'tab'
+            and not cur_item.get('attached_here')
+        )
+        if not (cur_item and (cur_item.get('kind') == 'session' or is_detached_tab)):
             st.set_toast('Select a session to move', 'info')
             return
         if cur_item.get('attached_here') and not cur_item.get('snapshot_verified', True):
             st.set_toast('Registry snapshot unavailable — press r or reload Kitty', 'err')
             return
-        if not cur_item.get('is_shpool') or not cur_item.get('ws_id'):
+        if not is_detached_tab and (not cur_item.get('is_shpool') or not cur_item.get('ws_id')):
             st.set_toast('Local unmanaged tabs cannot be moved here', 'info')
             return
+        if not cur_item.get('ws_id'):
+            st.set_toast('Workspace ID unavailable for this item', 'info')
+            return
+        cur_w = self._read_current_os_wid()
+        targets = st.os_window_choices(current_os_wid=cur_w)[:9]
         st.target_host = cur_item['host']
         st.target_ws_id = cur_item['ws_id']
         st.target_ws_name = cur_item.get('ws_name') or cur_item['ws_id']
         st.target_src_os_wid = cur_item.get('os_wid') if cur_item.get('attached_here') else None
         st.target_session_name = cur_item.get('session_name') or ''
         st.target_tab_idx = cur_item.get('tab_idx') if cur_item.get('kind') == 'tab' else None
-        st.move_targets = st.os_window_choices()
+        st.move_targets = targets
+        eff_action = 'attach' if (action == 'attach' or not cur_item.get('attached_here')) else 'move'
+        st.move_win_action = eff_action
+        if eff_action == 'attach':
+            st.move_win_idx = next((i for i, w in enumerate(targets) if w.get('is_current')), 0)
+        else:
+            st.move_win_idx = next(
+                (i for i, w in enumerate(targets) if w.get('os_wid') != st.target_src_os_wid),
+                len(targets),
+            )
         st.mode = 'move_win'
 
     def _trigger_detach(self, cur_item: dict[str, Any] | None) -> None:
@@ -1925,9 +2083,15 @@ class _TuiController:
             st.input_buf = ''
             st.mode = 'prompt_host'
         elif kind == 'host_header':
-            st.attach_target = cur_wid_str
-            st.attach_target_label = ''
-            self.enter_host(cur_item['host'])
+            host = cur_item['host']
+            if not cur_item.get('disconnected') and int(cur_item.get('session_count') or 0) == 0:
+                st.host = host
+                st.attach_target = cur_wid_str
+                st.attach_target_label = ''
+                st.input_buf = ''
+                st.mode = 'prompt_new'
+            else:
+                self.start_host_connect_inline(host)
         elif kind == 'session':
             if cur_item.get('attached_here'):
                 if not cur_item.get('snapshot_verified', True):
@@ -1945,13 +2109,7 @@ class _TuiController:
                     exit_on_ok=True,
                 )
             else:
-                host, wid = cur_item['host'], cur_item['ws_id']
-                wname = cur_item.get('ws_name') or wid
-                self.start_action(
-                    f'Attaching {host}:{wname}…',
-                    lambda h=host, w=wid, tw=cur_wid_str: open_workspace_in_kitty(h, w, target_os_wid=tw),
-                    exit_on_ok=True,
-                )
+                self._prepare_move_win(cur_item, action='attach')
         elif kind == 'tab':
             if cur_item.get('attached_here'):
                 if not cur_item.get('snapshot_verified', True):
@@ -1965,16 +2123,7 @@ class _TuiController:
                     exit_on_ok=True,
                 )
             else:
-                host, wid = cur_item['host'], cur_item['ws_id']
-                wname = cur_item.get('ws_name') or wid
-                f_idx = cur_item.get('tab_idx')
-                self.start_action(
-                    f'Attaching {host}:{wname}…',
-                    lambda h=host, w=wid, tw=cur_wid_str, fi=f_idx: open_workspace_in_kitty(
-                        h, w, target_os_wid=tw, focus_tab_idx=fi
-                    ),
-                    exit_on_ok=True,
-                )
+                self._prepare_move_win(cur_item, action='attach')
 
     def _handle_hosts_event(self, ev: str) -> bool:
         st = self.st

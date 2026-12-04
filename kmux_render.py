@@ -639,9 +639,16 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
         h_name = item.get('host', '')
         h_disp = kmux_tree.display_host(h_name)
         os_ic = item.get('os_icon') or kmux_tree.os_icon_for_host(h_name)
+        connecting = bool(item.get('connecting'))
         disconnected = bool(item.get('disconnected'))
         sess_cnt = int(item.get('session_count') or 0)
-        if disconnected:
+        if connecting:
+            glyph = '◌'
+            left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
+            right_t = 'connecting…'
+            lfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
+            rfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
+        elif disconnected:
             glyph = '○'
             left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
             right_t = 'disconnected'
@@ -955,14 +962,27 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
         msg = truncate_plain(f"Kill workspace '{st.target_ws_name}' & all its shells? [y/N]", box_w)
         status_line = f'{left_pad}{FG_RED}{BOLD}{msg}{RST}'
     elif st.mode == 'move_win':
+        targets = st.move_targets[:9]
+        sel_idx = max(0, min(st.move_win_idx, len(targets)))
         parts: list[str] = []
-        for winfo in st.move_targets[:9]:
+        for idx, winfo in enumerate(targets):
             wn = winfo['win_num']
             lbl = truncate_plain(winfo['label'], 14)
             cur_tag = '*' if winfo.get('is_current') else ''
-            parts.append(f'{FG_LAVENDER}{BOLD}[{wn}]{RST} {FG_TEXT if cur_tag else FG_SUBTEXT0}{lbl}{cur_tag}{RST}')
-        parts.append(f'{FG_TEAL}{BOLD}[n]{RST} {FG_TEAL}new{RST}')
-        status_line = f'{left_pad}{FG_SUBTEXT0}Move session to: {RST}' + '  '.join(parts)
+            if idx == sel_idx:
+                parts.append(f'{BG_MAUVE}{FG_CRUST}{BOLD} [{wn}] {lbl}{cur_tag} {RST}')
+            else:
+                parts.append(f'{FG_LAVENDER}{BOLD}[{wn}]{RST} {FG_TEXT if cur_tag else FG_SUBTEXT0}{lbl}{cur_tag}{RST}')
+        if sel_idx >= len(targets):
+            parts.append(f'{BG_TEAL}{FG_CRUST}{BOLD} [n] new {RST}')
+        else:
+            parts.append(f'{FG_TEAL}{BOLD}[n]{RST} {FG_TEAL}new{RST}')
+        if st.move_win_action == 'attach':
+            ws_lbl = truncate_plain(st.target_ws_name or 'session', 14)
+            prefix = f'Attach {ws_lbl} to: ' if box_w >= 54 else 'Attach to: '
+        else:
+            prefix = 'Move session to: ' if box_w >= 50 else 'Move to: '
+        status_line = f'{left_pad}{FG_SUBTEXT0}{prefix}{RST}' + '  '.join(parts)
     elif st.mode == 'move_tab':
         parts = []
         for idx, tinfo in enumerate(st.move_tab_targets[:9]):
@@ -998,7 +1018,8 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
     elif st.mode == 'confirm_kill':
         hints = [('y', 'kill'), ('n/Esc', 'cancel')]
     elif st.mode == 'move_win':
-        hints = [('1-9', 'window'), ('n', 'new win'), ('Esc', 'cancel')]
+        act_lbl = 'attach' if st.move_win_action == 'attach' else 'move'
+        hints = [('1-9', 'window'), ('←/→', 'select'), ('Enter', act_lbl), ('n', 'new win'), ('Esc', 'cancel')]
     elif st.mode == 'move_tab':
         hints = [('1-9', 'pick'), ('←/→', 'select'), ('Enter', 'move'), ('Esc', 'cancel')]
     elif st.mode == 'pick_color':
@@ -1013,16 +1034,31 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
                 ('Tab', 'all'), ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
             ]
         elif cur_kind == 'host_header':
-            if cur_item and cur_item.get('disconnected'):
+            if cur_item and cur_item.get('connecting'):
+                hints = [
+                    ('n', 'new'), ('N', 'new win'), ('R', 'reset SSH'),
+                    ('H', 'custom'), ('v', 'by win'),
+                ]
+            elif cur_item and cur_item.get('disconnected'):
                 hints = [
                     ('Enter', 'connect'), ('n', 'new'), ('N', 'new win'),
                     ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
                 ]
+            elif cur_item and int(cur_item.get('session_count') or 0) == 0:
+                hints = [
+                    ('Enter', 'new'), ('N', 'new win'), ('R', 'reset SSH'),
+                    ('H', 'custom'), ('v', 'by win'),
+                ]
             else:
                 hints = [
-                    ('Enter', 'browse'), ('n', 'new'), ('N', 'new win'),
+                    ('Enter', 'refresh'), ('n', 'new'), ('N', 'new win'),
                     ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
                 ]
+        elif cur_item and cur_kind in ('session', 'tab') and not cur_item.get('attached_here'):
+            hints = [
+                ('Enter', 'attach…'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
+                ('e', 'rename'), ('x', 'kill'), ('v', 'by win'),
+            ]
         else:
             hints = [
                 ('Enter', 'jump'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),

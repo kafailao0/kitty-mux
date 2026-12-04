@@ -1578,6 +1578,8 @@ class TuiState:
         self.session_cwds_cache: dict[str, dict[str, str]] = cwds_cache
         self.session_cwds_fetched_at: dict[str, float] = cwds_fetched_cache
         self.remote_syncing: bool = False
+        self.connecting_hosts: set[str] = set()
+        self.custom_hosts: list[str] = []
         self.tree_error: str | None = None
         self.tree_idx: int = 0
         self.tree_scroll: int = 0
@@ -1616,6 +1618,8 @@ class TuiState:
         self.target_tab_idx: int | None = None
         self.snapshot_warning: str | None = None
         self.move_targets: list[dict[str, Any]] = []
+        self.move_win_idx: int = 0
+        self.move_win_action: str = 'move'  # 'move' | 'attach'
         self.move_tab_id: int | None = None
         self.move_tab_title: str = ''
         self.move_tab_targets: list[dict[str, Any]] = []
@@ -1769,12 +1773,21 @@ class TuiState:
                     'os_icon': grp.get('os_icon') or os_icon_for_host(host),
                     'session_count': len(sessions),
                     'disconnected': is_disc,
+                    'connecting': host in self.connecting_hosts,
                     'has_open': any(s.get('attached_here') for s in sessions),
                 })
                 out.extend(matched_rows)
 
         # Show configured/known disconnected (or 0-workspace) hosts directly in the main host view.
-        for entry in self.hosts:
+        host_entries: list[HostEntry] = list(self.hosts)
+        known_aliases = {(e.alias or '').strip() for e in host_entries}
+        for ch in self.custom_hosts:
+            ch_s = (ch or '').strip()
+            if ch_s and ch_s not in known_aliases:
+                known_aliases.add(ch_s)
+                host_entries.append(HostEntry(alias=ch_s))
+
+        for entry in host_entries:
             h = (entry.alias or '').strip()
             if not h or h in seen_hosts:
                 continue
@@ -1782,7 +1795,8 @@ class TuiState:
             disp_h = display_host(h)
             sub_low = (entry.subtitle or '').lower()
             is_git_only = (entry.user or '').strip().lower() == 'git'
-            if is_git_only and (not q or (q not in h.lower() and q not in sub_low)):
+            is_conn = h in self.connecting_hosts
+            if is_git_only and not is_conn and (not q or (q not in h.lower() and q not in sub_low)):
                 continue
             is_local = shpool_mux.is_local_host(h)
             is_probed_empty = (not is_local) and (h in self.remote_fetched_at)
@@ -1792,6 +1806,7 @@ class TuiState:
                 or q in disp_h.lower()
                 or q in sub_low
                 or (is_disc and (q in 'disconnected' or q in 'offline'))
+                or (is_conn and q in 'connecting')
             ):
                 continue
             out.append({
@@ -1800,6 +1815,7 @@ class TuiState:
                 'os_icon': os_icon_for_host(h, self.remote_os_cache.get(h, '')),
                 'session_count': 0,
                 'disconnected': is_disc,
+                'connecting': is_conn,
                 'has_open': False,
                 'subtitle': entry.subtitle,
             })
@@ -1934,7 +1950,7 @@ class TuiState:
         scored.sort(key=lambda pair: pair[0])
         return [tab for _, tab in scored]
 
-    def os_window_choices(self) -> list[dict[str, Any]]:
+    def os_window_choices(self, current_os_wid: int | None = None) -> list[dict[str, Any]]:
         wins_by_num: dict[int, dict[str, Any]] = {}
         for grp in self.host_groups:
             for sess in grp.get('sessions') or []:
@@ -1945,14 +1961,24 @@ class TuiState:
                 if not wn or not isinstance(ow, int):
                     continue
                 lbl = f"{display_host(sess['host'])}:{sess['ws_name']}" if sess.get('is_shpool') else 'local'
+                is_cur = bool(sess.get('in_current_win')) or (current_os_wid is not None and ow == current_os_wid)
                 cur_entry = wins_by_num.get(wn)
                 if cur_entry is None or sess.get('is_active'):
                     wins_by_num[wn] = {
                         'win_num': wn,
                         'os_wid': ow,
                         'label': lbl,
-                        'is_current': bool(sess.get('in_current_win')),
+                        'is_current': is_cur,
                     }
+                elif is_cur:
+                    cur_entry['is_current'] = True
+        if not wins_by_num:
+            return [{
+                'win_num': 1,
+                'os_wid': current_os_wid if current_os_wid is not None else 'current',
+                'label': 'current',
+                'is_current': True,
+            }]
         return [wins_by_num[k] for k in sorted(wins_by_num.keys())]
 
     def set_toast(self, msg: str, kind: str = 'info') -> None:
