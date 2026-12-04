@@ -67,11 +67,31 @@ def _cleanup_pane_vars(sessions) -> None:
     pv_dir = _pane_vars_dir()
     if not os.path.isdir(pv_dir):
         return
+    valid = []
     for sess in sessions:
         s = _coerce_str(sess).strip()
         if s and _SESS_RE.match(s):
+            valid.append(s)
+    if not valid:
+        return
+    lock_path = os.path.join(pv_dir, '.lock')
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for s in valid:
             with contextlib.suppress(OSError):
                 os.unlink(os.path.join(pv_dir, f'{s}.json'))
+    except OSError:
+        for s in valid:
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(pv_dir, f'{s}.json'))
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _coerce_int(val, default=0, minimum=0, maximum=None):

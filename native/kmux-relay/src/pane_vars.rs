@@ -3,9 +3,10 @@
 use crate::proto::{base64_encode, is_valid_session_name};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,43 @@ const PERSISTED_PANE_VARS_ORDER: &[&str] = &[
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PaneVarsLock {
+    file: File,
+}
+
+impl PaneVarsLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let lock_path = dir.join(".lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+impl Drop for PaneVarsLock {
+    fn drop(&mut self) {
+        let fd = self.file.as_raw_fd();
+        unsafe {
+            let _ = libc::flock(fd, libc::LOCK_UN);
+        }
+    }
+}
 
 pub fn pane_vars_file_path(home_dir: &Path, session: &str) -> PathBuf {
     home_dir
@@ -39,6 +77,9 @@ pub fn persist_pane_vars_batch(
         return 0;
     }
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let Ok(_lock) = PaneVarsLock::acquire(&dir) else {
+        return 0;
+    };
 
     let mut updated_sessions = 0usize;
     for (sess, updates) in batch {
@@ -128,4 +169,85 @@ pub fn build_pane_vars_replay_seq(pv_path: &Path) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn persist_pane_vars_concurrent_threads_no_lost_updates() {
+        let td = std::env::temp_dir().join(format!("kmux-pv-conc-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let keys: [(&str, &str); 6] = [
+            ("pin_icon", "M"),
+            ("tab_name", "docs"),
+            ("pin_badge", "4"),
+            ("tab_badge", "2"),
+            ("notify_priority", "high"),
+            ("notify_suppress", "1"),
+        ];
+        let barrier = Arc::new(Barrier::new(keys.len()));
+        let mut handles = Vec::new();
+        for (k, v) in keys {
+            let td_c = td.clone();
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar_c.wait();
+                for _ in 0..10 {
+                    let mut inner = HashMap::new();
+                    inner.insert(k.to_string(), v.to_string());
+                    let mut batch = HashMap::new();
+                    batch.insert("kmux_w1_p1".to_string(), inner);
+                    assert_eq!(persist_pane_vars_batch(&td_c, &batch), 1);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let pv = pane_vars_file_path(&td, "kmux_w1_p1");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&pv).unwrap()).unwrap();
+        for (k, v) in keys {
+            assert_eq!(parsed[k], v, "lost update for key {k}");
+        }
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn persist_pane_vars_respects_external_flock() {
+        let td = std::env::temp_dir().join(format!("kmux-pv-flock-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let dir = td.join(".local/state/kitty-mux/pane-vars");
+        fs::create_dir_all(&dir).unwrap();
+
+        let ext_lock = PaneVarsLock::acquire(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let td_c = td.clone();
+        let h = thread::spawn(move || {
+            let mut inner = HashMap::new();
+            inner.insert("pin_badge".to_string(), "9".to_string());
+            let mut batch = HashMap::new();
+            batch.insert("kmux_w1_p2".to_string(), inner);
+            let n = persist_pane_vars_batch(&td_c, &batch);
+            let _ = tx.send(n);
+        });
+
+        // Must block while external lock is held
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+        drop(ext_lock);
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        h.join().unwrap();
+        let pv = pane_vars_file_path(&td, "kmux_w1_p2");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&pv).unwrap()).unwrap();
+        assert_eq!(parsed["pin_badge"], "9");
+        let _ = fs::remove_dir_all(&td);
+    }
 }
