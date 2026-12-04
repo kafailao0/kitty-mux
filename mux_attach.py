@@ -424,30 +424,35 @@ def main(argv: list[str] | None = None) -> int:
             unacked_rx = 0
             attached = False
             banner_shown = False
+            attach_retry_at: float | None = None
+            attach_retry_attempt = 0
+            retry_backoffs = (0.5, 1.0, 2.0, 3.0, 5.0)
 
-            cols, rows = _get_term_size(stdout_fd)
-            attach_req = {
-                'host': host,
-                'session': current_session,
-                'ws_id': ws_id,
-                'client_id': str(opts['client_id'] or ''),
-                'dir': str(opts['dir'] or ''),
-                'exec_cmd': '' if is_reconnect else str(opts['exec_cmd'] or ''),
-                'resurrect_cmd': '' if is_reconnect else str(opts['resurrect_cmd'] or ''),
-                'prefill_cmd': '' if is_reconnect else str(opts['prefill_cmd'] or ''),
-                'auto': bool(opts['auto']),
-                'auto_key': auto_key,
-                'once': once,
-                'connect_timeout': int(opts['connect_timeout']),
-                'cols': cols,
-                'rows': rows,
-                'term': os.environ.get('TERM') or 'xterm-kitty',
-                'colorterm': os.environ.get('COLORTERM') or 'truecolor',
-                'kitty_window_id': os.environ.get('KITTY_WINDOW_ID') or '',
-                'local_ctl_sock': _resolve_local_ctl_sock(host),
-                'is_reconnect': is_reconnect,
-            }
-            out_buf.extend(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, attach_req))
+            def _make_attach_frame(reconn: bool) -> bytes:
+                c, r = _get_term_size(stdout_fd)
+                return mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': host,
+                    'session': current_session,
+                    'ws_id': ws_id,
+                    'client_id': str(opts['client_id'] or ''),
+                    'dir': str(opts['dir'] or ''),
+                    'exec_cmd': '' if reconn else str(opts['exec_cmd'] or ''),
+                    'resurrect_cmd': '' if reconn else str(opts['resurrect_cmd'] or ''),
+                    'prefill_cmd': '' if reconn else str(opts['prefill_cmd'] or ''),
+                    'auto': bool(opts['auto']),
+                    'auto_key': auto_key,
+                    'once': once,
+                    'connect_timeout': int(opts['connect_timeout']),
+                    'cols': c,
+                    'rows': r,
+                    'term': os.environ.get('TERM') or 'xterm-kitty',
+                    'colorterm': os.environ.get('COLORTERM') or 'truecolor',
+                    'kitty_window_id': os.environ.get('KITTY_WINDOW_ID') or '',
+                    'local_ctl_sock': _resolve_local_ctl_sock(host),
+                    'is_reconnect': reconn,
+                })
+
+            out_buf.extend(_make_attach_frame(is_reconnect))
 
             should_exit = False
             bridge_lost = False
@@ -455,13 +460,23 @@ def main(argv: list[str] | None = None) -> int:
             while not should_exit and not bridge_lost:
                 rlist = [stdin_fd, sock_fd, sig_r]
                 wlist = [sock_fd] if out_buf else []
+                sel_timeout: float | None = None
+                if attach_retry_at is not None:
+                    sel_timeout = max(0.0, attach_retry_at - time.monotonic())
                 try:
-                    rdy_r, rdy_w, _ = select.select(rlist, wlist, [])
+                    if sel_timeout is None:
+                        rdy_r, rdy_w, _ = select.select(rlist, wlist, [])
+                    else:
+                        rdy_r, rdy_w, _ = select.select(rlist, wlist, [], sel_timeout)
                 except InterruptedError:
                     continue
                 except OSError:
                     bridge_lost = True
                     break
+
+                if attach_retry_at is not None and time.monotonic() >= attach_retry_at:
+                    attach_retry_at = None
+                    out_buf.extend(_make_attach_frame(True))
 
                 # 1. Signals
                 if sig_r in rdy_r:
@@ -474,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
                             c, r = _get_term_size(stdout_fd)
                             out_buf.extend(mux_proto.encode_resize(1, c, r))
                         elif sb == ord('U'):
+                            if attach_retry_at is not None:
+                                attach_retry_at = None
+                                out_buf.extend(_make_attach_frame(True))
                             out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
                                 'host': host, 'reset': False,
                             }))
@@ -506,6 +524,9 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         for ch in data:
                             if ch in (13, 10):
+                                if attach_retry_at is not None:
+                                    attach_retry_at = None
+                                    out_buf.extend(_make_attach_frame(True))
                                 out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
                                     'host': host, 'reset': False,
                                 }))
@@ -575,6 +596,8 @@ def main(argv: list[str] | None = None) -> int:
                             attached = True
                             banner_shown = False
                             is_reconnect = True
+                            attach_retry_at = None
+                            attach_retry_attempt = 0
                             _notify_kitty_pane_attach()
                             c, r = _get_term_size(stdout_fd)
                             out_buf.extend(mux_proto.encode_resize(1, c, r))
@@ -614,11 +637,22 @@ def main(argv: list[str] | None = None) -> int:
                             attached = False
                             banner_shown = True
                             pending_in.clear()
-                            _write_banner(stdout_fd, host, current_session, code, msg)
                             if not retryable or once:
+                                _write_banner(stdout_fd, host, current_session, code, msg)
                                 exit_code = 1
                                 should_exit = True
                                 break
+                            delay = retry_backoffs[min(attach_retry_attempt, len(retry_backoffs) - 1)]
+                            attach_retry_attempt += 1
+                            attach_retry_at = time.monotonic() + delay
+                            is_reconnect = True
+                            _write_banner(
+                                stdout_fd,
+                                host,
+                                current_session,
+                                code,
+                                f'{msg} (retry in {delay:g}s)' if msg else f'retrying in {delay:g}s',
+                            )
                         elif mtype == mux_proto.MSG_EXITED:
                             code, _reason = mux_proto.decode_exited(payload)
                             exit_code = code

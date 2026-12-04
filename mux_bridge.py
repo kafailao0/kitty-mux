@@ -48,7 +48,8 @@ from kitty_mux import ssh_util
 BACKOFF_SECS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 5.0)
 STABLE_UPTIME_SECS = 10.0
 DEFAULT_PING_INTERVAL = 5.0
-DEFAULT_PING_TIMEOUT = 2.5
+DEFAULT_PING_TIMEOUT = 5.0
+DEFAULT_PING_MAX_MISSES = 2
 DEFAULT_HOST_IDLE_SECS = 30.0
 DEFAULT_BRIDGE_IDLE_SECS = 120.0
 HELLO_TIMEOUT_SECS = 10.0
@@ -359,9 +360,11 @@ class HostTunnel:
             # rotate the tunnel so `-R` rebinds to the new Kitty PID's live kmux-ctl socket.
             if (
                 self.state == 'connected'
-                and self.active_local_ctl_sock
-                and self.active_local_ctl_sock != hint
-                and not os.path.exists(self.active_local_ctl_sock)
+                and not self.bridge.relay_cmd_override
+                and (
+                    not self.active_local_ctl_sock
+                    or (self.active_local_ctl_sock != hint and not os.path.exists(self.active_local_ctl_sock))
+                )
             ):
                 self.active_local_ctl_sock = ''
                 proc = self._proc
@@ -700,8 +703,10 @@ class HostTunnel:
 
             ping_iv = self.bridge.ping_interval
             ping_to = self.bridge.ping_timeout
+            ping_max_misses = max(1, int(self.bridge.ping_max_misses))
+            missed_pings = 0
             while not self._stop and proc.returncode is None:
-                await asyncio.sleep(ping_iv)
+                await asyncio.sleep(ping_iv if missed_pings == 0 else min(1.0, ping_iv))
                 if not self.clients and self._empty_since is not None:
                     if (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
                         self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_SHUTDOWN))
@@ -716,11 +721,14 @@ class HostTunnel:
                 self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_PING, token))
                 try:
                     await asyncio.wait_for(self._pong_ev.wait(), timeout=ping_to)
+                    missed_pings = 0
                 except asyncio.TimeoutError:
-                    self.last_error = 'ping timeout'
-                    with suppress(ProcessLookupError, OSError):
-                        proc.terminate()
-                    return
+                    missed_pings += 1
+                    if missed_pings >= ping_max_misses:
+                        self.last_error = 'ping timeout'
+                        with suppress(ProcessLookupError, OSError):
+                            proc.terminate()
+                        return
 
         stderr_task = asyncio.create_task(_drain_stderr())
         writer_task = asyncio.create_task(_writer_loop())
@@ -830,6 +838,7 @@ class MuxBridge:
         *,
         ping_interval: float = DEFAULT_PING_INTERVAL,
         ping_timeout: float = DEFAULT_PING_TIMEOUT,
+        ping_max_misses: int = DEFAULT_PING_MAX_MISSES,
         host_idle_secs: float = DEFAULT_HOST_IDLE_SECS,
         bridge_idle_secs: float = DEFAULT_BRIDGE_IDLE_SECS,
         relay_cmd_override: list[str] | None = None,
@@ -837,6 +846,7 @@ class MuxBridge:
         self.sock_path = sock_path
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
+        self.ping_max_misses = ping_max_misses
         self.host_idle_secs = host_idle_secs
         self.bridge_idle_secs = bridge_idle_secs
         self.relay_cmd_override = relay_cmd_override
@@ -963,6 +973,19 @@ class MuxBridge:
                     tunnel.add_client(client)
                     continue
 
+                if mtype == mux_proto.MSG_ATTACH and client is not None and tunnel is not None:
+                    req = mux_proto.decode_json_payload(payload)
+                    if req.get('session'):
+                        client.session = str(req['session'])
+                    for k in ('cols', 'rows', 'local_ctl_sock'):
+                        if k in req:
+                            client.req[k] = req[k]
+                    if tunnel.state == 'connected':
+                        tunnel._send_attach_for_client(client, is_reconnect=True)
+                    else:
+                        tunnel.request_retry(reset=False)
+                    continue
+
                 if client is None or tunnel is None:
                     continue
 
@@ -978,6 +1001,7 @@ class MuxBridge:
                         tunnel.forward_window_update(client.stream_id, delta)
                 elif mtype == mux_proto.MSG_DETACH:
                     tunnel.remove_client(client.stream_id, send_detach=True)
+                    await client.close()
                     client = None
                     break
         except (OSError, EOFError, ValueError, ConnectionError, asyncio.CancelledError):

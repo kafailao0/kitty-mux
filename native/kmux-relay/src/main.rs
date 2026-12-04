@@ -25,7 +25,7 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -331,7 +331,7 @@ impl Relay {
         cmd.args(["list", "--short"]);
         self.apply_zmx_env(&mut cmd, &[]);
         let fut = cmd.output();
-        match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        match tokio::time::timeout(Duration::from_secs(3), fut).await {
             Ok(Ok(out)) if out.status.success() => {
                 let mut set = HashSet::new();
                 let txt = String::from_utf8_lossy(&out.stdout);
@@ -355,6 +355,38 @@ impl Relay {
             }
             _ => (HashSet::new(), false),
         }
+    }
+
+    fn zmx_session_socket_exists(&self, session: &str) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        if !self.xdg_runtime.is_empty() {
+            let p = Path::new(&self.xdg_runtime).join("zmx").join(session);
+            if fs::metadata(&p)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        let tmp_p = PathBuf::from(format!("/tmp/zmx-{}", unsafe { libc::getuid() })).join(session);
+        fs::metadata(&tmp_p)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    }
+
+    async fn is_zmx_session_alive(&self, zmx_bin: &str, session: &str, exit_code: i32) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        let (live, list_ok) = self.list_zmx_sessions(zmx_bin).await;
+        if list_ok {
+            return live.contains(session);
+        }
+        // Fail safe under extreme host load (when `zmx list` times out): keep the pane open
+        // rather than emitting MSG_EXITED and closing the user's tab.
+        exit_code != 0 || self.zmx_session_socket_exists(session)
     }
 
     fn allocate_auto_session(&self, auto_key: &str, live: &HashSet<String>) -> String {
@@ -430,16 +462,22 @@ impl Relay {
             return;
         }
 
-        let (live, list_ok) = self.list_zmx_sessions(&zmx_bin).await;
-        let eff_sess = if !req.session.is_empty() {
-            req.session.clone()
-        } else if req.auto {
-            self.allocate_auto_session(&req.auto_key, &live)
-        } else {
-            "main".to_string()
-        };
-
-        let exists = list_ok && live.contains(&eff_sess);
+        let (eff_sess, exists, list_ok) =
+            if req.is_reconnect && !req.session.is_empty() && self.zmx_session_socket_exists(&req.session) {
+                // Zero-fork fast path for N-pane reconnect bursts: socket already exists on disk.
+                (req.session.clone(), true, true)
+            } else {
+                let (live, ok) = self.list_zmx_sessions(&zmx_bin).await;
+                let s = if !req.session.is_empty() {
+                    req.session.clone()
+                } else if req.auto {
+                    self.allocate_auto_session(&req.auto_key, &live)
+                } else {
+                    "main".to_string()
+                };
+                let ex = (ok && live.contains(&s)) || (!ok && self.zmx_session_socket_exists(&s));
+                (s, ex, ok || ex)
+            };
         let pv_path = pane_vars_file_path(&self.home_dir, &eff_sess);
         let replay_seq = if list_ok {
             if exists {
@@ -672,10 +710,14 @@ impl Relay {
         // Child waiter task
         let relay_wait = Arc::clone(&self);
         let ps_wait = Arc::clone(&ps);
+        let zmx_bin_wait = zmx_bin.clone();
         tokio::spawn(async move {
-            let code = match child.wait().await {
-                Ok(st) => st.code().unwrap_or(0),
-                Err(_) => 1,
+            let (code, killed_by_signal) = match child.wait().await {
+                Ok(st) => match st.code() {
+                    Some(c) => (c, false),
+                    None => (st.signal().map(|s| 128 + s).unwrap_or(1), true),
+                },
+                Err(_) => (1, false),
             };
             if !ps_wait.read_finished.load(Ordering::SeqCst) {
                 let _ = tokio::time::timeout(
@@ -695,7 +737,25 @@ impl Relay {
                 }
             }
             if !was_detached {
-                relay_wait.pw.enqueue_control(Frame::exited(ps_wait.id, code, ""));
+                let still_alive = relay_wait
+                    .is_zmx_session_alive(&zmx_bin_wait, &ps_wait.session, code)
+                    .await;
+                if killed_by_signal || still_alive {
+                    let msg = if killed_by_signal {
+                        format!(
+                            "zmx attach terminated by signal (exit {code}); session still active — retrying"
+                        )
+                    } else {
+                        format!(
+                            "zmx attach exited ({code}) while session is still running — retrying"
+                        )
+                    };
+                    relay_wait.send_attach_err(ps_wait.id, "zmx_detached", &msg, true);
+                } else {
+                    relay_wait
+                        .pw
+                        .enqueue_control(Frame::exited(ps_wait.id, code, ""));
+                }
             }
         });
     }
@@ -1088,5 +1148,92 @@ mod tests {
         let txt = String::from_utf8_lossy(&out);
         assert!(txt.contains("30 90"), "missing stty size: {txt:?}");
         assert!(txt.contains("RUST_PTY_OK"), "missing output: {txt:?}");
+    }
+
+    #[tokio::test]
+    async fn zmx_exit_while_session_alive_emits_retryable_attach_err_not_exited() {
+        let td = env::temp_dir().join(format!("kmux-zmx-alive-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  echo \"live_sess\"\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        let req = AttachReq {
+            session: "live_sess".to_string(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(7, req).await;
+
+        let f1 = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1.msg_type, MSG_ATTACH_OK);
+
+        let f2 = loop {
+            let f = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if f.msg_type != MSG_PTY_OUT {
+                break f;
+            }
+        };
+        assert_eq!(f2.msg_type, MSG_ATTACH_ERR);
+        let err: AttachErr = serde_json::from_slice(&f2.payload).unwrap();
+        assert_eq!(err.code, "zmx_detached");
+        assert!(err.retryable);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn zmx_exit_when_session_gone_emits_exited() {
+        let td = env::temp_dir().join(format!("kmux-zmx-gone-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  exit 0\nfi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        let req = AttachReq {
+            session: "gone_sess".to_string(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(9, req).await;
+
+        let f1 = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1.msg_type, MSG_ATTACH_OK);
+
+        let f2 = loop {
+            let f = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if f.msg_type != MSG_PTY_OUT {
+                break f;
+            }
+        };
+        assert_eq!(f2.msg_type, proto::MSG_EXITED);
+        let _ = fs::remove_dir_all(&td);
     }
 }

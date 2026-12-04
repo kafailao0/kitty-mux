@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import os
 import socket
@@ -70,6 +71,8 @@ def read_exact(n):
     return bytes(buf)
 
 sessions = {}
+attach_counts = {}
+ping_count = 0
 while True:
     raw = read_exact(10)
     if raw is None:
@@ -89,7 +92,12 @@ while True:
             ack['caps'] = ['rpc', 'exec', 'metrics', 'session_cwds', 'zmx', 'pane_vars']
         write_f(0, 0x02, json.dumps(ack).encode())
     elif mt == 0x03:  # PING
-        if MODE != 'hang_ping':
+        ping_count += 1
+        if MODE == 'hang_ping':
+            pass
+        elif MODE == 'drop_first_ping' and ping_count == 1:
+            pass
+        else:
             write_f(0, 0x04, payload)
     elif mt == 0x07:  # FOCUS_HINT
         pass
@@ -147,6 +155,14 @@ while True:
     elif mt == 0x10:  # ATTACH
         req = json.loads(payload.decode())
         sess = req.get('session') or 'auto1'
+        attach_counts[sid] = attach_counts.get(sid, 0) + 1
+        if MODE == 'retry_attach' and attach_counts[sid] == 1:
+            write_f(sid, 0x12, json.dumps({
+                'code': 'zmx_detached',
+                'message': 'transient zmx attach failure',
+                'retryable': True,
+            }).encode())
+            continue
         sessions[sid] = sess
         write_f(sid, 0x11, json.dumps({
             'session': sess, 'stream_id': sid, 'reconnected': bool(req.get('is_reconnect')),
@@ -408,6 +424,127 @@ class TestMuxBridgeEndToEnd(unittest.TestCase):
                 c2.close()
                 mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_miss)
                 t2.join(timeout=3.0)
+
+    def test_retryable_attach_err_reattach_and_single_missed_ping_tolerance(self) -> None:
+        """Retryable MSG_ATTACH_ERR keeps client alive for re-attach, and a single missed ping does not kill the tunnel."""
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_retry = os.path.join(td, 'retry.sock')
+            sock_ping = os.path.join(td, 'ping.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+
+            # 1. Client receives retryable MSG_ATTACH_ERR, re-sends MSG_ATTACH on same socket -> attaches cleanly
+            t1, _ = self._start_bridge_thread(sock_retry, relay_py, 'retry_attach')
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c1.connect(sock_retry)
+                c1.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 'kmux_w1_p11', 'cols': 80, 'rows': 24,
+                }))
+                b1 = bytearray()
+                got1 = _recv_until(c1, b1, lambda fs: any(m == mux_proto.MSG_ATTACH_ERR for _, m, _, _ in fs))
+                err_p = next(p for _, m, _, p in got1 if m == mux_proto.MSG_ATTACH_ERR)
+                err_d = mux_proto.decode_json_payload(err_p)
+                self.assertEqual(err_d['code'], 'zmx_detached')
+                self.assertTrue(err_d['retryable'])
+
+                # Re-send MSG_ATTACH over the exact same bridge client connection
+                c1.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 'kmux_w1_p11', 'cols': 80, 'rows': 24, 'is_reconnect': True,
+                }))
+                got2 = _recv_until(
+                    c1, b1,
+                    lambda fs: any(b'ATTACHED:kmux_w1_p11:reconn=1' in p for _, m, _, p in fs if m == mux_proto.MSG_PTY_OUT),
+                )
+                self.assertTrue(any(m == mux_proto.MSG_ATTACH_OK for _, m, _, _ in got2))
+            finally:
+                c1.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_retry)
+                t1.join(timeout=3.0)
+
+            # 2. Single missed ping (ping_max_misses=2) must NOT disconnect or increment reconnect_count
+            t2, _ = self._start_bridge_thread(
+                sock_ping, relay_py, 'drop_first_ping', ping_interval=0.15, ping_timeout=0.15,
+            )
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c2.connect(sock_ping)
+                c2.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                b2 = bytearray()
+                _recv_until(c2, b2, lambda fs: any(m == mux_proto.MSG_ATTACH_OK for _, m, _, _ in fs))
+                st_before = mux_bridge.query_bridge_status(sock_ping)
+                assert st_before is not None
+                pid_before = st_before['tunnels'][0]['remote_pid']
+                # Wait across first dropped ping + second succeeded ping
+                time.sleep(0.75)
+                st_after = mux_bridge.query_bridge_status(sock_ping)
+                assert st_after is not None
+                self.assertEqual(st_after['tunnels'][0]['reconnect_count'], 0)
+                self.assertEqual(st_after['tunnels'][0]['remote_pid'], pid_before)
+                self.assertIsNotNone(st_after['tunnels'][0]['last_rtt_ms'])
+            finally:
+                c2.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_ping)
+                t2.join(timeout=3.0)
+
+    def test_mux_attach_auto_retries_retryable_attach_err_without_exiting(self) -> None:
+        """End-to-end mux_attach.py stays alive on retryable MSG_ATTACH_ERR and auto-reattaches."""
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'auto.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+            t, _ = self._start_bridge_thread(sock_path, relay_py, 'retry_attach')
+            master_fd, slave_fd = os.openpty()
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [
+                        manifest.PYTHON_BIN,
+                        manifest.MUX_ATTACH_SCRIPT,
+                        '--bridge-sock', sock_path,
+                        '--no-autostart',
+                        '--no-fallback',
+                        '--session', 'kmux_w1_p11',
+                        '--', 'devbox',
+                    ],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    close_fds=True,
+                )
+                os.close(slave_fd)
+                slave_fd = -1
+                out = bytearray()
+                deadline = time.monotonic() + 5.0
+                import select as _sel
+                while time.monotonic() < deadline:
+                    r, _, _ = _sel.select([master_fd], [], [], 0.2)
+                    if r:
+                        chunk = os.read(master_fd, 4096)
+                        if chunk:
+                            out.extend(chunk)
+                            if b'ATTACHED:kmux_w1_p11:reconn=1' in out:
+                                break
+                self.assertIn(b'ATTACHED:kmux_w1_p11:reconn=1', out)
+                self.assertIsNone(proc.poll(), 'mux_attach.py exited prematurely on retryable attach error')
+                # Cleanly terminate via __EXIT_42__
+                os.write(master_fd, b'__EXIT_42__')
+                rc = proc.wait(timeout=4.0)
+                self.assertEqual(rc, 42)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    with suppress(Exception):
+                        proc.wait(timeout=2.0)
+                if slave_fd >= 0:
+                    os.close(slave_fd)
+                os.close(master_fd)
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
 
 
 class TestMuxTransportWiring(unittest.TestCase):
