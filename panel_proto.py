@@ -318,6 +318,19 @@ def is_parent_kitty_alive(
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return False
+    if sys.platform.startswith('linux'):
+        try:
+            with open(f'/proc/{parent_pid}/stat', encoding='utf-8', errors='ignore') as f:
+                stat_txt = f.read()
+            rp = stat_txt.rfind(')')
+            if rp != -1:
+                rest = stat_txt[rp + 1 :].lstrip()
+                if rest and rest[0] in ('Z', 'X', 'x'):
+                    return False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
     if require_kitty_sock:
         sp = _normalize_unix_sock_path(kitty_sock)
         if sp and not os.path.exists(sp):

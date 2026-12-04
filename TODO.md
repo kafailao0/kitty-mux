@@ -17,7 +17,7 @@ Planned work and follow-ups for `kitty-mux`.
 - [x] Wire `telemetry.py`, `mux.py`, `state.py`, `kmux_tree.py`, `actions_nav.py`, `watcher.py`, `ctl_server.py`, and external plugin helpers to eliminate background `ssh` / `ssh -O check` subprocess spawns while a `mux` tunnel is live.
 
 ### Milestone 3 — Distribution & Remote Access
-- [ ] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux-ui <host> install-mux` preferring release binaries and falling back to remote `cargo build`.
+- [x] Add GitHub Actions release builds for prebuilt static `kmux-relay` binaries (`linux/x86_64`, `linux/aarch64`), with `kmux-ui <host> install-mux` preferring release binaries (SHA-256 verified locally, streamed over SSH) and falling back to remote `cargo build` (or `--from-source`).
 - [ ] Evaluate a persistent remote `kmux-relay` daemon socket (optional upgrade over `kmux-relay stdio` for faster reconnects).
 - [x] Add `kmux` / `kmux attach` (alias `a`) interactive workspace/tab/pane picker for raw-SSH clients (e.g., phone/tablet without Kitty), reusing workspace JSON + persisted `pane-vars` + `zmx` + `/proc` introspection with fuzzy search, live `zmx history --screen` preview, touch/mouse click support, direct `[query]` jump, and `Ctrl+\` detach-back-to-picker loop (`--once` / `--all` / `--no-preview`), and rename client workspace/admin CLI to `kmux-ui`.
 

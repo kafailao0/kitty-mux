@@ -285,6 +285,8 @@ class TestPanelOrphanReap(unittest.TestCase):
             with mock.patch.object(kmux.tui_term, 'RawTerminal', _NoopRawTerminal), \
                  mock.patch.object(kmux.tui_term, 'install_panel_signals', return_value={}), \
                  mock.patch.object(kmux.tui_term, 'restore_panel_signals'), \
+                 mock.patch.object(kmux.sys.stdin, 'isatty', return_value=True), \
+                 mock.patch.object(kmux.sys.stdout, 'isatty', return_value=True), \
                  mock.patch.object(kmux.sys.stdin, 'fileno', return_value=0), \
                  mock.patch.object(kmux.os, 'write'), \
                  mock.patch.object(kmux, '_activate_macos_pid') as m_act, \

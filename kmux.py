@@ -7,6 +7,7 @@ import argparse
 import base64
 from contextlib import suppress
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,8 @@ import sys
 import threading
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _PKG_PARENT = os.path.dirname(_PKG_DIR)
@@ -495,8 +498,196 @@ def cmd_install_ctl(host: str) -> None:
     print(f'Installed kmux on {host} -> ~/.local/bin/kmux{extra}')
 
 
-def cmd_install_mux(host: str) -> None:
-    relay_dir = os.path.join(_PKG_DIR, 'native', 'kmux-relay')
+KMUX_RELAY_GITHUB_REPO = 'kafailao0/kitty-mux'
+_KMUX_RELAY_RELEASE_BASE_ENV = 'KITTY_MUX_RELAY_RELEASE_BASE_URL'
+_KMUX_RELAY_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _kmux_relay_version(relay_dir: str) -> str:
+    """Return `[package].version` from `native/kmux-relay/Cargo.toml`, or ''."""
+    cargo_toml = os.path.join(relay_dir, 'Cargo.toml')
+    if not os.path.isfile(cargo_toml):
+        return ''
+    try:
+        with open(cargo_toml, encoding='utf-8') as f:
+            in_pkg = False
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if line.startswith('[') and line.endswith(']'):
+                    in_pkg = line == '[package]'
+                    continue
+                if in_pkg:
+                    m = re.match(r'^version\s*=\s*"([^"]+)"', line)
+                    if m:
+                        return m.group(1).strip()
+    except OSError:
+        return ''
+    return ''
+
+
+def _normalize_linux_arch(machine: str) -> str:
+    m = (machine or '').strip().lower()
+    if m in ('x86_64', 'amd64'):
+        return 'x86_64'
+    if m in ('aarch64', 'arm64'):
+        return 'aarch64'
+    return ''
+
+
+def _kmux_relay_asset_name(os_name: str, machine: str) -> str:
+    if (os_name or '').strip().lower() != 'linux':
+        return ''
+    arch = _normalize_linux_arch(machine)
+    return f'kmux-relay-linux-{arch}' if arch else ''
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse GNU `sha256sum` / `shasum -a 256` output into `{basename: hex_digest}`."""
+    sums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip().lower(), parts[1].strip()
+        if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            continue
+        if name.startswith('*'):
+            name = name[1:]
+        name = os.path.basename(name)
+        if name:
+            sums[name] = digest
+    return sums
+
+
+def _release_base_urls(version: str) -> list[str]:
+    override = os.environ.get(_KMUX_RELAY_RELEASE_BASE_ENV, '').strip()
+    if override:
+        return [override.rstrip('/')]
+    if version:
+        return [f'https://github.com/{KMUX_RELAY_GITHUB_REPO}/releases/download/kmux-relay-v{version}']
+    return [f'https://github.com/{KMUX_RELAY_GITHUB_REPO}/releases/latest/download']
+
+
+def _fetch_url_bytes(url: str, *, timeout: float = 20.0, max_bytes: int = _KMUX_RELAY_MAX_BYTES) -> bytes:
+    req = urllib.request.Request(url, headers={'User-Agent': 'kitty-mux'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f'response exceeded {max_bytes} bytes')
+    return data
+
+
+def _probe_remote_platform(host: str) -> tuple[str, str, str]:
+    """Return `(os_name, machine, err)` from `uname -s && uname -m` on `host`."""
+    try:
+        ssh_cmd = mux_ssh_util.ssh_argv(
+            host,
+            f'sh -c {shlex.quote("uname -s && uname -m")}',
+            disable_tty=True,
+            connect_timeout=10,
+        )
+    except ValueError as err:
+        return ('', '', f'Invalid host {host!r}: {err}')
+    try:
+        res = subprocess.run(ssh_cmd, capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.SubprocessError) as err:
+        return ('', '', str(err))
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or '').strip()
+        return ('', '', err or f'ssh exited {res.returncode}')
+    lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return ('', '', f'unexpected uname output: {(res.stdout or "").strip()!r}')
+    return (lines[0], lines[1], '')
+
+
+def _download_prebuilt_kmux_relay(os_name: str, machine: str, version: str) -> tuple[bytes | None, str, str]:
+    """Download and SHA-256 verify a prebuilt `kmux-relay` release binary locally.
+
+    Returns `(binary_bytes | None, asset_name, detail_or_url)`.
+    """
+    asset = _kmux_relay_asset_name(os_name, machine)
+    if not asset:
+        return (None, '', f'no prebuilt release for {os_name or "unknown"}/{machine or "unknown"}')
+
+    last_err = ''
+    bases = _release_base_urls(version)
+    for idx, base in enumerate(bases):
+        sums_url = f'{base}/SHA256SUMS.txt'
+        try:
+            sums_raw = _fetch_url_bytes(sums_url, timeout=15.0, max_bytes=262144)
+        except urllib.error.HTTPError as err:
+            last_err = f'HTTP {err.code} fetching {sums_url}'
+            if err.code == 404 and idx + 1 < len(bases):
+                continue
+            return (None, asset, last_err)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
+            return (None, asset, f'failed fetching {sums_url}: {err}')
+
+        sums = _parse_sha256sums(sums_raw.decode('utf-8', errors='replace'))
+        expected = sums.get(asset)
+        if not expected:
+            return (None, asset, f'{asset} not listed in SHA256SUMS.txt')
+
+        bin_url = f'{base}/{asset}'
+        try:
+            data = _fetch_url_bytes(bin_url, timeout=30.0, max_bytes=_KMUX_RELAY_MAX_BYTES)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
+            return (None, asset, f'failed fetching {bin_url}: {err}')
+        if not data:
+            return (None, asset, f'empty binary from {bin_url}')
+
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected:
+            return (
+                None,
+                asset,
+                f'SHA-256 mismatch for {asset} (expected {expected[:12]}..., got {actual[:12]}...)',
+            )
+        return (data, asset, bin_url)
+
+    return (None, asset, last_err or 'release download failed')
+
+
+def _install_prebuilt_kmux_relay(host: str, binary_data: bytes) -> tuple[bool, str]:
+    """Stream verified `binary_data` over SSH stdin to `~/.local/bin/kmux-relay` atomically."""
+    remote_sh = (
+        'set -eu; '
+        'mkdir -p "$HOME/.local/bin"; '
+        'tmp="$HOME/.local/bin/kmux-relay.$$.tmp"; '
+        'cat > "$tmp" || { rm -f "$tmp"; exit 1; }; '
+        'chmod 0755 "$tmp" || { rm -f "$tmp"; exit 1; }; '
+        'mv -f "$tmp" "$HOME/.local/bin/kmux-relay" || { rm -f "$tmp"; exit 1; }; '
+        '"$HOME/.local/bin/kmux-relay" version'
+    )
+    try:
+        ssh_cmd = mux_ssh_util.ssh_argv(
+            host,
+            f'sh -c {shlex.quote(remote_sh)}',
+            disable_tty=True,
+            connect_timeout=10,
+        )
+    except ValueError as err:
+        return (False, f'Invalid host {host!r}: {err}')
+    try:
+        res = subprocess.run(ssh_cmd, input=binary_data, capture_output=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError) as err:
+        return (False, str(err))
+    if res.returncode != 0:
+        err = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
+        if not err and res.stdout:
+            err = res.stdout.decode('utf-8', errors='replace').strip()
+        return (False, err or f'remote install exited {res.returncode}')
+    ver = (res.stdout.decode('utf-8', errors='replace') if res.stdout else '').strip()
+    return (True, ver)
+
+
+def _install_kmux_relay_from_source(host: str, relay_dir: str) -> None:
     src_dir = os.path.join(relay_dir, 'src')
     if not os.path.isdir(src_dir):
         print(f'kmux-relay Rust source not found at {relay_dir}', file=sys.stderr)
@@ -514,10 +705,6 @@ def cmd_install_mux(host: str) -> None:
     if 'Cargo.toml' not in files_b64 or 'src/main.rs' not in files_b64:
         print(f'kmux-relay Rust source incomplete in {relay_dir}', file=sys.stderr)
         sys.exit(1)
-
-    if shpool_mux.is_local_host(host):
-        print('Local host attaches directly to local zmx (kmux-relay is for remote SSH hosts).')
-        return
 
     payload = json.dumps({'files': files_b64}).encode('utf-8')
     remote_py = (
@@ -567,7 +754,46 @@ def cmd_install_mux(host: str) -> None:
         print(f'Failed to build/install kmux-relay on {host}: {err or res.returncode}', file=sys.stderr)
         sys.exit(1)
     ver = (res.stdout.decode('utf-8', errors='replace') if res.stdout else '').strip()
-    print(f'Installed kmux-relay on {host} -> ~/.local/bin/kmux-relay' + (f' ({ver})' if ver else ''))
+    print(f'Installed kmux-relay (built from source) on {host} -> ~/.local/bin/kmux-relay' + (f' ({ver})' if ver else ''))
+
+
+def cmd_install_mux(host: str, *, from_source: bool = False) -> None:
+    if shpool_mux.is_local_host(host):
+        print('Local host attaches directly to local zmx (kmux-relay is for remote SSH hosts).')
+        return
+    try:
+        mux_ssh_util.validate_host(host)
+    except ValueError as err:
+        print(f'Invalid host {host!r}: {err}', file=sys.stderr)
+        sys.exit(1)
+
+    relay_dir = os.path.join(_PKG_DIR, 'native', 'kmux-relay')
+    if not from_source:
+        os_name, machine, probe_err = _probe_remote_platform(host)
+        if probe_err:
+            print(f'Failed to connect to {host}: {probe_err}', file=sys.stderr)
+            sys.exit(1)
+        version = _kmux_relay_version(relay_dir)
+        binary_data, asset, detail = _download_prebuilt_kmux_relay(os_name, machine, version)
+        if binary_data is not None:
+            ok_inst, inst_msg = _install_prebuilt_kmux_relay(host, binary_data)
+            if ok_inst:
+                print(
+                    f'Installed prebuilt kmux-relay ({asset}) on {host} -> ~/.local/bin/kmux-relay'
+                    + (f' ({inst_msg})' if inst_msg else '')
+                )
+                return
+            print(
+                f'Prebuilt {asset} install failed ({inst_msg}); falling back to remote cargo build...',
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f'Prebuilt kmux-relay unavailable ({detail}); falling back to remote cargo build...',
+                file=sys.stderr,
+            )
+
+    _install_kmux_relay_from_source(host, relay_dir)
 
 
 def cmd_status(host: str) -> None:
@@ -2099,7 +2325,7 @@ def main() -> None:
             '  kmux-ui local                        Open Workspace TUI for this machine (local zmx)\n'
             '  kmux-ui local install-cli            Install local `kmux` CLI, `kmux-ui` symlink, and agent skill\n'
             '  kmux-ui devbox install-cli           Deploy `kmux` CLI & agent skill to devbox\n'
-            '  kmux-ui devbox install-mux           Build & install Rust kmux-relay on devbox\n'
+            '  kmux-ui devbox install-mux           Install Rust kmux-relay on devbox (prebuilt release, or --from-source)\n'
             '  kmux-ui mux-status                   Show active single-tunnel mux bridge status\n'
             '  kmux-ui devbox ls                    List workspaces on devbox\n'
             '  kmux-ui devbox new work              Create & open workspace "work" in current Kitty window (add --os-window for new window)\n'
@@ -2130,13 +2356,17 @@ def main() -> None:
         _KITTY_TO = ns.kitty_to
 
     args = list(ns.args)
-    kill_flags: list[str] = []
+    sub_flags: list[str] = []
     if unknown:
         is_kill = len(args) >= 2 and args[1] in ('kill', 'rm')
-        bad = [u for u in unknown if not (is_kill and u in ('--all', '-a'))]
+        is_install_mux = len(args) >= 2 and args[1] == 'install-mux'
+        bad = [
+            u for u in unknown
+            if not ((is_kill and u in ('--all', '-a')) or (is_install_mux and u == '--from-source'))
+        ]
         if bad:
             parser.error(f'unrecognized arguments: {" ".join(bad)}')
-        kill_flags = list(unknown)
+        sub_flags = list(unknown)
 
     if not args:
         run_tui(
@@ -2179,7 +2409,7 @@ def main() -> None:
         return
 
     sub = rest[0]
-    sub_args = rest[1:] + kill_flags
+    sub_args = rest[1:] + sub_flags
     cli_target_wid = 'new' if ns.os_window else 'current'
 
     if sub in ('ls', 'list'):
@@ -2229,7 +2459,12 @@ def main() -> None:
     elif sub in ('install-cli', 'install-ctl'):
         cmd_install_ctl(host)
     elif sub == 'install-mux':
-        cmd_install_mux(host)
+        from_source = '--from-source' in sub_args
+        extra = [a for a in sub_args if a != '--from-source']
+        if extra:
+            print(f'kmux-ui: usage: kmux-ui {host} install-mux [--from-source]', file=sys.stderr)
+            sys.exit(2)
+        cmd_install_mux(host, from_source=from_source)
     elif sub == 'reset':
         print(reset_control_master(host))
     else:

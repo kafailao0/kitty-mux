@@ -149,7 +149,7 @@ Host devbox
 
 To multiplex all panes and background control-plane RPCs (telemetry, workspace sync, `zmx` ops, plugin probes) for a host over a single SSH pipe:
 
-1. Build & install the Rust relay on the remote host (requires `cargo` on the remote host):
+1. Install the Rust relay on the remote host (downloads the SHA-256 verified prebuilt static binary from GitHub Releases for Linux `x86_64`/`aarch64`, falling back to remote `cargo build` if unavailable — pass `--from-source` to force a remote build):
    ```bash
    kmux-ui devbox install-mux
    ```
@@ -291,7 +291,7 @@ kmux-ui devbox kill work          # Kill workspace and all its remote zmx sessio
 kmux-ui devbox kill --all         # Kill all workspaces on devbox
 kmux-ui devbox prune              # Clean up orphaned kmux_* zmx sessions
 kmux-ui devbox install-cli        # Deploy `kmux` CLI & agent skill to devbox
-kmux-ui devbox install-mux        # Build & deploy Rust kmux-relay single-tunnel daemon on devbox (requires Cargo)
+kmux-ui devbox install-mux        # Install Rust kmux-relay on devbox (prebuilt static release, or --from-source)
 kmux-ui mux-status                # Show live mux_bridge single-tunnel status & RTT
 kmux-ui devbox reset              # Reset SSH ControlMaster & stale sockets
 ```
