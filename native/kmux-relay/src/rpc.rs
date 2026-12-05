@@ -42,6 +42,7 @@ pub async fn dispatch_rpc(relay: Arc<Relay>, req: RpcReq) -> RpcResp {
         "zmx_list" => handle_zmx_list(&relay, req.timeout_ms).await,
         "zmx_kill" => handle_zmx_kill(&relay, &req.params, req.timeout_ms).await,
         "persist_pane_vars" => handle_persist_pane_vars(&relay, &req.params).await,
+        "relay_stats" => Ok(relay.snapshot_stats()),
         other => Err(format!("unknown rpc method: {other}")),
     };
     match res {
@@ -216,7 +217,7 @@ async fn handle_exec(relay: &Relay, params: &Value, req_timeout_ms: u64) -> Resu
     }))
 }
 
-async fn run_zmx_list_raw(relay: &Relay, timeout_ms: u64) -> Result<(i32, String), String> {
+pub(crate) async fn run_zmx_list_raw(relay: &Relay, timeout_ms: u64) -> Result<(i32, String), String> {
     let zmx_bin = relay.get_zmx_bin();
     if zmx_bin.is_empty() {
         return Ok((127, String::new()));
@@ -334,7 +335,7 @@ async fn handle_persist_pane_vars(relay: &Relay, params: &Value) -> Result<Value
 
 // --- Native Linux telemetry & CWD collection ---
 
-fn parse_zmx_pid_pairs(stdout: &str) -> Vec<(u32, String)> {
+pub(crate) fn parse_zmx_pid_pairs(stdout: &str) -> Vec<(u32, String)> {
     let mut pairs = Vec::new();
     for line in stdout.lines() {
         let mut sess = "";
@@ -739,7 +740,7 @@ fn check_ctl_sock_health(relay: &Relay) -> bool {
     is_socket_path(&home_sock) && run_ok
 }
 
-async fn handle_metrics(relay: &Relay) -> Result<Value, String> {
+async fn handle_metrics(relay: &Arc<Relay>) -> Result<Value, String> {
     let zmx_bin = relay.get_zmx_bin();
     let (has_zmx, zmx_pairs) = if !zmx_bin.is_empty() {
         match run_zmx_list_raw(relay, 1_500).await {
@@ -758,9 +759,13 @@ async fn handle_metrics(relay: &Relay) -> Result<Value, String> {
         }
     }
 
+    let relay_c = Arc::clone(relay);
     let home = relay.home_dir.clone();
     let xdg = relay.xdg_runtime.clone();
     let raw_lines = tokio::task::spawn_blocking(move || {
+        if has_zmx && !zmx_pairs.is_empty() {
+            relay_c.update_daemon_pids_from_pairs(&zmx_pairs);
+        }
         collect_metrics_blocking(&home, &xdg, zmx_pairs, has_zmx, ctl_ok)
     })
     .await
@@ -772,7 +777,7 @@ async fn handle_metrics(relay: &Relay) -> Result<Value, String> {
     }))
 }
 
-async fn handle_session_cwds(relay: &Relay) -> Result<Value, String> {
+async fn handle_session_cwds(relay: &Arc<Relay>) -> Result<Value, String> {
     let zmx_bin = relay.get_zmx_bin();
     let (has_zmx, zmx_pairs) = if !zmx_bin.is_empty() {
         match run_zmx_list_raw(relay, 1_500).await {
@@ -783,7 +788,11 @@ async fn handle_session_cwds(relay: &Relay) -> Result<Value, String> {
         (false, Vec::new())
     };
 
+    let relay_c = Arc::clone(relay);
     let cwds = tokio::task::spawn_blocking(move || {
+        if has_zmx && !zmx_pairs.is_empty() {
+            relay_c.update_daemon_pids_from_pairs(&zmx_pairs);
+        }
         let pairs = if has_zmx {
             zmx_pairs
         } else {
@@ -961,5 +970,25 @@ mod tests {
             assert!(raw.contains("MEM "), "raw={raw}");
             assert!(raw.contains("DISK "), "raw={raw}");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_stats_rpc_reports_breaker_and_streams() {
+        let relay = Relay::new();
+        let resp = dispatch_rpc(
+            Arc::clone(&relay),
+            RpcReq {
+                id: 12,
+                method: "relay_stats".to_string(),
+                params: json!({}),
+                timeout_ms: 2000,
+            },
+        )
+        .await;
+        assert!(resp.ok, "resp={resp:?}");
+        let res = resp.result.unwrap();
+        assert_eq!(res["recycles_total"], 0);
+        assert_eq!(res["breaker"]["enabled"], true);
+        assert!(res["streams"].is_array());
     }
 }

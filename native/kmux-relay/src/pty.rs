@@ -206,6 +206,18 @@ pub async fn pty_write_all(master: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Re
     Ok(())
 }
 
+/// Non-blocking `poll(POLLIN, 0)` check: returns `true` when the PTY master currently has unread
+/// bytes queued from the child (`zmx attach`), indicating active backpressure when credits <= 0.
+pub fn pty_has_readable_data(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

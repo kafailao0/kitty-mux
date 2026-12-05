@@ -3,11 +3,17 @@
 //! Runs over SSH stdin/stdout (`kmux-relay stdio`), multiplexing all Kitty pane streams
 //! onto one SSH pipe while keeping `zmx` as the crash-isolated PTY owner per pane.
 
+mod breaker;
 mod pane_vars;
 mod proto;
 mod pty;
 mod rpc;
 
+use breaker::{
+    evaluate_stream, is_zmx_process, read_process_rss_bytes, resolve_daemon_pid_from_shell,
+    BreakerConfig, RecycleReason, StreamBreakerState, StreamSample, DAEMON_PID_CACHE_TTL,
+    STREAM_RECYCLE_RESET_SEQ,
+};
 use pane_vars::{build_pane_vars_replay_seq, pane_vars_file_path};
 use proto::{
     is_valid_session_name, is_valid_ws_id, read_frame_async, write_frame_async, AttachErr,
@@ -17,7 +23,7 @@ use proto::{
     MSG_PTY_IN, MSG_PTY_OUT, MSG_RESIZE, MSG_RPC_REQ, MSG_RPC_RESP, MSG_SHUTDOWN,
     MSG_WINDOW_UPDATE, PROTO_VERSION,
 };
-use pty::{dup_slave_stdio, open_pty, pty_read, pty_write_all, set_pty_size};
+use pty::{dup_slave_stdio, open_pty, pty_has_readable_data, pty_read, pty_write_all, set_pty_size};
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -28,9 +34,9 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
@@ -41,21 +47,30 @@ const MAX_CONCURRENT_RPCS: usize = 16;
 
 struct CreditState {
     credits: i64,
+    io_stopped: bool,
     closed: bool,
+    last_grant_at: Option<Instant>,
 }
 
 struct PaneStream {
     id: u32,
     session: String,
+    req: AttachReq,
+    size: Mutex<(u16, u16)>,
     master: Arc<AsyncFd<OwnedFd>>,
     child_pid: u32,
+    attached_at: Instant,
     in_tx: mpsc::Sender<Vec<u8>>,
     credit_state: Mutex<CreditState>,
     credit_notify: Notify,
     detached: AtomicBool,
+    recycling: AtomicBool,
     cancel_notify: Notify,
     read_done: Notify,
     read_finished: AtomicBool,
+    child_exited: Notify,
+    child_has_exited: AtomicBool,
+    breaker: Mutex<StreamBreakerState>,
 }
 
 impl PaneStream {
@@ -63,16 +78,51 @@ impl PaneStream {
         if let Ok(mut g) = self.credit_state.lock() {
             if !g.closed {
                 g.credits = (g.credits + delta as i64).min(MAX_STREAM_WINDOW);
+                if delta > 0 {
+                    g.last_grant_at = Some(Instant::now());
+                }
+                if !g.io_stopped {
+                    self.credit_notify.notify_one();
+                }
+            }
+        }
+    }
+
+    fn set_initial_credits(&self, credits: i64, last_grant_at: Option<Instant>) {
+        if let Ok(mut g) = self.credit_state.lock() {
+            g.credits = credits.min(MAX_STREAM_WINDOW);
+            g.last_grant_at = last_grant_at;
+            if !g.closed && !g.io_stopped && g.credits > 0 {
                 self.credit_notify.notify_one();
             }
         }
+    }
+
+    fn credit_snapshot(&self) -> (i64, Option<Instant>) {
+        if let Ok(g) = self.credit_state.lock() {
+            (g.credits, g.last_grant_at)
+        } else {
+            (0, None)
+        }
+    }
+
+    fn set_size(&self, cols: u16, rows: u16) {
+        let c = if cols == 0 { 80 } else { cols };
+        let r = if rows == 0 { 24 } else { rows };
+        if let Ok(mut g) = self.size.lock() {
+            *g = (c, r);
+        }
+    }
+
+    fn current_size(&self) -> (u16, u16) {
+        self.size.lock().map(|g| *g).unwrap_or((80, 24))
     }
 
     async fn wait_credit(&self, max_chunk: usize) -> Option<usize> {
         loop {
             let notified = self.credit_notify.notified();
             if let Ok(g) = self.credit_state.lock() {
-                if g.closed {
+                if g.closed || g.io_stopped {
                     return None;
                 }
                 if g.credits > 0 {
@@ -85,7 +135,23 @@ impl PaneStream {
 
     fn consume_credit(&self, n: usize) {
         if let Ok(mut g) = self.credit_state.lock() {
-            g.credits = (g.credits - n as i64).max(0);
+            g.credits -= n as i64;
+        }
+    }
+
+    /// Stop PTY reader/writer and kill only `zmx attach`, while keeping `credit_state` open
+    /// so any `WINDOW_UPDATE` frames arriving during the brief in-place recycle are preserved.
+    fn mark_recycling(&self) {
+        self.detached.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.credit_state.lock() {
+            g.io_stopped = true;
+        }
+        self.credit_notify.notify_waiters();
+        self.cancel_notify.notify_waiters();
+        if self.child_pid > 1 {
+            unsafe {
+                libc::kill(self.child_pid as libc::pid_t, libc::SIGTERM);
+            }
         }
     }
 
@@ -102,6 +168,7 @@ impl PaneStream {
 
     fn close_io(&self) {
         if let Ok(mut g) = self.credit_state.lock() {
+            g.io_stopped = true;
             g.closed = true;
         }
         self.credit_notify.notify_waiters();
@@ -116,6 +183,11 @@ struct CtlLinkState {
     sock_env: String,
 }
 
+struct DaemonPidCache {
+    refreshed_at: Option<Instant>,
+    by_session: HashMap<String, u32>,
+}
+
 pub(crate) struct Relay {
     pw: Arc<PriorityWriter>,
     pub(crate) home_dir: PathBuf,
@@ -125,6 +197,10 @@ pub(crate) struct Relay {
     streams: Mutex<HashMap<u32, Arc<PaneStream>>>,
     auto_alloc: Mutex<HashMap<String, String>>,
     rpc_sem: Arc<Semaphore>,
+    breaker_cfg: BreakerConfig,
+    daemon_pids: Mutex<DaemonPidCache>,
+    recycles_total: AtomicU64,
+    last_recycle: Mutex<Option<(String, String)>>,
 }
 
 impl Relay {
@@ -134,10 +210,18 @@ impl Relay {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Self::new_with_home(home_dir)
+        Self::new_with_home_and_breaker(home_dir, BreakerConfig::from_env())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_home(home_dir: PathBuf) -> Arc<Self> {
+        Self::new_with_home_and_breaker(home_dir, BreakerConfig::default())
+    }
+
+    pub(crate) fn new_with_home_and_breaker(
+        home_dir: PathBuf,
+        breaker_cfg: BreakerConfig,
+    ) -> Arc<Self> {
         let mut xdg_runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_default().trim().to_string();
         if xdg_runtime.is_empty() && cfg!(target_os = "linux") {
             xdg_runtime = format!("/run/user/{}", unsafe { libc::getuid() });
@@ -157,6 +241,87 @@ impl Relay {
             streams: Mutex::new(HashMap::new()),
             auto_alloc: Mutex::new(HashMap::new()),
             rpc_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS)),
+            breaker_cfg,
+            daemon_pids: Mutex::new(DaemonPidCache {
+                refreshed_at: None,
+                by_session: HashMap::new(),
+            }),
+            recycles_total: AtomicU64::new(0),
+            last_recycle: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn update_daemon_pids_from_pairs(&self, pairs: &[(u32, String)]) {
+        let my_pid = process::id();
+        let mut resolved: HashMap<String, u32> = HashMap::with_capacity(pairs.len());
+        for (shell_pid, sess) in pairs {
+            if let Some(dpid) = resolve_daemon_pid_from_shell(*shell_pid, my_pid) {
+                resolved.insert(sess.clone(), dpid);
+            }
+        }
+        if let Ok(mut g) = self.daemon_pids.lock() {
+            g.refreshed_at = Some(Instant::now());
+            g.by_session = resolved;
+        }
+    }
+
+    fn cached_daemon_pid(&self, session: &str) -> Option<u32> {
+        let pid = self
+            .daemon_pids
+            .lock()
+            .ok()
+            .and_then(|g| g.by_session.get(session).copied())?;
+        if is_zmx_process(pid) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn snapshot_stats(&self) -> serde_json::Value {
+        let active: Vec<Arc<PaneStream>> = self
+            .streams
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        let mut stream_rows = Vec::with_capacity(active.len());
+        for ps in active {
+            let (credits, _) = ps.credit_snapshot();
+            let attach_rss = read_process_rss_bytes(ps.child_pid);
+            let daemon_pid = self.cached_daemon_pid(&ps.session);
+            let daemon_rss = daemon_pid.and_then(read_process_rss_bytes);
+            let (rcount, last_reason, eff_dmax) = ps
+                .breaker
+                .lock()
+                .map(|b| (b.recycle_count, b.last_reason.clone(), b.effective_daemon_max_rss))
+                .unwrap_or((0, None, self.breaker_cfg.daemon_max_rss_bytes));
+            stream_rows.push(serde_json::json!({
+                "stream_id": ps.id,
+                "session": ps.session,
+                "child_pid": ps.child_pid,
+                "daemon_pid": daemon_pid,
+                "credits": credits,
+                "attach_rss_bytes": attach_rss,
+                "daemon_rss_bytes": daemon_rss,
+                "recycle_count": rcount,
+                "last_recycle_reason": last_reason,
+                "effective_daemon_max_rss_bytes": eff_dmax,
+            }));
+        }
+        let last_rec = self.last_recycle.lock().ok().and_then(|g| g.clone());
+        serde_json::json!({
+            "version": RELAY_VERSION,
+            "pid": process::id(),
+            "recycles_total": self.recycles_total.load(Ordering::Relaxed),
+            "last_recycle": last_rec.map(|(s, r)| serde_json::json!({"session": s, "reason": r})),
+            "breaker": {
+                "enabled": self.breaker_cfg.is_enabled(),
+                "attach_max_rss_bytes": self.breaker_cfg.attach_max_rss_bytes,
+                "daemon_max_rss_bytes": self.breaker_cfg.daemon_max_rss_bytes,
+                "starve_recycle_secs": self.breaker_cfg.starve_recycle_dur.as_secs(),
+                "recycle_cooldown_secs": self.breaker_cfg.recycle_cooldown.as_secs(),
+            },
+            "streams": stream_rows,
         })
     }
 
@@ -442,71 +607,23 @@ impl Relay {
         }
     }
 
-    async fn handle_attach(self: Arc<Self>, stream_id: u32, req: AttachReq) {
-        let zmx_bin = self.get_zmx_bin();
-        if zmx_bin.is_empty() {
-            self.send_attach_err(
-                stream_id,
-                "zmx_not_found",
-                "zmx binary not found on remote host",
-                false,
-            );
-            return;
-        }
-        if !req.session.is_empty() && !is_valid_session_name(&req.session) {
-            self.send_attach_err(stream_id, "invalid_session", "invalid session name", false);
-            return;
-        }
-        if !req.ws_id.is_empty() && !is_valid_ws_id(&req.ws_id) {
-            self.send_attach_err(stream_id, "invalid_ws_id", "invalid workspace id", false);
-            return;
-        }
-
-        let (eff_sess, exists, list_ok) =
-            if req.is_reconnect && !req.session.is_empty() && self.zmx_session_socket_exists(&req.session) {
-                // Zero-fork fast path for N-pane reconnect bursts: socket already exists on disk.
-                (req.session.clone(), true, true)
-            } else {
-                let (live, ok) = self.list_zmx_sessions(&zmx_bin).await;
-                let s = if !req.session.is_empty() {
-                    req.session.clone()
-                } else if req.auto {
-                    self.allocate_auto_session(&req.auto_key, &live)
-                } else {
-                    "main".to_string()
-                };
-                let ex = (ok && live.contains(&s)) || (!ok && self.zmx_session_socket_exists(&s));
-                (s, ex, ok || ex)
-            };
-        let pv_path = pane_vars_file_path(&self.home_dir, &eff_sess);
-        let replay_seq = if list_ok {
-            if exists {
-                build_pane_vars_replay_seq(&pv_path)
-            } else {
-                let _ = fs::remove_file(&pv_path);
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        let cols = if req.cols == 0 { 80 } else { req.cols };
-        let rows = if req.rows == 0 { 24 } else { req.rows };
-        let pair = match open_pty(cols, rows) {
-            Ok(p) => p,
-            Err(e) => {
-                self.send_attach_err(stream_id, "pty_error", &e.to_string(), true);
-                return;
-            }
-        };
-
-        let (stdin_s, stdout_s, stderr_s) = match dup_slave_stdio(&pair.slave) {
-            Ok(s) => s,
-            Err(e) => {
-                self.send_attach_err(stream_id, "pty_dup_error", &e.to_string(), true);
-                return;
-            }
-        };
+    fn spawn_zmx_stream(
+        &self,
+        stream_id: u32,
+        zmx_bin: &str,
+        eff_sess: String,
+        req: &AttachReq,
+        exists: bool,
+        cols: u16,
+        rows: u16,
+        initial_credits: i64,
+        breaker_state: StreamBreakerState,
+    ) -> Result<(Arc<PaneStream>, tokio::process::Child, mpsc::Receiver<Vec<u8>>), (&'static str, String)> {
+        let eff_cols = if cols == 0 { 80 } else { cols };
+        let eff_rows = if rows == 0 { 24 } else { rows };
+        let pair = open_pty(eff_cols, eff_rows).map_err(|e| ("pty_error", e.to_string()))?;
+        let (stdin_s, stdout_s, stderr_s) =
+            dup_slave_stdio(&pair.slave).map_err(|e| ("pty_dup_error", e.to_string()))?;
 
         let labels = if req.ws_id.is_empty() {
             "managed_by=kmux".to_string()
@@ -551,7 +668,7 @@ impl Relay {
             req.colorterm.clone()
         };
 
-        let mut std_cmd = std::process::Command::new(&zmx_bin);
+        let mut std_cmd = std::process::Command::new(zmx_bin);
         std_cmd.args(&args);
         if !self.xdg_runtime.is_empty() && env::var_os("XDG_RUNTIME_DIR").is_none() {
             std_cmd.env("XDG_RUNTIME_DIR", &self.xdg_runtime);
@@ -590,72 +707,56 @@ impl Relay {
             });
         }
 
-        let mut child = match Command::from(std_cmd).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                self.send_attach_err(stream_id, "spawn_error", &e.to_string(), true);
-                return;
-            }
-        };
+        let child = Command::from(std_cmd)
+            .spawn()
+            .map_err(|e| ("spawn_error", e.to_string()))?;
         // Drop slave fd in parent immediately so master gets EOF/EIO when child exits
         drop(pair.slave);
 
         let child_pid = child.id().unwrap_or(0);
-        let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+        let mut stored_req = req.clone();
+        stored_req.session = eff_sess.clone();
+        stored_req.exec_cmd.clear();
+        stored_req.resurrect_cmd.clear();
+        stored_req.prefill_cmd.clear();
+        stored_req.is_reconnect = true;
+
         let ps = Arc::new(PaneStream {
             id: stream_id,
-            session: eff_sess.clone(),
+            session: eff_sess,
+            req: stored_req,
+            size: Mutex::new((eff_cols, eff_rows)),
             master: Arc::new(pair.master),
             child_pid,
+            attached_at: Instant::now(),
             in_tx,
             credit_state: Mutex::new(CreditState {
-                credits: INITIAL_STREAM_WINDOW,
+                credits: initial_credits,
+                io_stopped: false,
                 closed: false,
+                last_grant_at: None,
             }),
             credit_notify: Notify::new(),
             detached: AtomicBool::new(false),
+            recycling: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             read_done: Notify::new(),
             read_finished: AtomicBool::new(false),
+            child_exited: Notify::new(),
+            child_has_exited: AtomicBool::new(false),
+            breaker: Mutex::new(breaker_state),
         });
+        Ok((ps, child, in_rx))
+    }
 
-        let prev = {
-            let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            g.insert(stream_id, Arc::clone(&ps))
-        };
-        if let Some(old) = prev {
-            old.mark_detached();
-            self.pw.drop_stream(old.id);
-        }
-
-        if let Ok(ok_f) = Frame::json(
-            stream_id,
-            MSG_ATTACH_OK,
-            &AttachOk {
-                session: eff_sess.clone(),
-                stream_id,
-                reconnected: req.is_reconnect,
-            },
-        ) {
-            self.pw.enqueue_control(ok_f);
-        }
-
-        if !replay_seq.is_empty() {
-            self.pw
-                .enqueue_pty_out(Frame::new(stream_id, MSG_PTY_OUT, replay_seq));
-        }
-
-        // Optional async prefill for newly created sessions
-        if !exists && req.exec_cmd.is_empty() && req.resurrect_cmd.is_empty() && !req.prefill_cmd.is_empty() {
-            let relay_c = Arc::clone(&self);
-            let sess_c = eff_sess.clone();
-            let pf_c = req.prefill_cmd.clone();
-            let zmx_c = zmx_bin.clone();
-            tokio::spawn(async move {
-                relay_c.send_prefill_async(&zmx_c, &sess_c, &pf_c).await;
-            });
-        }
-
+    fn start_stream_tasks(
+        self: Arc<Self>,
+        ps: Arc<PaneStream>,
+        mut child: tokio::process::Child,
+        mut in_rx: mpsc::Receiver<Vec<u8>>,
+        zmx_bin: String,
+    ) {
         // Writer task: PTY_IN -> PTY master
         let ps_w = Arc::clone(&ps);
         tokio::spawn(async move {
@@ -710,7 +811,6 @@ impl Relay {
         // Child waiter task
         let relay_wait = Arc::clone(&self);
         let ps_wait = Arc::clone(&ps);
-        let zmx_bin_wait = zmx_bin.clone();
         tokio::spawn(async move {
             let (code, killed_by_signal) = match child.wait().await {
                 Ok(st) => match st.code() {
@@ -719,16 +819,18 @@ impl Relay {
                 },
                 Err(_) => (1, false),
             };
+            ps_wait.child_has_exited.store(true, Ordering::SeqCst);
+            ps_wait.child_exited.notify_waiters();
             if !ps_wait.read_finished.load(Ordering::SeqCst) {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(150),
-                    ps_wait.read_done.notified(),
-                )
-                .await;
+                let done_fut = ps_wait.read_done.notified();
+                if !ps_wait.read_finished.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), done_fut).await;
+                }
             }
             let was_detached = ps_wait.detached.load(Ordering::SeqCst);
-            ps_wait.close_io();
-            {
+            let is_recycling = ps_wait.recycling.load(Ordering::SeqCst);
+            if !is_recycling {
+                ps_wait.close_io();
                 let mut g = relay_wait.streams.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cur) = g.get(&ps_wait.id) {
                     if Arc::ptr_eq(cur, &ps_wait) {
@@ -738,7 +840,7 @@ impl Relay {
             }
             if !was_detached {
                 let still_alive = relay_wait
-                    .is_zmx_session_alive(&zmx_bin_wait, &ps_wait.session, code)
+                    .is_zmx_session_alive(&zmx_bin, &ps_wait.session, code)
                     .await;
                 if killed_by_signal || still_alive {
                     let msg = if killed_by_signal {
@@ -758,6 +860,378 @@ impl Relay {
                 }
             }
         });
+    }
+
+    async fn handle_attach(self: Arc<Self>, stream_id: u32, req: AttachReq) {
+        let zmx_bin = self.get_zmx_bin();
+        if zmx_bin.is_empty() {
+            self.send_attach_err(
+                stream_id,
+                "zmx_not_found",
+                "zmx binary not found on remote host",
+                false,
+            );
+            return;
+        }
+        if !req.session.is_empty() && !is_valid_session_name(&req.session) {
+            self.send_attach_err(stream_id, "invalid_session", "invalid session name", false);
+            return;
+        }
+        if !req.ws_id.is_empty() && !is_valid_ws_id(&req.ws_id) {
+            self.send_attach_err(stream_id, "invalid_ws_id", "invalid workspace id", false);
+            return;
+        }
+
+        let (eff_sess, exists, list_ok) =
+            if req.is_reconnect && !req.session.is_empty() && self.zmx_session_socket_exists(&req.session) {
+                // Zero-fork fast path for N-pane reconnect bursts: socket already exists on disk.
+                (req.session.clone(), true, true)
+            } else {
+                let (live, ok) = self.list_zmx_sessions(&zmx_bin).await;
+                let s = if !req.session.is_empty() {
+                    req.session.clone()
+                } else if req.auto {
+                    self.allocate_auto_session(&req.auto_key, &live)
+                } else {
+                    "main".to_string()
+                };
+                let ex = (ok && live.contains(&s)) || (!ok && self.zmx_session_socket_exists(&s));
+                (s, ex, ok || ex)
+            };
+        let pv_path = pane_vars_file_path(&self.home_dir, &eff_sess);
+        let replay_seq = if list_ok {
+            if exists {
+                build_pane_vars_replay_seq(&pv_path)
+            } else {
+                let _ = fs::remove_file(&pv_path);
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let (ps, child, in_rx) = match self.spawn_zmx_stream(
+            stream_id,
+            &zmx_bin,
+            eff_sess.clone(),
+            &req,
+            exists,
+            req.cols,
+            req.rows,
+            INITIAL_STREAM_WINDOW,
+            StreamBreakerState::new(&self.breaker_cfg),
+        ) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                self.send_attach_err(stream_id, code, &msg, true);
+                return;
+            }
+        };
+
+        let prev = {
+            let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(stream_id, Arc::clone(&ps))
+        };
+        if let Some(old) = prev {
+            old.mark_detached();
+            self.pw.drop_stream(old.id);
+        }
+
+        if let Ok(ok_f) = Frame::json(
+            stream_id,
+            MSG_ATTACH_OK,
+            &AttachOk {
+                session: eff_sess.clone(),
+                stream_id,
+                reconnected: req.is_reconnect,
+            },
+        ) {
+            self.pw.enqueue_control(ok_f);
+        }
+
+        if !replay_seq.is_empty() {
+            self.pw
+                .enqueue_pty_out(Frame::new(stream_id, MSG_PTY_OUT, replay_seq));
+        }
+
+        // Optional async prefill for newly created sessions
+        if !exists && req.exec_cmd.is_empty() && req.resurrect_cmd.is_empty() && !req.prefill_cmd.is_empty() {
+            let relay_c = Arc::clone(&self);
+            let sess_c = eff_sess.clone();
+            let pf_c = req.prefill_cmd.clone();
+            let zmx_c = zmx_bin.clone();
+            tokio::spawn(async move {
+                relay_c.send_prefill_async(&zmx_c, &sess_c, &pf_c).await;
+            });
+        }
+
+        self.start_stream_tasks(ps, child, in_rx, zmx_bin);
+    }
+
+    /// Transparently recycle ONLY the `zmx attach` client for `stream_id` in-place while keeping
+    /// the underlying `zmx` session and client stream alive. Immediately frees any accumulated
+    /// `zmx` per-client `write_buf` and re-syncs the live terminal state cleanly.
+    async fn recycle_stream(
+        self: Arc<Self>,
+        stream_id: u32,
+        expected_ps: Arc<PaneStream>,
+        reason: RecycleReason,
+    ) -> bool {
+        if expected_ps.recycling.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        {
+            let g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let still_current = g
+                .get(&stream_id)
+                .map(|cur| Arc::ptr_eq(cur, &expected_ps))
+                .unwrap_or(false);
+            if !still_current || expected_ps.detached.load(Ordering::SeqCst) {
+                expected_ps.recycling.store(false, Ordering::SeqCst);
+                return false;
+            }
+        }
+
+        let zmx_bin = self.get_zmx_bin();
+        if zmx_bin.is_empty() {
+            expected_ps.recycling.store(false, Ordering::SeqCst);
+            return false;
+        }
+        let session = expected_ps.session.clone();
+        let alive = self.zmx_session_socket_exists(&session)
+            || self.is_zmx_session_alive(&zmx_bin, &session, 1).await;
+        if !alive {
+            expected_ps.recycling.store(false, Ordering::SeqCst);
+            return false;
+        }
+
+        // Stop old PTY I/O and terminate only `zmx attach`, keeping `credit_state` open
+        // so any WINDOW_UPDATE arriving during the brief handoff is accumulated accurately.
+        expected_ps.mark_recycling();
+
+        if !expected_ps.read_finished.load(Ordering::SeqCst) {
+            let done_fut = expected_ps.read_done.notified();
+            if !expected_ps.read_finished.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_millis(150), done_fut).await;
+            }
+        }
+        if !expected_ps.child_has_exited.load(Ordering::SeqCst) {
+            let exit_fut = expected_ps.child_exited.notified();
+            if !expected_ps.child_has_exited.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_millis(250), exit_fut).await;
+            }
+        }
+        if !expected_ps.child_has_exited.load(Ordering::SeqCst) && expected_ps.child_pid > 1 {
+            unsafe {
+                libc::kill(expected_ps.child_pid as libc::pid_t, libc::SIGKILL);
+            }
+            let exit_fut = expected_ps.child_exited.notified();
+            if !expected_ps.child_has_exited.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_millis(150), exit_fut).await;
+            }
+        }
+
+        // Abort if client detached or re-attached while we were tearing down the old child.
+        {
+            let g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if !g
+                .get(&stream_id)
+                .map(|cur| Arc::ptr_eq(cur, &expected_ps))
+                .unwrap_or(false)
+            {
+                expected_ps.close_io();
+                return false;
+            }
+        }
+
+        let mut next_breaker = expected_ps
+            .breaker
+            .lock()
+            .map(|b| b.clone())
+            .unwrap_or_else(|_| StreamBreakerState::new(&self.breaker_cfg));
+        next_breaker.record_recycle(&self.breaker_cfg, &reason, Instant::now());
+
+        let (cols, rows) = expected_ps.current_size();
+        let (new_ps, child, in_rx) = match self.spawn_zmx_stream(
+            stream_id,
+            &zmx_bin,
+            session.clone(),
+            &expected_ps.req,
+            true,
+            cols,
+            rows,
+            0,
+            next_breaker,
+        ) {
+            Ok(v) => v,
+            Err((_, msg)) => {
+                expected_ps.close_io();
+                {
+                    let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.get(&stream_id)
+                        .map(|cur| Arc::ptr_eq(cur, &expected_ps))
+                        .unwrap_or(false)
+                    {
+                        g.remove(&stream_id);
+                    }
+                }
+                self.pw.drop_stream(stream_id);
+                self.send_attach_err(
+                    stream_id,
+                    "zmx_detached",
+                    &format!("circuit breaker recycle failed ({msg}) — retrying"),
+                    true,
+                );
+                return false;
+            }
+        };
+
+        let pv_path = pane_vars_file_path(&self.home_dir, &session);
+        let mut prefix = STREAM_RECYCLE_RESET_SEQ.to_vec();
+        prefix.extend_from_slice(&build_pane_vars_replay_seq(&pv_path));
+        let prefix_len = prefix.len() as i64;
+
+        // Atomic swap: verify stream still owns `expected_ps`, drop stale frames, preserve
+        // exact credit window + any resize that arrived during spawn, and enqueue reset prefix
+        // strictly before starting the new reader task.
+        let swapped = {
+            let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if g.get(&stream_id)
+                .map(|cur| Arc::ptr_eq(cur, &expected_ps))
+                .unwrap_or(false)
+            {
+                let dropped_bytes = self.pw.drop_stream(stream_id) as i64;
+                let (old_credits, old_grant) = expected_ps.credit_snapshot();
+                expected_ps.close_io();
+                let carried = (old_credits + dropped_bytes - prefix_len).min(MAX_STREAM_WINDOW);
+                new_ps.set_initial_credits(carried, old_grant);
+                let latest_sz = expected_ps.current_size();
+                if latest_sz != (cols, rows) {
+                    new_ps.set_size(latest_sz.0, latest_sz.1);
+                    let _ = set_pty_size(new_ps.master.as_raw_fd(), latest_sz.0, latest_sz.1);
+                }
+                self.pw
+                    .enqueue_pty_out(Frame::new(stream_id, MSG_PTY_OUT, prefix));
+                g.insert(stream_id, Arc::clone(&new_ps));
+                true
+            } else {
+                false
+            }
+        };
+
+        if !swapped {
+            new_ps.mark_detached();
+            expected_ps.close_io();
+            let mut c = child;
+            tokio::spawn(async move {
+                let _ = c.wait().await;
+            });
+            return false;
+        }
+
+        self.recycles_total.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut lr) = self.last_recycle.lock() {
+            *lr = Some((session, reason.describe()));
+        }
+        self.start_stream_tasks(new_ps, child, in_rx, zmx_bin);
+        true
+    }
+
+    async fn run_breaker_sweep(self: &Arc<Self>) {
+        if !self.breaker_cfg.is_enabled() {
+            return;
+        }
+        let active: Vec<(u32, Arc<PaneStream>)> = self
+            .streams
+            .lock()
+            .map(|g| g.iter().map(|(&id, ps)| (id, Arc::clone(ps))).collect())
+            .unwrap_or_default();
+        if active.is_empty() {
+            return;
+        }
+
+        // Refresh session -> zmx daemon PID cache if daemon RSS protection is enabled and
+        // metrics/session_cwds RPCs have not refreshed it recently.
+        if self.breaker_cfg.daemon_max_rss_bytes > 0 {
+            let need_refresh = self
+                .daemon_pids
+                .lock()
+                .map(|g| {
+                    g.refreshed_at
+                        .map(|t| t.elapsed() >= DAEMON_PID_CACHE_TTL)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            if need_refresh {
+                // Stamp refreshed_at upfront so a slow/failing `zmx list` is throttled by TTL.
+                if let Ok(mut g) = self.daemon_pids.lock() {
+                    g.refreshed_at = Some(Instant::now());
+                }
+                if let Ok((0, out)) = rpc::run_zmx_list_raw(self, 1_500).await {
+                    let pairs = rpc::parse_zmx_pid_pairs(&out);
+                    if !pairs.is_empty() {
+                        let relay_c = Arc::clone(self);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            relay_c.update_daemon_pids_from_pairs(&pairs);
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let mut to_recycle: Vec<(u32, Arc<PaneStream>, RecycleReason)> = Vec::new();
+        for (stream_id, ps) in active {
+            if ps.detached.load(Ordering::SeqCst) || ps.recycling.load(Ordering::SeqCst) {
+                continue;
+            }
+            let (credits, last_grant_at) = ps.credit_snapshot();
+            let credit_starved = credits <= 0;
+            let pty_readable = if credit_starved {
+                pty_has_readable_data(ps.master.as_raw_fd())
+            } else {
+                false
+            };
+            let attach_rss_bytes = if self.breaker_cfg.attach_max_rss_bytes > 0 {
+                read_process_rss_bytes(ps.child_pid)
+            } else {
+                None
+            };
+            let (daemon_pid, daemon_rss_bytes) = if self.breaker_cfg.daemon_max_rss_bytes > 0 {
+                let dpid = self.cached_daemon_pid(&ps.session);
+                let drss = dpid.and_then(read_process_rss_bytes);
+                (dpid, drss)
+            } else {
+                (None, None)
+            };
+
+            let sample = StreamSample {
+                now,
+                attached_at: ps.attached_at,
+                credit_starved,
+                last_credit_grant_at: last_grant_at,
+                pty_readable,
+                attach_rss_bytes,
+                daemon_pid,
+                daemon_rss_bytes,
+            };
+            let decision = ps
+                .breaker
+                .lock()
+                .ok()
+                .and_then(|mut b| evaluate_stream(&self.breaker_cfg, &mut b, sample));
+            if let Some(reason) = decision {
+                to_recycle.push((stream_id, ps, reason));
+            }
+        }
+
+        for (stream_id, ps, reason) in to_recycle {
+            let relay_c = Arc::clone(self);
+            tokio::spawn(async move {
+                relay_c.recycle_stream(stream_id, ps, reason).await;
+            });
+        }
     }
 
     async fn send_prefill_async(&self, zmx_bin: &str, session: &str, prefill_cmd: &str) {
@@ -818,6 +1292,19 @@ impl Relay {
             let _ = bw.flush().await;
         });
 
+        let breaker_handle = if self.breaker_cfg.is_enabled() {
+            let relay_brk = Arc::clone(&self);
+            let interval = self.breaker_cfg.sweep_interval;
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    relay_brk.run_breaker_sweep().await;
+                }
+            }))
+        } else {
+            None
+        };
+
         let mut br = BufReader::with_capacity(64 * 1024, input);
         while let Ok(Some(f)) = read_frame_async(&mut br).await {
             match f.msg_type {
@@ -842,6 +1329,8 @@ impl Relay {
                                 "session_cwds".to_string(),
                                 "zmx".to_string(),
                                 "pane_vars".to_string(),
+                                "relay_stats".to_string(),
+                                "circuit_breaker".to_string(),
                             ],
                         },
                     ) {
@@ -940,6 +1429,7 @@ impl Relay {
                             .ok()
                             .and_then(|st| st.get(&f.stream_id).cloned());
                         if let Some(ps) = ps {
+                            ps.set_size(cols, rows);
                             let _ = set_pty_size(ps.master.as_raw_fd(), cols, rows);
                         }
                     }
@@ -971,6 +1461,9 @@ impl Relay {
             }
         }
 
+        if let Some(h) = breaker_handle {
+            h.abort();
+        }
         self.detach_all();
         self.cleanup_ctl_links();
         self.pw.close();
@@ -1234,6 +1727,243 @@ mod tests {
             }
         };
         assert_eq!(f2.msg_type, proto::MSG_EXITED);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn priority_writer_drop_stream_returns_dropped_bytes_and_dedups_rr() {
+        let pw = PriorityWriter::new();
+        pw.enqueue_pty_out(Frame::new(5, MSG_PTY_OUT, b"hello".to_vec()));
+        pw.enqueue_pty_out(Frame::new(5, MSG_PTY_OUT, b" world!".to_vec()));
+        pw.enqueue_pty_out(Frame::new(6, MSG_PTY_OUT, b"other".to_vec()));
+        let dropped = pw.drop_stream(5);
+        assert_eq!(dropped, 12);
+        // Re-enqueue stream 5 and ensure round-robin alternates cleanly without duplicate turns.
+        pw.enqueue_pty_out(Frame::new(5, MSG_PTY_OUT, b"5a".to_vec()));
+        pw.enqueue_pty_out(Frame::new(5, MSG_PTY_OUT, b"5b".to_vec()));
+        pw.enqueue_pty_out(Frame::new(6, MSG_PTY_OUT, b"6b".to_vec()));
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let f = pw.next().await.unwrap();
+            order.push((f.stream_id, String::from_utf8(f.payload).unwrap()));
+        }
+        assert_eq!(
+            order,
+            vec![
+                (6, "other".to_string()),
+                (5, "5a".to_string()),
+                (6, "6b".to_string()),
+                (5, "5b".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_recycles_credit_starved_stream_in_place() {
+        let td = env::temp_dir().join(format!("kmux-brk-starve-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let counter_file = td.join("attach_count");
+        let fake_zmx = td.join("zmx");
+        // 1st attach: floods >160 KiB so the 128 KiB credit window hits 0 and leaves unread bytes
+        // queued on the PTY master. 2nd attach (after recycle): prints a clean marker and waits.
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"list\" ]; then\n\
+               echo \"flood_sess\"\n\
+               exit 0\n\
+             fi\n\
+             cnt=0\n\
+             if [ -f \"{cf}\" ]; then cnt=$(cat \"{cf}\"); fi\n\
+             cnt=$((cnt + 1))\n\
+             echo \"$cnt\" > \"{cf}\"\n\
+             if [ \"$cnt\" -eq 1 ]; then\n\
+               dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'A'\n\
+               sleep 30\n\
+             else\n\
+               printf 'RECYCLED_OK_%s\\n' \"$cnt\"\n\
+               sleep 30\n\
+             fi\n",
+            cf = counter_file.display()
+        );
+        fs::write(&fake_zmx, script).unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = BreakerConfig {
+            attach_max_rss_bytes: 0,
+            daemon_max_rss_bytes: 0,
+            starve_recycle_dur: Duration::from_millis(120),
+            sweep_interval: Duration::from_millis(50),
+            recycle_cooldown: Duration::from_secs(30),
+            stream_min_age: Duration::ZERO,
+            daemon_verify_delay: Duration::from_secs(1),
+            daemon_headroom_bytes: 64 * 1024 * 1024,
+        };
+        let relay = Relay::new_with_home_and_breaker(td.clone(), cfg);
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+
+        let req = AttachReq {
+            session: "flood_sess".to_string(),
+            cols: 90,
+            rows: 30,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(11, req).await;
+
+        let ok = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.msg_type, MSG_ATTACH_OK);
+
+        // Wait for the 1st attach to exhaust all 128 KiB credits while still having unread PTY data.
+        let mut old_pid = 0u32;
+        for _ in 0..60 {
+            if let Some(ps) = relay.streams.lock().unwrap().get(&11).cloned() {
+                old_pid = ps.child_pid;
+                let (cr, _) = ps.credit_snapshot();
+                if cr <= 0 && pty_has_readable_data(ps.master.as_raw_fd()) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(old_pid > 0);
+        // Simulate client draining what was already sent on the wire so frames are in flight,
+        // without granting WINDOW_UPDATE yet (simulating a stalled/slow client).
+        let ps_before = relay.streams.lock().unwrap().get(&11).cloned().unwrap();
+        assert!(ps_before.credit_snapshot().0 <= 0);
+        assert!(pty_has_readable_data(ps_before.master.as_raw_fd()));
+
+        // First sweep starts the starvation timer; second sweep >=120ms later triggers recycle.
+        relay.run_breaker_sweep().await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        relay.run_breaker_sweep().await;
+
+        // Wait for recycle to swap in the replacement child on the same stream_id.
+        let mut new_pid = 0u32;
+        for _ in 0..80 {
+            if relay.recycles_total.load(Ordering::Relaxed) >= 1 {
+                if let Some(ps) = relay.streams.lock().unwrap().get(&11).cloned() {
+                    if ps.child_pid != old_pid {
+                        new_pid = ps.child_pid;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(relay.recycles_total.load(Ordering::Relaxed), 1);
+        assert!(new_pid > 0 && new_pid != old_pid);
+
+        // Grant credits as if client caught up -> reset prefix + RECYCLED_OK_2 must flow cleanly,
+        // with ZERO MSG_ATTACH_ERR or MSG_EXITED frames.
+        relay
+            .streams
+            .lock()
+            .unwrap()
+            .get(&11)
+            .unwrap()
+            .add_credits(65536);
+
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), relay.pw.next()).await {
+                Ok(Some(f)) => {
+                    assert_ne!(f.msg_type, MSG_ATTACH_ERR, "unexpected ATTACH_ERR: {f:?}");
+                    assert_ne!(f.msg_type, proto::MSG_EXITED, "unexpected EXITED: {f:?}");
+                    if f.msg_type == MSG_PTY_OUT {
+                        collected.extend_from_slice(&f.payload);
+                        if String::from_utf8_lossy(&collected).contains("RECYCLED_OK_2") {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            collected
+                .windows(STREAM_RECYCLE_RESET_SEQ.len())
+                .any(|w| w == STREAM_RECYCLE_RESET_SEQ),
+            "missing STREAM_RECYCLE_RESET_SEQ prefix"
+        );
+        let txt = String::from_utf8_lossy(&collected);
+        assert!(txt.contains("RECYCLED_OK_2"), "missing recycled output: {txt:?}");
+
+        let stats = relay.snapshot_stats();
+        assert_eq!(stats["recycles_total"], 1);
+        assert_eq!(stats["streams"][0]["recycle_count"], 1);
+
+        relay.detach_all();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_recycles_on_attach_rss_and_respects_cooldown() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let td = env::temp_dir().join(format!("kmux-brk-rss-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  echo \"rss_sess\"\n  exit 0\nfi\necho \"ATTACH_READY\"\nsleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = BreakerConfig {
+            attach_max_rss_bytes: 1, // Any live process exceeds 1 byte
+            daemon_max_rss_bytes: 0,
+            starve_recycle_dur: Duration::ZERO,
+            sweep_interval: Duration::from_millis(50),
+            recycle_cooldown: Duration::from_secs(60),
+            stream_min_age: Duration::ZERO,
+            daemon_verify_delay: Duration::from_secs(1),
+            daemon_headroom_bytes: 64 * 1024 * 1024,
+        };
+        let relay = Relay::new_with_home_and_breaker(td.clone(), cfg);
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+
+        let req = AttachReq {
+            session: "rss_sess".to_string(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(15, req).await;
+        let ok = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.msg_type, MSG_ATTACH_OK);
+
+        let old_pid = relay.streams.lock().unwrap().get(&15).unwrap().child_pid;
+        relay.run_breaker_sweep().await;
+        for _ in 0..80 {
+            if relay.recycles_total.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(relay.recycles_total.load(Ordering::Relaxed), 1);
+        let new_pid = relay.streams.lock().unwrap().get(&15).unwrap().child_pid;
+        assert_ne!(new_pid, old_pid);
+
+        // Immediate second sweep must be suppressed by recycle_cooldown (60s).
+        relay.run_breaker_sweep().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(relay.recycles_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            relay.streams.lock().unwrap().get(&15).unwrap().child_pid,
+            new_pid
+        );
+
+        relay.detach_all();
         let _ = fs::remove_dir_all(&td);
     }
 }

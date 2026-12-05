@@ -345,10 +345,18 @@ impl PriorityWriter {
         }
     }
 
-    pub fn drop_stream(&self, stream_id: u32) {
+    pub fn drop_stream(&self, stream_id: u32) -> usize {
         if let Ok(mut g) = self.inner.lock() {
-            g.streams.remove(&stream_id);
+            g.rr.retain(|&id| id != stream_id);
+            if let Some(q) = g.streams.remove(&stream_id) {
+                return q
+                    .iter()
+                    .filter(|f| f.msg_type == MSG_PTY_OUT)
+                    .map(|f| f.payload.len())
+                    .sum();
+            }
         }
+        0
     }
 
     pub fn close(&self) {
