@@ -41,18 +41,42 @@ _PKG_PARENT = os.path.dirname(_PKG_DIR)
 if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
+from kitty_mux import config as mux_config
 from kitty_mux import mux_proto
 from kitty_mux import paths
 from kitty_mux import ssh_util
 
-BACKOFF_SECS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 5.0)
+BACKOFF_SECS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 STABLE_UPTIME_SECS = 10.0
 DEFAULT_PING_INTERVAL = 5.0
 DEFAULT_PING_TIMEOUT = 5.0
 DEFAULT_PING_MAX_MISSES = 2
+DEFAULT_AUTO_RECONNECT_MAX_SECS = 180.0
+DEFAULT_AUTH_FAIL_PAUSE_AFTER = 2
 DEFAULT_HOST_IDLE_SECS = 30.0
 DEFAULT_BRIDGE_IDLE_SECS = 120.0
-HELLO_TIMEOUT_SECS = 10.0
+HELLO_TIMEOUT_SECS = 15.0
+
+_AUTH_FAIL_RE = re.compile(
+    r'(?i)(?:'
+    r'permission denied'
+    r'|certificate invalid|cert(?:ificate)?\s+expired'
+    r'|authentication fail(?:ed|ure)'
+    r'|host key verification failed'
+    r'|no more authentication methods'
+    r'|too many authentication failures'
+    r'|unknown error[:\s]+-?65535'
+    r'|sign_and_send_pubkey[^\n]*fail'
+    r'|sk_sign failed'
+    r'|touch[^\n]*security key'
+    r'|passphrase'
+    r')'
+)
+
+
+def is_auth_failure(detail: str) -> bool:
+    """Return True if an SSH stderr message indicates a non-interactive auth/cert failure."""
+    return bool(detail and _AUTH_FAIL_RE.search(detail))
 
 REMOTE_RELAY_SH = (
     'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
@@ -376,11 +400,12 @@ class HostTunnel:
         self.ensure_running()
         if self.state == 'connected':
             self._send_attach_for_client(client, is_reconnect=client.attached_once)
-        elif self.state in ('connecting', 'disconnected', 'error'):
+        elif self.state in ('connecting', 'disconnected', 'paused', 'error'):
             client.enqueue(mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
                 'host': self.host,
                 'state': self.state,
                 'detail': self.last_error,
+                'paused': self.state == 'paused',
             }))
 
     def remove_client(self, stream_id: int, *, send_detach: bool = True) -> None:
@@ -509,14 +534,22 @@ class HostTunnel:
             with suppress(asyncio.CancelledError, Exception):
                 await self._runner_task
 
-    def _broadcast_state(self, state: str, detail: str = '') -> None:
+    def _effective_mux_opts(self) -> dict[str, Any]:
+        with suppress(Exception):
+            return mux_config.resolve_mux_tunnel_options(self.host)
+        return {}
+
+    def _broadcast_state(self, state: str, detail: str = '', **extra: Any) -> None:
         self.state = state
         self.last_error = detail
-        frame = mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
+        payload: dict[str, Any] = {
             'host': self.host,
             'state': state,
             'detail': detail,
-        })
+        }
+        if extra:
+            payload.update(extra)
+        frame = mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, payload)
         for cl in list(self.clients.values()):
             cl.enqueue(frame)
 
@@ -539,14 +572,23 @@ class HostTunnel:
         if override:
             return (list(override), '', '')
 
+        mux_opts = self._effective_mux_opts()
         ssh_bin = ssh_util.get_ssh_bin()
+        connect_timeout = int(mux_opts.get('connect_timeout', 8))
         extra_opts: list[str] = [
             '-e', 'none',
             '-o', 'BatchMode=yes',
-            '-o', 'ServerAliveInterval=15',
-            '-o', 'ServerAliveCountMax=3',
-            '-o', 'ConnectTimeout=8',
+            '-o', f'ConnectTimeout={connect_timeout}',
         ]
+        # Respect ~/.ssh/config ServerAliveInterval/ServerAliveCountMax unless explicitly
+        # overridden in [transport.mux] (so roaming SSH proxies keep their configured window).
+        if 'server_alive_interval' in mux_opts:
+            sai = int(mux_opts['server_alive_interval'])
+            extra_opts.extend(['-o', f'ServerAliveInterval={sai}'])
+            if sai > 0 and 'server_alive_count_max' in mux_opts:
+                extra_opts.extend(['-o', f'ServerAliveCountMax={int(mux_opts["server_alive_count_max"])}'])
+        elif 'server_alive_count_max' in mux_opts:
+            extra_opts.extend(['-o', f'ServerAliveCountMax={int(mux_opts["server_alive_count_max"])}'])
         if force_no_cm:
             extra_opts.extend(['-o', 'ControlMaster=no', '-o', 'ControlPath=none'])
 
@@ -568,7 +610,10 @@ class HostTunnel:
 
     async def _run_loop(self) -> None:
         backoff_idx = 0
-        attempt = 0
+        total_attempts = 0
+        disconnect_attempt = 0
+        disconnect_since: float | None = None
+        auth_fail_count = 0
         while not self._stop:
             if not self.clients:
                 if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
@@ -581,13 +626,18 @@ class HostTunnel:
                     pass
                 continue
 
-            attempt += 1
-            if attempt > 1:
+            total_attempts += 1
+            disconnect_attempt += 1
+            if total_attempts > 1:
                 self.reconnect_count += 1
             force_no_cm = self._force_reset
             self._force_reset = False
             self._retry_ev.clear()
-            self._broadcast_state('connecting', '' if attempt == 1 else f'attempt {attempt}')
+            self._broadcast_state(
+                'connecting',
+                '' if disconnect_attempt == 1 else f'attempt {disconnect_attempt}',
+                attempt=disconnect_attempt,
+            )
 
             started_at = time.monotonic()
             reason, fatal_code = await self._run_single_connection(force_no_cm=force_no_cm)
@@ -616,16 +666,72 @@ class HostTunnel:
                 self.state = 'idle'
                 return
 
+            now = time.monotonic()
             if uptime >= STABLE_UPTIME_SECS:
                 backoff_idx = 0
-            delay = BACKOFF_SECS[min(backoff_idx, len(BACKOFF_SECS) - 1)]
-            backoff_idx = min(backoff_idx + 1, len(BACKOFF_SECS) - 1)
-            self._broadcast_state('disconnected', reason or 'connection closed')
+                disconnect_attempt = 0
+                disconnect_since = None
+                auth_fail_count = 0
+            if disconnect_since is None:
+                disconnect_since = now
+
+            mux_opts = self._effective_mux_opts()
+            max_auto_secs = float(mux_opts.get('auto_reconnect_max_secs', self.bridge.auto_reconnect_max_secs))
+            auth_pause_after = int(mux_opts.get('auth_fail_pause_after', self.bridge.auth_fail_pause_after))
+
+            if is_auth_failure(reason):
+                auth_fail_count += 1
+            else:
+                auth_fail_count = 0
+
+            auth_paused = auth_pause_after > 0 and auth_fail_count >= auth_pause_after
+            time_paused = max_auto_secs > 0.0 and (now - disconnect_since) >= max_auto_secs
+
+            if auth_paused or time_paused:
+                self._broadcast_state(
+                    'paused',
+                    reason or 'connection closed',
+                    paused=True,
+                    auth_failed=auth_paused,
+                )
+                while not self._stop and not self._retry_ev.is_set():
+                    if not self.clients:
+                        if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
+                            self.state = 'idle'
+                            return
+                    try:
+                        await asyncio.wait_for(self._retry_ev.wait(), timeout=1.0)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                if self._stop:
+                    break
+                self._retry_ev.clear()
+                backoff_idx = 0
+                disconnect_attempt = 0
+                disconnect_since = None
+                auth_fail_count = 0
+                continue
+
+            if auth_fail_count > 0:
+                delay = 2.0
+            else:
+                delay = BACKOFF_SECS[min(backoff_idx, len(BACKOFF_SECS) - 1)]
+                backoff_idx = min(backoff_idx + 1, len(BACKOFF_SECS) - 1)
+            self._broadcast_state(
+                'disconnected',
+                reason or 'connection closed',
+                retry_in=delay,
+                attempt=disconnect_attempt,
+            )
 
             try:
                 await asyncio.wait_for(self._retry_ev.wait(), timeout=delay)
                 self._retry_ev.clear()
                 backoff_idx = 0
+                disconnect_attempt = 0
+                disconnect_since = None
+                auth_fail_count = 0
             except asyncio.TimeoutError:
                 pass
 
@@ -701,12 +807,25 @@ class HostTunnel:
                     proc.terminate()
                 return
 
-            ping_iv = self.bridge.ping_interval
-            ping_to = self.bridge.ping_timeout
-            ping_max_misses = max(1, int(self.bridge.ping_max_misses))
+            mux_opts = self._effective_mux_opts()
+            ping_iv = float(mux_opts.get('ping_interval', self.bridge.ping_interval))
+            ping_to = float(mux_opts.get('ping_timeout', self.bridge.ping_timeout))
+            ping_max_misses = max(1, int(mux_opts.get('ping_max_misses', self.bridge.ping_max_misses)))
+            ping_kill = bool(mux_opts.get('ping_kill', self.bridge.ping_kill))
             missed_pings = 0
             while not self._stop and proc.returncode is None:
-                await asyncio.sleep(ping_iv if missed_pings == 0 else min(1.0, ping_iv))
+                if ping_iv <= 0.0:
+                    await asyncio.sleep(1.0)
+                    if not self.clients and self._empty_since is not None:
+                        if (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
+                            self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_SHUTDOWN))
+                            await asyncio.sleep(0.1)
+                            with suppress(ProcessLookupError, OSError):
+                                proc.terminate()
+                            return
+                    continue
+                sleep_iv = ping_iv if (missed_pings == 0 or not ping_kill) else min(1.0, ping_iv)
+                await asyncio.sleep(sleep_iv)
                 if not self.clients and self._empty_since is not None:
                     if (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
                         self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_SHUTDOWN))
@@ -724,11 +843,13 @@ class HostTunnel:
                     missed_pings = 0
                 except asyncio.TimeoutError:
                     missed_pings += 1
-                    if missed_pings >= ping_max_misses:
+                    if ping_kill and missed_pings >= ping_max_misses:
                         self.last_error = 'ping timeout'
                         with suppress(ProcessLookupError, OSError):
                             proc.terminate()
                         return
+                    if not ping_kill:
+                        self.last_rtt_ms = None
 
         stderr_task = asyncio.create_task(_drain_stderr())
         writer_task = asyncio.create_task(_writer_loop())
@@ -839,6 +960,9 @@ class MuxBridge:
         ping_interval: float = DEFAULT_PING_INTERVAL,
         ping_timeout: float = DEFAULT_PING_TIMEOUT,
         ping_max_misses: int = DEFAULT_PING_MAX_MISSES,
+        ping_kill: bool = True,
+        auto_reconnect_max_secs: float = DEFAULT_AUTO_RECONNECT_MAX_SECS,
+        auth_fail_pause_after: int = DEFAULT_AUTH_FAIL_PAUSE_AFTER,
         host_idle_secs: float = DEFAULT_HOST_IDLE_SECS,
         bridge_idle_secs: float = DEFAULT_BRIDGE_IDLE_SECS,
         relay_cmd_override: list[str] | None = None,
@@ -847,6 +971,9 @@ class MuxBridge:
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
         self.ping_max_misses = ping_max_misses
+        self.ping_kill = ping_kill
+        self.auto_reconnect_max_secs = auto_reconnect_max_secs
+        self.auth_fail_pause_after = auth_fail_pause_after
         self.host_idle_secs = host_idle_secs
         self.bridge_idle_secs = bridge_idle_secs
         self.relay_cmd_override = relay_cmd_override

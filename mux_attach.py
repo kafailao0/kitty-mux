@@ -318,19 +318,101 @@ def _connect_or_start_bridge(sock_path: str, allow_autostart: bool) -> socket.so
             time.sleep(0.015)
 
 
-def _write_banner(stdout_fd: int, host: str, session: str, state: str, detail: str) -> None:
-    _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+def _truncate_text(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ''
+    if len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return '…'
+    return text[: max_len - 1] + '…'
+
+
+def _format_banner_bytes(
+    host: str,
+    session: str,
+    state: str,
+    detail: str,
+    cols: int,
+    *,
+    in_place: bool,
+    include_cleanup: bool,
+) -> bytes:
+    """Format a compact 2-line status banner guaranteed not to wrap or scroll on updates."""
+    max_w = max(20, int(cols) - 1)
     lbl = session or 'auto'
-    tail = f': {detail}' if detail else ''
-    msg = (
-        f'\r\n\x1b[38;2;249;226;175m↻\x1b[0m '
-        f'\x1b[38;2;166;173;200mkmux [{state}] '
-        f'\x1b[38;2;205;214;244m{host}\x1b[38;2;108;112;134m ({lbl}){tail}\r\n'
-        f'  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m retry · '
-        f'\x1b[38;2;180;190;254m[r]\x1b[38;2;108;112;134m reset · '
-        f'\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m\r\n'
+    clean_det = ' '.join((detail or '').split())
+
+    if state == 'paused':
+        icon = '⏸'
+        icon_col = '\x1b[38;2;249;226;175m'
+    elif state in ('error', 'bridge-down'):
+        icon = '✖'
+        icon_col = '\x1b[38;2;243;139;168m'
+    else:
+        icon = '↻'
+        icon_col = '\x1b[38;2;249;226;175m'
+
+    prefix_plain = f'{icon} kmux [{state}] {host} ({lbl})'
+    tail_plain = f': {clean_det}' if clean_det else ''
+    if len(prefix_plain) >= max_w:
+        line1_text = _truncate_text(prefix_plain, max_w)
+        line1 = f'{icon_col}{line1_text[:1]}\x1b[0m\x1b[38;2;166;173;200m{line1_text[1:]}\x1b[0m'
+    else:
+        avail_tail = max_w - len(prefix_plain)
+        shown_tail = _truncate_text(tail_plain, avail_tail) if tail_plain else ''
+        line1 = (
+            f'{icon_col}{icon}\x1b[0m '
+            f'\x1b[38;2;166;173;200mkmux [{state}] '
+            f'\x1b[38;2;205;214;244m{host}'
+            f'\x1b[38;2;108;112;134m ({lbl}){shown_tail}\x1b[0m'
+        )
+
+    hint_plain = '  [Enter] retry · [r] reset · [q] close'
+    if len(hint_plain) <= max_w:
+        line2 = (
+            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m retry · '
+            '\x1b[38;2;180;190;254m[r]\x1b[38;2;108;112;134m reset · '
+            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
+        )
+    else:
+        line2 = f'\x1b[38;2;108;112;134m{_truncate_text(hint_plain, max_w)}\x1b[0m'
+
+    parts: list[bytes] = []
+    if include_cleanup and not in_place:
+        parts.append(mux_proto.TTY_CLEANUP_SEQ)
+    if in_place:
+        # Overwrite the exact 2 lines previously drawn (cursor sits on line 2).
+        parts.append(f'\x1b[1A\r\x1b[K{line1}\r\n\x1b[K{line2}'.encode('utf-8'))
+    else:
+        parts.append(f'\r\n\x1b[K{line1}\r\n\x1b[K{line2}'.encode('utf-8'))
+    return b''.join(parts)
+
+
+def _clear_banner_in_place(stdout_fd: int) -> None:
+    _write_all_fd(stdout_fd, b'\r\x1b[K\x1b[1A\r\x1b[K')
+
+
+def _write_banner(
+    stdout_fd: int,
+    host: str,
+    session: str,
+    state: str,
+    detail: str,
+    *,
+    in_place: bool = False,
+) -> None:
+    cols, _ = _get_term_size(stdout_fd)
+    data = _format_banner_bytes(
+        host,
+        session,
+        state,
+        detail,
+        cols,
+        in_place=in_place,
+        include_cleanup=not in_place,
     )
-    _write_all_fd(stdout_fd, msg.encode('utf-8'))
+    _write_all_fd(stdout_fd, data)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -401,6 +483,25 @@ def main(argv: list[str] | None = None) -> int:
     is_reconnect = False
     exit_code = 0
     fallback_to_ssh = False
+    banner_shown = False
+    last_banner_key: tuple[str, str] | None = None
+    last_disconnect_detail = ''
+
+    def _show_banner(state: str, detail: str) -> None:
+        nonlocal banner_shown, last_banner_key
+        key = (state, ' '.join((detail or '').split()))
+        if banner_shown and last_banner_key == key:
+            return
+        _write_banner(
+            stdout_fd,
+            host,
+            current_session,
+            state,
+            detail,
+            in_place=banner_shown,
+        )
+        banner_shown = True
+        last_banner_key = key
 
     try:
         active_sock: socket.socket | None = sock
@@ -409,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     active_sock = _connect_or_start_bridge(sock_path, allow_autostart)
                 except OSError as exc:
-                    _write_banner(stdout_fd, host, current_session, 'bridge-down', str(exc))
+                    _show_banner('bridge-down', str(exc))
                     if once:
                         exit_code = 255
                         break
@@ -423,7 +524,6 @@ def main(argv: list[str] | None = None) -> int:
             pending_in = bytearray()
             unacked_rx = 0
             attached = False
-            banner_shown = False
             attach_retry_at: float | None = None
             attach_retry_attempt = 0
             retry_backoffs = (0.5, 1.0, 2.0, 3.0, 5.0)
@@ -530,10 +630,15 @@ def main(argv: list[str] | None = None) -> int:
                                 out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
                                     'host': host, 'reset': False,
                                 }))
+                                _show_banner('connecting', 'retrying…')
                             elif ch in (ord('r'), ord('R')):
+                                if attach_retry_at is not None:
+                                    attach_retry_at = None
+                                    out_buf.extend(_make_attach_frame(True))
                                 out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
                                     'host': host, 'reset': True,
                                 }))
+                                _show_banner('connecting', 'resetting SSH…')
                             elif ch in (ord('q'), ord('Q'), 3):
                                 out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
                                 _flush_best_effort(active_sock, out_buf)
@@ -591,10 +696,14 @@ def main(argv: list[str] | None = None) -> int:
                             info = mux_proto.decode_json_payload(payload)
                             if info.get('session'):
                                 current_session = str(info['session'])
+                            if banner_shown:
+                                _clear_banner_in_place(stdout_fd)
                             if info.get('reconnected') or banner_shown:
                                 _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
                             attached = True
                             banner_shown = False
+                            last_banner_key = None
+                            last_disconnect_detail = ''
                             is_reconnect = True
                             attach_retry_at = None
                             attach_retry_attempt = 0
@@ -615,13 +724,27 @@ def main(argv: list[str] | None = None) -> int:
                         elif mtype == mux_proto.MSG_TUNNEL_STATE:
                             ts = mux_proto.decode_json_payload(payload)
                             st_str = str(ts.get('state') or '')
-                            det = str(ts.get('detail') or '')
-                            if st_str in ('disconnected', 'error', 'connecting') and (is_reconnect or st_str != 'connecting'):
+                            det = ' '.join(str(ts.get('detail') or '').split())
+                            if st_str in ('disconnected', 'paused', 'error', 'connecting') and (is_reconnect or st_str != 'connecting'):
                                 attached = False
-                                banner_shown = True
                                 pending_in.clear()
-                                _write_banner(stdout_fd, host, current_session, st_str, det)
-                                if once and st_str == 'error':
+                                disp_det = det
+                                if st_str == 'disconnected':
+                                    if det:
+                                        last_disconnect_detail = det
+                                    retry_in = ts.get('retry_in')
+                                    if isinstance(retry_in, (int, float)) and retry_in > 0:
+                                        suffix = f'retry in {retry_in:g}s'
+                                        disp_det = f'{det} ({suffix})' if det else suffix
+                                elif st_str == 'paused':
+                                    if det:
+                                        last_disconnect_detail = det
+                                    if ts.get('auth_failed') and 'auth' not in det.lower():
+                                        disp_det = f'{det} — auth required' if det else 'auth required'
+                                elif st_str == 'connecting' and last_disconnect_detail:
+                                    disp_det = f'{det} ({last_disconnect_detail})' if det else last_disconnect_detail
+                                _show_banner(st_str, disp_det)
+                                if once and st_str in ('error', 'paused'):
                                     exit_code = 255
                                     should_exit = True
                                     break
@@ -635,10 +758,9 @@ def main(argv: list[str] | None = None) -> int:
                                 should_exit = True
                                 break
                             attached = False
-                            banner_shown = True
                             pending_in.clear()
                             if not retryable or once:
-                                _write_banner(stdout_fd, host, current_session, code, msg)
+                                _show_banner(code, msg)
                                 exit_code = 1
                                 should_exit = True
                                 break
@@ -646,10 +768,7 @@ def main(argv: list[str] | None = None) -> int:
                             attach_retry_attempt += 1
                             attach_retry_at = time.monotonic() + delay
                             is_reconnect = True
-                            _write_banner(
-                                stdout_fd,
-                                host,
-                                current_session,
+                            _show_banner(
                                 code,
                                 f'{msg} (retry in {delay:g}s)' if msg else f'retrying in {delay:g}s',
                             )
@@ -683,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = 255
                 break
             is_reconnect = True
-            _write_banner(stdout_fd, host, current_session, 'reconnecting', 'bridge connection lost')
+            _show_banner('reconnecting', 'bridge connection lost')
             time.sleep(0.2)
     finally:
         if saved_termios is not None:
@@ -697,6 +816,8 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 pass
         if not fallback_to_ssh and os.isatty(stdout_fd):
+            if banner_shown:
+                _write_all_fd(stdout_fd, b'\r\n')
             _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
 
     if fallback_to_ssh:

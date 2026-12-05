@@ -87,6 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'transport': {
         'default': 'ssh',
         'hosts': {},
+        'mux': {},
     },
     'goto': {},
 }
@@ -676,6 +677,84 @@ def resolve_transport(host: str, alias: str = '') -> str:
         return matched
     default_mode = str(tcfg.get('default', 'ssh') or 'ssh').strip().lower()
     return default_mode if default_mode in ('ssh', 'mux') else 'ssh'
+
+
+_MUX_OPT_SPEC: dict[str, tuple[str, float]] = {
+    'ping_interval': ('float', 0.0),
+    'ping_timeout': ('float', 0.1),
+    'ping_max_misses': ('int', 1),
+    'ping_kill': ('bool', 0),
+    'server_alive_interval': ('int', 0),
+    'server_alive_count_max': ('int', 1),
+    'connect_timeout': ('int', 1),
+    'auto_reconnect_max_secs': ('float', 0.0),
+    'auth_fail_pause_after': ('int', 0),
+}
+
+
+def _coerce_mux_opts(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, (kind, lo) in _MUX_OPT_SPEC.items():
+        if key not in raw:
+            continue
+        val = raw[key]
+        if kind == 'bool':
+            if isinstance(val, bool):
+                out[key] = val
+        elif kind == 'int':
+            if isinstance(val, bool):
+                continue
+            with suppress(TypeError, ValueError):
+                iv = int(val)
+                if iv >= int(lo):
+                    out[key] = iv
+        elif kind == 'float':
+            if isinstance(val, bool):
+                continue
+            with suppress(TypeError, ValueError):
+                fv = float(val)
+                if fv >= float(lo):
+                    out[key] = fv
+    return out
+
+
+def resolve_mux_tunnel_options(host: str, alias: str = '') -> dict[str, Any]:
+    """Resolve optional per-host mux tunnel tuning from `[transport.mux]` and `[transport.mux.<host>]`.
+
+    Returns only keys explicitly configured (so callers fall back to their own defaults).
+    """
+    cfg = load_config()
+    mcfg = (cfg.get('transport') or {}).get('mux')
+    if not isinstance(mcfg, dict):
+        return {}
+    out = _coerce_mux_opts(mcfg)
+
+    eff_alias = alias or display_host_alias(host)
+    cands = [c for c in ((host or '').strip(), (eff_alias or '').strip()) if c]
+    if not cands:
+        return out
+
+    # Exact host/alias match first
+    matched_tbl: dict[str, Any] | None = None
+    for cand in cands:
+        sub = mcfg.get(cand)
+        if isinstance(sub, dict):
+            matched_tbl = sub
+            break
+    # Fallback to fnmatch glob pattern
+    if matched_tbl is None:
+        for pat, sub in mcfg.items():
+            if not isinstance(sub, dict):
+                continue
+            p = str(pat or '').strip()
+            if not p:
+                continue
+            if any(fnmatch.fnmatch(cand, p) for cand in cands):
+                matched_tbl = sub
+                break
+    if matched_tbl is not None:
+        out.update(_coerce_mux_opts(matched_tbl))
+    return out
 
 
 def resolve_open_url_program(url: str, host: str = '', alias: str = '') -> list[str] | None:

@@ -53,6 +53,14 @@ if MODE == 'missing':
     sys.stderr.write('kmux-relay not found\n')
     sys.stderr.flush()
     sys.exit(127)
+if MODE == 'auth_fail':
+    sys.stderr.write('Permission denied (publickey): unknown error 65535\n')
+    sys.stderr.flush()
+    sys.exit(255)
+if MODE == 'net_fail':
+    sys.stderr.write('ssh: connect to host devbox port 22: Connection timed out\n')
+    sys.stderr.flush()
+    sys.exit(255)
 
 stdin = sys.stdin.buffer
 stdout = sys.stdout.buffer
@@ -851,6 +859,313 @@ class TestMuxTransportWiring(unittest.TestCase):
                 if c1 is not None:
                     c1.close()
                 mux_bridge.invalidate_tunnel_status_cache()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_mux_tunnel_config_resolution_and_argv_respects_ssh_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, 'kitty_mux.toml')
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(
+                    '[statusbar.host_aliases]\n'
+                    '"work.example.com" = "workbox"\n'
+                    '[transport]\n'
+                    'default = "mux"\n'
+                    '[transport.mux]\n'
+                    'ping_interval = 10.0\n'
+                    'auto_reconnect_max_secs = 240.0\n'
+                    '[transport.mux."*.example.com"]\n'
+                    'ping_kill = false\n'
+                    'ping_interval = 15.0\n'
+                    '[transport.mux.directbox]\n'
+                    'server_alive_interval = 30\n'
+                    'server_alive_count_max = 4\n'
+                )
+            with mock.patch.dict(os.environ, {'KITTY_MUX_CONFIG': cfg_path}):
+                mux_config.reload_config()
+                opts_work = mux_config.resolve_mux_tunnel_options('work.example.com')
+                self.assertEqual(opts_work['ping_interval'], 15.0)
+                self.assertEqual(opts_work['ping_kill'], False)
+                self.assertEqual(opts_work['auto_reconnect_max_secs'], 240.0)
+                self.assertNotIn('server_alive_interval', opts_work)
+
+                opts_direct = mux_config.resolve_mux_tunnel_options('directbox')
+                self.assertEqual(opts_direct['ping_interval'], 10.0)
+                self.assertEqual(opts_direct['server_alive_interval'], 30)
+                self.assertEqual(opts_direct['server_alive_count_max'], 4)
+
+                bridge = mux_bridge.MuxBridge(os.path.join(td, 'b.sock'))
+
+                async def _build_argvs() -> tuple[list[str], list[str]]:
+                    # Default / roaming host: must NOT override ~/.ssh/config ServerAliveInterval
+                    t_work = mux_bridge.HostTunnel(bridge, 'work.example.com')
+                    a_work, _, _ = t_work._build_tunnel_argv(force_no_cm=False)
+                    # Host with explicit server_alive_interval in [transport.mux] passes it through
+                    t_direct = mux_bridge.HostTunnel(bridge, 'directbox')
+                    a_direct, _, _ = t_direct._build_tunnel_argv(force_no_cm=False)
+                    return a_work, a_direct
+
+                argv_work, argv_direct = asyncio.run(_build_argvs())
+                self.assertNotIn('ServerAliveInterval=15', ' '.join(argv_work))
+                self.assertIn('BatchMode=yes', ' '.join(argv_work))
+
+                joined_direct = ' '.join(argv_direct)
+                self.assertIn('ServerAliveInterval=30', joined_direct)
+                self.assertIn('ServerAliveCountMax=4', joined_direct)
+
+    def test_ping_kill_false_preserves_roaming_tunnel_across_missed_pings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'roam.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=0.1,
+                ping_timeout=0.1,
+                ping_max_misses=1,
+                ping_kill=False,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'hang_ping'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c.connect(sock_path)
+                c.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                buf = bytearray()
+                _recv_until(c, buf, lambda fs: any(m == mux_proto.MSG_ATTACH_OK for _, m, _, _ in fs))
+                st0 = mux_bridge.query_bridge_status(sock_path)
+                assert st0 is not None
+                pid0 = st0['tunnels'][0]['remote_pid']
+                # Wait across several missed pings; roaming tunnel must NOT be killed!
+                time.sleep(0.55)
+                st1 = mux_bridge.query_bridge_status(sock_path)
+                assert st1 is not None
+                self.assertEqual(st1['tunnels'][0]['state'], 'connected')
+                self.assertEqual(st1['tunnels'][0]['reconnect_count'], 0)
+                self.assertEqual(st1['tunnels'][0]['remote_pid'], pid0)
+            finally:
+                c.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_auth_failure_fast_pauses_and_wakes_on_retry_now(self) -> None:
+        self.assertTrue(mux_bridge.is_auth_failure('Permission denied (publickey)'))
+        self.assertTrue(mux_bridge.is_auth_failure('Certificate invalid: expired'))
+        self.assertTrue(mux_bridge.is_auth_failure('Unknown error: 65535'))
+        self.assertTrue(mux_bridge.is_auth_failure('sk_sign failed with code -1'))
+        self.assertFalse(mux_bridge.is_auth_failure('Connection timed out'))
+        self.assertFalse(mux_bridge.is_auth_failure('tunnel ping timeout'))
+
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'authpause.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                auth_fail_pause_after=1,
+                auto_reconnect_max_secs=180.0,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'auth_fail'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c.connect(sock_path)
+                c.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                buf = bytearray()
+                got = _recv_until(
+                    c, buf,
+                    lambda fs: any(
+                        m == mux_proto.MSG_TUNNEL_STATE and mux_proto.decode_json_payload(p).get('state') == 'paused'
+                        for _, m, _, p in fs
+                    ),
+                    timeout=4.0,
+                )
+                paused_frames = [
+                    mux_proto.decode_json_payload(p)
+                    for _, m, _, p in got
+                    if m == mux_proto.MSG_TUNNEL_STATE and mux_proto.decode_json_payload(p).get('state') == 'paused'
+                ]
+                self.assertTrue(paused_frames)
+                self.assertTrue(paused_frames[-1].get('auth_failed'))
+                st_paused = mux_bridge.query_bridge_status(sock_path)
+                assert st_paused is not None
+                self.assertEqual(st_paused['tunnels'][0]['state'], 'paused')
+                rc_before = st_paused['tunnels'][0]['reconnect_count']
+
+                # Must remain idle/paused (no retry storm)
+                time.sleep(0.4)
+                st_still = mux_bridge.query_bridge_status(sock_path)
+                assert st_still is not None
+                self.assertEqual(st_still['tunnels'][0]['state'], 'paused')
+                self.assertEqual(st_still['tunnels'][0]['reconnect_count'], rc_before)
+
+                # Explicit MSG_RETRY_NOW immediately wakes the paused tunnel
+                bridge.relay_cmd_override = [manifest.PYTHON_BIN, relay_py, 'echo']
+                c.sendall(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {'host': 'devbox', 'reset': False}))
+                got_ok = _recv_until(c, buf, lambda fs: any(m == mux_proto.MSG_ATTACH_OK for _, m, _, _ in fs), timeout=4.0)
+                self.assertTrue(any(m == mux_proto.MSG_ATTACH_OK for _, m, _, _ in got_ok))
+            finally:
+                c.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_auto_reconnect_pauses_after_max_secs_on_transient_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'maxpause.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                auto_reconnect_max_secs=0.25,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'net_fail'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c.connect(sock_path)
+                c.sendall(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                    'host': 'devbox', 'session': 's1', 'cols': 80, 'rows': 24,
+                }))
+                buf = bytearray()
+                _recv_until(
+                    c, buf,
+                    lambda fs: any(
+                        m == mux_proto.MSG_TUNNEL_STATE and mux_proto.decode_json_payload(p).get('state') == 'paused'
+                        for _, m, _, p in fs
+                    ),
+                    timeout=4.0,
+                )
+                st = mux_bridge.query_bridge_status(sock_path)
+                assert st is not None
+                self.assertEqual(st['tunnels'][0]['state'], 'paused')
+            finally:
+                c.close()
+                mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
+                t.join(timeout=3.0)
+
+    def test_mux_attach_in_place_banner_updates_and_no_flood(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('mux_attach_mod', manifest.MUX_ATTACH_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        ma = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ma)
+
+        # 1. Unit check: first banner includes cleanup & leading CRLF, no trailing CRLF;
+        #    in-place update uses CSI 1A + CR + EL and truncates long multi-line details safely.
+        b1 = ma._format_banner_bytes(
+            'devbox', 'kmux_w1_p1', 'disconnected', 'line1\nline2 ' + ('x' * 200), 60,
+            in_place=False, include_cleanup=True,
+        )
+        self.assertTrue(b1.startswith(mux_proto.TTY_CLEANUP_SEQ))
+        self.assertFalse(b1.endswith(b'\r\n'))
+        self.assertNotIn(b'\x1b[1A', b1)
+
+        b2 = ma._format_banner_bytes(
+            'devbox', 'kmux_w1_p1', 'paused', 'Permission denied — auth required', 60,
+            in_place=True, include_cleanup=False,
+        )
+        self.assertNotIn(mux_proto.TTY_CLEANUP_SEQ, b2)
+        self.assertTrue(b2.startswith(b'\x1b[1A\r\x1b[K'))
+        self.assertFalse(b2.endswith(b'\r\n'))
+        self.assertIn('⏸'.encode('utf-8'), b2)
+        # Verify visible line 1 width fits within cols - 1 (never wraps!)
+        import re as _re
+        plain_lines = _re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', b1.decode('utf-8')).replace('\r', '').split('\n')
+        for ln in plain_lines:
+            self.assertLessEqual(len(ln), 59)
+
+        # 2. End-to-end PTY test: multiple retries + pause update in place and exit cleanly on 'q'
+        import pty
+        import select as _sel
+        with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'nofld.sock')
+            relay_py = os.path.join(td, 'mock_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(_MOCK_RELAY_SCRIPT)
+            bridge = mux_bridge.MuxBridge(
+                sock_path,
+                ping_interval=5.0,
+                ping_timeout=2.0,
+                auth_fail_pause_after=2,
+                auto_reconnect_max_secs=180.0,
+                host_idle_secs=10.0,
+                bridge_idle_secs=30.0,
+                relay_cmd_override=[manifest.PYTHON_BIN, relay_py, 'auth_fail'],
+            )
+            t = threading.Thread(target=lambda: asyncio.run(bridge.serve()), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            mfd, sfd = pty.openpty()
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [
+                        manifest.PYTHON_BIN,
+                        manifest.MUX_ATTACH_SCRIPT,
+                        '--bridge-sock', sock_path,
+                        '--no-autostart',
+                        '--no-fallback',
+                        '--session', 'kmux_w1_p1',
+                        '--', 'devbox',
+                    ],
+                    stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True,
+                )
+                os.close(sfd)
+                sfd = -1
+                out = bytearray()
+                t_end = time.monotonic() + 6.0
+                while time.monotonic() < t_end:
+                    r, _, _ = _sel.select([mfd], [], [], 0.15)
+                    if r:
+                        ch = os.read(mfd, 4096)
+                        if ch:
+                            out.extend(ch)
+                            if b'kmux [paused]' in out:
+                                break
+                self.assertIn(b'kmux [paused]', bytes(out))
+                # Subsequent banner transitions MUST use in-place cursor-up rewrite, not stacking cleanups
+                self.assertIn(b'\x1b[1A\r\x1b[K', bytes(out))
+                os.write(mfd, b'q')
+                rc = proc.wait(timeout=3.0)
+                self.assertEqual(rc, 0)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+                os.close(mfd)
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
                 mux_bridge.notify_bridge_control(mux_proto.MSG_SHUTDOWN, {}, sock_path=sock_path)
                 t.join(timeout=3.0)
 
