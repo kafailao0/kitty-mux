@@ -55,13 +55,38 @@ pub fn set_pty_size(fd: RawFd, cols: u16, rows: u16) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
-    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-    if master_raw < 0 {
+fn dup_cloexec(fd: RawFd) -> io::Result<RawFd> {
+    // Min fd=3 ensures the duplicated fd never aliases 0/1/2 so std::process::Command's
+    // dup2(d, 0/1/2) always clears FD_CLOEXEC on stdio while exec closes the original dup.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(duped)
+}
+
+pub fn open_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
+    let mut master_raw =
+        unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    let need_master_cloexec = if master_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            // macOS posix_openpt rejects O_CLOEXEC; fall back to immediate fcntl(FD_CLOEXEC).
+            master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+            if master_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            true
+        } else {
+            return Err(err);
+        }
+    } else {
+        false
+    };
     let master_owned = unsafe { OwnedFd::from_raw_fd(master_raw) };
-    set_cloexec(master_owned.as_raw_fd())?;
+    if need_master_cloexec {
+        set_cloexec(master_owned.as_raw_fd())?;
+    }
 
     if unsafe { libc::grantpt(master_owned.as_raw_fd()) } < 0 {
         return Err(io::Error::last_os_error());
@@ -79,12 +104,16 @@ pub fn open_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
         unsafe { CStr::from_ptr(ptr) }.to_owned()
     };
 
-    let slave_raw = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    let slave_raw = unsafe {
+        libc::open(
+            slave_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
     if slave_raw < 0 {
         return Err(io::Error::last_os_error());
     }
     let slave_owned = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-    set_cloexec(slave_owned.as_raw_fd())?;
 
     let _ = set_pty_size(master_owned.as_raw_fd(), cols, rows);
     set_nonblocking(master_owned.as_raw_fd())?;
@@ -99,23 +128,25 @@ pub fn open_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
 }
 
 pub fn dup_slave_stdio(slave: &OwnedFd) -> io::Result<(Stdio, Stdio, Stdio)> {
-    let d1 = unsafe { libc::dup(slave.as_raw_fd()) };
-    if d1 < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let d2 = unsafe { libc::dup(slave.as_raw_fd()) };
-    if d2 < 0 {
-        unsafe { libc::close(d1) };
-        return Err(io::Error::last_os_error());
-    }
-    let d3 = unsafe { libc::dup(slave.as_raw_fd()) };
-    if d3 < 0 {
-        unsafe {
-            libc::close(d1);
-            libc::close(d2);
+    let raw = slave.as_raw_fd();
+    let d1 = dup_cloexec(raw)?;
+    let d2 = match dup_cloexec(raw) {
+        Ok(fd) => fd,
+        Err(e) => {
+            unsafe { libc::close(d1) };
+            return Err(e);
         }
-        return Err(io::Error::last_os_error());
-    }
+    };
+    let d3 = match dup_cloexec(raw) {
+        Ok(fd) => fd,
+        Err(e) => {
+            unsafe {
+                libc::close(d1);
+                libc::close(d2);
+            }
+            return Err(e);
+        }
+    };
     unsafe {
         Ok((
             Stdio::from_raw_fd(d1),
@@ -173,4 +204,90 @@ pub async fn pty_write_all(master: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_cloexec(fd: RawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        flags >= 0 && (flags & libc::FD_CLOEXEC) != 0
+    }
+
+    #[tokio::test]
+    async fn pty_and_dup_slave_stdio_set_cloexec_and_do_not_leak_to_children() {
+        let pair1 = open_pty(80, 24).expect("open_pty 1");
+        let pair2 = open_pty(80, 24).expect("open_pty 2");
+        assert!(has_cloexec(pair1.master.as_raw_fd()));
+        assert!(has_cloexec(pair1.slave.as_raw_fd()));
+        assert!(has_cloexec(pair2.master.as_raw_fd()));
+        assert!(has_cloexec(pair2.slave.as_raw_fd()));
+
+        // Verify dup_cloexec produces fds >= 3 with FD_CLOEXEC set.
+        let d_check = dup_cloexec(pair1.slave.as_raw_fd()).expect("dup_cloexec");
+        assert!(d_check >= 3);
+        assert!(has_cloexec(d_check));
+        unsafe { libc::close(d_check) };
+
+        // Hold pair2's dup_slave_stdio fds open concurrently while spawning a child on pair1.
+        let _p2_stdio = dup_slave_stdio(&pair2.slave).expect("dup_slave_stdio 2");
+        let (p1_i, p1_o, p1_e) = dup_slave_stdio(&pair1.slave).expect("dup_slave_stdio 1");
+
+        // Verify the child inherits ZERO extra PTY slave/master FDs (>= 3), including both
+        // pair2's concurrently-open dup_slave_stdio FDs and pair1's own pre-dup2 stdio FDs.
+        let script = r#"
+leaked=0
+if [ -d /proc/self/fd ]; then
+  for p in /proc/self/fd/*; do
+    fd="${p##*/}"
+    [ "$fd" -ge 3 ] 2>/dev/null || continue
+    target="$(readlink "$p" 2>/dev/null || true)"
+    case "$target" in
+      *pts/*|*ptmx*|*ttys*) leaked=$((leaked + 1)) ;;
+    esac
+  done
+else
+  for fd in $(seq 3 128); do
+    if (exec >&$fd) 2>/dev/null; then
+      leaked=$((leaked + 1))
+    fi
+  done
+fi
+echo "LEAKED=$leaked"
+"#;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(p1_i)
+            .stdout(p1_o)
+            .stderr(p1_e)
+            .spawn()
+            .expect("spawn child");
+        drop(pair1.slave);
+
+        let mut buf = [0u8; 256];
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                pty_read(&pair1.master, &mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&out).contains("LEAKED=") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().await.expect("child wait");
+        assert!(status.success(), "child status={status:?}");
+        let txt = String::from_utf8_lossy(&out);
+        assert!(txt.contains("LEAKED=0"), "child inherited leaked PTY FDs: {txt:?}");
+    }
 }
