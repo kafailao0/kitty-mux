@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import types
 from typing import Any
 
@@ -929,8 +929,140 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
     )
 
 
+_MOVE_NEXT_TO_DIRS: dict[str, tuple[bool, bool, str, str]] = {
+    'left': (True, False, '←', 'left of'),
+    'right': (True, True, '→', 'right of'),
+    'up': (False, False, '↑', 'above'),
+    'top': (False, False, '↑', 'above'),
+    'down': (False, True, '↓', 'below'),
+    'bottom': (False, True, '↓', 'below'),
+}
+
+
+def _collect_move_target_windows(
+    tab: Any,
+    src_window: Any,
+    *,
+    only_visible: bool = False,
+) -> tuple[bool, list[Any]]:
+    """Return ``(src_is_docked, target_windows)`` for in-tab pane relocation."""
+    windows = getattr(tab, 'windows', None)
+    if windows is None:
+        return False, []
+    group_for = getattr(windows, 'group_for_window', None)
+    src_wg = group_for(src_window) if callable(group_for) else None
+    if src_wg is not None and getattr(src_wg, 'dock', None) is not None:
+        return True, []
+    src_gid = getattr(src_wg, 'id', None)
+    src_wid = getattr(src_window, 'id', None)
+
+    if hasattr(windows, 'iter_windows_with_number'):
+        raw_wins = [w for _, w in windows.iter_windows_with_number(only_visible=only_visible)]
+    else:
+        raw_wins = list(windows)
+
+    targets: list[Any] = []
+    seen_ids: set[int] = set()
+    for w in raw_wins:
+        if w is None or w is src_window or getattr(w, 'destroyed', False):
+            continue
+        wid = getattr(w, 'id', None)
+        if src_wid is not None and wid == src_wid:
+            continue
+        if wid is not None:
+            if wid in seen_ids:
+                continue
+            seen_ids.add(wid)
+        if callable(group_for):
+            wg = group_for(w)
+            if wg is None or getattr(wg, 'dock', None) is not None:
+                continue
+            if src_gid is not None and getattr(wg, 'id', None) == src_gid:
+                continue
+        targets.append(w)
+    return False, targets
+
+
+def _move_window_next_to(
+    tab: Any,
+    src_window: Any,
+    dst_window: Any,
+    *,
+    horizontal: bool,
+    after: bool,
+    boss: Any = None,
+) -> bool:
+    """Move ``src_window`` directly beside ``dst_window`` in ``tab``'s splits layout."""
+    if tab is None or src_window is None or dst_window is None or src_window is dst_window:
+        return False
+    if getattr(src_window, 'destroyed', False) or getattr(dst_window, 'destroyed', False):
+        return False
+    src_wid = getattr(src_window, 'id', None)
+    dst_wid = getattr(dst_window, 'id', None)
+    if src_wid is not None and src_wid == dst_wid:
+        return False
+    windows = getattr(tab, 'windows', None)
+    if windows is None:
+        return False
+    group_for = getattr(windows, 'group_for_window', None)
+    src_wg = group_for(src_window) if callable(group_for) else None
+    dst_wg = group_for(dst_window) if callable(group_for) else None
+    if callable(group_for):
+        if (
+            src_wg is None
+            or dst_wg is None
+            or getattr(src_wg, 'id', None) == getattr(dst_wg, 'id', None)
+            or getattr(src_wg, 'dock', None) is not None
+            or getattr(dst_wg, 'dock', None) is not None
+        ):
+            return False
+
+    suppress_ctx = (
+        boss.suppress_focus_change_events()
+        if boss is not None and hasattr(boss, 'suppress_focus_change_events')
+        else nullcontext()
+    )
+    with suppress_ctx:
+        if getattr(getattr(tab, 'current_layout', None), 'name', None) != 'splits':
+            tab.goto_layout('splits')
+        layout = getattr(tab, 'current_layout', None)
+        if layout is None:
+            return False
+        if hasattr(layout, 'insert_window_next_to'):
+            layout.insert_window_next_to(windows, src_window, dst_window, horizontal, after)
+        elif (
+            src_wg is not None
+            and dst_wg is not None
+            and hasattr(layout, 'remove_windows')
+            and hasattr(layout, 'pairs_root')
+        ):
+            layout.remove_windows(src_wg.id)
+            pair = layout.pairs_root.pair_for_window(dst_wg.id)
+            if pair is not None and hasattr(layout, 'split_and_add_window'):
+                layout.split_and_add_window(pair, dst_wg.id, src_wg.id, horizontal, after)
+            elif pair is not None and hasattr(pair, 'split_and_add'):
+                pair.split_and_add(dst_wg.id, src_wg.id, horizontal, after)
+            elif hasattr(layout, 'balanced_add_window'):
+                layout.balanced_add_window(src_wg.id)
+            else:
+                return False
+        else:
+            return False
+        if hasattr(tab, 'relayout'):
+            tab.relayout()
+        if hasattr(tab, 'set_active_window'):
+            with suppress(Exception):
+                tab.set_active_window(src_window)
+    return True
+
+
 def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     action = args[1]
+    if action == 'move_pane_next_to':
+        mappings = getattr(boss, 'mappings', None)
+        if mappings is not None and hasattr(mappings, 'pop_keyboard_mode_if_is'):
+            with suppress(Exception):
+                mappings.pop_keyboard_mode_if_is('move_pane')
     if window is None or tab is None:
         return
     os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
@@ -943,6 +1075,95 @@ def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, wind
     def _schedule_ws_save() -> None:
         if ws_meta and os_wid_cur is not None:
             ws_sync.schedule_save(boss, os_wid_cur, session_name=sname or None)
+
+    if action == 'move_pane_next_to':
+        raw_dir = (args[2] if len(args) > 2 else '').strip().lower()
+        spec = _MOVE_NEXT_TO_DIRS.get(raw_dir)
+        if spec is None:
+            return
+        horizontal, after, arrow, phrase = spec
+        src_is_docked, targets = _collect_move_target_windows(tab, window, only_visible=False)
+        if src_is_docked:
+            common.notify(boss, target_window_id, 'Move Pane', 'Cannot move a docked pane')
+            return
+        if not targets:
+            common.notify(boss, target_window_id, 'Move Pane', 'Only 1 pane in current tab')
+            return
+
+        explicit_dst = (args[3] if len(args) > 3 else '').strip()
+        if explicit_dst.isdigit():
+            want_wid = int(explicit_dst)
+            dst_match = next((w for w in targets if getattr(w, 'id', None) == want_wid), None)
+            if dst_match is None:
+                common.notify(boss, target_window_id, 'Move Pane', f'Target pane {want_wid} not found in current tab')
+                return
+            if _move_window_next_to(tab, window, dst_match, horizontal=horizontal, after=after, boss=boss):
+                _schedule_ws_save()
+            return
+
+        # 2-pane fast path: move immediately without flashing a single-choice picker (or ringing bell).
+        if len(targets) == 1:
+            if _move_window_next_to(tab, window, targets[0], horizontal=horizontal, after=after, boss=boss):
+                _schedule_ws_save()
+            return
+
+        prev_layout_name = str(getattr(getattr(tab, 'current_layout', None), 'name', '') or '')
+        switched_layout = False
+        if prev_layout_name != 'splits':
+            with suppress(Exception):
+                tab.goto_layout('splits')
+                switched_layout = True
+
+        _, vis_targets = _collect_move_target_windows(tab, window, only_visible=True)
+        effective_targets = vis_targets or targets
+        if len(effective_targets) == 1:
+            if _move_window_next_to(tab, window, effective_targets[0], horizontal=horizontal, after=after, boss=boss):
+                _schedule_ws_save()
+            return
+        target_ids = {getattr(w, 'id', None) for w in effective_targets if getattr(w, 'id', None) is not None}
+        if len(target_ids) < 2 or not hasattr(boss, 'visual_window_select_action'):
+            if switched_layout and prev_layout_name:
+                with suppress(Exception):
+                    tab.goto_layout(prev_layout_name)
+            return
+
+        src_wid = getattr(window, 'id', None)
+        vs_token = shpool_state.set_visual_select_label(os_wid_cur, f'move {arrow} pick')
+
+        def _on_pick(chosen_tab: Any, chosen_win: Any) -> None:
+            shpool_state.clear_visual_select_label(os_wid_cur, vs_token)
+            if chosen_win is None or chosen_tab is None or chosen_tab is not tab:
+                if switched_layout and prev_layout_name:
+                    with suppress(Exception):
+                        tab.goto_layout(prev_layout_name)
+                return
+            win_map = getattr(boss, 'window_id_map', None)
+            src_live = win_map.get(src_wid) if isinstance(win_map, dict) and src_wid is not None else window
+            if src_live is None or getattr(src_live, 'destroyed', False):
+                return
+            if _move_window_next_to(
+                tab,
+                src_live,
+                chosen_win,
+                horizontal=horizontal,
+                after=after,
+                boss=boss,
+            ):
+                _schedule_ws_save()
+
+        try:
+            boss.visual_window_select_action(
+                tab,
+                _on_pick,
+                f'Move pane {phrase} target (1-9, click, or Esc)',
+                only_window_ids=target_ids,
+            )
+        except Exception:
+            shpool_state.clear_visual_select_label(os_wid_cur, vs_token)
+            if switched_layout and prev_layout_name:
+                with suppress(Exception):
+                    tab.goto_layout(prev_layout_name)
+        return
 
     if action == 'move_pane_edge':
         live_wins = [w for w in getattr(tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
@@ -1033,6 +1254,7 @@ HANDLERS: dict[str, Any] = {
     'move_tab_to_session': handle_move_tab_to_session,
     'move_workspace_os_window': handle_move_workspace_os_window,
     'move_pane_edge': handle_pane_geometry,
+    'move_pane_next_to': handle_pane_geometry,
     'break_pane': handle_pane_geometry,
     'join_pane': handle_pane_geometry,
     'join_pane_pick': handle_join_pane_pick,

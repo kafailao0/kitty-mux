@@ -391,6 +391,11 @@ class TestJoinPaneToTab(unittest.TestCase):
         self.assertNotIn('map --mode prefix <', conf)
         self.assertNotIn('map --mode prefix >', conf)
         self.assertNotIn('map --mode prefix m', conf)
+        for key, direction in (('h', 'left'), ('j', 'down'), ('k', 'up'), ('l', 'right')):
+            # Lowercase h/j/k/l move beside a chosen target pane and pop move_pane synchronously
+            # (must NOT use trailing `combine : ... : pop_keyboard_mode`, which would pop `__visual_select__`).
+            self.assertIn(f'map --mode move_pane {key}       kitten kitty_mux/kitten.py move_pane_next_to {direction}', conf)
+            self.assertIn(f'map --mode move_pane shift+{key} combine : kitten kitty_mux/kitten.py move_pane_edge {direction} : pop_keyboard_mode', conf)
         self.assertIn('map --mode move_pane ,', conf)
         self.assertIn('map --mode move_pane .', conf)
         self.assertIn('map --mode move_pane t', conf)
@@ -398,6 +403,398 @@ class TestJoinPaneToTab(unittest.TestCase):
         for n in range(1, 10):
             self.assertIn(f'map --mode move_pane {n}', conf)
             self.assertIn(f'join_pane {n}', conf)
+
+
+class _FakeWindowGroup:
+    def __init__(self, gid: int, *, dock: Any = None, visible: bool = True) -> None:
+        self.id = gid
+        self.dock = dock
+        self.is_visible_in_layout = visible
+
+
+class _FakeWindowList(list):
+    """Minimal WindowList supporting ``group_for_window`` and ``iter_windows_with_number``."""
+
+    def __init__(self, entries: list[tuple[_FakeWindow, _FakeWindowGroup]]) -> None:
+        super().__init__(w for w, _ in entries)
+        self._groups: dict[int, _FakeWindowGroup] = {w.id: g for w, g in entries}
+        self._entries = list(entries)
+
+    def group_for_window(self, w: Any) -> _FakeWindowGroup | None:
+        wid = w if isinstance(w, int) else getattr(w, 'id', None)
+        return self._groups.get(wid)
+
+    def iter_windows_with_number(self, only_visible: bool = True):
+        idx = 0
+        for w, g in self._entries:
+            if only_visible and not g.is_visible_in_layout:
+                continue
+            yield idx, w
+            idx += 1
+
+
+class _FakeSplitsLayout:
+    def __init__(self, name: str = 'splits', *, with_insert: bool = True) -> None:
+        self.name = name
+        self.insert_calls: list[tuple[Any, Any, bool, bool]] = []
+        self.removed_ids: list[int] = []
+        self.split_add_calls: list[tuple[Any, int, int, bool, bool]] = []
+        self._pair = mock.Mock()
+        self.pairs_root = mock.Mock()
+        self.pairs_root.pair_for_window.return_value = self._pair
+        if not with_insert:
+            # Expose only legacy remove_windows / split_and_add_window surface.
+            self.insert_window_next_to = None  # type: ignore[assignment]
+
+    def insert_window_next_to(self, all_windows: Any, window: Any, next_to: Any, horizontal: bool, after: bool) -> None:
+        self.insert_calls.append((window, next_to, horizontal, after))
+
+    def remove_windows(self, *wids: int) -> None:
+        self.removed_ids.extend(wids)
+
+    def split_and_add_window(self, pair: Any, group_id: int, new_id: int, horizontal: bool, after: bool) -> None:
+        self.split_add_calls.append((pair, group_id, new_id, horizontal, after))
+
+
+class _FakeLegacySplitsLayout:
+    """Layout without ``insert_window_next_to`` to verify older-Kitty fallback."""
+
+    def __init__(self) -> None:
+        self.name = 'splits'
+        self.removed_ids: list[int] = []
+        self.split_add_calls: list[tuple[Any, int, int, bool, bool]] = []
+        self._pair = mock.Mock()
+        self.pairs_root = mock.Mock()
+        self.pairs_root.pair_for_window.return_value = self._pair
+
+    def remove_windows(self, *wids: int) -> None:
+        self.removed_ids.extend(wids)
+
+    def split_and_add_window(self, pair: Any, group_id: int, new_id: int, horizontal: bool, after: bool) -> None:
+        self.split_add_calls.append((pair, group_id, new_id, horizontal, after))
+
+
+class _FakeMoveTab:
+    def __init__(self, tm: Any, entries: list[tuple[_FakeWindow, _FakeWindowGroup]], *, layout: Any = None, layout_name: str = 'splits') -> None:
+        self.id = 1
+        self._tm = tm
+        self.windows = _FakeWindowList(entries)
+        self.active_window = entries[0][0] if entries else None
+        self.layouts_set: list[str] = []
+        self.relayout_count = 0
+        self.active_set: list[Any] = []
+        self._splits_layout = layout if layout is not None else _FakeSplitsLayout('splits')
+        self.current_layout = self._splits_layout if layout_name == 'splits' else types.SimpleNamespace(name=layout_name)
+        for w, _ in entries:
+            w._tab = self
+
+    def tab_manager_ref(self) -> Any:
+        return self._tm
+
+    def goto_layout(self, name: str) -> None:
+        self.layouts_set.append(name)
+        if name == 'splits':
+            self.current_layout = self._splits_layout
+            for _, g in self.windows._entries:
+                g.is_visible_in_layout = True
+        else:
+            self.current_layout = types.SimpleNamespace(name=name)
+
+    def relayout(self) -> None:
+        self.relayout_count += 1
+
+    def set_active_window(self, w: Any) -> None:
+        self.active_window = w
+        self.active_set.append(w)
+
+
+class _FakeMappings:
+    def __init__(self, active_mode: str = 'move_pane') -> None:
+        self.stack: list[str] = [active_mode] if active_mode else []
+        self.popped: list[str] = []
+
+    @property
+    def current_keyboard_mode_name(self) -> str:
+        return self.stack[-1] if self.stack else ''
+
+    def pop_keyboard_mode_if_is(self, name: str) -> bool:
+        if self.stack and self.stack[-1] == name:
+            self.stack.pop()
+            self.popped.append(name)
+            return True
+        return False
+
+
+class _FakeMoveBoss:
+    def __init__(self, tab: _FakeMoveTab, *, os_wid: int = 10, active_mode: str = 'move_pane') -> None:
+        self.tm = types.SimpleNamespace(os_window_id=os_wid, tabs=[tab], active_tab=tab, mark_tab_bar_dirty=mock.Mock())
+        tab._tm = self.tm
+        self.active_tab_manager = self.tm
+        self.os_window_map = {os_wid: self.tm}
+        self.window_id_map = {w.id: w for w in tab.windows}
+        self.mappings = _FakeMappings(active_mode=active_mode)
+        self.visual_select_calls: list[dict[str, Any]] = []
+        self.suppress_entered = 0
+
+    def suppress_focus_change_events(self):
+        boss_ref = self
+
+        class _Ctx:
+            def __enter__(self_c):
+                boss_ref.suppress_entered += 1
+                return None
+
+            def __exit__(self_c, *exc):
+                return False
+
+        return _Ctx()
+
+    def visual_window_select_action(
+        self,
+        tab: Any,
+        callback: Any,
+        choose_msg: str,
+        only_window_ids: Any = None,
+        reactivate_prev_tab: bool = False,
+    ) -> None:
+        self.visual_select_calls.append({
+            'tab': tab,
+            'callback': callback,
+            'choose_msg': choose_msg,
+            'only_window_ids': set(only_window_ids) if only_window_ids is not None else None,
+            'reactivate_prev_tab': reactivate_prev_tab,
+            'mode_stack_at_call': list(self.mappings.stack),
+        })
+
+
+class TestMovePaneNextTo(unittest.TestCase):
+    def setUp(self) -> None:
+        shpool_state.clear_visual_select_label(10)
+
+    def tearDown(self) -> None:
+        shpool_state.clear_visual_select_label(10)
+
+    def test_single_pane_notifies_and_pops_move_pane_mode(self) -> None:
+        w1 = _FakeWindow(1)
+        tab = _FakeMoveTab(None, [(w1, _FakeWindowGroup(101))])
+        boss = _FakeMoveBoss(tab, os_wid=10, active_mode='move_pane')
+        with mock.patch.object(actions_transfer.common, 'notify') as m_notify, \
+             mock.patch.object(actions_transfer.ws_sync, 'schedule_save') as m_save:
+            actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'left'], 1, boss, w1, tab)
+        self.assertEqual(boss.mappings.popped, ['move_pane'])
+        self.assertEqual(boss.mappings.stack, [])
+        m_notify.assert_called_once_with(boss, 1, 'Move Pane', 'Only 1 pane in current tab')
+        self.assertEqual(boss.visual_select_calls, [])
+        self.assertEqual(tab._splits_layout.insert_calls, [])
+        m_save.assert_not_called()
+
+    def test_docked_source_pane_refused(self) -> None:
+        w1 = _FakeWindow(1)
+        w2 = _FakeWindow(2)
+        tab = _FakeMoveTab(None, [
+            (w1, _FakeWindowGroup(101, dock=object())),
+            (w2, _FakeWindowGroup(102)),
+        ])
+        boss = _FakeMoveBoss(tab, os_wid=10)
+        with mock.patch.object(actions_transfer.common, 'notify') as m_notify:
+            actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'right'], 1, boss, w1, tab)
+        m_notify.assert_called_once_with(boss, 1, 'Move Pane', 'Cannot move a docked pane')
+        self.assertEqual(tab._splits_layout.insert_calls, [])
+
+    def test_two_pane_fast_path_all_four_directions(self) -> None:
+        expected = {
+            'left': (True, False),
+            'right': (True, True),
+            'up': (False, False),
+            'down': (False, True),
+        }
+        for direction, (want_h, want_after) in expected.items():
+            with self.subTest(direction=direction):
+                w1 = _FakeWindow(1, session_name='ws_dev')
+                w2 = _FakeWindow(2, session_name='ws_dev')
+                tab = _FakeMoveTab(None, [
+                    (w1, _FakeWindowGroup(101)),
+                    (w2, _FakeWindowGroup(102)),
+                ])
+                boss = _FakeMoveBoss(tab, os_wid=10)
+                with mock.patch.object(shpool_state, 'get_workspace_for_window', return_value={'id': 'dev'}), \
+                     mock.patch.object(actions_transfer.ws_sync, 'schedule_save') as m_save:
+                    actions_transfer.handle_pane_geometry(
+                        ['kitten', 'move_pane_next_to', direction], 1, boss, w1, tab,
+                    )
+                self.assertEqual(boss.mappings.popped, ['move_pane'])
+                self.assertEqual(boss.visual_select_calls, [])
+                self.assertEqual(tab._splits_layout.insert_calls, [(w1, w2, want_h, want_after)])
+                self.assertEqual(tab.relayout_count, 1)
+                self.assertEqual(tab.active_window, w1)
+                self.assertEqual(boss.suppress_entered, 1)
+                m_save.assert_called_once_with(boss, 10, session_name='ws_dev')
+
+    def test_three_panes_visual_picker_excludes_self_and_dock_and_moves_on_pick(self) -> None:
+        w1 = _FakeWindow(1, session_name='ws_dev')
+        w2 = _FakeWindow(2, session_name='ws_dev')
+        w3 = _FakeWindow(3, session_name='ws_dev')
+        wdock = _FakeWindow(4, session_name='ws_dev')
+        tab = _FakeMoveTab(None, [
+            (w1, _FakeWindowGroup(101)),
+            (w2, _FakeWindowGroup(102)),
+            (w3, _FakeWindowGroup(103)),
+            (wdock, _FakeWindowGroup(104, dock=object())),
+        ])
+        boss = _FakeMoveBoss(tab, os_wid=10)
+        with mock.patch.object(shpool_state, 'get_workspace_for_window', return_value={'id': 'dev'}), \
+             mock.patch.object(actions_transfer.ws_sync, 'schedule_save') as m_save:
+            actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'left'], 1, boss, w1, tab)
+            self.assertEqual(len(boss.visual_select_calls), 1)
+            call = boss.visual_select_calls[0]
+            self.assertEqual(call['only_window_ids'], {2, 3})
+            self.assertEqual(call['mode_stack_at_call'], [])  # move_pane popped BEFORE visual select pushed
+            self.assertIn('left of', call['choose_msg'])
+            self.assertEqual(shpool_state.get_visual_select_label(10), 'move ← pick')
+            m_save.assert_not_called()
+
+            # Simulate user choosing pane 3
+            call['callback'](tab, w3)
+        self.assertEqual(shpool_state.get_visual_select_label(10), '')
+        self.assertEqual(tab._splits_layout.insert_calls, [(w1, w3, True, False)])
+        self.assertEqual(tab.relayout_count, 1)
+        m_save.assert_called_once_with(boss, 10, session_name='ws_dev')
+
+    def test_three_panes_from_stack_layout_cancel_restores_stack(self) -> None:
+        w1 = _FakeWindow(1)
+        w2 = _FakeWindow(2)
+        w3 = _FakeWindow(3)
+        tab = _FakeMoveTab(
+            None,
+            [
+                (w1, _FakeWindowGroup(101, visible=True)),
+                (w2, _FakeWindowGroup(102, visible=False)),
+                (w3, _FakeWindowGroup(103, visible=False)),
+            ],
+            layout_name='stack',
+        )
+        boss = _FakeMoveBoss(tab, os_wid=10)
+        actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'down'], 1, boss, w1, tab)
+        self.assertEqual(tab.layouts_set, ['splits'])
+        self.assertEqual(len(boss.visual_select_calls), 1)
+        self.assertEqual(boss.visual_select_calls[0]['only_window_ids'], {2, 3})
+        self.assertEqual(shpool_state.get_visual_select_label(10), 'move ↓ pick')
+
+        # Simulate pressing Esc (cancel -> callback(None, None))
+        boss.visual_select_calls[0]['callback'](None, None)
+        self.assertEqual(tab.layouts_set, ['splits', 'stack'])
+        self.assertEqual(shpool_state.get_visual_select_label(10), '')
+        self.assertEqual(tab._splits_layout.insert_calls, [])
+
+    def test_overlapping_visual_select_token_prevents_stale_clear(self) -> None:
+        tok1 = shpool_state.set_visual_select_label(10, 'move ← pick')
+        tok2 = shpool_state.set_visual_select_label(10, 'move → pick')
+        shpool_state.clear_visual_select_label(10, tok1)
+        self.assertEqual(shpool_state.get_visual_select_label(10), 'move → pick')
+        shpool_state.clear_visual_select_label(10, tok2)
+        self.assertEqual(shpool_state.get_visual_select_label(10), '')
+
+    def test_explicit_target_wid_argument(self) -> None:
+        w1 = _FakeWindow(1)
+        w2 = _FakeWindow(2)
+        w3 = _FakeWindow(3)
+        tab = _FakeMoveTab(None, [
+            (w1, _FakeWindowGroup(101)),
+            (w2, _FakeWindowGroup(102)),
+            (w3, _FakeWindowGroup(103)),
+        ])
+        boss = _FakeMoveBoss(tab, os_wid=10)
+        actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'up', '3'], 1, boss, w1, tab)
+        self.assertEqual(boss.visual_select_calls, [])
+        self.assertEqual(tab._splits_layout.insert_calls, [(w1, w3, False, False)])
+        self.assertEqual(tab.relayout_count, 1)
+
+    def test_fallback_without_insert_window_next_to(self) -> None:
+        w1 = _FakeWindow(1)
+        w2 = _FakeWindow(2)
+        legacy = _FakeLegacySplitsLayout()
+        tab = _FakeMoveTab(None, [
+            (w1, _FakeWindowGroup(101)),
+            (w2, _FakeWindowGroup(102)),
+        ], layout=legacy)
+        boss = _FakeMoveBoss(tab, os_wid=10)
+        actions_transfer.handle_pane_geometry(['kitten', 'move_pane_next_to', 'right'], 1, boss, w1, tab)
+        self.assertEqual(legacy.removed_ids, [101])
+        self.assertEqual(legacy.split_add_calls, [(legacy._pair, 102, 101, True, True)])
+        self.assertEqual(tab.relayout_count, 1)
+
+    def test_real_kitty_splits_tree_all_directions(self) -> None:
+        try:
+            from kitty.layout import splits as kitty_splits
+        except ImportError:
+            self.skipTest('kitty.layout.splits only available under Kitty Python')
+
+        expected_trees = {
+            'left': {'horizontal': False, 'one': 20, 'two': {'one': 10, 'two': 30}},
+            'right': {'horizontal': False, 'one': 20, 'two': {'one': 30, 'two': 10}},
+            'up': {'horizontal': False, 'one': 20, 'two': {'horizontal': False, 'one': 10, 'two': 30}},
+            'down': {'horizontal': False, 'one': 20, 'two': {'horizontal': False, 'one': 30, 'two': 10}},
+        }
+        for direction, want_tree in expected_trees.items():
+            with self.subTest(direction=direction):
+                layout = kitty_splits.Splits(1, 1, '')
+                layout.pairs_root.horizontal = True
+                layout.pairs_root.one = 10
+                p2 = kitty_splits.Pair(horizontal=False)
+                p2.one = 20
+                p2.two = 30
+                layout.pairs_root.two = p2
+
+                w1 = _FakeWindow(1)
+                w2 = _FakeWindow(2)
+                w3 = _FakeWindow(3)
+                tab = _FakeMoveTab(
+                    None,
+                    [
+                        (w1, _FakeWindowGroup(10)),
+                        (w2, _FakeWindowGroup(20)),
+                        (w3, _FakeWindowGroup(30)),
+                    ],
+                    layout=layout,
+                )
+                boss = _FakeMoveBoss(tab, os_wid=10)
+                actions_transfer.handle_pane_geometry(
+                    ['kitten', 'move_pane_next_to', direction, '3'], 1, boss, w1, tab,
+                )
+                self.assertEqual(layout.pairs_root.serialize(), want_tree)
+                self.assertEqual(tab.relayout_count, 1)
+
+    def test_tab_bar_visual_select_pill_label(self) -> None:
+        try:
+            from kitty_mux import tab_bar
+        except ImportError:
+            self.skipTest('kitty_mux.tab_bar requires Kitty fast_data_types')
+
+        snap = {
+            'kb_mode': '__visual_select__',
+            'all_tab_managers': [],
+            'tm': None,
+            'active_win': None,
+            'active_ctx': {'host': None},
+        }
+        shpool_state.set_visual_select_label(10, 'move ← pick')
+        with mock.patch.object(tab_bar.mux_plugins, 'collect_pills', return_value=[]), \
+             mock.patch.object(tab_bar.mux_config, 'feature_enabled', return_value=False), \
+             mock.patch.object(tab_bar.telemetry, 'get_all_notifications', return_value={}):
+            pills = tab_bar._build_right_pills_with_meta(10, snapshot=snap)
+        mode_texts = [seg[0] for p in pills if p[0] == 5 for seg in p[3]]
+        self.assertEqual(len(mode_texts), 1)
+        self.assertIn('move ← pick', mode_texts[0])
+        self.assertNotIn('__visual_select__', mode_texts[0])
+
+        shpool_state.clear_visual_select_label(10)
+        with mock.patch.object(tab_bar.mux_plugins, 'collect_pills', return_value=[]), \
+             mock.patch.object(tab_bar.mux_config, 'feature_enabled', return_value=False), \
+             mock.patch.object(tab_bar.telemetry, 'get_all_notifications', return_value={}):
+            pills_default = tab_bar._build_right_pills_with_meta(10, snapshot=snap)
+        mode_texts_default = [seg[0] for p in pills_default if p[0] == 5 for seg in p[3]]
+        self.assertEqual(len(mode_texts_default), 1)
+        self.assertIn('pick pane', mode_texts_default[0])
 
 
 if __name__ == '__main__':

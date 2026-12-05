@@ -623,6 +623,9 @@ def _build_right_pills_with_meta(
             mode_text = f'{ICON_PREFIX}'
         elif kb_mode == 'move_pane':
             mode_text = f'{ICON_PREFIX} move'
+        elif kb_mode == '__visual_select__':
+            vs_label = mux_state.get_visual_select_label(os_window_id)
+            mode_text = f'{ICON_PREFIX} {vs_label or "pick pane"}'
         else:
             mode_text = f'{ICON_PREFIX} {kb_mode}'
         ordered_pills.append((5, seq, 200, [(mode_text, C_CRUST, True)], C_YELLOW))

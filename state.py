@@ -73,6 +73,41 @@ clear_ws_owners_cache = registry.clear_ws_owners_cache
 
 detect_remote_context = remote_context.detect_remote_context
 is_control_master_alive = ssh_util.is_control_master_alive
+
+# Per-OS-window custom pill label shown while Kitty's `__visual_select__` keyboard mode is active.
+_VISUAL_SELECT_LABELS: dict[int, tuple[object, str]] = {}
+
+
+def set_visual_select_label(os_window_id: int | None, label: str | None) -> object:
+    """Set (or clear) the transient tab-bar label for Kitty's `__visual_select__` mode."""
+    token = object()
+    if os_window_id is None:
+        return token
+    if label:
+        _VISUAL_SELECT_LABELS[os_window_id] = (token, label)
+    else:
+        _VISUAL_SELECT_LABELS.pop(os_window_id, None)
+    return token
+
+
+def clear_visual_select_label(os_window_id: int | None, token: object | None = None) -> None:
+    """Clear the visual-select tab-bar label if it still matches ``token`` (or unconditionally when None)."""
+    if os_window_id is None:
+        return
+    if token is None:
+        _VISUAL_SELECT_LABELS.pop(os_window_id, None)
+        return
+    cur = _VISUAL_SELECT_LABELS.get(os_window_id)
+    if cur is not None and cur[0] is token:
+        _VISUAL_SELECT_LABELS.pop(os_window_id, None)
+
+
+def get_visual_select_label(os_window_id: int | None) -> str:
+    """Return the active transient visual-select pill label for ``os_window_id``, or ''."""
+    if os_window_id is None:
+        return ''
+    cur = _VISUAL_SELECT_LABELS.get(os_window_id)
+    return cur[1] if cur is not None else ''
 is_host_connected = ssh_util.is_host_connected
 
 

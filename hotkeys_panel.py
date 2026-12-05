@@ -458,7 +458,7 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     if resize_mode_chord:
         by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
     if move_pane_mode_chord:
-        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane mode (h/j/k/l, ,/., 1-9, t, !)'))
+        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane (h/j/k/l target, H/J/K/L edge, ,/., 1-9, t, !)'))
     for (cat, order, desc), chords in grouped.items():
         by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
 
