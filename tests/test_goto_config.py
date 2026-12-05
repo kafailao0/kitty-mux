@@ -353,6 +353,162 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
         finally:
             td.cleanup()
 
+    def test_goto_key_ranks_primary_pin_over_secondary_split_and_scopes_host_workspace(self) -> None:
+        toml_src = """
+[statusbar]
+path_workspace_patterns = ["^/work/[^/]+/([^/]+)(?:/.*)?$"]
+
+[statusbar.host_aliases]
+"devbox.example.com" = "devbox"
+
+[goto]
+d = { icon = "󰈙", title_regex = "^(g?docs)(-dash)?([·(].*)?$", label = "gdocs-dash", host = "*.example.com", workspace = "dash" }
+x = { icon = "", title_regex = "^mendel(-dash)?([·(].*)?$", label = "mendel-dash", host = "devbox", workspace = "dash" }
+D = { icon = "", title_regex = "^dev$", cwd_regex = "^/work/[^/]+/dev(/|$)", label = "dev", host = "*.example.com", workspace = "dash" }
+K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$)", label = "kitty_mux", host = "local" }
+"""
+        td, _p, env_patch = self._with_toml(toml_src)
+        try:
+            with env_patch:
+                mux_config.reload_config()
+                sn_work = 'devbox.example.com:w1'
+                sn_dash = 'devbox.example.com:w2'
+                sn_other = 'otherbox.org:w3'
+                sn_local = 'local:w4'
+                registry.register_os_window_workspace(
+                    1, host='devbox.example.com', ws_id='w1', ws_name='work',
+                    client_id='c1', owner_host='mac', session_name=sn_work,
+                )
+                registry.register_os_window_workspace(
+                    1, host='devbox.example.com', ws_id='w2', ws_name='dash',
+                    client_id='c1', owner_host='mac', session_name=sn_dash,
+                )
+                registry.register_os_window_workspace(
+                    1, host='otherbox.org', ws_id='w3', ws_name='remote',
+                    client_id='c1', owner_host='mac', session_name=sn_other,
+                )
+                registry.register_os_window_workspace(
+                    1, host='local', ws_id='w4', ws_name='main',
+                    client_id='c1', owner_host='mac', session_name=sn_local,
+                )
+
+                # Tab 1 (earlier): multi-pane coding tab whose secondary split has stale pin_icon=󰈙 and cwd=/work/u/dev/src
+                t_stale = _FakeTab(1, title='Jetski: CL 123', session_name=sn_work)
+                w_cur = t_stale.add_window(_FakeWindow(
+                    101, title='Jetski: CL 123', session_name=sn_work,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p1', 'remote_cwd': '/work/u/liquid/src'},
+                ))
+                t_stale.add_window(_FakeWindow(
+                    102, title='vcs-pane', session_name=sn_work,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/liquid/src'},
+                ))
+                t_stale.add_window(_FakeWindow(
+                    103, title='doc:Design Spec', session_name=sn_work,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p3', 'pin_icon': '󰈙', 'remote_cwd': '/work/u/dev/src'},
+                ))
+
+                # Tab 2: remote host (otherbox.org) renamed 'chezmoi' in /home/u/.config/kitty/kitty_mux
+                t_remote_kmux = _FakeTab(2, name='chezmoi', title='chezmoi', session_name=sn_other)
+                t_remote_kmux.add_window(_FakeWindow(
+                    104, title='agy', session_name=sn_other,
+                    user_vars={'shpool_host': 'otherbox.org', 'shpool_session': 'kmux_w3_p1', 'remote_cwd': '/home/u/.config/kitty/kitty_mux'},
+                ))
+
+                # Tab 3: local kitty_mux tab
+                t_local_kmux = _FakeTab(3, title='Jetski: Kitty-Mux', session_name=sn_local)
+                t_local_kmux.add_window(_FakeWindow(
+                    105, title='Jetski: Kitty-Mux', session_name=sn_local,
+                    user_vars={'shpool_host': 'local', 'shpool_session': 'kmux_w4_p1', 'remote_cwd': '/Users/u/.config/kitty/kitty_mux'},
+                ))
+
+                # Tab 4: mendel-dash split tab (pane 1 Jetski in mendel-dash, pane 2 pinned mendel-dash)
+                t_mendel = _FakeTab(4, title='mendel-dash', session_name=sn_dash)
+                t_mendel.add_window(_FakeWindow(
+                    106, title='Jetski', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p1', 'remote_cwd': '/work/u/mendel-dash/src'},
+                ))
+                t_mendel.add_window(_FakeWindow(
+                    107, title='mendel-dash', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p2', 'pin_icon': '', 'remote_cwd': '/home/u'},
+                ))
+
+                # Tab 5 (later): real dedicated pinned gdocs-dash tab in 'dash' workspace
+                t_gdocs = _FakeTab(5, title='gdocs-dash', session_name=sn_dash)
+                t_gdocs.add_window(_FakeWindow(
+                    108, title='gdocs-dash', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p3', 'pin_icon': '󰈙', 'remote_cwd': '/home/u'},
+                ))
+
+                # Tab 6 (later): real dev tab (primary pane in /work/u/dev/src + aux vcs-pane)
+                t_dev = _FakeTab(6, title='Jetski', session_name=sn_dash)
+                t_dev.add_window(_FakeWindow(
+                    109, title='Jetski', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p4', 'remote_cwd': '/work/u/dev/src'},
+                ))
+                t_dev.add_window(_FakeWindow(
+                    110, title='vcs-pane', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p5', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/dev/src'},
+                ))
+
+                tm = _FakeTabManager(1, [t_stale, t_remote_kmux, t_local_kmux, t_mendel, t_gdocs, t_dev])
+                boss = _FakeBoss([tm])
+
+                with mock.patch.object(actions_nav, '_activate_matched_tab') as m_act, \
+                     mock.patch.object(actions_nav.common, 'notify') as m_notif:
+                    # 1. Cmd+G d picks dedicated pinned gdocs-dash (Tab 5), NOT stale split pin in Tab 1
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+
+                    # 2. Even if main gdocs-dash temporarily shows a doc title, primary pin still beats secondary split pin
+                    m_act.reset_mock()
+                    t_gdocs.title = 'doc:Active Doc'
+                    t_gdocs.windows[0].title = 'doc:Active Doc'
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+
+                    # 3. Cmd+G x still matches 2-pane mendel-dash tab where pane 2 holds pin_icon
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'x'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_mendel)
+
+                    # 4. Cmd+G D picks Tab 6 (primary pane in dev), NOT Tab 1 (secondary split in dev)
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'D'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_dev)
+
+                    # 5. Cmd+G K with host="local" picks local kitty_mux (Tab 3), ignoring remote Tab 2
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'K'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_local_kmux)
+
+                    # 6. If local kitty_mux tab closes, Cmd+G K with host="local" does NOT jump to otherbox.org
+                    m_act.reset_mock()
+                    tm.tabs.remove(t_local_kmux)
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'K'], 101, boss, w_cur, t_stale)
+                    m_act.assert_not_called()
+                    m_notif.assert_called_once()
+
+                    # 7. Unpinned single-pane tab beats earlier multi-pane tab whose active secondary split has matching tab.title
+                    m_act.reset_mock()
+                    t_stale.windows[2].user_vars.pop('pin_icon', None)
+                    t_stale.windows[2].title = 'gdocs-dash'
+                    t_stale.title = 'gdocs-dash'
+                    t_gdocs.windows[0].user_vars.pop('pin_icon', None)
+                    t_gdocs.title = 'gdocs-dash'
+                    t_gdocs.windows[0].title = 'gdocs-dash'
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+
+                    # 8. Workspace is a preference, not a hard exclusion: moving gdocs-dash to another workspace on same host still matches
+                    m_act.reset_mock()
+                    t_gdocs.created_in_session_name = sn_work
+                    t_gdocs.windows[0].created_in_session_name = sn_work
+                    t_gdocs.windows[0].user_vars['pin_icon'] = '󰈙'
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
+                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+        finally:
+            td.cleanup()
+
     def test_kitty_mux_conf_binds_goto_key_dispatchers(self) -> None:
         conf_p = os.path.join(os.path.dirname(_TESTS_DIR), 'kitty_mux.conf')
         with open(conf_p, encoding='utf-8') as f:

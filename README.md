@@ -170,8 +170,9 @@ Define `Cmd+G <key>` shortcuts declaratively in `~/.config/kitty/kitty_mux.toml`
 ```toml
 [goto]
 # Jump to a pinned tab by pin_icon, title/workspace label (`title_regex`), or pane CWD (`cwd_regex`)
+# Optional `host` (alias, `"local"`, or glob like `"*.example.com"`) scopes matches; `workspace` prefers that workspace
 m = { icon = "󰇮", title_regex = "^mail([·(].*)?$", label = "mail" }
-D = { icon = "", title_regex = "^dev$", cwd_regex = "/dev(/|$)", label = "dev" }
+D = { icon = "", title_regex = "^dev$", cwd_regex = "/dev(/|$)", label = "dev", host = "devbox" }
 
 # Jump if open, otherwise launch `cmd` (attaches to an open workspace on `host` for tab launches)
 n = { icon = "󰎚", title_regex = "^notes", label = "notes", cmd = "nvim ~/notes.md", host = "local", launch_type = "tab", cwd = "~" }

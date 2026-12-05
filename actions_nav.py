@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import suppress
+import fnmatch
 import json
 import os
 import re
@@ -989,7 +990,65 @@ def _resolve_pane_cwd_for_match(w: Any) -> str:
     return cwd
 
 
-def _find_pinned_tab(boss: Any, icon: str, title_re_raw: str, cwd_re_raw: str = '') -> tuple[Any, Any]:
+def _goto_host_matches(tab_host: str, want_host_raw: str) -> bool:
+    """Return True iff `tab_host` satisfies a `[goto]` entry's `host` filter (exact, alias, `local`, or glob)."""
+    raw = (want_host_raw or '').strip()
+    if not raw:
+        return True
+    h = (tab_host or '').strip()
+    if ssh_util.is_local_host(raw):
+        return (not h) or ssh_util.is_local_host(h)
+    if any(ch in raw for ch in ('*', '?', '[')):
+        if not h or ssh_util.is_local_host(h):
+            return False
+        low_pat = raw.lower()
+        if fnmatch.fnmatchcase(h.lower(), low_pat):
+            return True
+        alias_h = tab_model.display_host(h).strip()
+        return bool(alias_h) and fnmatch.fnmatchcase(alias_h.lower(), low_pat)
+    resolved = mux_config.resolve_host_alias(raw).strip()
+    if not h or ssh_util.is_local_host(h):
+        return False
+    return h.lower() in (raw.lower(), resolved.lower())
+
+
+def _resolve_tab_host_and_workspaces(primary_win: Any, live_ws: list[Any]) -> tuple[str, set[str]]:
+    ws_meta = shpool_state.get_workspace_for_window(primary_win)
+    if ws_meta is None:
+        for w in live_ws:
+            if w is not primary_win:
+                ws_meta = shpool_state.get_workspace_for_window(w)
+                if ws_meta is not None:
+                    break
+    uv = getattr(primary_win, 'user_vars', None) or {}
+    tab_host = ((ws_meta.get('host') if ws_meta else None) or (uv.get('shpool_host') or '')).strip()
+    if not tab_host:
+        with suppress(Exception):
+            ctx = shpool_state.detect_remote_context(primary_win)
+            tab_host = (ctx.get('host') or '').strip()
+    ws_ids: set[str] = set()
+    if ws_meta:
+        for key in ('ws_name', 'ws_id'):
+            val = (ws_meta.get(key) or '').strip().lower()
+            if val:
+                ws_ids.add(val)
+    for key in ('shpool_ws_name', 'shpool_ws_id'):
+        val = (uv.get(key) or '').strip().lower()
+        if val:
+            ws_ids.add(val)
+    return (tab_host, ws_ids)
+
+
+def _find_pinned_tab(
+    boss: Any,
+    icon: str,
+    title_re_raw: str,
+    cwd_re_raw: str = '',
+    *,
+    host: str = '',
+    workspace: str = '',
+    active_window: Any = None,
+) -> tuple[Any, Any]:
     title_pat = None
     if title_re_raw:
         with suppress(re.error):
@@ -998,40 +1057,174 @@ def _find_pinned_tab(boss: Any, icon: str, title_re_raw: str, cwd_re_raw: str = 
     if cwd_re_raw:
         with suppress(re.error):
             cwd_pat = re.compile(cwd_re_raw, re.IGNORECASE)
-    matched_tm = matched_tab = title_tm = title_tab = cwd_tm = cwd_tab = None
+    want_host = (host or '').strip()
+    want_ws = (workspace or '').strip().lower()
+    cur_ow = (
+        shpool_state.os_window_id_for_window(active_window)
+        if active_window is not None
+        else None
+    )
+    if cur_ow is None:
+        cur_ow = getattr(getattr(boss, 'active_tab_manager', None), 'os_window_id', None)
+
+    best_rank: tuple[int, ...] | None = None
+    best_target: tuple[Any, Any] = (None, None)
+    seq = 0
     for cand_tm in boss.all_tab_managers:
+        ow_id = getattr(cand_tm, 'os_window_id', None)
+        ow_pen = 0 if (cur_ow is not None and ow_id == cur_ow) else 1
         for cand_tab in getattr(cand_tm, 'tabs', ()):
             live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
-            if icon and any(((getattr(w, 'user_vars', None) or {}).get('pin_icon') or '').strip() == icon for w in live_ws):
-                matched_tm, matched_tab = cand_tm, cand_tab
-                break
-            if (title_tab is None and title_pat is not None) or (cwd_tab is None and cwd_pat is not None):
-                cwds = [_resolve_pane_cwd_for_match(w) for w in live_ws]
-                if title_tab is None and title_pat is not None:
-                    t_names = [(getattr(cand_tab, 'name', '') or '').strip(), (getattr(cand_tab, 'title', '') or '').strip()]
-                    for w in live_ws:
-                        uv = getattr(w, 'user_vars', None) or {}
-                        tn = (uv.get('tab_name') or '').strip()
-                        if tn:
-                            t_names.append(tn)
-                        t_names.append((getattr(w, 'title', '') or '').strip())
-                    for c in cwds:
-                        if c:
-                            lbl_c = tab_model.workspace_or_dir(c)
-                            if lbl_c:
-                                t_names.append(lbl_c)
-                    if any(nm and title_pat.search(nm) for nm in t_names):
-                        title_tm, title_tab = cand_tm, cand_tab
-                if cwd_tab is None and cwd_pat is not None:
-                    if any(c and cwd_pat.search(c) for c in cwds):
-                        cwd_tm, cwd_tab = cand_tm, cand_tab
-        if matched_tab is not None:
-            break
-    if matched_tab is not None:
-        return (matched_tm, matched_tab)
-    if title_tab is not None:
-        return (title_tm, title_tab)
-    return (cwd_tm, cwd_tab)
+            if not live_ws:
+                continue
+            seq += 1
+            primary_win = tab_model.select_primary_window(
+                live_ws,
+                getattr(cand_tab, 'active_window', None),
+                is_aux_fn=registry.is_aux_window,
+                is_managed_fn=_is_managed_window,
+            ) or live_ws[0]
+            tab_host, tab_ws_ids = _resolve_tab_host_and_workspaces(primary_win, live_ws)
+            if want_host and not _goto_host_matches(tab_host, want_host):
+                continue
+            ws_pen = 0 if (not want_ws or want_ws in tab_ws_ids) else 1
+
+            pin_wins = (
+                [
+                    w
+                    for w in live_ws
+                    if ((getattr(w, 'user_vars', None) or {}).get('pin_icon') or '').strip() == icon
+                ]
+                if icon
+                else []
+            )
+            has_pin = bool(pin_wins)
+            primary_has_pin = any(w is primary_win for w in pin_wins)
+            non_aux_ws = [w for w in live_ws if not registry.is_aux_window(w)]
+            single_non_aux = (len(non_aux_ws) or len(live_ws)) == 1
+
+            need_cwd = (title_pat is not None) or (cwd_pat is not None)
+            primary_cwd = _resolve_pane_cwd_for_match(primary_win) if need_cwd else ''
+            other_cwds = [_resolve_pane_cwd_for_match(w) for w in live_ws if w is not primary_win] if need_cwd else []
+
+            primary_title_match = False
+            pin_title_match = False
+            any_title_match = False
+            if title_pat is not None:
+                explicit_tab_name = (getattr(cand_tab, 'name', '') or '').strip()
+                cand_tab_title = (getattr(cand_tab, 'title', '') or '').strip()
+                primary_uv = getattr(primary_win, 'user_vars', None) or {}
+                primary_title = (getattr(primary_win, 'title', '') or '').strip()
+                primary_tab_name = (primary_uv.get('tab_name') or '').strip()
+                primary_ws_label = tab_model.workspace_or_dir(primary_cwd).strip() if primary_cwd else ''
+
+                primary_names: list[str] = [explicit_tab_name, primary_tab_name, primary_title]
+                if single_non_aux or explicit_tab_name or (cand_tab_title and cand_tab_title == primary_title):
+                    primary_names.append(cand_tab_title)
+                if not explicit_tab_name and primary_ws_label:
+                    primary_names.append(primary_ws_label)
+
+                pin_pane_names: list[str] = []
+                for pw in pin_wins:
+                    puv = getattr(pw, 'user_vars', None) or {}
+                    pin_pane_names.append((puv.get('tab_name') or '').strip())
+                    pin_pane_names.append((getattr(pw, 'title', '') or '').strip())
+                    pw_cwd = primary_cwd if pw is primary_win else _resolve_pane_cwd_for_match(pw)
+                    if pw_cwd:
+                        pin_pane_names.append(tab_model.workspace_or_dir(pw_cwd).strip())
+
+                secondary_names: list[str] = [cand_tab_title]
+                if explicit_tab_name and primary_ws_label:
+                    secondary_names.append(primary_ws_label)
+                for w, c in zip((w for w in live_ws if w is not primary_win), other_cwds):
+                    uv = getattr(w, 'user_vars', None) or {}
+                    secondary_names.append((uv.get('tab_name') or '').strip())
+                    secondary_names.append((getattr(w, 'title', '') or '').strip())
+                    if c:
+                        secondary_names.append(tab_model.workspace_or_dir(c).strip())
+
+                primary_title_match = any(nm and title_pat.search(nm) for nm in primary_names)
+                pin_title_match = primary_title_match or any(nm and title_pat.search(nm) for nm in pin_pane_names)
+                any_title_match = pin_title_match or any(nm and title_pat.search(nm) for nm in secondary_names)
+
+            primary_cwd_match = bool(cwd_pat and primary_cwd and cwd_pat.search(primary_cwd))
+            any_cwd_match = primary_cwd_match or bool(cwd_pat and any(c and cwd_pat.search(c) for c in other_cwds))
+
+            if has_pin:
+                if primary_has_pin or pin_title_match or title_pat is None:
+                    rank = (
+                        0,
+                        ws_pen,
+                        0 if primary_has_pin else 1,
+                        0 if single_non_aux else 1,
+                        0 if (title_pat is None or pin_title_match) else 1,
+                        0 if primary_cwd_match else 1,
+                        ow_pen,
+                        seq,
+                    )
+                else:
+                    rank = (
+                        1,
+                        ws_pen,
+                        0 if any_title_match else 1,
+                        0 if single_non_aux else 1,
+                        0 if primary_cwd_match else 1,
+                        0,
+                        ow_pen,
+                        seq,
+                    )
+            elif primary_title_match:
+                rank = (
+                    2,
+                    ws_pen,
+                    0 if primary_cwd_match else 1,
+                    0 if single_non_aux else 1,
+                    0,
+                    0,
+                    ow_pen,
+                    seq,
+                )
+            elif primary_cwd_match:
+                rank = (
+                    3,
+                    ws_pen,
+                    0 if any_title_match else 1,
+                    0 if single_non_aux else 1,
+                    0,
+                    0,
+                    ow_pen,
+                    seq,
+                )
+            elif any_title_match:
+                rank = (
+                    4,
+                    ws_pen,
+                    0 if any_cwd_match else 1,
+                    0 if single_non_aux else 1,
+                    0,
+                    0,
+                    ow_pen,
+                    seq,
+                )
+            elif any_cwd_match:
+                rank = (
+                    5,
+                    ws_pen,
+                    0 if single_non_aux else 1,
+                    0,
+                    0,
+                    0,
+                    ow_pen,
+                    seq,
+                )
+            else:
+                continue
+
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_target = (cand_tm, cand_tab)
+
+    return best_target
 
 
 def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -1040,7 +1233,7 @@ def handle_goto_tab(args: list[str], target_window_id: int, boss: Any, window: A
     icon = args[2].strip()
     title_re_raw = args[3].strip() if len(args) > 3 else ''
     label = (args[4].strip() if len(args) > 4 else '') or icon
-    matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re_raw)
+    matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re_raw, active_window=window)
     if matched_tab is None or matched_tm is None:
         common.notify(boss, target_window_id, 'Goto', f'{label} tab not found')
         return
@@ -1091,9 +1284,7 @@ def _find_open_workspace_for_host(
         if meta.get('detached'):
             return False
         mh = (meta.get('host') or '').strip()
-        if ssh_util.is_local_host(want_host):
-            return ssh_util.is_local_host(mh)
-        return mh == want_host
+        return _goto_host_matches(mh, want_host)
 
     def _matches_ws_name(meta: dict[str, Any]) -> bool:
         if not want_ws:
@@ -1210,6 +1401,8 @@ def _launch_goto_fallback(boss: Any, window: Any, entry: dict[str, Any]) -> None
         return
 
     # Standalone tab fallback when no managed workspace is open on target_host
+    if not is_local and any(ch in target_host for ch in ('*', '?', '[')):
+        return
     launch_args = ['--type=tab']
     if label:
         launch_args.append(f'--tab-title={label}')
@@ -1247,9 +1440,19 @@ def handle_goto_key(args: list[str], target_window_id: int, boss: Any, window: A
     icon = (entry.get('icon') or '').strip()
     title_re = (entry.get('title_regex') or '').strip()
     cwd_re = (entry.get('cwd_regex') or '').strip()
+    host = (entry.get('host') or '').strip()
+    workspace = (entry.get('workspace') or '').strip()
     label = (entry.get('label') or '').strip() or icon or key
     if icon or title_re or cwd_re:
-        matched_tm, matched_tab = _find_pinned_tab(boss, icon, title_re, cwd_re)
+        matched_tm, matched_tab = _find_pinned_tab(
+            boss,
+            icon,
+            title_re,
+            cwd_re,
+            host=host,
+            workspace=workspace,
+            active_window=window,
+        )
         if matched_tab is not None and matched_tm is not None:
             _activate_matched_tab(boss, matched_tm, matched_tab)
             return
