@@ -188,28 +188,39 @@ def _kitty_pid_str() -> str:
     return tail if tail.isdigit() else ''
 
 
-def _notify_kitty_pane_attach() -> None:
-    """Best-effort `pane_attach` signal to Kitty's local ctl socket (suppresses replayed alerts for 8s)."""
+def _notify_kitty_local_signal(kind: str, payload: str = '') -> bool:
+    """Best-effort local ctl signal to Kitty (`pane_attach`, `host_rebooted`, etc.)."""
     raw_wid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
     kpid = _kitty_pid_str()
     if not raw_wid.isdigit() or not kpid.isdigit():
-        return
+        return False
     xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
     state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
     sock_path = os.path.join(state_dir, f'kmux-ctl-{kpid}-local.sock')
     if not os.path.exists(sock_path):
-        return
-    req = f'{{"op":"signal","window_id":{int(raw_wid)},"kind":"pane_attach","payload":""}}\n'.encode('utf-8')
+        return False
+    req = (json.dumps({
+        'op': 'signal',
+        'window_id': int(raw_wid),
+        'kind': kind,
+        'payload': payload,
+    }, separators=(',', ':')) + '\n').encode('utf-8')
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(0.15)
+    s.settimeout(0.35)
     try:
         s.connect(sock_path)
         s.sendall(req)
-        s.recv(256)
+        resp = s.recv(512)
+        return b'"ok":true' in resp or b'"ok": true' in resp
     except OSError:
-        pass
+        return False
     finally:
         s.close()
+
+
+def _notify_kitty_pane_attach() -> None:
+    """Best-effort `pane_attach` signal to Kitty's local ctl socket (suppresses replayed alerts for 8s)."""
+    _notify_kitty_local_signal('pane_attach', '')
 
 
 def _resolve_local_ctl_sock(host: str) -> str:
@@ -343,7 +354,7 @@ def _format_banner_bytes(
     lbl = session or 'auto'
     clean_det = ' '.join((detail or '').split())
 
-    if state == 'paused':
+    if state in ('paused', 'host_rebooted', 'session_gone'):
         icon = '⏸'
         icon_col = '\x1b[38;2;249;226;175m'
     elif state in ('error', 'bridge-down'):
@@ -353,7 +364,8 @@ def _format_banner_bytes(
         icon = '↻'
         icon_col = '\x1b[38;2;249;226;175m'
 
-    prefix_plain = f'{icon} kmux [{state}] {host} ({lbl})'
+    state_label = {'host_rebooted': 'rebooted', 'session_gone': 'session-gone'}.get(state, state)
+    prefix_plain = f'{icon} kmux [{state_label}] {host} ({lbl})'
     tail_plain = f': {clean_det}' if clean_det else ''
     if len(prefix_plain) >= max_w:
         line1_text = _truncate_text(prefix_plain, max_w)
@@ -363,18 +375,33 @@ def _format_banner_bytes(
         shown_tail = _truncate_text(tail_plain, avail_tail) if tail_plain else ''
         line1 = (
             f'{icon_col}{icon}\x1b[0m '
-            f'\x1b[38;2;166;173;200mkmux [{state}] '
+            f'\x1b[38;2;166;173;200mkmux [{state_label}] '
             f'\x1b[38;2;205;214;244m{host}'
             f'\x1b[38;2;108;112;134m ({lbl}){shown_tail}\x1b[0m'
         )
 
-    hint_plain = '  [Enter] retry · [r] reset · [q] close'
-    if len(hint_plain) <= max_w:
-        line2 = (
+    if state == 'host_rebooted':
+        hint_plain = '  [Enter] resurrect · [n] new shell · [q] close'
+        hint_ansi = (
+            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m resurrect · '
+            '\x1b[38;2;180;190;254m[n]\x1b[38;2;108;112;134m new shell · '
+            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
+        )
+    elif state == 'session_gone':
+        hint_plain = '  [Enter] new shell · [q] close'
+        hint_ansi = (
+            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m new shell · '
+            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
+        )
+    else:
+        hint_plain = '  [Enter] retry · [r] reset · [q] close'
+        hint_ansi = (
             '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m retry · '
             '\x1b[38;2;180;190;254m[r]\x1b[38;2;108;112;134m reset · '
             '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
         )
+    if len(hint_plain) <= max_w:
+        line2 = hint_ansi
     else:
         line2 = f'\x1b[38;2;108;112;134m{_truncate_text(hint_plain, max_w)}\x1b[0m'
 
@@ -481,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     auto_key = f'{os.getpid()}_{int(time.time())}'
     current_session = session
     is_reconnect = False
+    session_lost_mode = ''
     exit_code = 0
     fallback_to_ssh = False
     banner_shown = False
@@ -528,17 +556,22 @@ def main(argv: list[str] | None = None) -> int:
             attach_retry_attempt = 0
             retry_backoffs = (0.5, 1.0, 2.0, 3.0, 5.0)
 
-            def _make_attach_frame(reconn: bool) -> bytes:
+            def _make_attach_frame(
+                reconn: bool,
+                *,
+                force_create: bool = False,
+                bare_shell: bool = False,
+            ) -> bytes:
                 c, r = _get_term_size(stdout_fd)
-                return mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                payload: dict[str, object] = {
                     'host': host,
                     'session': current_session,
                     'ws_id': ws_id,
                     'client_id': str(opts['client_id'] or ''),
                     'dir': str(opts['dir'] or ''),
-                    'exec_cmd': '' if reconn else str(opts['exec_cmd'] or ''),
-                    'resurrect_cmd': '' if reconn else str(opts['resurrect_cmd'] or ''),
-                    'prefill_cmd': '' if reconn else str(opts['prefill_cmd'] or ''),
+                    'exec_cmd': '' if (reconn or bare_shell) else str(opts['exec_cmd'] or ''),
+                    'resurrect_cmd': '' if (reconn or bare_shell) else str(opts['resurrect_cmd'] or ''),
+                    'prefill_cmd': '' if (reconn or bare_shell) else str(opts['prefill_cmd'] or ''),
                     'auto': bool(opts['auto']),
                     'auto_key': auto_key,
                     'once': once,
@@ -549,8 +582,13 @@ def main(argv: list[str] | None = None) -> int:
                     'colorterm': os.environ.get('COLORTERM') or 'truecolor',
                     'kitty_window_id': os.environ.get('KITTY_WINDOW_ID') or '',
                     'local_ctl_sock': _resolve_local_ctl_sock(host),
-                    'is_reconnect': reconn,
-                })
+                    'is_reconnect': False if force_create else reconn,
+                    'supports_host_rebooted': True,
+                }
+                if force_create:
+                    payload['force_create'] = True
+                    payload['bare_shell'] = bare_shell
+                return mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, payload)
 
             out_buf.extend(_make_attach_frame(is_reconnect))
 
@@ -589,12 +627,13 @@ def main(argv: list[str] | None = None) -> int:
                             c, r = _get_term_size(stdout_fd)
                             out_buf.extend(mux_proto.encode_resize(1, c, r))
                         elif sb == ord('U'):
-                            if attach_retry_at is not None:
-                                attach_retry_at = None
-                                out_buf.extend(_make_attach_frame(True))
-                            out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
-                                'host': host, 'reset': False,
-                            }))
+                            if not session_lost_mode:
+                                if attach_retry_at is not None:
+                                    attach_retry_at = None
+                                    out_buf.extend(_make_attach_frame(True))
+                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                    'host': host, 'reset': False,
+                                }))
                         elif sb == ord('T'):
                             out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
                             _flush_best_effort(active_sock, out_buf)
@@ -624,17 +663,33 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         for ch in data:
                             if ch in (13, 10):
+                                if session_lost_mode == 'host_rebooted':
+                                    if ws_id and _notify_kitty_local_signal('host_rebooted', host):
+                                        _show_banner('connecting', 'opening resurrect screen…')
+                                    else:
+                                        session_lost_mode = ''
+                                        out_buf.extend(_make_attach_frame(False, force_create=True))
+                                        _show_banner('connecting', 'starting session…')
+                                elif session_lost_mode == 'session_gone':
+                                    session_lost_mode = ''
+                                    out_buf.extend(_make_attach_frame(False, force_create=True))
+                                    _show_banner('connecting', 'starting new shell…')
+                                else:
+                                    if attach_retry_at is not None:
+                                        attach_retry_at = None
+                                        out_buf.extend(_make_attach_frame(is_reconnect))
+                                    out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                        'host': host, 'reset': False,
+                                    }))
+                                    _show_banner('connecting', 'retrying…')
+                            elif session_lost_mode and ch in (ord('n'), ord('N')):
+                                session_lost_mode = ''
+                                out_buf.extend(_make_attach_frame(False, force_create=True, bare_shell=True))
+                                _show_banner('connecting', 'starting new shell…')
+                            elif not session_lost_mode and ch in (ord('r'), ord('R')):
                                 if attach_retry_at is not None:
                                     attach_retry_at = None
-                                    out_buf.extend(_make_attach_frame(True))
-                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
-                                    'host': host, 'reset': False,
-                                }))
-                                _show_banner('connecting', 'retrying…')
-                            elif ch in (ord('r'), ord('R')):
-                                if attach_retry_at is not None:
-                                    attach_retry_at = None
-                                    out_buf.extend(_make_attach_frame(True))
+                                    out_buf.extend(_make_attach_frame(is_reconnect))
                                 out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
                                     'host': host, 'reset': True,
                                 }))
@@ -701,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
                             if info.get('reconnected') or banner_shown:
                                 _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
                             attached = True
+                            session_lost_mode = ''
                             banner_shown = False
                             last_banner_key = None
                             last_disconnect_detail = ''
@@ -759,6 +815,17 @@ def main(argv: list[str] | None = None) -> int:
                                 break
                             attached = False
                             pending_in.clear()
+                            if code in ('host_rebooted', 'session_gone'):
+                                session_lost_mode = code
+                                attach_retry_at = None
+                                if code == 'host_rebooted' and ws_id:
+                                    _notify_kitty_local_signal('host_rebooted', host)
+                                _show_banner(code, msg)
+                                if once:
+                                    exit_code = 1
+                                    should_exit = True
+                                    break
+                                continue
                             if not retryable or once:
                                 _show_banner(code, msg)
                                 exit_code = 1

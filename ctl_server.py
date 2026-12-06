@@ -31,6 +31,7 @@ import time
 import uuid
 from typing import Any
 
+from . import config as mux_config
 from . import mainthread
 from . import manifest
 from . import mux as shpool_mux
@@ -49,7 +50,7 @@ MAIN_THREAD_TIMEOUT_SECS = 8.0
 MAX_WAIT_TIMEOUT_SECS = 3600.0
 MAX_CONCURRENT_CONNS = 32
 _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
-_MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon'))
+_MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_priority'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
 _VALID_EDGES = frozenset(('top', 'bottom', 'left', 'right', ''))
 _TAB_BIAS_MIN = 0.05
@@ -605,6 +606,21 @@ def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any
             mux_plugins.mark_tab_bars_dirty(boss)
         return {'ok': True}
 
+    if kind == 'host_rebooted':
+        target_host = (ident.get('host') or '').strip()
+        if not target_host or ssh_util.is_local_host(target_host):
+            return {'ok': False, 'error': 'window has no valid remote host'}
+        count = shpool_mux.transition_host_workspaces_to_rebooted(boss, target_host, shpool_state)
+        if count > 0:
+            mux_plugins.mark_tab_bars_dirty(boss)
+            disp_host = mux_config.display_host_alias(target_host)
+            mux_plugins.notify(
+                boss,
+                f'Host rebooted ({disp_host})',
+                f'Paused {count} workspace(s) to protect saved state — press Enter (or a for all) when ready to resurrect',
+            )
+        return {'ok': True, 'host': target_host, 'transitioned': count}
+
     if kind == 'reattach':
         if not registry.is_placeholder_window(w):
             return {'ok': False, 'error': 'window is not a reattach placeholder'}
@@ -615,6 +631,15 @@ def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any
             return {'ok': False, 'error': 'placeholder missing workspace identity'}
         ok, err = shpool_mux.reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state)
         return {'ok': ok, 'error': err} if not ok else {'ok': True}
+
+    if kind == 'reattach_all_host':
+        if not registry.is_placeholder_window(w):
+            return {'ok': False, 'error': 'window is not a reattach placeholder'}
+        host = (ident.get('host') or '').strip()
+        if not host:
+            return {'ok': False, 'error': 'placeholder missing host identity'}
+        started, err = shpool_mux.reattach_all_rebooted_for_host(boss, host, shpool_state)
+        return {'ok': True, 'started': started} if started > 0 else {'ok': False, 'error': err}
 
     if kind == 'pane_session':
         if not payload or not zmx.is_valid_session_name(payload):

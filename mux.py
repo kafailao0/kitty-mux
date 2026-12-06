@@ -633,6 +633,11 @@ def serialize_tab_manager_to_workspace(
             pin_icon = (uv.get('pin_icon') or '').strip()
             if pin_icon and not manifest.has_control_chars(pin_icon):
                 pane_obj['pin_icon'] = pin_icon
+            if (uv.get('notify_suppress') or '').strip() == '1':
+                pane_obj['notify_suppress'] = True
+            nprio = (uv.get('notify_priority') or '').strip().lower()
+            if nprio in ('low', 'normal', 'high', 'none'):
+                pane_obj['notify_priority'] = nprio
             ident = registry.resolve_pane_identity(w, register=False) or {}
             if ident.get('aux'):
                 pane_obj['aux'] = True
@@ -1156,8 +1161,10 @@ def transition_os_window_to_taken_over(
     ws_name: str,
     new_owner_host: str,
     shpool_state_mod: Any,
+    *,
+    reason: str = 'taken_over',
 ) -> bool:
-    """Replace an evicted workspace session's tabs with the Catppuccin 'Taken over' reconnect screen."""
+    """Replace a workspace session's tabs with the Catppuccin 'Taken over' / 'Rebooted' placeholder."""
     from kitty.fast_data_types import get_options
 
     tm = boss.os_window_map.get(os_wid)
@@ -1168,6 +1175,7 @@ def transition_os_window_to_taken_over(
     if meta and meta.get('detached'):
         return True
 
+    is_rebooted = reason == 'rebooted'
     # Build the programmatic reattach Session BEFORE mutating workspace state (P0-1)
     try:
         session_obj, spec = manifest.build_reattach_session(
@@ -1178,11 +1186,19 @@ def transition_os_window_to_taken_over(
             os_wid=os_wid,
             opts=get_options(),
             session_name=sname,
+            reason=reason,
         )
     except (manifest.ManifestValidationError, ValueError):
         return False
 
-    shpool_state_mod.mark_os_window_detached(os_wid, new_owner_host=spec['owner_host'], session_name=sname)
+    if is_rebooted:
+        ws_sync.clear_save_slot(host, ws_id)
+    shpool_state_mod.mark_os_window_detached(
+        os_wid,
+        new_owner_host='' if is_rebooted else spec['owner_host'],
+        session_name=sname,
+        rebooted=is_rebooted,
+    )
     old_tabs = [
         t for t in getattr(tm, 'tabs', ())
         if _tab_belongs_to_session(t, sname, host, ws_id, shpool_state_mod)
@@ -1204,6 +1220,86 @@ def transition_os_window_to_taken_over(
     with suppress(Exception):
         tm.mark_tab_bar_dirty()
     return True
+
+
+def transition_host_workspaces_to_rebooted(
+    boss: Any,
+    host: str,
+    shpool_state_mod: Any,
+) -> int:
+    """Freeze saves and replace every attached workspace on `host` with a 'Host rebooted' resurrect card.
+
+    Preserves the active workspace session per OS window and leaves saved server manifests untouched.
+    """
+    if boss is None or not host:
+        return 0
+    # Remember each OS window's active session so transitioning multiple workspaces doesn't hijack focus.
+    active_by_ow: dict[int, str] = {}
+    for ow_id, tm in list((getattr(boss, 'os_window_map', None) or {}).items()):
+        cur_t = getattr(tm, 'active_tab', None)
+        if cur_t is not None:
+            cur_sn = shpool_state_mod.tab_session_name(cur_t)
+            if cur_sn:
+                active_by_ow[ow_id] = cur_sn
+
+    targets: list[tuple[int, str, str, str]] = []
+    for (os_wid, sname), meta in list(shpool_state_mod.all_workspaces().items()):
+        if meta.get('host') != host or meta.get('detached') or meta.get('detaching'):
+            continue
+        targets.append((os_wid, sname, str(meta.get('ws_id') or ''), str(meta.get('ws_name') or meta.get('ws_id') or '')))
+
+    count = 0
+    touched_ows: set[int] = set()
+    for os_wid, _sname, ws_id, ws_name in targets:
+        if not ws_id:
+            continue
+        if transition_os_window_to_taken_over(
+            boss,
+            os_wid,
+            host,
+            ws_id,
+            ws_name,
+            '',
+            shpool_state_mod,
+            reason='rebooted',
+        ):
+            count += 1
+            touched_ows.add(os_wid)
+
+    for ow_id in touched_ows:
+        prev_sn = active_by_ow.get(ow_id)
+        if prev_sn:
+            with suppress(Exception):
+                switch_to_workspace_session(boss, ow_id, prev_sn)
+        with suppress(Exception):
+            shpool_state_mod.sync_tab_bar_filter(boss)
+    return count
+
+
+def reattach_all_rebooted_for_host(
+    boss: Any,
+    host: str,
+    shpool_state_mod: Any,
+) -> tuple[int, str]:
+    """Trigger in-place claim & resurrect for every rebooted/detached workspace on `host`."""
+    if boss is None or not host:
+        return (0, 'missing host')
+    started = 0
+    last_err = ''
+    for (os_wid, _sname), meta in list(shpool_state_mod.all_workspaces().items()):
+        if meta.get('host') != host or not meta.get('detached'):
+            continue
+        ws_id = str(meta.get('ws_id') or '')
+        if not ws_id:
+            continue
+        ok, err = reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state_mod)
+        if ok:
+            started += 1
+        elif err:
+            last_err = err
+    if started == 0:
+        return (0, last_err or 'no detached workspaces for host')
+    return (started, '')
 
 
 def reattach_workspace_in_place(

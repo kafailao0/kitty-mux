@@ -882,10 +882,10 @@ impl Relay {
             return;
         }
 
-        let (eff_sess, exists, list_ok) =
+        let (eff_sess, exists, list_ok, live_empty) =
             if req.is_reconnect && !req.session.is_empty() && self.zmx_session_socket_exists(&req.session) {
                 // Zero-fork fast path for N-pane reconnect bursts: socket already exists on disk.
-                (req.session.clone(), true, true)
+                (req.session.clone(), true, true, false)
             } else {
                 let (live, ok) = self.list_zmx_sessions(&zmx_bin).await;
                 let s = if !req.session.is_empty() {
@@ -896,8 +896,25 @@ impl Relay {
                     "main".to_string()
                 };
                 let ex = (ok && live.contains(&s)) || (!ok && self.zmx_session_socket_exists(&s));
-                (s, ex, ok || ex)
+                (s, ex, ok || ex, ok && live.is_empty())
             };
+        if req.no_create && list_ok && !exists {
+            // Reconnect guard: never silently spawn an empty shell or delete pane-vars when
+            // a previously attached session vanished (e.g. after a remote host reboot).
+            let (code, msg) = if live_empty {
+                (
+                    "host_rebooted",
+                    format!("session '{eff_sess}' is gone and no zmx sessions are running (host likely rebooted)"),
+                )
+            } else {
+                (
+                    "session_gone",
+                    format!("session '{eff_sess}' no longer exists on host"),
+                )
+            };
+            self.send_attach_err(stream_id, code, &msg, false);
+            return;
+        }
         let pv_path = pane_vars_file_path(&self.home_dir, &eff_sess);
         let replay_seq = if list_ok {
             if exists {
@@ -1331,7 +1348,9 @@ impl Relay {
                                 "pane_vars".to_string(),
                                 "relay_stats".to_string(),
                                 "circuit_breaker".to_string(),
+                                "no_create".to_string(),
                             ],
+                            boot_id: read_boot_id(),
                         },
                     ) {
                         self.pw.enqueue_control(ack);
@@ -1494,6 +1513,18 @@ fn find_zmx_bin(home: &Path) -> String {
         }
     }
     String::new()
+}
+
+fn read_boot_id() -> String {
+    if let Ok(ov) = env::var("KMUX_BOOT_ID") {
+        let t = ov.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -1964,6 +1995,88 @@ mod tests {
         );
 
         relay.detach_all();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn no_create_emits_host_rebooted_when_all_sessions_gone_and_preserves_pane_vars() {
+        let td = env::temp_dir().join(format!("kmux-nocreate-reboot-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let pv_dir = td.join(".local/state/kitty-mux/pane-vars");
+        fs::create_dir_all(&pv_dir).unwrap();
+        let pv_file = pv_dir.join("kmux_w1_p1.json");
+        fs::write(&pv_file, r#"{"notify_suppress":"1"}"#).unwrap();
+
+        let marker = td.join("attach_called");
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  exit 0\nfi\ntouch \"{}\"\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        let req = AttachReq {
+            session: "kmux_w1_p1".to_string(),
+            is_reconnect: true,
+            no_create: true,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(21, req).await;
+
+        let f = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.msg_type, MSG_ATTACH_ERR);
+        let err: AttachErr = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(err.code, "host_rebooted");
+        assert!(!err.retryable);
+        assert!(!marker.exists(), "no_create must never spawn zmx attach");
+        assert!(pv_file.exists(), "no_create must preserve pane-vars file");
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn no_create_emits_session_gone_when_other_sessions_remain() {
+        let td = env::temp_dir().join(format!("kmux-nocreate-gone-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  echo \"kmux_w1_p2\"\n  exit 0\nfi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        let req = AttachReq {
+            session: "kmux_w1_p1".to_string(),
+            is_reconnect: true,
+            no_create: true,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(22, req).await;
+
+        let f = tokio::time::timeout(Duration::from_secs(3), relay.pw.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.msg_type, MSG_ATTACH_ERR);
+        let err: AttachErr = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(err.code, "session_gone");
+        assert!(!err.retryable);
         let _ = fs::remove_dir_all(&td);
     }
 }

@@ -174,6 +174,13 @@ def reset_saved_sig(host: str, ws_id: str) -> None:
             slot.backoff_until = 0.0
 
 
+def clear_save_slot(host: str, ws_id: str) -> None:
+    """Cancel any pending save for `(host, ws_id)` without dropping pending auto-reattach."""
+    key = _ws_key(host, ws_id)
+    with _LOCK:
+        _STORE.slots.pop(key, None)
+
+
 def clear_workspace(host: str, ws_id: str) -> None:
     key = _ws_key(host, ws_id)
     with _LOCK:
@@ -580,7 +587,7 @@ def save_desired_open_workspaces() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for (os_wid, _sname), meta in registry.all_workspaces().items():
-        if meta.get('detached'):
+        if meta.get('detached') and not meta.get('rebooted'):
             continue
         host = str(meta.get('host') or '').strip()
         ws_id = str(meta.get('ws_id') or '').strip()

@@ -76,6 +76,7 @@ def _render(
     cols: int,
     lines: int,
     status: str = '',
+    reason: str = 'taken_over',
 ) -> str:
     card_w = min(62, max(44, cols - 4))
     inner_w = card_w - 4
@@ -84,20 +85,25 @@ def _render(
         gap = max(0, inner_w - vis_w)
         return f'{FG_SURFACE1}│{RST} {content}{" " * gap} {FG_SURFACE1}│{RST}'
 
+    is_rebooted = reason == 'rebooted'
     title_pill, title_w = _pill(f'{ICON_HOST}  {host}:{ws_name}', FG_CRUST, BG_MAUVE, FG_MAUVE, bold=True)
-    badge_pill, badge_w = _pill('detached', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
+    badge_pill, badge_w = _pill('rebooted' if is_rebooted else 'detached', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
     top_fill = max(1, card_w - title_w - 5)
     top_border = f'{FG_SURFACE1}╭─ {title_pill}{FG_SURFACE1} {"─" * top_fill}╮{RST}'
     bot_border = f'{FG_SURFACE1}╰{"─" * (card_w - 2)}╯{RST}'
     blank = pad_row('', 0)
 
-    msg = f'Taken over by {owner}'
+    msg = 'Host rebooted — remote sessions lost' if is_rebooted else f'Taken over by {owner}'
     if len(msg) > inner_w:
         msg = msg[: inner_w - 1] + '…'
 
     k_ent, kw_ent = _pill('Enter', FG_TEXT, BG_SURFACE1, FG_SURFACE1, bold=True)
+    k_all, kw_all = _pill('a', FG_TEXT, BG_SURFACE1, FG_SURFACE1, bold=True)
     k_q, kw_q = _pill('q / Esc', FG_TEXT, BG_SURFACE1, FG_SURFACE1, bold=True)
-    act1_txt = 'Reconnect & pull latest layout'
+    act1_txt = 'Resurrect workspace (restore tabs & apps)' if is_rebooted else 'Reconnect & pull latest layout'
+    act_all_txt = f'Resurrect all workspaces on {host}'
+    if len(act_all_txt) > inner_w - kw_all - 2:
+        act_all_txt = 'Resurrect all workspaces on host'
     act2_txt = 'Close window (workspace stays on server)'
     if len(act2_txt) > inner_w - kw_q - 2:
         act2_txt = 'Close window'
@@ -112,8 +118,10 @@ def _render(
         st_txt = status[:inner_w]
         rows.append(pad_row(f'{FG_GREEN}{st_txt}{RST}', len(st_txt)))
         rows.append(blank)
+    rows.append(pad_row(f'{k_ent}  {FG_TEXT}{act1_txt}{RST}', kw_ent + 2 + len(act1_txt)))
+    if is_rebooted:
+        rows.append(pad_row(f'{k_all}  {FG_TEXT}{act_all_txt}{RST}', kw_all + 2 + len(act_all_txt)))
     rows.extend([
-        pad_row(f'{k_ent}  {FG_TEXT}{act1_txt}{RST}', kw_ent + 2 + len(act1_txt)),
         pad_row(f'{k_q}  {FG_SUBTEXT0}{act2_txt}{RST}', kw_q + 2 + len(act2_txt)),
         blank,
         bot_border,
@@ -129,12 +137,13 @@ def _render(
     return ''.join(out)
 
 
-def _parse_args(argv: list[str]) -> tuple[str, str, str, str]:
-    """Parse named `--host=`/`--ws-id=`/`--ws-name=`/`--owner=` args (with positional fallback)."""
+def _parse_args(argv: list[str]) -> tuple[str, str, str, str, str]:
+    """Parse named `--host=`/`--ws-id=`/`--ws-name=`/`--owner=`/`--reason=` args (with positional fallback)."""
     host = ''
     ws_id = ''
     ws_name = ''
     owner = ''
+    reason = 'taken_over'
     pos: list[str] = []
     i = 0
     n = len(argv)
@@ -148,9 +157,11 @@ def _parse_args(argv: list[str]) -> tuple[str, str, str, str]:
             ws_name = tok.split('=', 1)[1]
         elif tok.startswith('--owner='):
             owner = tok.split('=', 1)[1]
+        elif tok.startswith('--reason='):
+            reason = tok.split('=', 1)[1]
         elif tok.startswith('--os-wid='):
             pass
-        elif tok in ('--host', '--ws-id', '--ws-name', '--owner', '--os-wid') and i + 1 < n:
+        elif tok in ('--host', '--ws-id', '--ws-name', '--owner', '--reason', '--os-wid') and i + 1 < n:
             val = argv[i + 1]
             if tok == '--host':
                 host = val
@@ -160,6 +171,8 @@ def _parse_args(argv: list[str]) -> tuple[str, str, str, str]:
                 ws_name = val
             elif tok == '--owner':
                 owner = val
+            elif tok == '--reason':
+                reason = val
             i += 2
             continue
         elif tok == '--':
@@ -176,11 +189,12 @@ def _parse_args(argv: list[str]) -> tuple[str, str, str, str]:
         ws_name = pos[2]
     if not owner and len(pos) > 3:
         owner = pos[3]
-    return (host or 'remote', ws_id, ws_name or ws_id or 'workspace', owner or 'another client')
+    clean_reason = 'rebooted' if reason == 'rebooted' else 'taken_over'
+    return (host or 'remote', ws_id, ws_name or ws_id or 'workspace', owner or 'another client', clean_reason)
 
 
 def main() -> int:
-    host, ws_id, ws_name, owner = _parse_args(sys.argv[1:])
+    host, ws_id, ws_name, owner, reason = _parse_args(sys.argv[1:])
 
     fd = sys.stdin.fileno()
     orig = termios.tcgetattr(fd)
@@ -205,7 +219,7 @@ def main() -> int:
             cols, lines = sz.columns, sz.lines
         except OSError:
             cols, lines = 80, 24
-        frame = _render(host, ws_name, owner, cols, lines, status=msg)
+        frame = _render(host, ws_name, owner, cols, lines, status=msg, reason=reason)
         with suppress(OSError):
             os.write(sys.stdout.fileno(), frame.encode('utf-8'))
 
@@ -234,13 +248,21 @@ def main() -> int:
             if raw in (b'\x1b', b'q', b'Q', b'\x03'):
                 return 0
             if raw in (b'\r', b'\n', b' '):
-                # Draw "Reconnecting…" BEFORE the blocking ctl signal, and never latch (D-5):
+                # Draw status BEFORE the blocking ctl signal, and never latch (D-5):
                 # Kitty already rejects concurrent attempts with "reattach already in progress".
-                status = f'Reconnecting to {host}:{ws_name}…'
+                verb = 'Resurrecting' if reason == 'rebooted' else 'Reconnecting to'
+                status = f'{verb} {host}:{ws_name}…'
                 _draw_now(status)
                 ok, err = ctl_server.send_local_signal('reattach')
                 if not ok:
                     status = f'Reconnect failed: {err or "Kitty unreachable"}'
+                    need_render = True
+            elif reason == 'rebooted' and raw in (b'a', b'A'):
+                status = f'Resurrecting all workspaces on {host}…'
+                _draw_now(status)
+                ok, err = ctl_server.send_local_signal('reattach_all_host', host)
+                if not ok:
+                    status = f'Resurrect all failed: {err or "Kitty unreachable"}'
                     need_render = True
     finally:
         with suppress(Exception):

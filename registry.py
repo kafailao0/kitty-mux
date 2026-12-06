@@ -803,6 +803,7 @@ def register_os_window_workspace(
     rev: int = 0,
     detached: bool = False,
     detaching: bool = False,
+    rebooted: bool = False,
     taken_over_by: str = '',
     session_name: str | None = None,
 ) -> str:
@@ -825,6 +826,7 @@ def register_os_window_workspace(
             'rev': max(0, int(rev)),
             'detached': bool(detached),
             'detaching': bool(detaching),
+            'rebooted': bool(rebooted),
             'taken_over_by': taken_over_by,
         }
         _STORE.workspaces[(os_wid, sname)] = entry
@@ -1006,6 +1008,8 @@ def mark_os_window_detached(
     os_wid: int,
     new_owner_host: str = '',
     session_name: str | None = None,
+    *,
+    rebooted: bool = False,
 ) -> None:
     with _LOCK:
         key = _resolve_key_locked(os_wid, session_name)
@@ -1013,6 +1017,7 @@ def mark_os_window_detached(
         if meta:
             meta['detached'] = True
             meta['detaching'] = False
+            meta['rebooted'] = bool(rebooted)
             meta['taken_over_by'] = new_owner_host
             _mark_snapshot_dirty_locked()
 

@@ -362,6 +362,11 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
             pin_icon = sanitize_display_str(pane.get('pin_icon'), max_len=32, default='')
             if pin_icon:
                 pane_clean['pin_icon'] = pin_icon
+            if pane.get('notify_suppress') is True:
+                pane_clean['notify_suppress'] = True
+            nprio = sanitize_display_str(pane.get('notify_priority'), max_len=16, default='').lower()
+            if nprio in ('low', 'normal', 'high', 'none'):
+                pane_clean['notify_priority'] = nprio
             if pane.get('aux') is True:
                 pane_clean['aux'] = True
             aux_role = sanitize_aux_role(pane.get('aux_role'))
@@ -649,6 +654,8 @@ def build_managed_pane_launch_args(
     ws_name: str = '',
     client_id: str = '',
     pin_icon: str = '',
+    notify_suppress: bool = False,
+    notify_priority: str = '',
     aux: bool = False,
     aux_role: str = '',
     title: str = '',
@@ -673,6 +680,9 @@ def build_managed_pane_launch_args(
     clean_ws_name = sanitize_display_str(ws_name, max_len=128, default=valid_ws_id) if valid_ws_id else ''
     clean_cwd = sanitize_cwd(cwd)
     clean_pin = sanitize_display_str(pin_icon, max_len=32, default='')
+    clean_nprio = sanitize_display_str(notify_priority, max_len=16, default='').lower()
+    if clean_nprio not in ('low', 'normal', 'high', 'none'):
+        clean_nprio = ''
     clean_aux_role = sanitize_aux_role(aux_role)
     clean_title = sanitize_display_str(title, max_len=128, default='')
     clean_cid = sanitize_display_str(client_id, max_len=128, default='')
@@ -704,6 +714,10 @@ def build_managed_pane_launch_args(
         argv.append(f'--var=remote_cwd={clean_cwd}')
     if clean_pin:
         argv.append(f'--var=pin_icon={clean_pin}')
+    if notify_suppress:
+        argv.append('--var=notify_suppress=1')
+    if clean_nprio:
+        argv.append(f'--var=notify_priority={clean_nprio}')
     if aux:
         argv.append('--var=kmux_aux_pane=1')
     if clean_aux_role:
@@ -764,6 +778,8 @@ def build_kitty_session_spec(
                 ws_name=ws_name,
                 client_id=eff_client_id,
                 pin_icon=pane.get('pin_icon') or '',
+                notify_suppress=bool(pane.get('notify_suppress')),
+                notify_priority=pane.get('notify_priority') or '',
                 aux=bool(pane.get('aux')),
                 aux_role=pane.get('aux_role') or '',
                 title=pane.get('title') or '',
@@ -845,12 +861,15 @@ def build_reattach_session_spec(
     ws_name: str,
     new_owner_host: str,
     os_wid: int,
+    *,
+    reason: str = 'taken_over',
 ) -> dict[str, Any]:
-    """Return a structured, injection-proof spec for the 'Taken over' placeholder tab (named `--opt=` args)."""
+    """Return a structured, injection-proof spec for the 'Taken over' / 'Rebooted' placeholder tab."""
     valid_host = ssh_util.LOCAL_HOST_ALIAS if ssh_util.is_local_host(host) else ssh_util.validate_host(host)
     valid_ws_id = validate_ws_id(ws_id)
     clean_ws_name = sanitize_display_str(ws_name, max_len=128, default=valid_ws_id)
     clean_owner = sanitize_display_str(new_owner_host, max_len=128, default='another client')
+    clean_reason = 'rebooted' if reason == 'rebooted' else 'taken_over'
     argv = [
         '--var=shpool_reattach_placeholder=1',
         f'--var=shpool_host={valid_host}',
@@ -862,6 +881,7 @@ def build_reattach_session_spec(
         f'--ws-id={valid_ws_id}',
         f'--ws-name={clean_ws_name}',
         f'--owner={clean_owner}',
+        f'--reason={clean_reason}',
         f'--os-wid={int(os_wid)}',
     ]
     return {
@@ -869,6 +889,7 @@ def build_reattach_session_spec(
         'ws_id': valid_ws_id,
         'ws_name': clean_ws_name,
         'owner_host': clean_owner,
+        'reason': clean_reason,
         'argv': argv,
     }
 
@@ -882,11 +903,12 @@ def build_reattach_session(
     opts: Any,
     *,
     session_name: str = '',
+    reason: str = 'taken_over',
 ) -> tuple[Any, dict[str, Any]]:
-    """Build a programmatic `kitty.session.Session` for the 'Taken over' placeholder tab."""
+    """Build a programmatic `kitty.session.Session` for the 'Taken over' / 'Rebooted' placeholder tab."""
     from kitty.session import Session
 
-    spec = build_reattach_session_spec(host, ws_id, ws_name, new_owner_host, os_wid)
+    spec = build_reattach_session_spec(host, ws_id, ws_name, new_owner_host, os_wid, reason=reason)
     sess = Session()
     if session_name:
         sess.session_name = session_name

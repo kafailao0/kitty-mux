@@ -180,6 +180,8 @@ pub struct HelloAck {
     pub ctl_sock_linked: String,
     #[serde(default)]
     pub caps: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -254,6 +256,8 @@ pub struct AttachReq {
     pub local_ctl_sock: String,
     #[serde(default)]
     pub is_reconnect: bool,
+    #[serde(default)]
+    pub no_create: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

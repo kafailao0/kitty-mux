@@ -144,6 +144,58 @@ def _resolve_local_ctl_sock(host: str, hint: str = '') -> tuple[str, str]:
     return ('', '')
 
 
+def _resolve_kitty_local_ctl_sock(hint: str = '') -> str:
+    """Resolve the live local Kitty ctl socket (`kmux-ctl-<pid>-local.sock`) for bridge-to-Kitty signals."""
+    state_dir = paths.state_dir()
+    if hint:
+        m = re.search(r'kmux-ctl-(\d+)-', os.path.basename(hint))
+        if m is not None and _pid_alive(int(m.group(1))):
+            cand = os.path.join(state_dir, f'kmux-ctl-{m.group(1)}-local.sock')
+            if os.path.exists(cand):
+                return cand
+    try:
+        cands = sorted(
+            glob.glob(os.path.join(state_dir, 'kmux-ctl-*-local.sock')),
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0,
+            reverse=True,
+        )
+        for cand in cands:
+            m = re.search(r'kmux-ctl-(\d+)-local\.sock$', os.path.basename(cand))
+            if m is not None and not _pid_alive(int(m.group(1))):
+                continue
+            if os.path.exists(cand):
+                return cand
+    except OSError:
+        pass
+    return ''
+
+
+def _send_kitty_local_signal_bg(sock_path: str, window_id: int, kind: str, payload: str) -> None:
+    """Fire-and-forget local Kitty ctl signal on a daemon thread so the bridge loop never blocks."""
+    if not sock_path or window_id <= 0:
+        return
+
+    def _worker() -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        try:
+            s.connect(sock_path)
+            req = (json.dumps({
+                'op': 'signal',
+                'window_id': int(window_id),
+                'kind': kind,
+                'payload': payload,
+            }, separators=(',', ':')) + '\n').encode('utf-8')
+            s.sendall(req)
+            s.recv(512)
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+    threading.Thread(target=_worker, name=f'kmux-bridge-sig-{kind}', daemon=True).start()
+
+
 async def _read_frame_async(reader: asyncio.StreamReader) -> tuple[int, int, int, bytes] | None:
     try:
         hdr = await reader.readexactly(mux_proto.FRAME_HEADER_LEN)
@@ -283,7 +335,7 @@ class ClientConn:
         self.session: str = str(req.get('session') or '')
         self.cols: int = int(req.get('cols') or 80)
         self.rows: int = int(req.get('rows') or 24)
-        self.attached_once: bool = False
+        self.attached_once: bool = bool(req.get('is_reconnect'))
         self.writer = writer
         self.closed = False
         self._send_q: deque[bytes] = deque()
@@ -348,11 +400,13 @@ class HostTunnel:
         self.bytes_rx: int = 0
         self.ssh_pid: int | None = None
         self.remote_pid: int | None = None
+        self.remote_boot_id: str = ''
         self.remote_caps: set[str] = set()
         self.rpc_count: int = 0
         self.focused_stream_id: int = 0
         self.local_ctl_hint: str = ''
         self.active_local_ctl_sock: str = ''
+        self._reboot_signal_sent_at: float | None = None
 
         self._tx_q = TunnelPriorityQueue()
         self._next_rpc_id: int = 1
@@ -465,6 +519,7 @@ class HostTunnel:
             'state': self.state,
             'ssh_pid': self.ssh_pid,
             'remote_pid': self.remote_pid,
+            'boot_id': self.remote_boot_id,
             'caps': sorted(self.remote_caps),
             'rpc_count': self.rpc_count,
             'attached_streams': len(self.clients),
@@ -553,18 +608,36 @@ class HostTunnel:
         for cl in list(self.clients.values()):
             cl.enqueue(frame)
 
-    def _send_attach_for_client(self, client: ClientConn, *, is_reconnect: bool) -> None:
+    def _send_attach_for_client(
+        self,
+        client: ClientConn,
+        *,
+        is_reconnect: bool,
+        force_create: bool = False,
+        bare_shell: bool = False,
+    ) -> None:
         req = dict(client.req)
         if client.session:
             req['session'] = client.session
         req['cols'] = client.cols
         req['rows'] = client.rows
-        req['is_reconnect'] = bool(is_reconnect)
-        # Never re-run one-shot exec/resurrect/prefill on reconnect
-        if is_reconnect:
-            req['exec_cmd'] = ''
-            req['resurrect_cmd'] = ''
-            req['prefill_cmd'] = ''
+        if force_create:
+            req['is_reconnect'] = False
+            req['no_create'] = False
+            if bare_shell:
+                req['exec_cmd'] = ''
+                req['resurrect_cmd'] = ''
+                req['prefill_cmd'] = ''
+        else:
+            req['is_reconnect'] = bool(is_reconnect)
+            # Never re-run one-shot exec/resurrect/prefill on reconnect, and never silently
+            # spawn a bare shell if the remote session vanished (e.g. after a host reboot).
+            if is_reconnect:
+                req['exec_cmd'] = ''
+                req['resurrect_cmd'] = ''
+                req['prefill_cmd'] = ''
+                if client.attached_once and client.session and 'no_create' in self.remote_caps:
+                    req['no_create'] = True
         self._tx_q.put_control(mux_proto.encode_json_frame(client.stream_id, mux_proto.MSG_ATTACH, req))
 
     def _build_tunnel_argv(self, *, force_no_cm: bool) -> tuple[list[str], str, str]:
@@ -898,18 +971,71 @@ class HostTunnel:
             err_msg = f'ssh exited ({rc})'
         return (err_msg, '')
 
+    def _enqueue_session_lost(self, cl: ClientConn, code: str, message: str) -> None:
+        """Deliver `host_rebooted`/`session_gone` safely to both new and legacy `mux_attach.py` panes."""
+        if cl.req.get('supports_host_rebooted'):
+            cl.enqueue(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH_ERR, {
+                'code': code,
+                'message': message,
+                'retryable': False,
+            }))
+        else:
+            # Legacy mux_attach.py exits on retryable=False ATTACH_ERR (which could close tabs
+            # and trigger delete_workspace_if_owner). Keep it safely paused instead!
+            cl.enqueue(mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
+                'host': self.host,
+                'state': 'paused',
+                'detail': message,
+                'paused': True,
+            }))
+
+    def _notify_kitty_host_rebooted(self, clients: list[ClientConn]) -> None:
+        now = time.monotonic()
+        if self._reboot_signal_sent_at is not None and (now - self._reboot_signal_sent_at) < 2.0:
+            return
+        sock_path = _resolve_kitty_local_ctl_sock(self.local_ctl_hint or self.active_local_ctl_sock)
+        if not sock_path:
+            return
+        wid = 0
+        for cl in clients:
+            raw_wid = str(cl.req.get('kitty_window_id') or '').strip()
+            if raw_wid.isdigit() and str(cl.req.get('ws_id') or '').strip():
+                wid = int(raw_wid)
+                break
+        if wid <= 0:
+            for cl in clients:
+                raw_wid = str(cl.req.get('kitty_window_id') or '').strip()
+                if raw_wid.isdigit():
+                    wid = int(raw_wid)
+                    break
+        if wid > 0:
+            self._reboot_signal_sent_at = now
+            _send_kitty_local_signal_bg(sock_path, wid, 'host_rebooted', self.host)
+
     def _handle_relay_frame(self, sid: int, mtype: int, payload: bytes) -> None:
         if mtype == mux_proto.MSG_HELLO_ACK:
             ack = mux_proto.decode_json_payload(payload)
             self.remote_pid = int(ack.get('server_pid') or 0) or None
             raw_caps = ack.get('caps')
             self.remote_caps = {str(c) for c in raw_caps} if isinstance(raw_caps, list) else set()
+            new_boot_id = str(ack.get('boot_id') or '').strip()
+            host_rebooted = bool(self.remote_boot_id and new_boot_id and new_boot_id != self.remote_boot_id)
+            if new_boot_id:
+                self.remote_boot_id = new_boot_id
             self.state = 'connected'
             self.last_error = ''
             self._hello_ack_ev.set()
-            # Re-attach all active panes over the newly established tunnel
+            # Re-attach all active panes over the newly established tunnel (never spawning empty
+            # shells over wiped sessions after a remote host reboot).
+            rebooted_clients: list[ClientConn] = []
             for cl in list(self.clients.values()):
-                self._send_attach_for_client(cl, is_reconnect=cl.attached_once)
+                if host_rebooted and cl.attached_once:
+                    self._enqueue_session_lost(cl, 'host_rebooted', 'remote host rebooted — sessions lost')
+                    rebooted_clients.append(cl)
+                else:
+                    self._send_attach_for_client(cl, is_reconnect=cl.attached_once)
+            if rebooted_clients:
+                self._notify_kitty_host_rebooted(rebooted_clients)
             if self.focused_stream_id:
                 self.set_focus(stream_id=self.focused_stream_id)
             return
@@ -945,7 +1071,15 @@ class HostTunnel:
                 'reconnected': bool(info.get('reconnected')),
             }))
         elif mtype == mux_proto.MSG_ATTACH_ERR:
-            cl.enqueue(mux_proto.encode_frame(1, mux_proto.MSG_ATTACH_ERR, payload))
+            ae = mux_proto.decode_json_payload(payload)
+            code = str(ae.get('code') or '')
+            if code in ('host_rebooted', 'session_gone'):
+                msg = str(ae.get('message') or 'remote session lost')
+                self._enqueue_session_lost(cl, code, msg)
+                if code == 'host_rebooted':
+                    self._notify_kitty_host_rebooted([cl])
+            else:
+                cl.enqueue(mux_proto.encode_frame(1, mux_proto.MSG_ATTACH_ERR, payload))
         elif mtype == mux_proto.MSG_EXITED:
             cl.enqueue(mux_proto.encode_frame(1, mux_proto.MSG_EXITED, payload))
             # Remove without sending redundant DETACH back to relay
@@ -1107,8 +1241,15 @@ class MuxBridge:
                     for k in ('cols', 'rows', 'local_ctl_sock'):
                         if k in req:
                             client.req[k] = req[k]
+                    force_create = bool(req.get('force_create'))
+                    bare_shell = bool(req.get('bare_shell'))
                     if tunnel.state == 'connected':
-                        tunnel._send_attach_for_client(client, is_reconnect=True)
+                        tunnel._send_attach_for_client(
+                            client,
+                            is_reconnect=False if force_create else True,
+                            force_create=force_create,
+                            bare_shell=bare_shell,
+                        )
                     else:
                         tunnel.request_retry(reset=False)
                     continue
