@@ -512,6 +512,8 @@ def summarize_tab(
     all_none_prio = bool(live_ws)
 
     # Prefer primary_win's pin_icon if present before falling back to siblings.
+    # When the tab has an explicit user-assigned name (`exp_name`) and primary_win is NOT pinned,
+    # never let a secondary split pane's stale `pin_icon` hijack the tab into an icon-only pill.
     if primary_win is not None:
         pin_icon = (_window_user_vars(primary_win).get('pin_icon') or '').strip()
 
@@ -541,7 +543,7 @@ def summarize_tab(
             extra_titles=extra_titles,
         )
 
-        if not pin_icon and pinfo['pin_icon']:
+        if not pin_icon and pinfo['pin_icon'] and not exp_name:
             pin_icon = pinfo['pin_icon']
         pb_w = pinfo['pin_badge']
         if pb_w and (not pin_badge or (pb_w in ('0m', 'now') and pin_badge not in ('0m', 'now'))):

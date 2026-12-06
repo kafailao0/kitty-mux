@@ -539,5 +539,108 @@ class TestAdminReloadOrderAndTelemetry(unittest.TestCase):
         self.assertEqual(poll_reqs, [True])
 
 
+class TestTabRenameAndPinIconInteraction(unittest.TestCase):
+    def test_explicit_tab_name_ignores_secondary_pane_pin_icon(self) -> None:
+        w1 = _FakeWin(1, title='Agent', user_vars={'shpool_session': 'kmux_w1_p1'})
+        w2 = _FakeWin(
+            2,
+            title='doc:Design',
+            user_vars={'shpool_session': 'kmux_w1_p2', 'pin_icon': '󰈙', 'tab_badge': '󰈙1'},
+        )
+        # Explicitly renamed multi-pane tab: primary pane is NOT pinned -> must NOT inherit secondary pin_icon
+        s_named = tab_model.summarize_tab([w1, w2], explicit_name='work', raw_tab_title='work')
+        self.assertEqual(s_named['label'], 'work')
+        self.assertEqual(s_named['pin_icon'], '')
+        self.assertEqual(s_named['tab_badge'], '󰈙1')
+
+        # Unnamed 2-pane pinned tab (e.g. dashboard split alongside agent): still inherits sibling pin_icon
+        s_unnamed = tab_model.summarize_tab([w1, w2], explicit_name='', raw_tab_title='Agent')
+        self.assertEqual(s_unnamed['pin_icon'], '󰈙')
+
+        # Single-pane tab where primary pane itself is pinned (e.g. goto launch with --tab-title): keeps pin_icon
+        s_primary = tab_model.summarize_tab([w2], explicit_name='Docs', raw_tab_title='Docs')
+        self.assertEqual(s_primary['pin_icon'], '󰈙')
+
+    def test_handle_rename_tab_clears_pin_icon_on_non_empty_name_and_persists(self) -> None:
+        try:
+            from kitty_mux import actions_nav
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+
+        w1 = _FakeWin(10, title='Shell', user_vars={'shpool_session': 'kmux_w1_p1'})
+        w2 = _FakeWin(11, title='Docs', user_vars={'shpool_session': 'kmux_w1_p2', 'pin_icon': '󰈙', 'tab_badge': '󰈙1'})
+
+        class _FakeRenameTab:
+            def __init__(self, tid: int, wins: list[Any]) -> None:
+                self.id = tid
+                self.windows = list(wins)
+                self.active_window = wins[0]
+                self.name = ''
+                self.title = 'Shell'
+                self.renaming_in_window = 0
+
+            def set_title(self, t: str) -> None:
+                self.name = t
+                if t:
+                    self.title = t
+
+        tab = _FakeRenameTab(55, [w1, w2])
+        w1.tabref = lambda: tab  # type: ignore[attr-defined]
+        w2.tabref = lambda: tab  # type: ignore[attr-defined]
+
+        tm = mock.Mock()
+        tm.os_window_id = 1
+        captured_cb: list[Any] = []
+
+        class _FakeBoss:
+            def __init__(self) -> None:
+                self.window_id_map = {10: w1, 11: w2}
+
+            def tab_for_id(self, tid: int) -> Any:
+                return tab if tid == 55 else None
+
+            def get_line(self, prompt: str, cb: Any, **kwargs: Any) -> Any:
+                captured_cb.append((prompt, cb, kwargs))
+                return types.SimpleNamespace(id=999)
+
+        boss = _FakeBoss()
+        persisted: list[tuple[list[Any], dict[str, str]]] = []
+        saved: list[Any] = []
+
+        with mock.patch.object(actions_nav, '_persist_pane_vars_for_windows', side_effect=lambda ws, vs: persisted.append((list(ws), dict(vs)))), \
+             mock.patch.object(actions_nav, '_resolve_tab_manager_for_tab', return_value=tm), \
+             mock.patch.object(actions_nav.shpool_state, 'os_window_id_for_window', return_value=1), \
+             mock.patch.object(actions_nav.shpool_state, 'get_workspace_for_window', return_value={'ws_id': 'w1'}), \
+             mock.patch.object(actions_nav.shpool_state, 'window_session_name', return_value='devbox:w1'), \
+             mock.patch.object(actions_nav.ws_sync, 'schedule_save', side_effect=lambda *a, **kw: saved.append((a, kw))):
+            actions_nav.handle_rename_tab(['kitten.py', 'rename_tab'], 10, boss, w1, tab)
+            self.assertEqual(len(captured_cb), 1)
+            self.assertEqual(tab.renaming_in_window, 999)
+            # Simulate user entering 'work'
+            captured_cb[0][1]('work')
+
+        self.assertEqual(tab.name, 'work')
+        self.assertEqual(tab.renaming_in_window, 0)
+        self.assertNotIn('pin_icon', w2.user_vars)
+        self.assertEqual(w2.user_vars.get('tab_badge'), '󰈙1')
+        self.assertEqual(persisted, [([w2], {'pin_icon': ''})])
+        self.assertEqual(len(saved), 1)
+        tm.mark_tab_bar_dirty.assert_called_once()
+
+        # Empty title resets tab.name without stripping pin_icon
+        w2.user_vars['pin_icon'] = '󰈙'
+        persisted.clear()
+        with mock.patch.object(actions_nav, '_persist_pane_vars_for_windows', side_effect=lambda ws, vs: persisted.append((list(ws), dict(vs)))), \
+             mock.patch.object(actions_nav, '_resolve_tab_manager_for_tab', return_value=tm), \
+             mock.patch.object(actions_nav.shpool_state, 'os_window_id_for_window', return_value=1), \
+             mock.patch.object(actions_nav.shpool_state, 'get_workspace_for_window', return_value={'ws_id': 'w1'}), \
+             mock.patch.object(actions_nav.shpool_state, 'window_session_name', return_value='devbox:w1'), \
+             mock.patch.object(actions_nav.ws_sync, 'schedule_save'):
+            actions_nav.handle_rename_tab(['kitten.py', 'rename_tab', ''], 10, boss, w1, tab)
+        self.assertEqual(tab.name, '')
+        self.assertEqual(w2.user_vars.get('pin_icon'), '󰈙')
+        self.assertEqual(persisted, [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1491,6 +1491,88 @@ def handle_pin_tab(args: list[str], target_window_id: int, boss: Any, window: An
         ws_sync.schedule_save(boss, os_wid_cur, session_name=sname or None)
 
 
+def _apply_tab_rename(boss: Any, cur_tab: Any, new_title: str) -> None:
+    if cur_tab is None:
+        return
+    clean_title = (new_title or '').strip()
+    with suppress(Exception):
+        cur_tab.set_title(clean_title)
+    live_targets = [
+        w for w in (getattr(cur_tab, 'windows', ()) or ())
+        if not getattr(w, 'destroyed', False)
+    ]
+    if clean_title and live_targets:
+        unpinned: list[Any] = []
+        for w in live_targets:
+            uv_w = getattr(w, 'user_vars', None)
+            if isinstance(uv_w, dict) and (uv_w.get('pin_icon') or '').strip():
+                uv_w.pop('pin_icon', None)
+                unpinned.append(w)
+        if unpinned:
+            _persist_pane_vars_for_windows(unpinned, {'pin_icon': ''})
+    ref_win = getattr(cur_tab, 'active_window', None) or (live_targets[0] if live_targets else None)
+    tm_cur = _resolve_tab_manager_for_tab(boss, cur_tab, fallback_window=ref_win)
+    if tm_cur is not None:
+        with suppress(Exception):
+            tm_cur.mark_tab_bar_dirty()
+    if ref_win is not None:
+        os_wid_cur = (
+            shpool_state.os_window_id_for_window(ref_win)
+            or getattr(tm_cur, 'os_window_id', None)
+        )
+        ws_meta = shpool_state.get_workspace_for_window(ref_win)
+        if ws_meta and os_wid_cur is not None:
+            sname = shpool_state.window_session_name(ref_win)
+            ws_sync.schedule_save(boss, os_wid_cur, session_name=sname or None)
+
+
+def handle_rename_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Rename the current tab via Kitty's native prompt and unpin it when given a custom name."""
+    cur_tab = (window.tabref() if (window is not None and hasattr(window, 'tabref')) else None) or tab
+    if cur_tab is None:
+        return
+    if len(args) > 2:
+        raw = args[2]
+        if raw in ('""', "''"):
+            raw = ''
+        if raw not in ('" "', "' '"):
+            _apply_tab_rename(boss, cur_tab, raw)
+            return
+    ren_wid = getattr(cur_tab, 'renaming_in_window', 0)
+    if ren_wid:
+        existing = boss.window_id_map.get(ren_wid) if hasattr(boss, 'window_id_map') else None
+        if existing is not None and existing in getattr(cur_tab, 'windows', ()):
+            with suppress(Exception):
+                cur_tab.set_active_window(existing)
+            return
+    prefilled = (
+        ''
+        if (len(args) > 2 and args[2] in ('" "', "' '"))
+        else ((getattr(cur_tab, 'name', '') or getattr(cur_tab, 'title', '') or '').strip())
+    )
+    tab_id = getattr(cur_tab, 'id', None)
+
+    def _on_rename_done(new_title: str) -> None:
+        t_obj = boss.tab_for_id(tab_id) if (tab_id is not None and hasattr(boss, 'tab_for_id')) else cur_tab
+        if t_obj is None:
+            return
+        with suppress(Exception):
+            t_obj.renaming_in_window = 0
+        _apply_tab_rename(boss, t_obj, new_title)
+
+    prompt = 'Enter the new title for this tab below. An empty title will cause the default title to be used.'
+    overlay_win = boss.get_line(
+        prompt,
+        _on_rename_done,
+        window=getattr(cur_tab, 'active_window', None) or window,
+        initial_value=prefilled,
+        window_title='Rename tab',
+    )
+    if overlay_win is not None:
+        with suppress(Exception):
+            cur_tab.renaming_in_window = overlay_win.id
+
+
 def handle_goto_last_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     tm = boss.active_tab_manager
     if tm is None:
@@ -1529,5 +1611,6 @@ HANDLERS: dict[str, Any] = {
     'goto_tab': handle_goto_tab,
     'goto_key': handle_goto_key,
     'pin_tab': handle_pin_tab,
+    'rename_tab': handle_rename_tab,
     'goto_last_tab': handle_goto_last_tab,
 }
