@@ -54,6 +54,7 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   ```sh
   kmux split --dir right --cwd "$PWD" -- nvim file.py
   kmux split --edge top --bias 15 --dont-take-focus --ephemeral -- htop
+  kmux split --dir down --bias 50 --tab-bias -- nvim file.py
   kmux split --dir down --wait -- bash -lc "make test"
   ```
 - **Open a new tab:**

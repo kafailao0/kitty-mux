@@ -755,6 +755,8 @@ def on_resize(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     if mux_config.feature_enabled('session_prefill', True):
         with suppress(Exception):
             mux_session_prefill.on_resize(boss, window, data)
+    with suppress(Exception):
+        ctl_server.on_window_resized(boss, window)
     mux_plugins.dispatch_lifecycle('on_resize', boss, window, data)
 
 
@@ -906,6 +908,9 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     was_placeholder = registry.is_placeholder_window(window)
     with suppress(Exception):
         ctl_server.notify_window_closed(window)
+    if not quitting:
+        with suppress(Exception):
+            ctl_server.on_window_closed(boss, window)
     if telemetry.clear_notification(window.id):
         _mark_all_tab_bars_dirty(boss)
     telemetry.clear_window_attach(window.id)

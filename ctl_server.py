@@ -52,6 +52,11 @@ _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
 _MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
 _VALID_EDGES = frozenset(('top', 'bottom', 'left', 'right', ''))
+_TAB_BIAS_MIN = 0.05
+_TAB_BIAS_MAX = 0.95
+_TAB_BIAS_RESIZE_DEBOUNCE_SECS = 0.22
+_TAB_BIAS_CLOSE_DEBOUNCE_SECS = 0.05
+_IN_TAB_BIAS_SYNC = False
 
 
 class _Waiter:
@@ -88,6 +93,8 @@ class _CtlStore:
         self.waiters: dict[str, _Waiter] = {}
         self.boss_ref: list[Any] = [None]
         self.conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+        self.tab_bias_state: dict[int, dict[str, Any]] = {}
+        self.tab_bias_timers: dict[int, int] = {}
 
 
 def _migrate_store(prev: Any) -> _CtlStore:
@@ -494,6 +501,8 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
             return (None, f'invalid cwd {raw_cwd!r}')
 
     title = manifest.sanitize_display_str(req.get('title'), max_len=256, default='')
+    target = manifest.sanitize_display_str(req.get('target'), max_len=128, default='')
+    tab_bias = bool(req.get('tab_bias'))
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
     wait_mode = bool(req.get('wait'))
@@ -510,6 +519,8 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'direction': direction,
         'edge': edge,
         'bias': bias_val,
+        'tab_bias': tab_bias,
+        'target': target,
         'cwd': cwd,
         'title': title,
         'dont_take_focus': dont_take_focus,
@@ -1180,6 +1191,472 @@ def _invoke_kitty_launch(
     return new_win
 
 
+def _window_group_id(tab: Any, win: Any) -> int | None:
+    if win is None:
+        return None
+    windows = getattr(tab, 'windows', None)
+    group_for = getattr(windows, 'group_for_window', None)
+    if callable(group_for):
+        with suppress(Exception):
+            wg = group_for(win)
+            if wg is not None and getattr(wg, 'id', None) is not None:
+                return int(wg.id)
+    wid = getattr(win, 'id', None)
+    return int(wid) if wid is not None else None
+
+
+def _is_auto_sized_aux_window(win: Any) -> bool:
+    if win is None or getattr(win, 'destroyed', False):
+        return False
+    uv = getattr(win, 'user_vars', None) or {}
+    return uv.get('kmux_aux_pane') == '1' or bool(str(uv.get('kmux_aux_role') or '').strip())
+
+
+def _group_has_auto_sized_aux(tab: Any, gid: int) -> bool:
+    for w in getattr(tab, 'windows', ()) or ():
+        if getattr(w, 'destroyed', False):
+            continue
+        if _window_group_id(tab, w) == gid and _is_auto_sized_aux_window(w):
+            return True
+    return False
+
+
+def _pair_axis_span(root: Any, target: Any, axis_horizontal: bool) -> float:
+    """Return fraction of the full tab along `axis_horizontal` spanned by `target`."""
+    if root is None or target is None or root is target:
+        return 1.0
+
+    def _walk(node: Any, span: float) -> float | None:
+        if node is target:
+            return span
+        if node is None or isinstance(node, int):
+            return None
+        b = float(getattr(node, 'bias', 0.5) or 0.5)
+        same = bool(getattr(node, 'horizontal', False)) == axis_horizontal
+        res = _walk(getattr(node, 'one', None), span * b if same else span)
+        if res is not None:
+            return res
+        return _walk(getattr(node, 'two', None), span * (1.0 - b) if same else span)
+
+    found = _walk(root, 1.0)
+    return found if (found is not None and found > 1e-6) else 1.0
+
+
+def _tab_total_cells(tab: Any, is_horizontal: bool) -> int:
+    layout = getattr(tab, 'current_layout', None)
+    if layout is None:
+        return 0
+    windows = getattr(tab, 'windows', None)
+    try:
+        set_dims = getattr(layout, '_set_dimensions', None)
+        if callable(set_dims) and windows is not None:
+            set_dims(windows)
+            from kitty.layout.base import lgd
+            cell_px = int(getattr(lgd, 'cell_width' if is_horizontal else 'cell_height', 0) or 0)
+            central = getattr(lgd, 'central', None)
+            total_px = int(getattr(central, 'width' if is_horizontal else 'height', 0) or 0) if central is not None else 0
+            if cell_px > 0 and total_px > 0:
+                return max(1, total_px // cell_px)
+    except Exception:
+        pass
+    try:
+        inc = float(layout.bias_increment_for_cell(windows, is_horizontal))
+        if inc > 0:
+            return max(1, int(round(1.0 / inc)))
+    except Exception:
+        pass
+    return 0
+
+
+def _window_cells(win: Any, is_horizontal: bool) -> int:
+    screen = getattr(win, 'screen', None)
+    if screen is None:
+        return 0
+    return int(getattr(screen, 'columns' if is_horizontal else 'lines', 0) or 0)
+
+
+def _parse_tab_bias_spec(win: Any) -> tuple[bool, float] | None:
+    if win is None or getattr(win, 'destroyed', False):
+        return None
+    uv = getattr(win, 'user_vars', None) or {}
+    for key, is_horiz in (('kmux_tab_bias_h', False), ('kmux_tab_bias_w', True)):
+        raw = str(uv.get(key) or '').strip()
+        if not raw:
+            continue
+        try:
+            pct = float(raw)
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(pct) and 0.0 < pct < 100.0:
+            return (is_horiz, max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, pct / 100.0)))
+    return None
+
+
+def _set_pair_child_tab_fraction(
+    tab: Any,
+    pair: Any,
+    child_is_one: bool,
+    win: Any,
+    *,
+    pair_span: float,
+    target_frac: float,
+    is_horizontal: bool,
+) -> tuple[bool, int]:
+    """Adjust `pair.bias` so `win` occupies `target_frac` of the full tab along `is_horizontal`."""
+    raw_child_frac = target_frac / max(1e-6, pair_span)
+    clamped = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, raw_child_frac))
+    new_bias = clamped if child_is_one else (1.0 - clamped)
+    old_bias = float(getattr(pair, 'bias', 0.5) or 0.5)
+    changed = False
+    if abs(new_bias - old_bias) >= 1e-4:
+        pair.bias = new_bias
+        changed = True
+        with suppress(Exception):
+            tab.relayout()
+
+    total_cells = _tab_total_cells(tab, is_horizontal)
+    cur_cells = _window_cells(win, is_horizontal)
+    if total_cells > 0 and cur_cells > 0:
+        target_cells = max(2, int(round(total_cells * target_frac)))
+        pair_cells = max(1.0, total_cells * pair_span)
+        for _ in range(3):
+            cur_cells = _window_cells(win, is_horizontal)
+            if cur_cells <= 0 or cur_cells == target_cells:
+                break
+            delta_cells = target_cells - cur_cells
+            delta_bias = delta_cells / pair_cells
+            if not child_is_one:
+                delta_bias = -delta_bias
+            prev_bias = float(pair.bias)
+            cand_bias = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, prev_bias + delta_bias))
+            if abs(cand_bias - prev_bias) < 1e-4:
+                break
+            pair.bias = cand_bias
+            with suppress(Exception):
+                tab.relayout()
+            changed = True
+            after_cells = _window_cells(win, is_horizontal)
+            if after_cells == cur_cells:
+                pair.bias = prev_bias
+                with suppress(Exception):
+                    tab.relayout()
+                break
+            if after_cells == target_cells:
+                cur_cells = after_cells
+                break
+            if abs(after_cells - target_cells) >= abs(cur_cells - target_cells):
+                if abs(after_cells - target_cells) > abs(cur_cells - target_cells):
+                    pair.bias = (prev_bias + cand_bias) * 0.5
+                    with suppress(Exception):
+                        tab.relayout()
+                cur_cells = _window_cells(win, is_horizontal)
+                break
+            cur_cells = after_cells
+
+    return (changed, _window_cells(win, is_horizontal))
+
+
+def _record_tab_bias_state(
+    tab: Any,
+    win: Any,
+    is_horizontal: bool,
+    *,
+    pair_span: float,
+    applied_cells: int,
+    manual_override: bool = False,
+) -> None:
+    wid = getattr(win, 'id', None)
+    if wid is None:
+        return
+    live_wins = [w for w in (getattr(tab, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
+    _STORE.tab_bias_state[int(wid)] = {
+        'last_applied_cells': int(applied_cells),
+        'last_total_cells': _tab_total_cells(tab, is_horizontal),
+        'last_win_count': len(live_wins),
+        'last_pair_span': float(pair_span),
+        'manual_override': bool(manual_override),
+    }
+
+
+def _apply_tab_bias_split(
+    tab: Any,
+    orig_win: Any,
+    new_win: Any,
+    *,
+    direction: str,
+    bias: float,
+    edge: str = '',
+) -> bool:
+    """Place `new_win` adjacent to `orig_win` with `bias`% of full tab size along the split axis.
+
+    When `edge` is empty and `orig_win` sits at the corresponding side of a same-axis parent
+    `Pair` (e.g. a top drawer above sibling panes), rotates `((orig, new), rest)` into
+    `(orig, (new, rest))` so `orig_win` keeps its exact size and `new_win` spans full width/height
+    right beside `orig_win` at `bias`% of the full tab.
+    """
+    global _IN_TAB_BIAS_SYNC
+    axis_horizontal = direction in ('left', 'right', 'vsplit')
+    after = direction in ('down', 'right', 'hsplit', 'vsplit')
+    target_frac = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, float(bias) / 100.0))
+
+    if edge in ('top', 'bottom', 'left', 'right'):
+        _IN_TAB_BIAS_SYNC = True
+        try:
+            with suppress(Exception):
+                tab.set_active_window(new_win)
+                tab.layout_action('move_to_screen_edge', (edge,))
+                tab.layout_action('bias', (f'{bias:g}',))
+            layout = getattr(tab, 'current_layout', None)
+            pairs_root = getattr(layout, 'pairs_root', None) if getattr(layout, 'name', '') == 'splits' else None
+            new_gid = _window_group_id(tab, new_win)
+            pair = pairs_root.pair_for_window(new_gid) if (pairs_root is not None and new_gid is not None and hasattr(pairs_root, 'pair_for_window')) else None
+            if pair is not None and bool(getattr(pair, 'horizontal', False)) == axis_horizontal and pair.one is not None and pair.two is not None:
+                pair_span = _pair_axis_span(pairs_root, pair, axis_horizontal)
+                _, applied = _set_pair_child_tab_fraction(
+                    tab,
+                    pair,
+                    pair.one == new_gid,
+                    new_win,
+                    pair_span=pair_span,
+                    target_frac=target_frac,
+                    is_horizontal=axis_horizontal,
+                )
+                _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
+            else:
+                _record_tab_bias_state(
+                    tab,
+                    new_win,
+                    axis_horizontal,
+                    pair_span=1.0,
+                    applied_cells=_window_cells(new_win, axis_horizontal),
+                )
+        finally:
+            _IN_TAB_BIAS_SYNC = False
+        return True
+
+    layout = getattr(tab, 'current_layout', None)
+    if layout is None or getattr(layout, 'name', '') != 'splits':
+        return False
+    pairs_root = getattr(layout, 'pairs_root', None)
+    if pairs_root is None or not hasattr(pairs_root, 'pair_for_window'):
+        return False
+
+    orig_gid = _window_group_id(tab, orig_win)
+    new_gid = _window_group_id(tab, new_win)
+    if orig_gid is None or new_gid is None:
+        return False
+
+    inner = pairs_root.pair_for_window(new_gid)
+    if inner is None:
+        return False
+
+    if bool(getattr(inner, 'horizontal', False)) == axis_horizontal:
+        if after and inner.one == new_gid and inner.two == orig_gid:
+            inner.one, inner.two = orig_gid, new_gid
+        elif not after and inner.two == new_gid and inner.one == orig_gid:
+            inner.one, inner.two = new_gid, orig_gid
+
+    parent = inner.parent(pairs_root) if hasattr(inner, 'parent') else None
+    target_pair = inner
+    child_is_one = (inner.one == new_gid)
+
+    if (
+        parent is not None
+        and bool(getattr(parent, 'horizontal', False)) == axis_horizontal
+        and bool(getattr(inner, 'horizontal', False)) == axis_horizontal
+    ):
+        pair_cls = type(pairs_root)
+        if after and parent.one is inner and parent.two is not None:
+            rest = parent.two
+            sub = pair_cls(horizontal=axis_horizontal)
+            sub.one = new_gid
+            sub.two = rest
+            parent.one = orig_gid
+            parent.two = sub
+            target_pair = sub
+            child_is_one = True
+        elif not after and parent.two is inner and parent.one is not None:
+            rest = parent.one
+            sub = pair_cls(horizontal=axis_horizontal)
+            sub.one = rest
+            sub.two = new_gid
+            parent.one = sub
+            parent.two = orig_gid
+            target_pair = sub
+            child_is_one = False
+
+    pair_span = _pair_axis_span(pairs_root, target_pair, axis_horizontal)
+    _IN_TAB_BIAS_SYNC = True
+    try:
+        _, applied = _set_pair_child_tab_fraction(
+            tab,
+            target_pair,
+            child_is_one,
+            new_win,
+            pair_span=pair_span,
+            target_frac=target_frac,
+            is_horizontal=axis_horizontal,
+        )
+    finally:
+        _IN_TAB_BIAS_SYNC = False
+
+    _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
+    return True
+
+
+def sync_tab_bias_windows(tab: Any, *, force: bool = False, cause: str = '') -> bool:
+    """Maintain full-tab percentage sizing for panes tagged with `kmux_tab_bias_h` / `_w`."""
+    global _IN_TAB_BIAS_SYNC
+    if _IN_TAB_BIAS_SYNC or tab is None:
+        return False
+    layout = getattr(tab, 'current_layout', None)
+    if layout is None or getattr(layout, 'name', '') != 'splits':
+        return False
+    pairs_root = getattr(layout, 'pairs_root', None)
+    if pairs_root is None or not hasattr(pairs_root, 'pair_for_window'):
+        return False
+
+    live_wins = [w for w in (getattr(tab, 'windows', ()) or ()) if not getattr(w, 'destroyed', False)]
+    if len(live_wins) < 2:
+        return False
+
+    any_changed = False
+    for win in live_wins:
+        spec = _parse_tab_bias_spec(win)
+        if spec is None:
+            continue
+        is_horizontal, target_frac = spec
+        wg_id = _window_group_id(tab, win)
+        if wg_id is None:
+            continue
+        pair = pairs_root.pair_for_window(wg_id)
+        if pair is None or bool(getattr(pair, 'horizontal', False)) != is_horizontal:
+            continue
+        if pair.one is None or pair.two is None:
+            continue
+        child_is_one = (pair.one == wg_id)
+        other_child = pair.two if child_is_one else pair.one
+        # Never fight an auto-sized drawer when it is the sole sibling in this pair.
+        if isinstance(other_child, int) and _group_has_auto_sized_aux(tab, other_child):
+            continue
+
+        pair_span = _pair_axis_span(pairs_root, pair, is_horizontal)
+        total_cells = _tab_total_cells(tab, is_horizontal)
+        cur_cells = _window_cells(win, is_horizontal)
+        wid = int(win.id)
+        st = _STORE.tab_bias_state.get(wid)
+
+        if st is not None:
+            last_total = int(st.get('last_total_cells', 0))
+            tab_changed = total_cells > 0 and last_total > 0 and abs(total_cells - last_total) >= 2
+            win_count_changed = int(st.get('last_win_count', len(live_wins))) != len(live_wins)
+            span_changed = abs(pair_span - float(st.get('last_pair_span', pair_span))) >= 0.005
+            last_applied = int(st.get('last_applied_cells', 0))
+            if (
+                not force
+                and cause != 'sibling_auto_resize'
+                and not tab_changed
+                and not win_count_changed
+                and not span_changed
+                and cur_cells > 0
+                and last_applied > 0
+                and cur_cells != last_applied
+            ):
+                st['manual_override'] = True
+                st['last_applied_cells'] = cur_cells
+                st['last_total_cells'] = total_cells
+                st['last_win_count'] = len(live_wins)
+                st['last_pair_span'] = pair_span
+                continue
+            if st.get('manual_override') and not force and not tab_changed and not win_count_changed:
+                continue
+
+        _IN_TAB_BIAS_SYNC = True
+        try:
+            changed, after_cells = _set_pair_child_tab_fraction(
+                tab,
+                pair,
+                child_is_one,
+                win,
+                pair_span=pair_span,
+                target_frac=target_frac,
+                is_horizontal=is_horizontal,
+            )
+        finally:
+            _IN_TAB_BIAS_SYNC = False
+
+        _record_tab_bias_state(
+            tab,
+            win,
+            is_horizontal,
+            pair_span=pair_span,
+            applied_cells=after_cells,
+            manual_override=False,
+        )
+        if changed:
+            any_changed = True
+    return any_changed
+
+
+def _tab_has_tab_bias_windows(tab: Any, *, exclude_wid: int | None = None) -> bool:
+    if tab is None:
+        return False
+    for w in getattr(tab, 'windows', ()) or ():
+        if exclude_wid is not None and getattr(w, 'id', None) == exclude_wid:
+            continue
+        if _parse_tab_bias_spec(w) is not None:
+            return True
+    return False
+
+
+def schedule_tab_bias_sync(boss: Any, tab: Any, *, delay: float = _TAB_BIAS_RESIZE_DEBOUNCE_SECS) -> None:
+    if boss is None or tab is None:
+        return
+    tab_id = getattr(tab, 'id', None)
+    if tab_id is None:
+        return
+    try:
+        from kitty.fast_data_types import add_timer, remove_timer
+    except ImportError:
+        return
+    itid = int(tab_id)
+    old_tid = _STORE.tab_bias_timers.pop(itid, None)
+    if old_tid is not None:
+        with suppress(Exception):
+            remove_timer(old_tid)
+
+    def _fire(_tid: int) -> None:
+        _STORE.tab_bias_timers.pop(itid, None)
+        for tm in getattr(boss, 'all_tab_managers', ()) or ():
+            for t in getattr(tm, 'tabs', ()) or ():
+                if getattr(t, 'id', None) == itid:
+                    sync_tab_bias_windows(t)
+                    return
+
+    _STORE.tab_bias_timers[itid] = add_timer(_fire, delay, False)
+
+
+def on_window_resized(boss: Any, window: Any) -> None:
+    if _IN_TAB_BIAS_SYNC or window is None:
+        return
+    tabref = getattr(window, 'tabref', None)
+    tab = tabref() if callable(tabref) else None
+    if tab is not None and _tab_has_tab_bias_windows(tab):
+        schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_RESIZE_DEBOUNCE_SECS)
+
+
+def on_window_closed(boss: Any, window: Any) -> None:
+    if window is None:
+        return
+    wid = getattr(window, 'id', None)
+    if wid is not None:
+        _STORE.tab_bias_state.pop(int(wid), None)
+    tabref = getattr(window, 'tabref', None)
+    tab = tabref() if callable(tabref) else None
+    if tab is not None and _tab_has_tab_bias_windows(tab, exclude_wid=wid):
+        schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_CLOSE_DEBOUNCE_SECS)
+
+
 def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
     validated, err = _validate_launch_request(op, req)
     if validated is None:
@@ -1189,16 +1666,23 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     caller_wid = _parse_caller_wid(req)
     caller_sess = str(req.get('caller_session') or req.get('session') or '').strip()
     caller_ws_id = str(req.get('caller_ws_id') or req.get('ws_id') or '').strip()
-    ctx = _find_caller_context(
-        boss,
-        bound_host,
-        caller_token=caller_token,
-        caller_wid=caller_wid,
-        caller_session=caller_sess,
-        caller_ws_id=caller_ws_id,
-        allow_fallback=True,
-        allow_ws_id_fallback=True,
-    )
+    target = validated['target']
+    ctx = None
+    if op == 'split' and target:
+        resolved = _resolve_target_window(boss, bound_host, target)
+        if resolved is not None and (getattr(resolved[2], 'user_vars', None) or {}).get('kmux_ephemeral_panel') != '1':
+            ctx = resolved
+    if ctx is None:
+        ctx = _find_caller_context(
+            boss,
+            bound_host,
+            caller_token=caller_token,
+            caller_wid=caller_wid,
+            caller_session=caller_sess,
+            caller_ws_id=caller_ws_id,
+            allow_fallback=True,
+            allow_ws_id_fallback=True,
+        )
     if ctx is None:
         return {'ok': False, 'error': f'no open Kitty window for host {bound_host}'}
     tm, tab, orig_win = ctx
@@ -1210,6 +1694,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     direction = validated['direction'] or 'down'
     edge = validated['edge']
     bias = validated['bias']
+    tab_bias = validated['tab_bias']
     dont_take_focus = validated['dont_take_focus']
     in_pane = validated['in_pane']
     ephemeral = validated['ephemeral']
@@ -1222,6 +1707,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
 
     launch_args: list[str] = []
     use_os_panel = False
+    tab_bias_var_key = ''
     if op == 'overlay':
         if not in_pane and not dont_take_focus and _can_use_os_panel():
             use_os_panel = True
@@ -1240,8 +1726,11 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
         launch_args.append(f'--location={axis}')
         if getattr(orig_win, 'id', None) is not None:
             launch_args.append(f'--next-to=id:{orig_win.id}')
-        if bias is not None:
+        if bias is not None and not tab_bias:
             launch_args.append(f'--bias={bias:g}')
+        if tab_bias and bias is not None:
+            tab_bias_var_key = 'kmux_tab_bias_w' if axis == 'vsplit' else 'kmux_tab_bias_h'
+            launch_args.append(f'--var={tab_bias_var_key}={bias:g}')
         with suppress(Exception):
             tab.goto_layout('splits')
 
@@ -1385,7 +1874,23 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                     new_tab.set_title(title)
 
     if op == 'split' and new_win is not None:
-        if edge in ('top', 'bottom', 'left', 'right') or direction in ('left', 'up'):
+        if tab_bias_var_key and bias is not None:
+            uv_new = getattr(new_win, 'user_vars', None)
+            if isinstance(uv_new, dict):
+                uv_new.setdefault(tab_bias_var_key, f'{bias:g}')
+        if tab_bias and bias is not None:
+            _apply_tab_bias_split(
+                tab,
+                orig_win,
+                new_win,
+                direction=direction,
+                bias=bias,
+                edge=edge,
+            )
+            if not dont_take_focus:
+                with suppress(Exception):
+                    tab.set_active_window(new_win)
+        elif edge in ('top', 'bottom', 'left', 'right') or direction in ('left', 'up'):
             with suppress(Exception):
                 tab.set_active_window(new_win)
             if edge in ('top', 'bottom', 'left', 'right'):

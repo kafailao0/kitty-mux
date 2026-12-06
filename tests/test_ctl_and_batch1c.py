@@ -598,6 +598,103 @@ class TestBatch1c(unittest.TestCase):
         self.assertIsNotNone(ov_ctx)
         self.assertEqual(ov_ctx[2].id, 10)
 
+    def test_tab_bias_split_rotation_and_sync(self) -> None:
+        class MiniPair:
+            def __init__(self, horizontal: bool = True) -> None:
+                self.horizontal = horizontal
+                self.bias = 0.5
+                self.one: object = None
+                self.two: object = None
+
+            def pair_for_window(self, gid: int) -> 'MiniPair | None':
+                if self.one == gid or self.two == gid:
+                    return self
+                for ch in (self.one, self.two):
+                    if isinstance(ch, MiniPair):
+                        hit = ch.pair_for_window(gid)
+                        if hit is not None:
+                            return hit
+                return None
+
+            def parent(self, root: 'MiniPair') -> 'MiniPair | None':
+                if root is self:
+                    return None
+                if root.one is self or root.two is self:
+                    return root
+                for ch in (root.one, root.two):
+                    if isinstance(ch, MiniPair):
+                        hit = self.parent(ch)
+                        if hit is not None:
+                            return hit
+                return None
+
+        root = MiniPair(horizontal=False)
+        root.bias = 0.14
+        inner = MiniPair(horizontal=False)
+        inner.one, inner.two = 1, 2
+        rest = MiniPair(horizontal=True)
+        rest.one, rest.two = 3, 4
+        root.one, root.two = inner, rest
+
+        wins = {
+            1: types.SimpleNamespace(id=1, destroyed=False, user_vars={'kmux_aux_pane': '1'}, screen=types.SimpleNamespace(lines=0, columns=120)),
+            2: types.SimpleNamespace(id=2, destroyed=False, user_vars={'kmux_tab_bias_h': '50'}, screen=types.SimpleNamespace(lines=0, columns=120)),
+            3: types.SimpleNamespace(id=3, destroyed=False, user_vars={}, screen=types.SimpleNamespace(lines=0, columns=120)),
+            4: types.SimpleNamespace(id=4, destroyed=False, user_vars={}, screen=types.SimpleNamespace(lines=0, columns=120)),
+        }
+        tab_rows = [80]
+
+        def recompute(node: object, h: int) -> None:
+            if isinstance(node, int):
+                wins[node].screen.lines = max(1, h)
+                return
+            assert isinstance(node, MiniPair)
+            if not node.horizontal:
+                r1 = max(1, int(round(h * node.bias)))
+                recompute(node.one, r1)
+                recompute(node.two, max(1, h - r1))
+            else:
+                recompute(node.one, h)
+                recompute(node.two, h)
+
+        layout = types.SimpleNamespace(
+            name='splits',
+            pairs_root=root,
+            bias_increment_for_cell=lambda _w, _h: 1.0 / tab_rows[0],
+        )
+        tab = types.SimpleNamespace(
+            id=7,
+            current_layout=layout,
+            windows=[wins[1], wins[2], wins[3], wins[4]],
+            relayout=lambda: recompute(layout.pairs_root, tab_rows[0]),
+        )
+        tab.relayout()
+
+        self.assertTrue(ctl_server._apply_tab_bias_split(tab, wins[1], wins[2], direction='down', bias=50.0))
+        self.assertEqual(root.one, 1)
+        self.assertIsInstance(root.two, MiniPair)
+        self.assertEqual(root.two.one, 2)
+        self.assertIs(root.two.two, rest)
+        self.assertEqual(wins[1].screen.lines, 11)
+        self.assertEqual(wins[2].screen.lines, 40)
+        self.assertEqual(wins[3].screen.lines, 29)
+
+        # Top drawer grows from 11 -> 20 rows: pinned pane stays 40 rows (50% of 80)
+        root.bias = 20 / 80
+        tab.relayout()
+        ctl_server.sync_tab_bias_windows(tab, cause='sibling_auto_resize')
+        self.assertEqual(wins[2].screen.lines, 40)
+        self.assertEqual(wins[3].screen.lines, 20)
+
+        # Closing top drawer collapses Root -> Sub(2, rest): pinned pane resets to 50% (30 of 60)
+        tab_rows[0] = 60
+        layout.pairs_root = root.two
+        tab.windows = [wins[2], wins[3], wins[4]]
+        tab.relayout()
+        ctl_server.sync_tab_bias_windows(tab)
+        self.assertEqual(wins[2].screen.lines, 30)
+        self.assertEqual(wins[3].screen.lines, 30)
+
 
 if __name__ == '__main__':
     unittest.main()

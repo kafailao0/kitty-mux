@@ -12,7 +12,8 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
   kmux ping [--json]
   kmux new-tab [--cwd DIR] [--title TITLE] [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
   kmux split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
-             [--cwd DIR] [--title TITLE] [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
+             [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
+             [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
   kmux overlay [--cwd DIR] [--title TITLE] [--wait] [-- CMD...]
   kmux focus <session_or_ws>
   kmux close [session]
@@ -2117,6 +2118,8 @@ def cmd_split(args: argparse.Namespace) -> int:
         'dir': args.dir or 'down',
         'edge': args.edge or '',
         'bias': args.bias,
+        'tab_bias': bool(getattr(args, 'tab_bias', False)),
+        'target': (getattr(args, 'target', '') or '').strip(),
         'cwd': args.cwd or os.getcwd(),
         'title': args.title or '',
         'cmd': _strip_leading_dashdash(args.cmd),
@@ -2265,6 +2268,16 @@ def main(argv: list[str] | None = None) -> int:
     sp_split.add_argument('--dir', choices=('left', 'right', 'up', 'down'), default='down')
     sp_split.add_argument('--edge', choices=('top', 'bottom', 'left', 'right', ''), default='')
     sp_split.add_argument('--bias', type=int, default=None)
+    sp_split.add_argument(
+        '--tab-bias',
+        action='store_true',
+        help='Interpret --bias as percentage of the full tab along the split axis and insert between target and sibling panes',
+    )
+    sp_split.add_argument(
+        '--target',
+        default='',
+        help='Optional target session/pane to split next to (defaults to caller pane)',
+    )
     sp_split.add_argument('--cwd', default='')
     sp_split.add_argument('--title', default='')
     sp_split.add_argument('--env', action='append', default=[])
