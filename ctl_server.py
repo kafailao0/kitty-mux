@@ -1303,21 +1303,28 @@ def _set_pair_child_tab_fraction(
     is_horizontal: bool,
 ) -> tuple[bool, int]:
     """Adjust `pair.bias` so `win` occupies `target_frac` of the full tab along `is_horizontal`."""
+    total_cells = _tab_total_cells(tab, is_horizontal)
+    cur_cells = _window_cells(win, is_horizontal)
+    target_cells = max(2, int(round(total_cells * target_frac))) if total_cells > 0 else 0
+    if target_cells > 0 and cur_cells == target_cells:
+        return (False, cur_cells)
+
     raw_child_frac = target_frac / max(1e-6, pair_span)
     clamped = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, raw_child_frac))
     new_bias = clamped if child_is_one else (1.0 - clamped)
     old_bias = float(getattr(pair, 'bias', 0.5) or 0.5)
     changed = False
-    if abs(new_bias - old_bias) >= 1e-4:
+    # Only jump to the analytic ratio when we have no cell reading yet or are >2 cells off;
+    # for 1-2 cell differences, fine-tune directly from `old_bias` to avoid resetting past
+    # border-compensated bias (which would cause a 2-step relayout flicker).
+    if (target_cells <= 0 or cur_cells <= 0 or abs(cur_cells - target_cells) > 2) and abs(new_bias - old_bias) >= 1e-4:
         pair.bias = new_bias
         changed = True
         with suppress(Exception):
             tab.relayout()
+        cur_cells = _window_cells(win, is_horizontal)
 
-    total_cells = _tab_total_cells(tab, is_horizontal)
-    cur_cells = _window_cells(win, is_horizontal)
-    if total_cells > 0 and cur_cells > 0:
-        target_cells = max(2, int(round(total_cells * target_frac)))
+    if target_cells > 0 and cur_cells > 0:
         pair_cells = max(1.0, total_cells * pair_span)
         for _ in range(3):
             cur_cells = _window_cells(win, is_horizontal)
@@ -1509,6 +1516,13 @@ def sync_tab_bias_windows(tab: Any, *, force: bool = False, cause: str = '') -> 
     global _IN_TAB_BIAS_SYNC
     if _IN_TAB_BIAS_SYNC or tab is None:
         return False
+    tab_id = getattr(tab, 'id', None)
+    if tab_id is not None:
+        old_tid = _STORE.tab_bias_timers.pop(int(tab_id), None)
+        if old_tid is not None:
+            with suppress(Exception):
+                from kitty.fast_data_types import remove_timer
+                remove_timer(old_tid)
     layout = getattr(tab, 'current_layout', None)
     if layout is None or getattr(layout, 'name', '') != 'splits':
         return False
@@ -1569,6 +1583,15 @@ def sync_tab_bias_windows(tab: Any, *, force: bool = False, cause: str = '') -> 
                 st['last_pair_span'] = pair_span
                 continue
             if st.get('manual_override') and not force and not tab_changed and not win_count_changed:
+                continue
+            if (
+                not force
+                and not tab_changed
+                and not win_count_changed
+                and not span_changed
+                and cur_cells > 0
+                and cur_cells == last_applied
+            ):
                 continue
 
         _IN_TAB_BIAS_SYNC = True

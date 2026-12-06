@@ -695,6 +695,23 @@ class TestBatch1c(unittest.TestCase):
         self.assertEqual(wins[2].screen.lines, 30)
         self.assertEqual(wins[3].screen.lines, 30)
 
+        # Regression: when border compensation shifts bias away from raw 0.50 (e.g. 0.52 gives exact
+        # 30 rows due to border pixels), subsequent sync_tab_bias_windows calls MUST be zero-relayout
+        # no-ops instead of resetting to 0.50 and flickering.
+        relayout_count = [0]
+        orig_relayout = tab.relayout
+
+        def counted_relayout() -> None:
+            relayout_count[0] += 1
+            orig_relayout()
+
+        tab.relayout = counted_relayout
+        layout.pairs_root.bias = 0.52
+        wins[2].screen.lines = 30
+        self.assertFalse(ctl_server.sync_tab_bias_windows(tab, force=True))
+        self.assertEqual(relayout_count[0], 0)
+        self.assertAlmostEqual(layout.pairs_root.bias, 0.52)
+
 
 if __name__ == '__main__':
     unittest.main()
