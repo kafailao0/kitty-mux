@@ -518,6 +518,72 @@ def format_safe_resurrect_argv(argv: list[str] | tuple[str, ...]) -> str:
     return joined
 
 
+_SCRIPT_INTERPRETER_COMMS = frozenset((
+    'sh', 'bash', 'dash', 'zsh', 'ksh', 'fish',
+    'python', 'python3', 'node', 'ruby', 'perl',
+))
+
+
+def _expand_resurrect_override(
+    template: str,
+    argv: list[str] | tuple[str, ...] | None,
+    *,
+    comm_base: str = '',
+    argv0_base: str = '',
+    matched_regex: str = '',
+) -> str:
+    """Expand an optional ``{args}`` placeholder in a ``[resurrect.overrides]`` value.
+
+    P0-9 safety: ``argv[1:]`` is ONLY forwarded when captured losslessly via NUL-split
+    ``argv`` (each token individually quoted with ``shlex.quote`` and control-char
+    validated). When a script interpreter (e.g. ``bash``) was invoked via ``exec -a``
+    or a ``re:`` override matching the script path in ``argv[1]``, the interpreter's
+    script path token is stripped so only user arguments are forwarded.
+    """
+    val = (template or '').strip()
+    if not val or '{args}' not in val:
+        return val
+    safe_args = ''
+    if argv and isinstance(argv, (list, tuple)) and len(argv) > 1:
+        extra = list(argv[1:])
+        comm_l = (comm_base or '').lower()
+        argv0_l = (argv0_base or '').lower()
+        if (
+            extra
+            and isinstance(extra[0], str)
+            and extra[0]
+            and not extra[0].startswith('-')
+            and (comm_l in _SCRIPT_INTERPRETER_COMMS or comm_l.startswith('python3.'))
+        ):
+            is_script_tok = '/' in extra[0] or extra[0].endswith(('.sh', '.py', '.js', '.mjs', '.rb', '.pl'))
+            re_hits_script = False
+            if matched_regex:
+                with suppress(re.error):
+                    re_hits_script = bool(re.search(matched_regex, extra[0]))
+            if is_script_tok and ((argv0_l and argv0_l != comm_l) or re_hits_script):
+                extra = extra[1:]
+        cleaned: list[str] = []
+        valid = True
+        for tok in extra:
+            if not isinstance(tok, str) or '\x00' in tok or '\n' in tok or '\r' in tok:
+                valid = False
+                break
+            cleaned.append(tok)
+        if valid and cleaned:
+            joined = ' '.join(shlex.quote(tok) for tok in cleaned)
+            if len(joined) <= 512:
+                safe_args = joined
+    expanded = val.replace('{args}', safe_args).strip()
+    while '  ' in expanded:
+        expanded = expanded.replace('  ', ' ')
+    if len(expanded) > 512:
+        fallback = val.replace('{args}', '').strip()
+        while '  ' in fallback:
+            fallback = fallback.replace('  ', ' ')
+        return fallback
+    return expanded
+
+
 def resolve_resurrect_command(
     comm: str,
     cmdline: str = '',
@@ -555,19 +621,30 @@ def resolve_resurrect_command(
     if isinstance(overrides, dict):
         for cand in (comm_base, argv0_base):
             if cand and cand in overrides:
-                val = str(overrides[cand] or '').strip()
+                val = _expand_resurrect_override(
+                    str(overrides[cand] or ''),
+                    argv,
+                    comm_base=comm_base,
+                    argv0_base=argv0_base,
+                )
                 if val:
                     return val
         if match_text:
             for k, v in overrides.items():
                 ks = str(k or '')
                 if ks.startswith('re:') and len(ks) > 3:
-                    val = str(v or '').strip()
-                    if not val:
-                        continue
+                    pat = ks[3:]
                     with suppress(re.error):
-                        if re.search(ks[3:], match_text):
-                            return val
+                        if re.search(pat, match_text):
+                            val = _expand_resurrect_override(
+                                str(v or ''),
+                                argv,
+                                comm_base=comm_base,
+                                argv0_base=argv0_base,
+                                matched_regex=pat,
+                            )
+                            if val:
+                                return val
 
     if argv0_base and argv0_base in allowlist:
         if argv:

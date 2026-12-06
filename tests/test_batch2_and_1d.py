@@ -732,6 +732,98 @@ class TestBatch2Core(unittest.TestCase):
             )
             self.assertEqual(fallback, 'aider')
 
+    def test_resurrect_override_args_placeholder_forwarding(self) -> None:
+        fake_cfg = {
+            'resurrect': {
+                'enabled': True,
+                'commands': [],
+                'overrides': {
+                    'docs': 'docs-dash {args}',
+                    're:--special-flag': 'tool-wrap {args}',
+                },
+            }
+        }
+        with mock.patch.object(mux_config, 'load_config', return_value=fake_cfg):
+            # Exact override forwards lossless argv[1:] with shell quoting
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'docs_bin',
+                    'docs --doc abc123',
+                    argv=['docs', '--doc', 'abc123'],
+                ),
+                'docs-dash --doc abc123',
+            )
+            # No extra args -> clean command with no trailing space
+            self.assertEqual(
+                mux_config.resolve_resurrect_command('docs_bin', 'docs', argv=['docs']),
+                'docs-dash',
+            )
+            # Shell metacharacters in lossless argv[1:] are individually quoted
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'docs_bin',
+                    'docs --doc a; touch x',
+                    argv=['docs', '--doc', 'a; touch x'],
+                ),
+                "docs-dash --doc 'a; touch x'",
+            )
+            # Lossy ps string WITHOUT lossless argv NEVER forwards args (P0-9)
+            self.assertEqual(
+                mux_config.resolve_resurrect_command('docs_bin', 'docs --doc a; touch x'),
+                'docs-dash',
+            )
+            # Control chars in argv[1:] drop args safely
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'docs_bin', 'docs --doc bad', argv=['docs', '--doc', 'bad\narg'],
+                ),
+                'docs-dash',
+            )
+            # Regex override also supports {args}
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'proc', 'proc --special-flag 42', argv=['proc', '--special-flag', '42'],
+                ),
+                'tool-wrap --special-flag 42',
+            )
+            # Interpreter script launched via `exec -a docs bash /path/to/docs.sh ...` strips script path token
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'bash',
+                    'docs /opt/docs/docs_dash.sh --doc abc123',
+                    argv=['docs', '/opt/docs/docs_dash.sh', '--doc', 'abc123'],
+                ),
+                'docs-dash --doc abc123',
+            )
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'bash',
+                    'docs /opt/docs/docs_dash.sh',
+                    argv=['docs', '/opt/docs/docs_dash.sh'],
+                ),
+                'docs-dash',
+            )
+            # Regex override matching interpreter script path strips the script path token too
+            fake_cfg['resurrect']['overrides']['re:my_tool\\.sh'] = 'my-tool {args}'
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'bash',
+                    'bash /opt/bin/my_tool.sh --flag 1',
+                    argv=['bash', '/opt/bin/my_tool.sh', '--flag', '1'],
+                ),
+                'my-tool --flag 1',
+            )
+            # Explicit interpreter override keeps the script path argument intact
+            fake_cfg['resurrect']['overrides']['python3'] = 'uv run python {args}'
+            self.assertEqual(
+                mux_config.resolve_resurrect_command(
+                    'python3',
+                    'python3 /opt/app.py --port 8080',
+                    argv=['python3', '/opt/app.py', '--port', '8080'],
+                ),
+                'uv run python /opt/app.py --port 8080',
+            )
+
     def test_p0_5_move_workspace_to_os_window_moves_live_tabs_without_claim(self) -> None:
         w1 = types.SimpleNamespace(id=30, destroyed=False, user_vars={}, created_in_session_name='dev:w1',
                                    child=types.SimpleNamespace(argv=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session=kmux_w1_p1', '--ws-id=w1', 'dev']))
