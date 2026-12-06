@@ -828,5 +828,118 @@ class TestZoomUnzoomOnAlertJump(_BaseNotifyTest):
         self.assertEqual(t_zoomed.layout_history, [])
 
 
+class TestAuxPaneAndLowPriorityCycling(_BaseNotifyTest):
+    def test_toggle_notify_mode_always_skips_and_clears_aux_panes(self) -> None:
+        w_main = _FakeWindow(1, user_vars={'shpool_session': 'kmux_w1_p1'})
+        w_aux = _FakeWindow(
+            2,
+            title='vcs-pane',
+            user_vars={'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'notify_priority': 'low'},
+        )
+        registry.register_pane(1, host='local', session='kmux_w1_p1', ws_id='w1', ws_name='main')
+        registry.register_pane(2, host='local', session='kmux_w1_p2', ws_id='w1', ws_name='main')
+        tab = _FakeTab(10, [w_main, w_aux], name='work')
+        tm = _FakeTabManager(1, [tab])
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(actions_nav.common, 'notify'):
+            # First toggle: always -> regular (clears stale notify_priority on aux too)
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 1, boss, w_main, tab)
+            self.assertNotIn('notify_priority', w_aux.user_vars)
+            # Second toggle: regular -> muted (mutes BOTH main and aux)
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 1, boss, w_main, tab)
+            self.assertEqual(w_main.user_vars.get('notify_suppress'), '1')
+            self.assertEqual(w_aux.user_vars.get('notify_suppress'), '1')
+            # Third toggle: muted -> always (sets low ONLY on non-aux, clears aux)
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 1, boss, w_main, tab)
+            self.assertEqual(w_main.user_vars.get('notify_priority'), 'low')
+            self.assertNotIn('notify_priority', w_aux.user_vars)
+            self.assertNotIn('notify_suppress', w_aux.user_vars)
+
+    def test_next_alert_skips_same_tab_aux_and_bare_low_priority_splits(self) -> None:
+        w_agent = _FakeWindow(10, user_vars={'shpool_session': 'kmux_w1_p1', 'notify_priority': 'low'})
+        w_aux = _FakeWindow(
+            11,
+            title='vcs-pane',
+            user_vars={'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'notify_priority': 'low'},
+        )
+        w_sib = _FakeWindow(12, user_vars={'shpool_session': 'kmux_w1_p3', 'notify_priority': 'low'})
+        w_other = _FakeWindow(20, user_vars={'shpool_session': 'kmux_w1_p4', 'notify_priority': 'low'})
+
+        t_cur = _FakeTab(1, [w_agent, w_aux, w_sib], name='work')
+        t_cur.active_window = w_agent
+        t_other = _FakeTab(2, [w_other], name='next')
+        tm = _FakeTabManager(1, [t_cur, t_other], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(ctl_server, 'sync_servers_for_boss'), \
+             mock.patch.object(shpool_state, 'sync_tab_bar_filter'):
+            # Must jump to t_other instead of bouncing to w_aux or w_sib in t_cur
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_agent.id, boss, w_agent, t_cur)
+            self.assertIs(tm.active_tab, t_other)
+            self.assertIs(t_other.active_window, w_other)
+
+        # If a non-aux sibling has a real per-pane Low item (e.g. tab_badge), still jump to it
+        tm.set_active_tab(t_cur)
+        t_cur.active_window = w_agent
+        w_sib.user_vars['tab_badge'] = '1'
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(ctl_server, 'sync_servers_for_boss'), \
+             mock.patch.object(shpool_state, 'sync_tab_bar_filter'):
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_agent.id, boss, w_agent, t_cur)
+            self.assertIs(tm.active_tab, t_cur)
+            self.assertIs(t_cur.active_window, w_sib)
+
+    def test_next_alert_into_tab_with_aux_badge_focuses_primary_non_aux_pane(self) -> None:
+        w_cur = _FakeWindow(1)
+        w_other_aux = _FakeWindow(
+            2,
+            title='vcs-pane',
+            user_vars={'shpool_session': 'kmux_w2_p1', 'kmux_aux_pane': '1', 'tab_badge': '\uf0e55'},
+        )
+        w_other_main = _FakeWindow(3, user_vars={'shpool_session': 'kmux_w2_p2'})
+        t_cur = _FakeTab(10, [w_cur], name='cur')
+        t_other = _FakeTab(20, [w_other_aux, w_other_main], name='other')
+        tm = _FakeTabManager(1, [t_cur, t_other], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.common, 'focus_os_window_safe'), \
+             mock.patch.object(ctl_server, 'sync_servers_for_boss'), \
+             mock.patch.object(shpool_state, 'sync_tab_bar_filter'):
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_cur.id, boss, w_cur, t_cur)
+            self.assertIs(tm.active_tab, t_other)
+            self.assertIs(t_other.active_window, w_other_main)
+
+    def test_hotkeys_panel_removes_unbound_map_override(self) -> None:
+        from kitty_mux import hotkeys_panel
+
+        with tempfile.TemporaryDirectory(prefix='kmux-hk-test-') as td:
+            inc = os.path.join(td, 'defaults.conf')
+            main = os.path.join(td, 'kitty.conf')
+            with open(inc, 'w', encoding='utf-8') as f:
+                f.write(
+                    'map cmd+a kitten kitty_mux/kitten.py next_alert\n'
+                    'map cmd+shift+a kitten kitty_mux/kitten.py toggle_notify_mode\n'
+                )
+            with open(main, 'w', encoding='utf-8') as f:
+                f.write(
+                    f'include {inc}\n'
+                    'map cmd+a no_op\n'
+                    'map cmd+d kitten kitty_mux/kitten.py next_alert\n'
+                )
+            parsed = hotkeys_panel.parse_kitty_hotkeys(main)
+            tools = dict((desc, keys) for keys, desc in parsed.get('tools', []))
+            keys_str = tools.get('Jump to next alerted tab / agent', '')
+            self.assertIn('D', keys_str)
+            self.assertNotIn('A', keys_str)
+
+
 if __name__ == '__main__':
     unittest.main()

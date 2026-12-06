@@ -319,7 +319,7 @@ def _merge_chords(chords: list[str]) -> str:
 
 
 def _strip_map_options(rest: str) -> tuple[str, str]:
-    """Parse `map [--opt ...] <chord> <action>`, returning (chord_raw, action) or ('', '')."""
+    """Parse `map [--opt ...] <chord> [<action>]`, returning (chord_raw, action) or ('', '')."""
     toks = rest.split()
     i = 0
     val_opts = {'--mode', '--new-mode', '--on-unknown', '--on-action', '--when-focus-on', '--allow-fallback'}
@@ -331,7 +331,7 @@ def _strip_map_options(rest: str) -> tuple[str, str]:
             i += 2
         else:
             i += 1
-    if i + 1 >= len(toks):
+    if i >= len(toks):
         return ('', '')
     return (toks[i], ' '.join(toks[i + 1 :]))
 
@@ -389,10 +389,14 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                 move_pane_mode_chord = _format_chord(key_raw, kitty_mod)
                             continue
                         if rest.startswith('--mode '):
-                            if len(toks) >= 4 and toks[1] == 'prefix' and prefix_mode_raw:
+                            if len(toks) >= 3 and toks[1] == 'prefix' and prefix_mode_raw:
                                 chord_raw, action = _strip_map_options(rest)
-                                if chord_raw and action and action not in ('no_op', 'pop_keyboard_mode'):
-                                    raw_maps.append((f'{prefix_mode_raw}>{chord_raw}', action))
+                                if chord_raw:
+                                    full_raw = f'{prefix_mode_raw}>{chord_raw}'
+                                    norm_c = _format_chord(full_raw, kitty_mod)
+                                    raw_maps[:] = [(c, a) for (c, a) in raw_maps if _format_chord(c, kitty_mod) != norm_c]
+                                    if action and action not in ('no_op', 'pop_keyboard_mode'):
+                                        raw_maps.append((full_raw, action))
                             elif len(toks) >= 4 and toks[1] == 'goto' and goto_mode_raw:
                                 chord_raw, action = _strip_map_options(rest)
                                 if (
@@ -406,8 +410,11 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                         explicit_goto_maps.append((key_disp, action))
                             continue
                         chord_raw, action = _strip_map_options(rest)
-                        if chord_raw and action and action != 'no_op':
-                            raw_maps.append((chord_raw, action))
+                        if chord_raw:
+                            norm_c = _format_chord(chord_raw, kitty_mod)
+                            raw_maps[:] = [(c, a) for (c, a) in raw_maps if _format_chord(c, kitty_mod) != norm_c]
+                            if action and action != 'no_op':
+                                raw_maps.append((chord_raw, action))
         except OSError:
             pass
 

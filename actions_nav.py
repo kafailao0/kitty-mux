@@ -300,7 +300,13 @@ def _is_managed_window(w: Any) -> bool:
     return bool(ident and ident.get('session'))
 
 
-def _classify_alert_window(w: Any, t_title: str, *, tab_name: str = '') -> tuple[bool, bool]:
+def _classify_alert_window_detail(w: Any, t_title: str, *, tab_name: str = '') -> tuple[bool, bool, bool]:
+    """Return `(is_high, is_low, has_pane_low)` for `w`.
+
+    `has_pane_low` is True only for per-pane Low-tier signals (`running` agent, numeric
+    `pin_badge`, or `tab_badge`) and False when Low-tier comes solely from the tab-wide
+    `notify_priority='low'` ("Always in Cmd+A") setting.
+    """
     pinfo = tab_model.classify_pane_alert(
         user_vars=getattr(w, 'user_vars', None) or {},
         agent_status=telemetry.effective_agent_status(w),
@@ -311,7 +317,22 @@ def _classify_alert_window(w: Any, t_title: str, *, tab_name: str = '') -> tuple
         tab_name=(tab_name or '').strip(),
         tab_title=(t_title or '').strip(),
     )
-    return (bool(pinfo['is_high']), bool(pinfo['is_low']))
+    is_high = bool(pinfo['is_high'])
+    is_low = bool(pinfo['is_low'])
+    has_pane_low = (
+        is_low
+        and (
+            pinfo['agent_status'] == 'running'
+            or bool(tab_model.BADGE_NUM_RE.match(pinfo['pin_badge']))
+            or bool(pinfo['tab_badge'])
+        )
+    )
+    return (is_high, is_low, has_pane_low)
+
+
+def _classify_alert_window(w: Any, t_title: str, *, tab_name: str = '') -> tuple[bool, bool]:
+    is_high, is_low, _ = _classify_alert_window_detail(w, t_title, tab_name=tab_name)
+    return (is_high, is_low)
 
 
 def _classify_alert_tab(
@@ -321,7 +342,9 @@ def _classify_alert_tab(
     start_after_window: Any = None,
 ) -> tuple[Any, Any]:
     high_w = None
+    aux_high_w = None
     low_w = None
+    aux_low_w = None
     t_name = (getattr(cand_tab, 'name', '') or '').strip()
     t_title = (getattr(cand_tab, 'title', '') or '').strip()
     live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
@@ -337,17 +360,49 @@ def _classify_alert_tab(
         if exclude_window is not None and _same_window(w, exclude_window):
             continue
         is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
-        if is_high and high_w is None:
-            high_w = w
-        if is_low and low_w is None:
-            low_w = w
+        is_aux = registry.is_aux_window(w)
+        if is_high:
+            if not is_aux and high_w is None:
+                high_w = w
+            elif is_aux and aux_high_w is None:
+                aux_high_w = w
+        if is_low:
+            if not is_aux and low_w is None:
+                low_w = w
+            elif is_aux and aux_low_w is None:
+                aux_low_w = w
         if high_w is not None and low_w is not None:
             break
-    return (high_w, low_w)
+    eff_high = high_w or aux_high_w
+    eff_low = low_w
+    if eff_low is None and aux_low_w is not None:
+        # When only an aux pane (e.g. vcs-pane with a review badge) triggers Low tier in
+        # another tab, land focus on the tab's primary non-aux pane rather than the aux drawer.
+        non_aux_cands = [
+            w for w in live_ws
+            if not registry.is_aux_window(w)
+            and (exclude_window is None or not _same_window(w, exclude_window))
+        ]
+        if non_aux_cands:
+            primary = tab_model.select_primary_window(
+                non_aux_cands,
+                getattr(cand_tab, 'active_window', None),
+                is_aux_fn=registry.is_aux_window,
+                is_managed_fn=_is_managed_window,
+            )
+            eff_low = primary or non_aux_cands[0]
+        else:
+            eff_low = aux_low_w
+    return (eff_high, eff_low)
 
 
 def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, Any, Any, Any]:
-    """Classify non-active split panes in `cur_tab` in a single pass, split around `cur_active_win`."""
+    """Classify non-active split panes in `cur_tab` in a single pass, split around `cur_active_win`.
+
+    Skips aux panes (e.g. `vcs-pane`) and bare tab-wide `notify_priority='low'` panes for
+    same-tab Low-tier jumps so alert cycling moves on to the next tab instead of bouncing
+    between splits in the tab the user is already viewing.
+    """
     t_name = (getattr(cur_tab, 'name', '') or '').strip()
     t_title = (getattr(cur_tab, 'title', '') or '').strip()
     live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
@@ -371,18 +426,20 @@ def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, An
 
     after_hw = after_lw = before_hw = before_lw = None
     for w in after_ws:
-        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
+        is_high, _is_low, has_pane_low = _classify_alert_window_detail(w, t_title, tab_name=t_name)
+        is_aux = registry.is_aux_window(w)
         if is_high and after_hw is None:
             after_hw = w
-        if is_low and after_lw is None:
+        if has_pane_low and not is_aux and after_lw is None:
             after_lw = w
         if after_hw is not None and after_lw is not None:
             break
     for w in before_ws:
-        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
+        is_high, _is_low, has_pane_low = _classify_alert_window_detail(w, t_title, tab_name=t_name)
+        is_aux = registry.is_aux_window(w)
         if is_high and before_hw is None:
             before_hw = w
-        if is_low and before_lw is None:
+        if has_pane_low and not is_aux and before_lw is None:
             before_lw = w
         if before_hw is not None and before_lw is not None:
             break
@@ -541,24 +598,32 @@ def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any,
     is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() in ('low', 'high') for w in live_ws)
     next_mode = 'muted' if (not is_muted and not is_always) else ('always' if is_muted else 'regular')
 
+    def _apply_vars(target_ws: list[Any], var_updates: dict[str, str]) -> None:
+        for w in target_ws:
+            uv = getattr(w, 'user_vars', None)
+            if not isinstance(uv, dict):
+                continue
+            for k, val in var_updates.items():
+                if val:
+                    uv[k] = val
+                else:
+                    uv.pop(k, None)
+        if target_ws:
+            _persist_pane_vars_for_windows(target_ws, var_updates)
+
     if next_mode == 'muted':
-        updates = {'notify_suppress': '1', 'notify_priority': ''}
+        _apply_vars(live_ws, {'notify_suppress': '1', 'notify_priority': ''})
     elif next_mode == 'always':
-        updates = {'notify_suppress': '', 'notify_priority': 'low'}
+        non_aux = [w for w in live_ws if not registry.is_aux_window(w)]
+        aux_ws = [w for w in live_ws if registry.is_aux_window(w)]
+        if non_aux:
+            _apply_vars(non_aux, {'notify_suppress': '', 'notify_priority': 'low'})
+            if aux_ws:
+                _apply_vars(aux_ws, {'notify_suppress': '', 'notify_priority': ''})
+        else:
+            _apply_vars(live_ws, {'notify_suppress': '', 'notify_priority': 'low'})
     else:
-        updates = {'notify_suppress': '', 'notify_priority': ''}
-
-    for w in live_ws:
-        uv = getattr(w, 'user_vars', None)
-        if not isinstance(uv, dict):
-            continue
-        for k, val in updates.items():
-            if val:
-                uv[k] = val
-            else:
-                uv.pop(k, None)
-
-    _persist_pane_vars_for_windows(live_ws, updates)
+        _apply_vars(live_ws, {'notify_suppress': '', 'notify_priority': ''})
 
     if next_mode == 'muted':
         with suppress(Exception):
