@@ -452,6 +452,11 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
             continue
 
         meta = known_actions.get(action)
+        if meta is None and (action == 'kitten resize_window' or action.startswith('kitten resize_window ')):
+            if '--strategy=edge' in action or '--strategy edge' in action:
+                meta = ('splits', 'Resize pane border (h/j/k/l pick & move, r restore, Esc)', 50)
+            else:
+                meta = ('splits', 'Interactive pane resize mode', 50)
         if meta is not None:
             cat, desc, order = meta
             key = (cat, order, desc)
