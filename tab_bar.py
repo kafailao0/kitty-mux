@@ -604,7 +604,7 @@ def _plugin_evict_rank(order: int) -> int:
         return 20  # e.g. quota (order=15) drops right after sysstat (10)
     if order < 35:
         return 30  # e.g. dev_services (order=30)
-    return 40      # e.g. auth/gcert (order=40)
+    return 40      # e.g. auth status (order=40)
 
 
 def _build_right_pills_with_meta(

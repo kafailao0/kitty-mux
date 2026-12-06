@@ -690,7 +690,7 @@ class TestTabBarLabelMatching(unittest.TestCase):
         # 4. Pinned tab uses pin_icon + app title & extracts pin_badge from title fallback (including 0m/now)
         t_pin = {
             'id': 4,
-            'title': 'cal-dash·0m',
+            'title': 'cal-tui·0m',
             'title_overridden': False,
             'windows': [{
                 'id': 14,
@@ -705,7 +705,7 @@ class TestTabBarLabelMatching(unittest.TestCase):
             }],
         }
         s4 = kmux_tree.resolve_ls_tab_summary(t_pin, {})
-        self.assertEqual(s4['label'], 'cal-dash·0m')
+        self.assertEqual(s4['label'], 'cal-tui·0m')
         self.assertEqual(s4['pin_icon'], '\U000f00ed')
         self.assertEqual(s4['pin_badge'], '0m')
         self.assertTrue(s4['has_alert'])
@@ -1166,8 +1166,8 @@ class TestP24SwitcherIndicators(unittest.TestCase):
                 'seq': 2, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
                 'tab_id': 11, 'session_name': 'devbox:w1', 'host': 'devbox',
                 'host_disp': 'devbox', 'ws_name': 'dev', 'color': 'blue',
-                'pin_icon': '\U000f00ed', 'pin_badge': 'now', 'label': 'cal-dash',
-                'title': 'cal-dash', 'is_active': False, 'has_alert': True,
+                'pin_icon': '\U000f00ed', 'pin_badge': 'now', 'label': 'cal-tui',
+                'title': 'cal-tui', 'is_active': False, 'has_alert': True,
             },
             {
                 'seq': 3, 'os_wid': 1, 'win_num': 1, 'in_current_win': True,
@@ -1187,7 +1187,7 @@ class TestP24SwitcherIndicators(unittest.TestCase):
             widths = {kmux_render.vis_len(ln.strip()) for ln in box_lines}
             self.assertEqual(len(widths), 1, (cols, widths))
             if cols >= 70:
-                self.assertIn('cal-dash', plain)
+                self.assertIn('cal-tui', plain)
                 self.assertIn('\u2714', plain)
                 self.assertIn('\uf0e52', plain)
                 self.assertIn('now', plain)
@@ -1201,7 +1201,7 @@ class TestP24SwitcherIndicators(unittest.TestCase):
                 alert_line = next(ln for ln in frame.split('\r\n') if 'alpha' in ln)
                 self.assertIn(kmux_render.FG_YELLOW, alert_line)
             else:
-                self.assertIn('cal-da', plain)
+                self.assertIn('cal-tu', plain)
 
     def test_session_rollup_aggregates_vcs_custom_and_pinned_badges(self) -> None:
         base_tab = {

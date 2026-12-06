@@ -1994,8 +1994,8 @@ def _argv_matches_agent(argv: list[str] | tuple[str, ...] | None, agent_cmds: se
                 return _tok_is_agent_exec(arg, agent_cmds)
             return False
 
-        # Non-interpreter binary: only check explicit app-identity flags (e.g. --app_data_dir=jetski),
-        # never positional file arguments like `nvim .../jetski/cli/statusline.py`.
+        # Non-interpreter binary: only check explicit app-identity flags (e.g. --app_data_dir=myagent),
+        # never positional file arguments like `nvim .../myagent/cli/statusline.py`.
         j = idx + 1
         while j < len(toks):
             arg = toks[j]

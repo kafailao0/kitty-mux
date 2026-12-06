@@ -117,8 +117,8 @@ class TestGotoConfig(unittest.TestCase):
 "devbox.example.com" = "devbox"
 
 [goto]
-m = { icon = "󰇮", title_regex = "^mail(-dash)?([·(].*)?$", label = "mail-dash" }
-e = { icon = "", label = "eat-dash", action = "custom_eat" }
+m = { icon = "󰇮", title_regex = "^mail(-tui)?([·(].*)?$", label = "mail-tui" }
+e = { icon = "", label = "food-tui", action = "custom_food" }
 s = "pick"
 
 [goto.n]
@@ -138,9 +138,9 @@ workspace = "main"
                 entries = mux_config.get_goto_entries()
                 self.assertEqual(list(entries.keys()), ['m', 'e', 's', 'n'])
                 self.assertEqual(entries['m']['icon'], '󰇮')
-                self.assertEqual(entries['m']['title_regex'], '^mail(-dash)?([·(].*)?$')
-                self.assertEqual(entries['m']['label'], 'mail-dash')
-                self.assertEqual(entries['e']['action'], 'custom_eat')
+                self.assertEqual(entries['m']['title_regex'], '^mail(-tui)?([·(].*)?$')
+                self.assertEqual(entries['m']['label'], 'mail-tui')
+                self.assertEqual(entries['e']['action'], 'custom_food')
                 self.assertEqual(entries['s']['action'], 'pick')
                 self.assertEqual(entries['n']['cmd'], 'nvim ~/notes.md')
                 self.assertEqual(entries['n']['launch_type'], 'overlay')
@@ -148,7 +148,7 @@ workspace = "main"
 
                 # Uppercase fallback when 'M' is not separately defined
                 self.assertIsNotNone(mux_config.get_goto_entry('M'))
-                self.assertEqual(mux_config.get_goto_entry('M')['label'], 'mail-dash')
+                self.assertEqual(mux_config.get_goto_entry('M')['label'], 'mail-tui')
                 self.assertIsNone(mux_config.get_goto_entry('z'))
 
                 # Reverse alias lookup
@@ -165,9 +165,9 @@ workspace = "main"
     def test_goto_key_jump_action_notify_and_unbound(self) -> None:
         toml_src = """
 [goto]
-m = { icon = "󰇮", title_regex = "^mail", label = "mail-dash" }
-c = { icon = "", title_regex = "^chat", label = "chat-dash" }
-e = { icon = "", label = "eat-dash", action = "plugin_eat" }
+m = { icon = "󰇮", title_regex = "^mail", label = "mail-tui" }
+c = { icon = "", title_regex = "^chat", label = "chat-tui" }
+e = { icon = "", label = "food-tui", action = "plugin_food" }
 """
         td, _p, env_patch = self._with_toml(toml_src)
         try:
@@ -175,10 +175,10 @@ e = { icon = "", label = "eat-dash", action = "plugin_eat" }
                 mux_config.reload_config()
                 t1 = _FakeTab(1, title='shell')
                 t2 = _FakeTab(2, title='other')
-                t3 = _FakeTab(3, title='chat-dash')
+                t3 = _FakeTab(3, title='chat-tui')
                 w1 = t1.add_window(_FakeWindow(101))
                 t2.add_window(_FakeWindow(102, user_vars={'pin_icon': '󰇮'}))
-                t3.add_window(_FakeWindow(103, title='chat-dash'))
+                t3.add_window(_FakeWindow(103, title='chat-tui'))
                 tm = _FakeTabManager(1, [t1, t2, t3])
                 boss = _FakeBoss([tm])
 
@@ -196,7 +196,7 @@ e = { icon = "", label = "eat-dash", action = "plugin_eat" }
 
                     # 3. Dispatches plugin action
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'e'], 101, boss, w1, t1)
-                    m_plug.assert_called_once_with('plugin_eat', ['kitten', 'plugin_eat'], 101, boss)
+                    m_plug.assert_called_once_with('plugin_food', ['kitten', 'plugin_food'], 101, boss)
 
                     # 4. Unbound key is silent no-op (no notify, no activate)
                     m_act.reset_mock()
@@ -208,7 +208,7 @@ e = { icon = "", label = "eat-dash", action = "plugin_eat" }
                     t2.windows[0].user_vars.clear()
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 101, boss, w1, t1)
                     m_notif.assert_called_once()
-                    self.assertIn('mail-dash', m_notif.call_args[0][3])
+                    self.assertIn('mail-tui', m_notif.call_args[0][3])
         finally:
             td.cleanup()
 
@@ -287,8 +287,8 @@ o = { icon = "", label = "menu", cmd = "menu-tui", host = "local", launch_typ
     def test_hotkeys_panel_populates_goto_section_and_ignores_generic_dispatchers(self) -> None:
         toml_src = """
 [goto]
-m = { icon = "󰇮", title_regex = "^mail", label = "mail-dash" }
-e = { icon = "", label = "eat-dash", action = "custom_eat" }
+m = { icon = "󰇮", title_regex = "^mail", label = "mail-tui" }
+e = { icon = "", label = "food-tui", action = "custom_food" }
 """
         td, _p, env_patch = self._with_toml(toml_src)
         try:
@@ -297,7 +297,7 @@ e = { icon = "", label = "eat-dash", action = "custom_eat" }
             with open(kitty_conf, 'w', encoding='utf-8') as f:
                 f.write(f'include {mux_conf}\n')
                 # Explicit override in kitty.conf should merge and win for 'x'
-                f.write('map --mode goto x kitten kitty_mux/kitten.py goto_tab  ^exp exp-dash\n')
+                f.write('map --mode goto x kitten kitty_mux/kitten.py goto_tab  ^exp exp-tui\n')
 
             with env_patch:
                 mux_config.reload_config()
@@ -307,9 +307,9 @@ e = { icon = "", label = "eat-dash", action = "custom_eat" }
                 # Should contain m, e, and explicit override x — NOT the 62 generic goto_key a..z/0..9/A..Z bindings!
                 self.assertEqual(len(goto_items), 3)
                 joined = '\n'.join(f'{k}: {d}' for k, d in goto_items)
-                self.assertIn('󰇮 mail-dash', joined)
-                self.assertIn(' eat-dash', joined)
-                self.assertIn(' exp-dash', joined)
+                self.assertIn('󰇮 mail-tui', joined)
+                self.assertIn(' food-tui', joined)
+                self.assertIn(' exp-tui', joined)
         finally:
             td.cleanup()
 
@@ -362,8 +362,8 @@ path_workspace_patterns = ["^/work/[^/]+/([^/]+)(?:/.*)?$"]
 "devbox.example.com" = "devbox"
 
 [goto]
-d = { icon = "󰈙", title_regex = "^(g?docs)(-dash)?([·(].*)?$", label = "gdocs-dash", host = "*.example.com", workspace = "dash" }
-x = { icon = "", title_regex = "^mendel(-dash)?([·(].*)?$", label = "mendel-dash", host = "devbox", workspace = "dash" }
+d = { icon = "󰈙", title_regex = "^docs(-tui)?([·(].*)?$", label = "docs-tui", host = "*.example.com", workspace = "dash" }
+x = { icon = "", title_regex = "^exp(-tui)?([·(].*)?$", label = "exp-tui", host = "devbox", workspace = "dash" }
 D = { icon = "", title_regex = "^dev$", cwd_regex = "^/work/[^/]+/dev(/|$)", label = "dev", host = "*.example.com", workspace = "dash" }
 K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$)", label = "kitty_mux", host = "local" }
 """
@@ -393,56 +393,56 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
                 )
 
                 # Tab 1 (earlier): multi-pane coding tab whose secondary split has stale pin_icon=󰈙 and cwd=/work/u/dev/src
-                t_stale = _FakeTab(1, title='Jetski: CL 123', session_name=sn_work)
+                t_stale = _FakeTab(1, title='Agent: PR 123', session_name=sn_work)
                 w_cur = t_stale.add_window(_FakeWindow(
-                    101, title='Jetski: CL 123', session_name=sn_work,
-                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p1', 'remote_cwd': '/work/u/liquid/src'},
+                    101, title='Agent: PR 123', session_name=sn_work,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p1', 'remote_cwd': '/work/u/proj/src'},
                 ))
                 t_stale.add_window(_FakeWindow(
                     102, title='vcs-pane', session_name=sn_work,
-                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/liquid/src'},
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/proj/src'},
                 ))
                 t_stale.add_window(_FakeWindow(
                     103, title='doc:Design Spec', session_name=sn_work,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p3', 'pin_icon': '󰈙', 'remote_cwd': '/work/u/dev/src'},
                 ))
 
-                # Tab 2: remote host (otherbox.org) renamed 'chezmoi' in /home/u/.config/kitty/kitty_mux
-                t_remote_kmux = _FakeTab(2, name='chezmoi', title='chezmoi', session_name=sn_other)
+                # Tab 2: remote host (otherbox.org) renamed 'dotfiles' in /home/u/.config/kitty/kitty_mux
+                t_remote_kmux = _FakeTab(2, name='dotfiles', title='dotfiles', session_name=sn_other)
                 t_remote_kmux.add_window(_FakeWindow(
-                    104, title='agy', session_name=sn_other,
+                    104, title='agent', session_name=sn_other,
                     user_vars={'shpool_host': 'otherbox.org', 'shpool_session': 'kmux_w3_p1', 'remote_cwd': '/home/u/.config/kitty/kitty_mux'},
                 ))
 
                 # Tab 3: local kitty_mux tab
-                t_local_kmux = _FakeTab(3, title='Jetski: Kitty-Mux', session_name=sn_local)
+                t_local_kmux = _FakeTab(3, title='Agent: Kitty-Mux', session_name=sn_local)
                 t_local_kmux.add_window(_FakeWindow(
-                    105, title='Jetski: Kitty-Mux', session_name=sn_local,
+                    105, title='Agent: Kitty-Mux', session_name=sn_local,
                     user_vars={'shpool_host': 'local', 'shpool_session': 'kmux_w4_p1', 'remote_cwd': '/Users/u/.config/kitty/kitty_mux'},
                 ))
 
-                # Tab 4: mendel-dash split tab (pane 1 Jetski in mendel-dash, pane 2 pinned mendel-dash)
-                t_mendel = _FakeTab(4, title='mendel-dash', session_name=sn_dash)
-                t_mendel.add_window(_FakeWindow(
-                    106, title='Jetski', session_name=sn_dash,
-                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p1', 'remote_cwd': '/work/u/mendel-dash/src'},
+                # Tab 4: exp-tui split tab (pane 1 Agent in exp-tui, pane 2 pinned exp-tui)
+                t_exp = _FakeTab(4, title='exp-tui', session_name=sn_dash)
+                t_exp.add_window(_FakeWindow(
+                    106, title='Agent', session_name=sn_dash,
+                    user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p1', 'remote_cwd': '/work/u/exp-tui/src'},
                 ))
-                t_mendel.add_window(_FakeWindow(
-                    107, title='mendel-dash', session_name=sn_dash,
+                t_exp.add_window(_FakeWindow(
+                    107, title='exp-tui', session_name=sn_dash,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p2', 'pin_icon': '', 'remote_cwd': '/home/u'},
                 ))
 
-                # Tab 5 (later): real dedicated pinned gdocs-dash tab in 'dash' workspace
-                t_gdocs = _FakeTab(5, title='gdocs-dash', session_name=sn_dash)
-                t_gdocs.add_window(_FakeWindow(
-                    108, title='gdocs-dash', session_name=sn_dash,
+                # Tab 5 (later): real dedicated pinned docs-tui tab in 'dash' workspace
+                t_docs = _FakeTab(5, title='docs-tui', session_name=sn_dash)
+                t_docs.add_window(_FakeWindow(
+                    108, title='docs-tui', session_name=sn_dash,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p3', 'pin_icon': '󰈙', 'remote_cwd': '/home/u'},
                 ))
 
                 # Tab 6 (later): real dev tab (primary pane in /work/u/dev/src + aux vcs-pane)
-                t_dev = _FakeTab(6, title='Jetski', session_name=sn_dash)
+                t_dev = _FakeTab(6, title='Agent', session_name=sn_dash)
                 t_dev.add_window(_FakeWindow(
-                    109, title='Jetski', session_name=sn_dash,
+                    109, title='Agent', session_name=sn_dash,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p4', 'remote_cwd': '/work/u/dev/src'},
                 ))
                 t_dev.add_window(_FakeWindow(
@@ -450,26 +450,26 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p5', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/dev/src'},
                 ))
 
-                tm = _FakeTabManager(1, [t_stale, t_remote_kmux, t_local_kmux, t_mendel, t_gdocs, t_dev])
+                tm = _FakeTabManager(1, [t_stale, t_remote_kmux, t_local_kmux, t_exp, t_docs, t_dev])
                 boss = _FakeBoss([tm])
 
                 with mock.patch.object(actions_nav, '_activate_matched_tab') as m_act, \
                      mock.patch.object(actions_nav.common, 'notify') as m_notif:
-                    # 1. Cmd+G d picks dedicated pinned gdocs-dash (Tab 5), NOT stale split pin in Tab 1
+                    # 1. Cmd+G d picks dedicated pinned docs-tui (Tab 5), NOT stale split pin in Tab 1
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
-                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+                    m_act.assert_called_once_with(boss, tm, t_docs)
 
-                    # 2. Even if main gdocs-dash temporarily shows a doc title, primary pin still beats secondary split pin
+                    # 2. Even if main docs-tui temporarily shows a doc title, primary pin still beats secondary split pin
                     m_act.reset_mock()
-                    t_gdocs.title = 'doc:Active Doc'
-                    t_gdocs.windows[0].title = 'doc:Active Doc'
+                    t_docs.title = 'doc:Active Doc'
+                    t_docs.windows[0].title = 'doc:Active Doc'
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
-                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+                    m_act.assert_called_once_with(boss, tm, t_docs)
 
-                    # 3. Cmd+G x still matches 2-pane mendel-dash tab where pane 2 holds pin_icon
+                    # 3. Cmd+G x still matches 2-pane exp-tui tab where pane 2 holds pin_icon
                     m_act.reset_mock()
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'x'], 101, boss, w_cur, t_stale)
-                    m_act.assert_called_once_with(boss, tm, t_mendel)
+                    m_act.assert_called_once_with(boss, tm, t_exp)
 
                     # 4. Cmd+G D picks Tab 6 (primary pane in dev), NOT Tab 1 (secondary split in dev)
                     m_act.reset_mock()
@@ -491,21 +491,21 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
                     # 7. Unpinned single-pane tab beats earlier multi-pane tab whose active secondary split has matching tab.title
                     m_act.reset_mock()
                     t_stale.windows[2].user_vars.pop('pin_icon', None)
-                    t_stale.windows[2].title = 'gdocs-dash'
-                    t_stale.title = 'gdocs-dash'
-                    t_gdocs.windows[0].user_vars.pop('pin_icon', None)
-                    t_gdocs.title = 'gdocs-dash'
-                    t_gdocs.windows[0].title = 'gdocs-dash'
+                    t_stale.windows[2].title = 'docs-tui'
+                    t_stale.title = 'docs-tui'
+                    t_docs.windows[0].user_vars.pop('pin_icon', None)
+                    t_docs.title = 'docs-tui'
+                    t_docs.windows[0].title = 'docs-tui'
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
-                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+                    m_act.assert_called_once_with(boss, tm, t_docs)
 
-                    # 8. Workspace is a preference, not a hard exclusion: moving gdocs-dash to another workspace on same host still matches
+                    # 8. Workspace is a preference, not a hard exclusion: moving docs-tui to another workspace on same host still matches
                     m_act.reset_mock()
-                    t_gdocs.created_in_session_name = sn_work
-                    t_gdocs.windows[0].created_in_session_name = sn_work
-                    t_gdocs.windows[0].user_vars['pin_icon'] = '󰈙'
+                    t_docs.created_in_session_name = sn_work
+                    t_docs.windows[0].created_in_session_name = sn_work
+                    t_docs.windows[0].user_vars['pin_icon'] = '󰈙'
                     actions_nav.handle_goto_key(['kitten', 'goto_key', 'd'], 101, boss, w_cur, t_stale)
-                    m_act.assert_called_once_with(boss, tm, t_gdocs)
+                    m_act.assert_called_once_with(boss, tm, t_docs)
         finally:
             td.cleanup()
 

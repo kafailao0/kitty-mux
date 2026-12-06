@@ -124,7 +124,7 @@ class TestTabModelPathAndBadges(unittest.TestCase):
         self.assertFalse(tab_model.is_meaningful_app_title('demo', '/home/alice/repos/demo'))
         self.assertFalse(tab_model.is_meaningful_app_title('proj', '/srv/workspaces/alice/proj/src'))
         self.assertTrue(tab_model.is_meaningful_app_title('nvim', '/home/alice/repos/demo'))
-        self.assertTrue(tab_model.is_meaningful_app_title('cal-dash·0m'))
+        self.assertTrue(tab_model.is_meaningful_app_title('cal-tui·0m'))
 
     def test_extract_title_badge_is_strictly_gated_on_pin_icon_and_vcs_counts(self) -> None:
         # Unpinned titles never extract badges

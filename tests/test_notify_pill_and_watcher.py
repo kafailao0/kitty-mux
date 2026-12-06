@@ -750,9 +750,9 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
         self.assertFalse(telemetry.consume_expired_attach_grace([w]))
 
     def test_agent_cmd_matching_restricts_to_executable_and_interpreter_script(self) -> None:
-        cmds = {'claude', 'jetski', 'aider'}
+        cmds = {'claude', 'myagent', 'aider'}
         # Non-matches: arbitrary file arguments must NEVER false-positive
-        self.assertFalse(telemetry._is_remote_agent_cmd('nvim', 'nvim /Users/alice/.gemini/jetski/cli/statusline.py', cmds))
+        self.assertFalse(telemetry._is_remote_agent_cmd('nvim', 'nvim /Users/alice/.config/myagent/cli/statusline.py', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('less', 'less /tmp/claude/out.log', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('python3', 'python3 /home/alice/report.py /tmp/claude/data.txt', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('git', 'git --work-tree=/tmp/claude status', cmds))
@@ -762,11 +762,11 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
         self.assertTrue(telemetry._is_remote_agent_cmd('node', 'node --max-old-space-size=4096 /opt/lib/claude/cli.js --help', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('python3', 'python3 -m aider --dark', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('env', 'env FOO=1 node /opt/claude/cli.js', cmds))
-        self.assertTrue(telemetry._is_remote_agent_cmd('cli_bin', '/opt/bin/cli_bin --app_data_dir=jetski', cmds))
+        self.assertTrue(telemetry._is_remote_agent_cmd('cli_bin', '/opt/bin/cli_bin --app_data_dir=myagent', cmds))
 
         # Enriched local non-zmx detection
         w_node = _FakeWin(81, fg_procs=[{'cmdline': ['node', '/opt/claude/cli.js']}])
-        w_nvim = _FakeWin(82, fg_procs=[{'cmdline': ['nvim', '/Users/alice/.gemini/jetski/cli/statusline.py']}])
+        w_nvim = _FakeWin(82, fg_procs=[{'cmdline': ['nvim', '/Users/alice/.config/myagent/cli/statusline.py']}])
         self.assertTrue(telemetry._is_local_agent_running(w_node, cmds))
         self.assertFalse(telemetry._is_local_agent_running(w_nvim, cmds))
 
