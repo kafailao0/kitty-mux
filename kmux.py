@@ -292,6 +292,38 @@ def open_workspace_in_kitty(
     return _kitty_action(args)
 
 
+def attach_all_workspaces_in_kitty(
+    host: str,
+    ws_ids: list[str],
+    target_os_wid: str = 'current',
+) -> tuple[bool, str]:
+    """Attach every workspace in `ws_ids` on `host` into `target_os_wid` (or rebuild detached ones in place)."""
+    clean_ids: list[str] = []
+    for wid in ws_ids:
+        w = (wid or '').strip()
+        if w and w not in clean_ids:
+            clean_ids.append(w)
+    if not clean_ids:
+        return (False, 'No unattached sessions on host')
+    ok_rc, rc_err = _check_kitty_rc()
+    if not ok_rc:
+        return (False, rc_err)
+    target = target_os_wid or 'current'
+    ok_cnt = 0
+    last_err = ''
+    for wid in clean_ids:
+        ok_one, err_one = _kitty_action(['attach_workspace', host, wid, target])
+        if ok_one:
+            ok_cnt += 1
+        elif err_one:
+            last_err = err_one
+    if ok_cnt == 0:
+        return (False, last_err or 'Attach all failed')
+    if ok_cnt < len(clean_ids):
+        return (True, f'Attached {ok_cnt}/{len(clean_ids)} session(s) ({last_err or "partial"})')
+    return (True, f'Attached {ok_cnt} session{"s" if ok_cnt != 1 else ""}')
+
+
 def create_workspace_in_kitty(
     host: str,
     name: str,
@@ -1754,6 +1786,25 @@ class _TuiController:
         if search_rect is not None and row == search_rect[0] and search_rect[1] <= col <= search_rect[2]:
             self.enter_tabs_search_mode()
             return
+        row_btns = st.ui_row_buttons.get(row)
+        if row_btns:
+            for act, c0, c1, payload in row_btns:
+                if c0 <= col <= c1:
+                    if row in st.ui_row_map:
+                        idx = st.ui_row_map[row]
+                        if 0 <= idx < len(t_items):
+                            st.tree_idx = idx
+                    if act == 'attach_all_host':
+                        if st.mode == 'filter':
+                            st.mode = 'normal'
+                        cur_w = self._read_current_os_wid()
+                        cur_wid_str = str(cur_w) if cur_w is not None else 'current'
+                        self._trigger_attach_all_host(
+                            str(payload.get('host') or ''),
+                            list(payload.get('ws_ids') or ()),
+                            cur_wid_str,
+                        )
+                    return
         if buttons_only:
             return
         if row in st.ui_row_map and st.ui_row_cols[0] <= col <= st.ui_row_cols[1]:
@@ -1887,11 +1938,35 @@ class _TuiController:
                 )
             else:
                 st.set_toast('Select a host or session to reset SSH', 'info')
+        elif ev == 'CHAR:A':
+            if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab') and cur_item.get('host'):
+                th = str(cur_item['host'])
+                ws_ids = (
+                    list(cur_item.get('attachable_ws_ids') or ())
+                    if cur_item.get('kind') == 'host_header'
+                    else st.attachable_ws_ids_for_host(th)
+                )
+                self._trigger_attach_all_host(th, ws_ids, cur_wid_str)
+            else:
+                st.set_toast('Select a host or session to attach all', 'info')
         elif ev in ('CHAR:H', 'CHAR:a'):
-            st.attach_target = cur_wid_str
-            st.attach_target_label = ''
-            st.input_buf = ''
-            st.mode = 'prompt_host'
+            if (
+                ev == 'CHAR:a'
+                and cur_item
+                and cur_item.get('kind') == 'host_header'
+                and cur_item.get('host')
+                and cur_item.get('attachable_ws_ids')
+            ):
+                self._trigger_attach_all_host(
+                    str(cur_item['host']),
+                    list(cur_item.get('attachable_ws_ids') or ()),
+                    cur_wid_str,
+                )
+            else:
+                st.attach_target = cur_wid_str
+                st.attach_target_label = ''
+                st.input_buf = ''
+                st.mode = 'prompt_host'
         elif ev in ('CHAR:n', 'CHAR:N'):
             target_w = 'new' if ev == 'CHAR:N' else cur_wid_str
             target_lbl = 'New Window' if ev == 'CHAR:N' else 'Current Window'
@@ -1928,6 +2003,23 @@ class _TuiController:
         elif ev == 'ENTER':
             self._trigger_tree_enter(cur_item, cur_wid_str)
         return True
+
+    def _trigger_attach_all_host(self, host: str, ws_ids: list[str], target_wid: str) -> None:
+        st = self.st
+        clean_ids = [w for w in ws_ids if w]
+        if not host or not clean_ids:
+            disp = _display_host(host) if host else 'host'
+            st.set_toast(f'All sessions on {disp} are already attached', 'info')
+            return
+        disp = _display_host(host)
+        n = len(clean_ids)
+        self.start_action(
+            f'Attaching {n} session{"s" if n != 1 else ""} on {disp}…',
+            lambda h=host, ids=list(clean_ids), tw=target_wid: attach_all_workspaces_in_kitty(
+                h, ids, target_os_wid=tw,
+            ),
+            exit_on_ok=True,
+        )
 
     def _prepare_move(self, cur_item: dict[str, Any] | None) -> None:
         if cur_item and cur_item.get('kind') == 'tab':

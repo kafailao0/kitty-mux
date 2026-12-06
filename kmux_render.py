@@ -309,6 +309,7 @@ def _format_session_indicators(
 
 def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     st.ui_buttons = {}
+    st.ui_row_buttons = {}
     st.ui_row_map = {}
     st.ui_row_cols = (0, 0)
     st.ui_chevron_cols = (0, 0)
@@ -621,7 +622,32 @@ def _render_header(
     return (f'{left_pad}{hdr_left}{" " * gap}{right_styled}', btn_cols)
 
 
+def _build_attach_all_button(count: int, selected: bool, max_w: int) -> str:
+    if count <= 0 or max_w < 5:
+        return ''
+    pbg = BG_SURFACE1 if selected else BG_SURFACE0
+    cands = (
+        f'{pbg} {FG_LAVENDER}{BOLD}A{RST}{pbg} {FG_TEAL}\u2913 {FG_TEXT}Attach all ({count}) {RST}',
+        f'{pbg} {FG_LAVENDER}{BOLD}A{RST}{pbg} {FG_TEAL}\u2913 {FG_TEXT}Attach all {RST}',
+        f'{pbg} {FG_TEAL}\u2913 {FG_TEXT}All ({count}) {RST}',
+        f'{pbg} {FG_TEAL}\u2913 {FG_TEXT}All {RST}',
+    )
+    for cand in cands:
+        if vis_len(cand) <= max_w:
+            return cand
+    return ''
+
+
 def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
+    row, _btns = _render_tree_row_with_buttons(item, selected, inner_w)
+    return row
+
+
+def _render_tree_row_with_buttons(
+    item: dict[str, Any],
+    selected: bool,
+    inner_w: int,
+) -> tuple[str, list[tuple[str, int, int, dict[str, Any]]]]:
     bg = BG_SURFACE0 if selected else ''
     pointer = f'{bg}{FG_MAUVE}{BOLD}▸{RST}{bg}' if selected else ' '
     kind = item.get('kind')
@@ -633,7 +659,7 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
         left_t = f'▾ {kmux_tree.ICON_WIN} Window {wn}{cur_tag}'
         lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
         row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
-        return pad_box_line(row, inner_w, bg=bg)
+        return (pad_box_line(row, inner_w, bg=bg), [])
 
     if kind == 'host_header':
         h_name = item.get('host', '')
@@ -642,6 +668,8 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
         connecting = bool(item.get('connecting'))
         disconnected = bool(item.get('disconnected'))
         sess_cnt = int(item.get('session_count') or 0)
+        att_ids = [str(w) for w in (item.get('attachable_ws_ids') or ()) if w]
+        att_cnt = len(att_ids)
         if connecting:
             glyph = '◌'
             left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
@@ -667,12 +695,41 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
             lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
             rfg = FG_OVERLAY0
 
+        if not connecting and not disconnected and att_cnt > 0:
+            left_min = max(4, min(vis_len(left_t), 12))
+            btn_budget = avail - left_min - 2
+            btn_styled = _build_attach_all_button(att_cnt, selected, btn_budget)
+            if btn_styled:
+                btn_w = vis_len(btn_styled)
+                left_t_fit = truncate_plain(left_t, max(1, avail - btn_w - 2))
+                mid_gap = max(2, avail - vis_len(left_t_fit) - btn_w)
+                row = f' {pointer} {bg}{lfg}{left_t_fit}{RST}{bg}{" " * mid_gap}{btn_styled}'
+                x_start = 3 + vis_len(left_t_fit) + mid_gap
+                x_end = x_start + btn_w - 1
+                btns: list[tuple[str, int, int, dict[str, Any]]] = [
+                    ('attach_all_host', x_start, x_end, {'host': h_name, 'ws_ids': att_ids}),
+                ]
+                return (pad_box_line(row, inner_w, bg=bg), btns)
+
         if right_t and avail >= vis_len(left_t) + vis_len(right_t) + 2:
             mid_gap = max(2, avail - vis_len(left_t) - vis_len(right_t))
             row = f' {pointer} {bg}{lfg}{left_t}{RST}{bg}{" " * mid_gap}{rfg}{right_t}{RST}'
         else:
             row = f' {pointer} {bg}{lfg}{truncate_plain(left_t, avail)}{RST}'
-        return pad_box_line(row, inner_w, bg=bg)
+        return (pad_box_line(row, inner_w, bg=bg), [])
+
+    return (_render_tree_row_body(item, selected, inner_w, bg, pointer, kind, avail), [])
+
+
+def _render_tree_row_body(
+    item: dict[str, Any],
+    selected: bool,
+    inner_w: int,
+    bg: str,
+    pointer: str,
+    kind: Any,
+    avail: int,
+) -> str:
 
     if kind == 'tab':
         t_num = int(item.get('tab_idx') or 0) + 1
@@ -802,12 +859,17 @@ def _render_tree_row(item: dict[str, Any], selected: bool, inner_w: int) -> str:
     return pad_box_line(row, inner_w, bg=bg)
 
 
-def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tuple[list[str], str, int]:
+def _render_tree_rows(
+    st: kmux_tree.TuiState,
+    inner_w: int,
+    body_h: int,
+) -> tuple[list[str], str, int, dict[int, list[tuple[str, int, int, dict[str, Any]]]]]:
     card_rows: list[str] = []
+    row_btns: dict[int, list[tuple[str, int, int, dict[str, Any]]]] = {}
     if st.tree_error:
         head = truncate_plain(f'Failed to query Kitty windows: {st.tree_error}', inner_w - 2)
         card_rows.append(pad_box_line(f' {FG_RED}{BOLD}{head}{RST}', inner_w))
-        return (card_rows, '', 0)
+        return (card_rows, '', 0, row_btns)
 
     eff_body_h = body_h
     if st.snapshot_warning:
@@ -824,7 +886,7 @@ def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tupl
         else:
             msg = 'No hosts or sessions found'
         card_rows.append(pad_box_line(f' {FG_OVERLAY0}{truncate_plain(msg, inner_w - 2)}{RST}', inner_w))
-        return (card_rows, '', 0)
+        return (card_rows, '', 0, row_btns)
 
     st.tree_idx = max(0, min(st.tree_idx, max(0, len(t_items) - 1)))
     if st.tree_idx < st.tree_scroll:
@@ -836,8 +898,11 @@ def _render_tree_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tupl
     scroll_info = f'{st.tree_scroll + 1}-{st.tree_scroll + len(visible)}/{len(t_items)}' if len(t_items) > eff_body_h else ''
 
     for offset, item in enumerate(visible):
-        card_rows.append(_render_tree_row(item, (st.tree_scroll + offset) == st.tree_idx, inner_w))
-    return (card_rows, scroll_info, len(visible))
+        row_s, btns = _render_tree_row_with_buttons(item, (st.tree_scroll + offset) == st.tree_idx, inner_w)
+        card_rows.append(row_s)
+        if btns:
+            row_btns[offset] = btns
+    return (card_rows, scroll_info, len(visible), row_btns)
 
 
 def _render_hosts_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -> tuple[list[str], str]:
@@ -1049,6 +1114,11 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
                     ('Enter', 'new'), ('N', 'new win'), ('R', 'reset SSH'),
                     ('H', 'custom'), ('v', 'by win'),
                 ]
+            elif cur_item and int(cur_item.get('attachable_count') or 0) > 0:
+                hints = [
+                    ('A', 'attach all'), ('Enter', 'refresh'), ('n', 'new'), ('N', 'new win'),
+                    ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
+                ]
             else:
                 hints = [
                     ('Enter', 'refresh'), ('n', 'new'), ('N', 'new win'),
@@ -1056,7 +1126,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
                 ]
         elif cur_item and cur_kind in ('session', 'tab') and not cur_item.get('attached_here'):
             hints = [
-                ('Enter', 'attach…'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
+                ('Enter', 'attach…'), ('A', 'attach all'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
                 ('e', 'rename'), ('x', 'kill'), ('v', 'by win'),
             ]
         else:
@@ -1098,8 +1168,9 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     body_h = max(3, min(48, lines - overhead))
 
     tree_visible_cnt = 0
+    tree_row_btns: dict[int, list[tuple[str, int, int, dict[str, Any]]]] = {}
     if st.view == 'tree':
-        card_rows, scroll_info, tree_visible_cnt = _render_tree_rows(st, inner_w, body_h)
+        card_rows, scroll_info, tree_visible_cnt, tree_row_btns = _render_tree_rows(st, inner_w, body_h)
     elif st.view == 'hosts':
         card_rows, scroll_info = _render_hosts_rows(st, inner_w, body_h)
     else:
@@ -1135,13 +1206,20 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
     st.ui_buttons = {}
     for btn_name, (c_start, c_end) in header_btn_cols.items():
         st.ui_buttons[btn_name] = (header_row, c_start, c_end)
+    st.ui_row_buttons = {}
     st.ui_row_map = {}
     if st.view == 'tree' and tree_visible_cnt > 0:
         first_card_row = header_row + (3 if show_filter else 2)
         first_item_row = first_card_row + (1 if st.snapshot_warning else 0)
+        pad_w = len(left_pad)
         for off in range(tree_visible_cnt):
             st.ui_row_map[first_item_row + off] = st.tree_scroll + off
-        pad_w = len(left_pad)
+        for off, btns in tree_row_btns.items():
+            t_row = first_item_row + off
+            st.ui_row_buttons[t_row] = [
+                (act, pad_w + 2 + x0, pad_w + 2 + x1, payload)
+                for act, x0, x1, payload in btns
+            ]
         st.ui_row_cols = (pad_w + 2, pad_w + box_w - 1)
         st.ui_chevron_cols = (pad_w + 6, pad_w + 8)
     else:

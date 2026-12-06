@@ -1800,6 +1800,215 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
         finally:
             ctrl.wake.close()
 
+    def test_host_header_attach_all_button_rendering_and_hitbox(self) -> None:
+        """Host header shows clickable Attach all (N) button only when attachable sessions exist and host is reachable."""
+        s_live = _sample_session(host='devbox', ws_id='w1', ws_name='live', attached_here=True, detached=False)
+        s_unatt = _sample_session(
+            host='devbox', ws_id='w2', ws_name='idle', attached_here=False, detached=True, os_wid=None, win_num=0,
+        )
+        s_det_ph = _sample_session(
+            host='devbox', ws_id='w3', ws_name='rebooted', attached_here=True, detached=True, os_wid=1, win_num=1,
+        )
+        s_other_live = _sample_session(host='livebox', ws_id='l1', ws_name='work', attached_here=True, detached=False)
+        s_disc_unatt = _sample_session(
+            host='offlinebox', ws_id='o1', ws_name='stale', attached_here=False, detached=True, os_wid=None, win_num=0,
+        )
+        s_conn_unatt = _sample_session(
+            host='busybox', ws_id='b1', ws_name='boot', attached_here=False, detached=True, os_wid=None, win_num=0,
+        )
+        groups = [
+            {'host': 'devbox', 'os_icon': '', 'sessions': [s_live, s_unatt, s_det_ph]},
+            {'host': 'livebox', 'os_icon': '', 'sessions': [s_other_live]},
+            {'host': 'offlinebox', 'os_icon': '', 'disconnected': True, 'sessions': [s_disc_unatt]},
+            {'host': 'busybox', 'os_icon': '', 'sessions': [s_conn_unatt]},
+        ]
+        st = kmux_tree.TuiState([], None, start_in_tree=True)
+        st.host_groups = groups
+        st.connecting_hosts.add('busybox')
+
+        self.assertEqual(st.attachable_ws_ids_for_host('devbox'), ['w2', 'w3'])
+        self.assertEqual(st.attachable_ws_ids_for_host('livebox'), [])
+
+        for cols in (36, 52, 82):
+            for warn in ('', 'remote cache stale'):
+                st.snapshot_warning = warn
+                frame = _strip_ansi(kmux_render.render_tui(st, cols, 30))
+                lines = frame.split('\r\n')
+                box_lines = [ln for ln in lines if '│' in ln]
+                self.assertTrue(box_lines)
+                widths = {kmux_render.vis_len(ln.strip()) for ln in box_lines}
+                self.assertEqual(len(widths), 1, (cols, warn, widths))
+
+                # Only devbox should have a row button (livebox has 0 attachable, offline/busy are unreachable)
+                self.assertEqual(len(st.ui_row_buttons), 1, (cols, warn, st.ui_row_buttons))
+                (t_row, btns), = st.ui_row_buttons.items()
+                self.assertEqual(len(btns), 1)
+                act, c0, c1, payload = btns[0]
+                self.assertEqual(act, 'attach_all_host')
+                self.assertEqual(payload['host'], 'devbox')
+                self.assertEqual(payload['ws_ids'], ['w2', 'w3'])
+
+                # Rendered terminal row at t_row must contain 'devbox' and exact pill text in [c0-1:c1]
+                row_txt = lines[t_row - 1]
+                self.assertIn('devbox', row_txt)
+                btn_slice = row_txt[c0 - 1 : c1]
+                self.assertTrue(btn_slice.startswith(' ') and btn_slice.endswith(' '), repr(btn_slice))
+                if cols >= 52:
+                    self.assertEqual(btn_slice, ' A \u2913 Attach all (2) ')
+                else:
+                    self.assertEqual(btn_slice, ' A \u2913 Attach all ')
+
+        # Direct host_header row width & narrow degradation check (including ultra-narrow inner_w)
+        dev_hdr = next(it for it in st.filtered_tree() if it.get('kind') == 'host_header' and it.get('host') == 'devbox')
+        for inner_w in (20, 24, 28, 34, 50, 74):
+            for sel in (False, True):
+                row_s, rbtns = kmux_render._render_tree_row_with_buttons(dev_hdr, sel, inner_w)
+                self.assertEqual(kmux_render.vis_len(row_s), inner_w, (inner_w, sel, _strip_ansi(row_s)))
+                if rbtns:
+                    _a, x0, x1, _p = rbtns[0]
+                    plain_r = _strip_ansi(row_s)
+                    self.assertIn('all', plain_r[x0 : x1 + 1].lower(), (inner_w, repr(plain_r[x0 : x1 + 1])))
+
+        # Footer hints on devbox host_header include 'attach all'
+        st.snapshot_warning = ''
+        st.tree_idx = 0
+        frame82 = _strip_ansi(kmux_render.render_tui(st, 82, 30))
+        self.assertIn('attach all', frame82)
+
+    def test_host_header_attach_all_mouse_click_and_shortcuts(self) -> None:
+        """Clicking Attach all pill or pressing A (or a on host header) attaches all attachable sessions on that host."""
+        s_live = _sample_session(host='devbox', ws_id='w1', ws_name='live', attached_here=True, detached=False)
+        s_unatt_a = _sample_session(
+            host='devbox', ws_id='w2', ws_name='idle-a', attached_here=False, detached=True, os_wid=None, win_num=0,
+        )
+        s_det_b = _sample_session(
+            host='devbox', ws_id='w3', ws_name='idle-b', attached_here=True, detached=True, os_wid=1, win_num=1,
+        )
+        s_other_live = _sample_session(host='livebox', ws_id='l1', ws_name='work', attached_here=True, detached=False)
+        groups = [
+            {'host': 'devbox', 'os_icon': '', 'sessions': [s_live, s_unatt_a, s_det_b]},
+            {'host': 'livebox', 'os_icon': '', 'sessions': [s_other_live]},
+        ]
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=[]):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.host_groups = groups
+        try:
+            with mock.patch.object(ctrl, '_read_current_os_wid', return_value=7):
+                kmux_render.render_tui(st, 82, 30)
+                (t_row, btns), = st.ui_row_buttons.items()
+                _act, c0, c1, _payload = btns[0]
+
+                # 1. Clicking host name OUTSIDE button only selects host row without launching attach_all
+                st.tree_idx = 2
+                with mock.patch.object(ctrl, 'start_action') as m_act:
+                    ctrl.handle_event(f'MOUSE_PRESS:0:{st.ui_row_cols[0] + 2}:{t_row}')
+                self.assertEqual(st.tree_idx, 0)
+                m_act.assert_not_called()
+
+                # 2. Clicking INSIDE Attach all button dispatches attach_all_workspaces_in_kitty for ['w2', 'w3']
+                called: list[tuple[str, list[str], str]] = []
+
+                def _run_sync(_busy: str, fn: Any, **_kw: Any) -> None:
+                    fn()
+
+                def _fake_attach_all(host: str, ws_ids: list[str], target_os_wid: str = 'current') -> tuple[bool, str]:
+                    called.append((host, list(ws_ids), target_os_wid))
+                    return (True, 'Attached 2 sessions')
+
+                with mock.patch.object(ctrl, 'start_action', side_effect=_run_sync), \
+                     mock.patch.object(kmux, 'attach_all_workspaces_in_kitty', side_effect=_fake_attach_all):
+                    ctrl.handle_event(f'MOUSE_PRESS:0:{(c0 + c1) // 2}:{t_row}')
+                self.assertEqual(called, [('devbox', ['w2', 'w3'], '7')])
+
+                # 3. Clicking Attach all button while in filter mode exits filter mode and attaches all
+                called.clear()
+                st.mode = 'filter'
+                st.tree_filter = 'dev'
+                kmux_render.render_tui(st, 82, 30)
+                (f_row, f_btns), = st.ui_row_buttons.items()
+                _, fc0, fc1, _ = f_btns[0]
+                with mock.patch.object(ctrl, 'start_action', side_effect=_run_sync), \
+                     mock.patch.object(kmux, 'attach_all_workspaces_in_kitty', side_effect=_fake_attach_all):
+                    ctrl.handle_event(f'MOUSE_PRESS:0:{(fc0 + fc1) // 2}:{f_row}')
+                self.assertEqual(st.mode, 'normal')
+                self.assertEqual(called, [('devbox', ['w2', 'w3'], '7')])
+
+                # 4. Keyboard 'A' works on host_header and child session rows; 'A' on fully-attached host shows info toast
+                st.tree_filter = ''
+                t_items = st.filtered_tree()
+                dev_hdr_idx = next(i for i, it in enumerate(t_items) if it.get('kind') == 'host_header' and it.get('host') == 'devbox')
+                dev_sess_idx = next(i for i, it in enumerate(t_items) if it.get('kind') == 'session' and it.get('host') == 'devbox')
+                live_hdr_idx = next(i for i, it in enumerate(t_items) if it.get('kind') == 'host_header' and it.get('host') == 'livebox')
+
+                for idx in (dev_hdr_idx, dev_sess_idx):
+                    called.clear()
+                    st.tree_idx = idx
+                    with mock.patch.object(ctrl, 'start_action', side_effect=_run_sync), \
+                         mock.patch.object(kmux, 'attach_all_workspaces_in_kitty', side_effect=_fake_attach_all):
+                        ctrl.handle_event('CHAR:A')
+                    self.assertEqual(called, [('devbox', ['w2', 'w3'], '7')])
+
+                called.clear()
+                st.tree_idx = live_hdr_idx
+                with mock.patch.object(ctrl, 'start_action', side_effect=_run_sync), \
+                     mock.patch.object(kmux, 'attach_all_workspaces_in_kitty', side_effect=_fake_attach_all):
+                    ctrl.handle_event('CHAR:A')
+                self.assertEqual(called, [])
+                self.assertIn('already attached', st.toast)
+
+                # 5. Keyboard 'a' attaches all when on a host_header with attachable sessions, but opens prompt_host elsewhere
+                called.clear()
+                st.tree_idx = dev_hdr_idx
+                with mock.patch.object(ctrl, 'start_action', side_effect=_run_sync), \
+                     mock.patch.object(kmux, 'attach_all_workspaces_in_kitty', side_effect=_fake_attach_all):
+                    ctrl.handle_event('CHAR:a')
+                self.assertEqual(called, [('devbox', ['w2', 'w3'], '7')])
+                self.assertEqual(st.mode, 'normal')
+
+                st.tree_idx = live_hdr_idx
+                ctrl.handle_event('CHAR:a')
+                self.assertEqual(st.mode, 'prompt_host')
+
+                st.mode = 'normal'
+                st.tree_idx = dev_sess_idx
+                ctrl.handle_event('CHAR:a')
+                self.assertEqual(st.mode, 'prompt_host')
+        finally:
+            ctrl.wake.close()
+
+    def test_attach_all_workspaces_in_kitty_dispatches_each_deduped_id(self) -> None:
+        sent: list[list[str]] = []
+
+        def _fake_action(args: list[str]) -> tuple[bool, str]:
+            sent.append(list(args))
+            return (True, '')
+
+        with mock.patch.object(kmux, '_check_kitty_rc', return_value=(True, '')), \
+             mock.patch.object(kmux, '_kitty_action', side_effect=_fake_action):
+            ok, msg = kmux.attach_all_workspaces_in_kitty('devbox', ['w2', '', 'w3', 'w2'], target_os_wid='9')
+        self.assertTrue(ok)
+        self.assertEqual(msg, 'Attached 2 sessions')
+        self.assertEqual(sent, [
+            ['attach_workspace', 'devbox', 'w2', '9'],
+            ['attach_workspace', 'devbox', 'w3', '9'],
+        ])
+
+        # Empty input returns clean error without invoking Kitty RC
+        with mock.patch.object(kmux, '_check_kitty_rc') as m_rc:
+            ok_empty, _ = kmux.attach_all_workspaces_in_kitty('devbox', ['', '  '])
+        self.assertFalse(ok_empty)
+        m_rc.assert_not_called()
+
+        # Partial failure reports how many succeeded
+        outcomes = iter([(True, ''), (False, 'boom')])
+        with mock.patch.object(kmux, '_check_kitty_rc', return_value=(True, '')), \
+             mock.patch.object(kmux, '_kitty_action', side_effect=lambda _a: next(outcomes)):
+            ok_part, msg_part = kmux.attach_all_workspaces_in_kitty('devbox', ['w1', 'w2'])
+        self.assertTrue(ok_part)
+        self.assertIn('1/2', msg_part)
+        self.assertIn('boom', msg_part)
+
 
 if __name__ == '__main__':
     unittest.main()

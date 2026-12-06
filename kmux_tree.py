@@ -1585,6 +1585,7 @@ class TuiState:
         self.tree_scroll: int = 0
         self.tree_filter: str = ''
         self.ui_buttons: dict[str, tuple[int, int, int]] = {}
+        self.ui_row_buttons: dict[int, list[tuple[str, int, int, dict[str, Any]]]] = {}
         self.ui_row_map: dict[int, int] = {}
         self.ui_row_cols: tuple[int, int] = (0, 0)
         self.ui_chevron_cols: tuple[int, int] = (0, 0)
@@ -1767,11 +1768,19 @@ class TuiState:
                 not sessions
                 and (not q or host_match or (is_disc and (q in 'disconnected' or q in 'offline')))
             ):
+                attachable_ws_ids: list[str] = []
+                for s in sessions:
+                    wid = str(s.get('ws_id') or '').strip()
+                    if s.get('is_shpool') and wid and (not s.get('attached_here') or bool(s.get('detached'))):
+                        if wid not in attachable_ws_ids:
+                            attachable_ws_ids.append(wid)
                 out.append({
                     'kind': 'host_header',
                     'host': host,
                     'os_icon': grp.get('os_icon') or os_icon_for_host(host),
                     'session_count': len(sessions),
+                    'attachable_ws_ids': attachable_ws_ids,
+                    'attachable_count': len(attachable_ws_ids),
                     'disconnected': is_disc,
                     'connecting': host in self.connecting_hosts,
                     'has_open': any(s.get('attached_here') for s in sessions),
@@ -1814,11 +1823,29 @@ class TuiState:
                 'host': h,
                 'os_icon': os_icon_for_host(h, self.remote_os_cache.get(h, '')),
                 'session_count': 0,
+                'attachable_ws_ids': [],
+                'attachable_count': 0,
                 'disconnected': is_disc,
                 'connecting': is_conn,
                 'has_open': False,
                 'subtitle': entry.subtitle,
             })
+        return out
+
+    def attachable_ws_ids_for_host(self, host: str) -> list[str]:
+        """Return ordered deduplicated `ws_id`s on `host` that are unattached or detached placeholders."""
+        target = (host or '').strip()
+        if not target:
+            return []
+        out: list[str] = []
+        for grp in self.host_groups:
+            if (grp.get('host') or '').strip() != target:
+                continue
+            for s in grp.get('sessions') or ():
+                wid = str(s.get('ws_id') or '').strip()
+                if s.get('is_shpool') and wid and (not s.get('attached_here') or bool(s.get('detached'))):
+                    if wid not in out:
+                        out.append(wid)
         return out
 
     def expandable_session_keys(self) -> set[str]:
