@@ -306,6 +306,11 @@ def claim_workspace(
         pruned = prune_dead_panes(validated, live_set)
     else:
         pruned = validated
+    raw_missing = data.get('missing_cwds')
+    if pruned.get('_resurrecting') and isinstance(raw_missing, list):
+        missing_cwds = [str(c).strip() for c in raw_missing if isinstance(c, str) and str(c).strip()]
+        if missing_cwds:
+            pruned['_missing_cwds'] = missing_cwds
     return (pruned, None)
 
 
@@ -1284,22 +1289,39 @@ def reattach_all_rebooted_for_host(
     """Trigger in-place claim & resurrect for every rebooted/detached workspace on `host`."""
     if boss is None or not host:
         return (0, 'missing host')
-    started = 0
-    last_err = ''
+    from . import plugins as mux_plugins
+
+    targets: list[tuple[int, str]] = []
     for (os_wid, _sname), meta in list(shpool_state_mod.all_workspaces().items()):
         if meta.get('host') != host or not meta.get('detached'):
             continue
         ws_id = str(meta.get('ws_id') or '')
-        if not ws_id:
-            continue
-        ok, err = reattach_workspace_in_place(boss, os_wid, host, ws_id, shpool_state_mod)
-        if ok:
-            started += 1
-        elif err:
-            last_err = err
-    if started == 0:
-        return (0, last_err or 'no detached workspaces for host')
-    return (started, '')
+        if ws_id:
+            targets.append((os_wid, ws_id))
+    if not targets:
+        return (0, 'no detached workspaces for host')
+
+    started_ref = [0]
+    last_err_ref = ['']
+
+    def _launch_all(ok_prep: bool) -> None:
+        if not ok_prep:
+            return
+        for ow, wid in targets:
+            ok_one, err_one = reattach_workspace_in_place(
+                boss, ow, host, wid, shpool_state_mod, _skip_prepare=True,
+            )
+            if ok_one:
+                started_ref[0] += 1
+            elif err_one:
+                last_err_ref[0] = err_one
+
+    deferred = mux_plugins.prepare_host_before_resurrect(boss, host, _launch_all)
+    if deferred:
+        return (len(targets), '')
+    if started_ref[0] == 0:
+        return (0, last_err_ref[0] or 'no detached workspaces for host')
+    return (started_ref[0], '')
 
 
 def reattach_workspace_in_place(
@@ -1308,6 +1330,8 @@ def reattach_workspace_in_place(
     host: str,
     ws_id: str,
     shpool_state_mod: Any,
+    *,
+    _skip_prepare: bool = False,
 ) -> tuple[bool, str]:
     """Async claim + rebuild of a DETACHED workspace in `os_wid` (safe to call from main thread)."""
     from . import mainthread
@@ -1320,37 +1344,66 @@ def reattach_workspace_in_place(
     if not meta or not meta.get('detached'):
         return (False, 'workspace is not detached in this window')
 
-    if not registry.mark_attaching(host, ws_id):
-        return (False, 'reattach already in progress')
-    cid, ohost = get_client_identity()
+    def _begin_claim() -> tuple[bool, str]:
+        cur_meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
+        if not cur_meta or not cur_meta.get('detached'):
+            return (False, 'workspace is not detached in this window')
+        if not registry.mark_attaching(host, ws_id):
+            return (False, 'reattach already in progress')
+        cid, ohost = get_client_identity()
 
-    def _on_done(res: Any, exc: BaseException | None) -> None:
-        registry.clear_attaching(host, ws_id)
-        ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
-        if ws_data is not None:
-            # Re-verify still detached in os_wid before rebuilding
-            cur_meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
-            if not cur_meta or not cur_meta.get('detached'):
+        def _on_done(res: Any, exc: BaseException | None) -> None:
+            registry.clear_attaching(host, ws_id)
+            ws_data, err = res if (exc is None and isinstance(res, tuple)) else (None, str(exc))
+            if ws_data is not None:
+                # Re-verify still detached in os_wid before rebuilding
+                still_meta = shpool_state_mod.get_os_window_workspace(os_wid, sname)
+                if not still_meta or not still_meta.get('detached'):
+                    return
+                ok = rebuild_workspace_in_os_window(
+                    boss,
+                    os_wid,
+                    host,
+                    ws_data,
+                    shpool_state_mod,
+                    client_id=cid,
+                    owner_host=ohost,
+                )
+                if ok:
+                    mux_plugins.mark_tab_bars_dirty(boss)
+                    missing_cwds = ws_data.get('_missing_cwds')
+                    if isinstance(missing_cwds, list) and missing_cwds:
+                        disp_host = mux_config.display_host_alias(host)
+                        sample = str(missing_cwds[0])
+                        mux_plugins.notify(
+                            boss,
+                            f'Resurrect warning ({disp_host})',
+                            f'{len(missing_cwds)} saved dir(s) unavailable (e.g. {sample}) — started in $HOME; check remote auth/mounts',
+                        )
+                else:
+                    mux_plugins.notify(boss, f'Reconnect failed ({host})', 'Failed to rebuild workspace session')
+            elif err:
+                mux_plugins.notify(boss, f'Reconnect failed ({host})', str(err))
+
+        mainthread.run_async(
+            lambda: claim_workspace(host, ws_id, client_id=cid, owner_host=ohost),
+            _on_done,
+            name=f'kitty-mux-ws-reattach-{ws_id}',
+        )
+        return (True, '')
+
+    if not _skip_prepare:
+        res_ref: list[tuple[bool, str]] = [(True, '')]
+
+        def _after_prep(ok_prep: bool) -> None:
+            if not ok_prep:
+                res_ref[0] = (False, 'host preparation cancelled')
                 return
-            ok = rebuild_workspace_in_os_window(
-                boss,
-                os_wid,
-                host,
-                ws_data,
-                shpool_state_mod,
-                client_id=cid,
-                owner_host=ohost,
-            )
-            if ok:
-                mux_plugins.mark_tab_bars_dirty(boss)
-            else:
-                mux_plugins.notify(boss, f'Reconnect failed ({host})', 'Failed to rebuild workspace session')
-        elif err:
-            mux_plugins.notify(boss, f'Reconnect failed ({host})', str(err))
+            res_ref[0] = _begin_claim()
 
-    mainthread.run_async(
-        lambda: claim_workspace(host, ws_id, client_id=cid, owner_host=ohost),
-        _on_done,
-        name=f'kitty-mux-ws-reattach-{ws_id}',
-    )
-    return (True, '')
+        deferred = mux_plugins.prepare_host_before_resurrect(boss, host, _after_prep)
+        if deferred:
+            return (True, '')
+        return res_ref[0]
+
+    return _begin_claim()

@@ -25,7 +25,7 @@ use proto::{
 };
 use pty::{dup_slave_stdio, open_pty, pty_has_readable_data, pty_read, pty_write_all, set_pty_size};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -44,6 +44,9 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 
 const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CONCURRENT_RPCS: usize = 16;
+const EXIT_COALESCE_DELAY: Duration = Duration::from_millis(200);
+const MASS_EXIT_WINDOW: Duration = Duration::from_millis(500);
+const MASS_EXIT_THRESHOLD: usize = 3;
 
 struct CreditState {
     credits: i64,
@@ -201,6 +204,10 @@ pub(crate) struct Relay {
     daemon_pids: Mutex<DaemonPidCache>,
     recycles_total: AtomicU64,
     last_recycle: Mutex<Option<(String, String)>>,
+    shutting_down: AtomicBool,
+    recent_exits: Mutex<VecDeque<Instant>>,
+    nologin_path: Mutex<PathBuf>,
+    exit_coalesce_delay: Duration,
 }
 
 impl Relay {
@@ -248,7 +255,72 @@ impl Relay {
             }),
             recycles_total: AtomicU64::new(0),
             last_recycle: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            recent_exits: Mutex::new(VecDeque::new()),
+            nologin_path: Mutex::new(if cfg!(target_os = "linux") {
+                PathBuf::from("/run/nologin")
+            } else {
+                PathBuf::new()
+            }),
+            exit_coalesce_delay: EXIT_COALESCE_DELAY,
         })
+    }
+
+    fn record_exit_event(&self) -> usize {
+        let now = Instant::now();
+        let mut g = self.recent_exits.lock().unwrap_or_else(|e| e.into_inner());
+        while g
+            .front()
+            .map(|t| now.saturating_duration_since(*t) > MASS_EXIT_WINDOW)
+            .unwrap_or(false)
+        {
+            g.pop_front();
+        }
+        g.push_back(now);
+        g.len()
+    }
+
+    fn count_recent_exits(&self) -> usize {
+        let now = Instant::now();
+        let mut g = self.recent_exits.lock().unwrap_or_else(|e| e.into_inner());
+        while g
+            .front()
+            .map(|t| now.saturating_duration_since(*t) > MASS_EXIT_WINDOW)
+            .unwrap_or(false)
+        {
+            g.pop_front();
+        }
+        g.len()
+    }
+
+    async fn is_host_shutting_down(&self) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return true;
+        }
+        let nologin = self
+            .nologin_path
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !nologin.as_os_str().is_empty() && nologin.exists() {
+            return true;
+        }
+        if cfg!(target_os = "linux") {
+            if Path::new("/run/systemd/shutdown/scheduled").exists() {
+                return true;
+            }
+            let mut cmd = Command::new("systemctl");
+            cmd.arg("is-system-running");
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_millis(200), cmd.output()).await
+            {
+                let state = String::from_utf8_lossy(&out.stdout);
+                if state.trim() == "stopping" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn update_daemon_pids_from_pairs(&self, pairs: &[(u32, String)]) {
@@ -854,9 +926,40 @@ impl Relay {
                     };
                     relay_wait.send_attach_err(ps_wait.id, "zmx_detached", &msg, true);
                 } else {
-                    relay_wait
-                        .pw
-                        .enqueue_control(Frame::exited(ps_wait.id, code, ""));
+                    // Record exit before coalescing wait so sibling streams torn down during
+                    // host shutdown (e.g. systemd stopping user@.service before sshd) observe
+                    // the burst and suppress MSG_EXITED instead of closing Kitty tabs.
+                    let _ = relay_wait.record_exit_event();
+                    if !relay_wait.exit_coalesce_delay.is_zero() {
+                        tokio::time::sleep(relay_wait.exit_coalesce_delay).await;
+                    }
+                    if ps_wait.detached.load(Ordering::SeqCst)
+                        || relay_wait.shutting_down.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let mass_cnt = relay_wait.count_recent_exits();
+                    if relay_wait.is_host_shutting_down().await {
+                        relay_wait.send_attach_err(
+                            ps_wait.id,
+                            "host_shutting_down",
+                            "remote host is shutting down — holding pane open",
+                            true,
+                        );
+                    } else if mass_cnt >= MASS_EXIT_THRESHOLD {
+                        relay_wait.send_attach_err(
+                            ps_wait.id,
+                            "mass_exit",
+                            &format!(
+                                "{mass_cnt} remote sessions exited simultaneously (possible host shutdown) — holding pane open"
+                            ),
+                            true,
+                        );
+                    } else {
+                        relay_wait
+                            .pw
+                            .enqueue_control(Frame::exited(ps_wait.id, code, ""));
+                    }
                 }
             }
         });
@@ -927,6 +1030,8 @@ impl Relay {
             Vec::new()
         };
 
+        let missing_dir = !exists && !req.dir.is_empty() && !Path::new(&req.dir).is_dir();
+
         let (ps, child, in_rx) = match self.spawn_zmx_stream(
             stream_id,
             &zmx_bin,
@@ -969,6 +1074,15 @@ impl Relay {
         if !replay_seq.is_empty() {
             self.pw
                 .enqueue_pty_out(Frame::new(stream_id, MSG_PTY_OUT, replay_seq));
+        }
+
+        if missing_dir {
+            let clean_dir = req.dir.replace(['\r', '\n', '\x1b'], "");
+            let warn = format!(
+                "\r\n\x1b[38;2;249;226;175m\u{26a0} kmux: directory unavailable: {clean_dir} (started in $HOME)\x1b[0m\r\n"
+            );
+            self.pw
+                .enqueue_pty_out(Frame::new(stream_id, MSG_PTY_OUT, warn.into_bytes()));
         }
 
         // Optional async prefill for newly created sessions
@@ -1275,6 +1389,7 @@ impl Relay {
     }
 
     fn detach_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let all: Vec<Arc<PaneStream>> = {
             let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
             g.drain().map(|(_, v)| v).collect()
@@ -2077,6 +2192,142 @@ mod tests {
         let err: AttachErr = serde_json::from_slice(&f.payload).unwrap();
         assert_eq!(err.code, "session_gone");
         assert!(!err.retryable);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn shutdown_nologin_suppresses_msg_exited() {
+        let td = env::temp_dir().join(format!("kmux-shutdown-nologin-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let nologin = td.join("nologin");
+        fs::write(&nologin, "System is going down\n").unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  exit 0\nfi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        *relay.nologin_path.lock().unwrap() = nologin;
+        let req = AttachReq {
+            session: "kmux_sd_p1".to_string(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(31, req).await;
+
+        let mut saw_shutdown = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(500), relay.pw.next()).await {
+                assert_ne!(f.msg_type, proto::MSG_EXITED, "must not emit MSG_EXITED during host shutdown");
+                if f.msg_type == MSG_ATTACH_ERR {
+                    let err: AttachErr = serde_json::from_slice(&f.payload).unwrap();
+                    assert_eq!(err.code, "host_shutting_down");
+                    assert!(err.retryable);
+                    saw_shutdown = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_shutdown, "expected retryable host_shutting_down ATTACH_ERR");
+        relay.detach_all();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn mass_exit_burst_suppresses_msg_exited() {
+        let td = env::temp_dir().join(format!("kmux-mass-exit-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  exit 0\nfi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        *relay.nologin_path.lock().unwrap() = PathBuf::new();
+
+        for sid in 41u32..=43u32 {
+            let req = AttachReq {
+                session: format!("kmux_burst_p{sid}"),
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            Arc::clone(&relay).handle_attach(sid, req).await;
+        }
+
+        let mut err_sids: HashSet<u32> = HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && err_sids.len() < 3 {
+            if let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(500), relay.pw.next()).await {
+                assert_ne!(f.msg_type, proto::MSG_EXITED, "burst exit must suppress MSG_EXITED");
+                if f.msg_type == MSG_ATTACH_ERR {
+                    let err: AttachErr = serde_json::from_slice(&f.payload).unwrap();
+                    assert_eq!(err.code, "mass_exit");
+                    assert!(err.retryable);
+                    err_sids.insert(f.stream_id);
+                }
+            }
+        }
+        assert_eq!(err_sids.len(), 3, "all 3 simultaneous exits should get retryable mass_exit");
+        relay.detach_all();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn missing_dir_emits_pty_warning_on_new_session() {
+        let td = env::temp_dir().join(format!("kmux-missing-dir-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let fake_zmx = td.join("zmx");
+        fs::write(
+            &fake_zmx,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  exit 0\nfi\nsleep 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zmx, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay = Relay::new_with_home(td.clone());
+        *relay.zmx_bin.lock().unwrap() = fake_zmx.to_string_lossy().into_owned();
+        let missing = td.join("does-not-exist-mount/project");
+        let req = AttachReq {
+            session: "kmux_md_p1".to_string(),
+            dir: missing.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        Arc::clone(&relay).handle_attach(51, req).await;
+
+        let mut saw_ok = false;
+        let mut saw_warn = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_warn {
+            if let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(500), relay.pw.next()).await {
+                if f.msg_type == MSG_ATTACH_OK {
+                    saw_ok = true;
+                } else if f.msg_type == MSG_PTY_OUT {
+                    let s = String::from_utf8_lossy(&f.payload);
+                    if s.contains("directory unavailable:") && s.contains("does-not-exist-mount/project") {
+                        saw_warn = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_ok);
+        assert!(saw_warn, "expected PTY warning for unavailable directory");
+        relay.detach_all();
         let _ = fs::remove_dir_all(&td);
     }
 }

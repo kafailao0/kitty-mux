@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from typing import Any
@@ -24,7 +26,9 @@ from kitty_mux import mux_proto
 from kitty_mux import plugins as mux_plugins
 from kitty_mux import reattach
 from kitty_mux import registry
+from kitty_mux import remote_helper
 from kitty_mux import state as shpool_state
+from kitty_mux import telemetry
 from kitty_mux import ws_sync
 
 
@@ -411,6 +415,208 @@ class TestManifestNotifyVarsAndRebootTransition(unittest.TestCase):
             self.assertTrue(res_ok['ok'])
             self.assertEqual(res_ok['started'], 3)
             m_all.assert_called_once()
+
+    def test_remote_helper_boot_id_blocks_post_reboot_save_delete_and_transfer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            existing_dir = os.path.join(td, 'mounted-repo')
+            missing_dir = os.path.join(td, 'unmounted-repo')
+            os.makedirs(existing_dir)
+            ws_dir = os.path.join(td, 'workspaces')
+            os.makedirs(ws_dir)
+
+            initial = {
+                'version': 1,
+                'id': 'w1',
+                'name': 'dev',
+                'owner_client_id': 'mac-1',
+                'owner_host': 'mac',
+                'generation': 1,
+                'rev': 1,
+                'next_pane_seq': 3,
+                'active_tab_idx': 0,
+                'tabs': [{
+                    'title': 'main',
+                    'layout_name': 'splits:split_axis=vertical',
+                    'active_pane_id': 1,
+                    'panes': [
+                        {'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': existing_dir, 'cmd': 'nvim'},
+                        {'id': 2, 'shpool_session': 'kmux_w1_p2', 'cwd': missing_dir, 'cmd': 'htop'},
+                    ],
+                }],
+            }
+
+            with mock.patch.dict(os.environ, {'KITTY_MUX_WORKSPACES_DIR': ws_dir}), \
+                 mock.patch.object(remote_helper, '_is_host_shutting_down', return_value=False):
+                # Boot 1: create & normal save stamp and accept boot-1
+                with mock.patch.object(remote_helper, '_detect_boot_id', return_value='boot-1'):
+                    r_create = remote_helper.dispatch(['rh', 'create'], stdin_text=json.dumps(initial))
+                    self.assertTrue(r_create['ok'])
+                    self.assertEqual(r_create['workspace']['boot_id'], 'boot-1')
+
+                    r_save1 = remote_helper.dispatch(['rh', 'save', 'mac-1'], stdin_text=json.dumps(initial))
+                    self.assertTrue(r_save1['ok'])
+                    self.assertEqual(r_save1['rev'], 2)
+
+                # Host shutting down: save and delete_if_owner fail closed
+                with mock.patch.object(remote_helper, '_detect_boot_id', return_value='boot-1'), \
+                     mock.patch.object(remote_helper, '_is_host_shutting_down', return_value=True):
+                    r_sd_save = remote_helper.dispatch(['rh', 'save', 'mac-1'], stdin_text=json.dumps(initial))
+                    self.assertFalse(r_sd_save['ok'])
+                    self.assertEqual(r_sd_save['error'], 'host_shutting_down')
+                    r_sd_del = remote_helper.dispatch(['rh', 'delete_if_owner', 'w1', 'mac-1'])
+                    self.assertFalse(r_sd_del['ok'])
+                    self.assertEqual(r_sd_del['error'], 'host_shutting_down')
+
+                # Boot 2 (after reboot!): stale save, delete_if_owner, and transfer_panes MUST fail closed!
+                truncated = dict(initial, rev=2, tabs=[{
+                    'title': 'main',
+                    'layout_name': 'splits:split_axis=vertical',
+                    'active_pane_id': 1,
+                    'panes': [{'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': existing_dir}],
+                }])
+                with mock.patch.object(remote_helper, '_detect_boot_id', return_value='boot-2'), \
+                     mock.patch.object(remote_helper, 'zmx_list_tristate', return_value=(True, {})):
+                    r_stale_save = remote_helper.dispatch(['rh', 'save', 'mac-1'], stdin_text=json.dumps(truncated))
+                    self.assertFalse(r_stale_save['ok'])
+                    self.assertEqual(r_stale_save['error'], 'host_rebooted')
+
+                    r_stale_del = remote_helper.dispatch(['rh', 'delete_if_owner', 'w1', 'mac-1'])
+                    self.assertFalse(r_stale_del['ok'])
+                    self.assertEqual(r_stale_del['error'], 'host_rebooted')
+
+                    r_stale_xfer = remote_helper.dispatch(
+                        ['rh', 'transfer_panes'],
+                        stdin_text=json.dumps({'src_ws_id': 'w1', 'dst_ws_id': '', 'client_id': 'mac-1', 'sessions': ['kmux_w1_p1']}),
+                    )
+                    self.assertFalse(r_stale_xfer['ok'])
+                    self.assertEqual(r_stale_xfer['error'], 'host_rebooted')
+
+                    # Saved manifest on disk MUST still have both panes and both cmd fields untouched!
+                    with open(os.path.join(ws_dir, 'w1.json'), encoding='utf-8') as f_disk:
+                        on_disk = json.load(f_disk)
+                    self.assertEqual(len(on_disk['tabs'][0]['panes']), 2)
+                    self.assertEqual(on_disk['tabs'][0]['panes'][0]['cmd'], 'nvim')
+                    self.assertEqual(on_disk['tabs'][0]['panes'][1]['cmd'], 'htop')
+
+                    # Explicit claim after reboot updates boot_id -> boot-2 and reports missing_cwds
+                    r_claim = remote_helper.dispatch(['rh', 'claim', 'w1', 'mac-1', 'mac'])
+                    self.assertTrue(r_claim['ok'])
+                    self.assertEqual(r_claim['workspace']['boot_id'], 'boot-2')
+                    self.assertEqual(r_claim['missing_cwds'], [missing_dir])
+
+                    # Subsequent save on boot-2 now succeeds normally
+                    post_claim = dict(r_claim['workspace'])
+                    r_save2 = remote_helper.dispatch(['rh', 'save', 'mac-1'], stdin_text=json.dumps(post_claim))
+                    self.assertTrue(r_save2['ok'])
+
+    def test_ws_sync_host_rebooted_error_cancels_save_and_pauses_workspaces(self) -> None:
+        ws_sync._STORE.slots.clear()
+        ws_sync.schedule_save(None, None, host='devbox', ws_id='w1')
+        self.assertIn(('devbox', 'w1'), ws_sync._STORE.slots)
+        fake_boss = types.SimpleNamespace()
+        with mock.patch.object(registry, 'find_workspace', return_value=(1, 'devbox:w1')), \
+             mock.patch.object(registry, 'is_quitting', return_value=False), \
+             mock.patch.object(mux, 'transition_host_workspaces_to_rebooted', return_value=2) as m_tr, \
+             mock.patch.object(mux_plugins, 'mark_tab_bars_dirty') as m_dirty, \
+             mock.patch.object(mux_plugins, 'notify') as m_notify:
+            ok = ws_sync._apply_save_result_on_main(
+                fake_boss, 'devbox', 'w1', 'sig1', False, {'error': 'host_rebooted'}, 'host_rebooted'
+            )
+        self.assertFalse(ok)
+        self.assertNotIn(('devbox', 'w1'), ws_sync._STORE.slots)
+        m_tr.assert_called_once_with(fake_boss, 'devbox', shpool_state)
+        m_dirty.assert_called_once()
+        m_notify.assert_called_once()
+
+    def test_claim_workspace_preserves_missing_cwds_and_reattach_card_shows_tip(self) -> None:
+        ws_payload = {
+            'version': 1,
+            'id': 'w1',
+            'name': 'dev',
+            'owner_client_id': 'mac-1',
+            'owner_host': 'mac',
+            'generation': 2,
+            'rev': 5,
+            'next_pane_seq': 2,
+            'active_tab_idx': 0,
+            'tabs': [{
+                'title': '',
+                'layout_name': 'splits:split_axis=vertical',
+                'active_pane_id': 1,
+                'panes': [{'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': '/mnt/unmounted/repo', 'cmd': 'nvim'}],
+            }],
+        }
+        with mock.patch.object(
+            mux,
+            '_run_remote_mux',
+            return_value=(True, {'workspace': ws_payload, 'live_sessions': [], 'zmx_ok': True, 'missing_cwds': ['/mnt/unmounted/repo']}, None),
+        ):
+            claimed, err = mux.claim_workspace('devbox', 'w1', client_id='mac-1', owner_host='mac')
+        self.assertIsNone(err)
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertTrue(claimed.get('_resurrecting'))
+        self.assertEqual(claimed.get('_missing_cwds'), ['/mnt/unmounted/repo'])
+
+        card = reattach._render('devbox', 'dev', '', 80, 24, reason='rebooted')
+        self.assertIn('auth / mounts', card)
+
+    def test_telemetry_detects_child_under_resurrect_sh_wrapper(self) -> None:
+        # Resurrected pane: `/bin/sh -c 'eval "$1"; ...'` runs child in same pgrp (tpgid == spgrp == spid)
+        procs = {
+            100: (99, 100, 100, '/bin/sh -c eval "$1"; exec "$SHELL" -l _'),
+            101: (100, 100, 100, 'nvim --clean file.txt'),
+            200: (199, 200, 200, '-zsh'),
+        }
+        cmds, argvs = telemetry._resolve_fg_cmds_from_procs(
+            [(100, 'kmux_w1_p1'), (200, 'kmux_w1_p2')],
+            procs,
+        )
+        self.assertEqual(cmds['kmux_w1_p1'], ('nvim', 'nvim --clean file.txt'))
+        self.assertEqual(argvs['kmux_w1_p1'], ('nvim', ['nvim', '--clean', 'file.txt']))
+        # Truly idle shell with no child in foreground pgrp remains idle ('', '')
+        self.assertEqual(cmds['kmux_w1_p2'], ('', ''))
+
+    def test_prepare_host_before_resurrect_plugin_hook(self) -> None:
+        boss = types.SimpleNamespace()
+        # 1. No plugin handles hook -> runs on_ready(True) immediately
+        seen: list[bool] = []
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[]):
+            deferred = mux_plugins.prepare_host_before_resurrect(boss, 'devbox', seen.append)
+        self.assertFalse(deferred)
+        self.assertEqual(seen, [True])
+
+        # 2. External plugin handles on_before_resurrect -> defers reattach_all_rebooted_for_host until ready
+        saved_cb: list[Any] = []
+
+        class _FakePlugin:
+            __name__ = 'fake_prep'
+
+            @staticmethod
+            def on_before_resurrect(_b: Any, h: str, cb: Any) -> bool:
+                if h == 'devbox':
+                    saved_cb.append(cb)
+                    return True
+                return False
+
+        registry.register_os_window_workspace(
+            1, host='devbox', ws_id='w1', ws_name='dev',
+            client_id='c1', owner_host='mac', generation=1, detached=True, rebooted=True,
+        )
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[_FakePlugin]), \
+             mock.patch.object(mux, 'reattach_workspace_in_place', return_value=(True, '')) as m_reat:
+            started, err = mux.reattach_all_rebooted_for_host(boss, 'devbox', shpool_state)
+            self.assertEqual((started, err), (1, ''))
+            self.assertEqual(len(saved_cb), 1)
+            m_reat.assert_not_called()
+
+            # Aborting preparation does NOT call reattach_workspace_in_place
+            saved_cb[0](False)
+            m_reat.assert_not_called()
+
+            # Completing preparation triggers reattach_workspace_in_place with _skip_prepare=True
+            saved_cb[0](True)
+            m_reat.assert_called_once_with(boss, 1, 'devbox', 'w1', shpool_state, _skip_prepare=True)
 
 
 if __name__ == '__main__':

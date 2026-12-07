@@ -257,6 +257,26 @@ def _apply_save_result_on_main(
             )
         return False
 
+    if err == 'host_rebooted':
+        with _LOCK:
+            _STORE.slots.pop(key, None)
+        if boss is not None and not registry.is_quitting():
+            from . import config as mux_config
+            from . import mux as shpool_mux
+            from . import state as shpool_state
+            count = shpool_mux.transition_host_workspaces_to_rebooted(boss, host, shpool_state)
+            if count > 0:
+                with suppress(Exception):
+                    plugins.mark_tab_bars_dirty(boss)
+                with suppress(Exception):
+                    disp_host = mux_config.display_host_alias(host)
+                    plugins.notify(
+                        boss,
+                        f'Host rebooted ({disp_host})',
+                        f'Paused {count} workspace(s) to protect saved state — press Enter (or a for all) when ready to resurrect',
+                    )
+        return False
+
     if err == 'stale_rev':
         if os_wid is not None and sname and isinstance(data.get('rev'), int):
             registry.update_workspace_rev(os_wid, data['rev'], session_name=sname)

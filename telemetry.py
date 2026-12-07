@@ -547,9 +547,10 @@ def _resolve_fg_cmds_from_procs(
                     session_cmd_argvs[sess] = (s_comm, s_argv)
                 if out_chains is not None:
                     out_chains[sess] = [(s_comm, s_joined)]
-            else:
+                continue
+            if tpgid <= 0:
                 session_cmds[sess] = ('', '')
-            continue
+                continue
         cands = [pid for pid, (_pp, pg, _tg, _a) in procs.items() if pg == tpgid and pid != spid]
         if not cands:
             session_cmds[sess] = ('', '')
@@ -638,9 +639,10 @@ def _collect_local_zmx_cmds_linux(
                     session_cmd_argvs[sess] = (s_comm, s_argv)
                 if out_chains is not None:
                     out_chains[sess] = [(s_comm, s_joined)]
-            else:
+                continue
+            if tpgid <= 0:
                 session_cmds[sess] = ('', '')
-            continue
+                continue
         cands = [pid for pid, (_pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]
         if not cands:
             session_cmds[sess] = ('', '')
@@ -954,9 +956,10 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "        s_base = os.path.basename((s_argv[0] if s_argv else s_comm).lstrip('-')).lower()\n"
         "        if (s_comm or s_argv) and s_base not in SHELLS:\n"
         "            print('SESS_CMD_JSON ' + sess + ' ' + json.dumps({'comm': s_comm, 'argv': s_argv}, separators=(',', ':')))\n"
-        "        else:\n"
+        "            continue\n"
+        "        if tpgid <= 0:\n"
         "            print('SESS_IDLE ' + sess)\n"
-        "        continue\n"
+        "            continue\n"
         "    cands = [pid for pid, (pp, pg, _tg) in procs.items() if pg == tpgid and pid != spid]\n"
         "    if not cands:\n"
         "        print('SESS_IDLE ' + sess)\n"

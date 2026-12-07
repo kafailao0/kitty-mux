@@ -112,8 +112,13 @@ def _render(
         top_border,
         blank,
         pad_row(f'{badge_pill}  {FG_TEXT}{BOLD}{msg}{RST}', badge_w + 2 + len(msg)),
-        blank,
     ]
+    if is_rebooted:
+        tip = 'Ensure remote auth / mounts are ready before resurrecting'
+        if len(tip) > inner_w:
+            tip = tip[: inner_w - 1] + '…'
+        rows.append(pad_row(f'{FG_SUBTEXT0}{tip}{RST}', len(tip)))
+    rows.append(blank)
     if status:
         st_txt = status[:inner_w]
         rows.append(pad_row(f'{FG_GREEN}{st_txt}{RST}', len(st_txt)))

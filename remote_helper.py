@@ -269,6 +269,53 @@ def _owner_mismatch(cur_owner, expected_client):
     return bool(cur_owner and (not expected_client or cur_owner != expected_client))
 
 
+def _detect_boot_id() -> str:
+    """Return Linux kernel boot_id UUID (empty string on non-Linux / unavailable)."""
+    try:
+        with open('/proc/sys/kernel/random/boot_id', encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _is_host_shutting_down() -> bool:
+    """Detect active Linux shutdown/reboot (`systemd-user-sessions` creates `/run/nologin`)."""
+    return bool(sys.platform.startswith('linux') and os.path.exists('/run/nologin'))
+
+
+def _boot_mismatch(doc, cur_boot: str) -> str:
+    """Return stored `boot_id` when the host rebooted since `doc` was last claimed/saved."""
+    if not cur_boot or not isinstance(doc, dict):
+        return ''
+    stored = _coerce_str(doc.get('boot_id')).strip()
+    if stored and stored != cur_boot:
+        return stored
+    return ''
+
+
+def _find_missing_cwds(doc) -> list[str]:
+    """Return ordered unique absolute pane `cwd` directories from `doc` that do not exist."""
+    if not isinstance(doc, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in (doc.get('tabs') if isinstance(doc.get('tabs'), list) else []):
+        if not isinstance(t, dict):
+            continue
+        for pn in (t.get('panes') if isinstance(t.get('panes'), list) else []):
+            if not isinstance(pn, dict):
+                continue
+            cwd = _coerce_str(pn.get('cwd')).strip()
+            if cwd and os.path.isabs(cwd) and cwd not in seen:
+                seen.add(cwd)
+                try:
+                    if not os.path.isdir(cwd):
+                        out.append(cwd)
+                except OSError:
+                    out.append(cwd)
+    return out
+
+
 def _zmx_kill(sessions):
     """Run ``zmx kill --force`` safely outside any lock (catches missing zmx / timeout, E-3c)."""
     if not sessions:
@@ -488,16 +535,20 @@ def dispatch(argv, stdin_text=''):
 
     if op == 'create':
         payload = json.loads(stdin_text)
+        cur_boot = _detect_boot_id()
         with _workspaces_lock(ws_dir, exclusive=True):
             p = ws_path(ws_dir, payload['id'])
             payload['generation'] = _coerce_int(payload.get('generation'), 1, minimum=1, maximum=_MAX_GEN)
             payload['rev'] = max(1, _coerce_int(payload.get('rev'), 1, minimum=1, maximum=_MAX_REV))
+            if cur_boot:
+                payload['boot_id'] = cur_boot
             payload['updated_at'] = time.time()
             atomic_write(ws_dir, p, payload)
         return {'ok': True, 'workspace': payload}
 
     if op == 'claim':
         ws_id, client_id, owner_host = argv[2], argv[3], argv[4]
+        cur_boot = _detect_boot_id()
         with _workspaces_lock(ws_dir, exclusive=True):
             p = ws_path(ws_dir, ws_id)
             if not os.path.exists(p):
@@ -511,14 +562,26 @@ def dispatch(argv, stdin_text=''):
             d['owner_host'] = owner_host
             d['generation'] = min(_MAX_GEN, _coerce_int(d.get('generation'), 0, minimum=0, maximum=_MAX_GEN) + 1)
             d['rev'] = min(_MAX_REV, _coerce_int(d.get('rev'), 0, minimum=0, maximum=_MAX_REV) + 1)
+            if cur_boot:
+                d['boot_id'] = cur_boot
             d['updated_at'] = time.time()
             atomic_write(ws_dir, p, d)
         zmx_ok, live_map = zmx_list_tristate()
-        return {'ok': True, 'workspace': d, 'live_sessions': sorted(live_map.keys()), 'zmx_ok': zmx_ok}
+        missing_cwds = _find_missing_cwds(d)
+        return {
+            'ok': True,
+            'workspace': d,
+            'live_sessions': sorted(live_map.keys()),
+            'zmx_ok': zmx_ok,
+            'missing_cwds': missing_cwds,
+        }
 
     if op == 'save':
         expected_client = argv[2]
         payload = json.loads(stdin_text)
+        if _is_host_shutting_down():
+            return {'ok': False, 'error': 'host_shutting_down'}
+        cur_boot = _detect_boot_id()
         with _workspaces_lock(ws_dir, exclusive=True):
             p = ws_path(ws_dir, payload['id'])
             cur_rev = 0
@@ -537,6 +600,15 @@ def dispatch(argv, stdin_text=''):
                         'generation': cur_gen,
                         'rev': cur_rev,
                     }
+                stale_boot = _boot_mismatch(cur, cur_boot)
+                if stale_boot:
+                    return {
+                        'ok': False,
+                        'error': 'host_rebooted',
+                        'stored_boot_id': stale_boot,
+                        'boot_id': cur_boot,
+                        'rev': cur_rev,
+                    }
                 inc_rev = _coerce_int(payload.get('rev'), -1, minimum=0, maximum=_MAX_REV) if 'rev' in payload else -1
                 if inc_rev >= 0 and inc_rev < cur_rev:
                     return {
@@ -553,6 +625,8 @@ def dispatch(argv, stdin_text=''):
                 payload['generation'] = _coerce_int(payload.get('generation'), 1, minimum=1, maximum=_MAX_GEN)
                 payload['rev'] = min(_MAX_REV, _coerce_int(payload.get('rev'), 0, minimum=0, maximum=_MAX_REV) + 1)
             payload.pop('_force_name', None)
+            if cur_boot:
+                payload['boot_id'] = cur_boot
             payload['updated_at'] = time.time()
             atomic_write(ws_dir, p, payload)
         return {'ok': True, 'name': _coerce_str(payload.get('name')), 'rev': payload['rev']}
@@ -569,6 +643,7 @@ def dispatch(argv, stdin_text=''):
             return {'ok': False, 'error': 'missing src_ws_id or sessions'}
         if dst_ws_id and src_ws_id == dst_ws_id:
             return {'ok': False, 'error': 'cannot transfer panes to the same workspace'}
+        cur_boot = _detect_boot_id()
         with _workspaces_lock(ws_dir, exclusive=True):
             src_p = ws_path(ws_dir, src_ws_id)
             src_deleted = False
@@ -585,6 +660,15 @@ def dispatch(argv, stdin_text=''):
                         'ws_id': src_ws_id,
                         'owner_client_id': src_owner,
                         'owner_host': _coerce_str(src_d.get('owner_host')),
+                    }
+                stale_src_boot = _boot_mismatch(src_d, cur_boot)
+                if stale_src_boot:
+                    return {
+                        'ok': False,
+                        'error': 'host_rebooted',
+                        'ws_id': src_ws_id,
+                        'stored_boot_id': stale_src_boot,
+                        'boot_id': cur_boot,
                     }
             else:
                 src_d = None
@@ -607,6 +691,15 @@ def dispatch(argv, stdin_text=''):
                             'owner_client_id': dst_owner,
                             'owner_host': _coerce_str(cur_dst.get('owner_host')),
                         }
+                    stale_dst_boot = _boot_mismatch(cur_dst, cur_boot)
+                    if stale_dst_boot:
+                        return {
+                            'ok': False,
+                            'error': 'host_rebooted',
+                            'ws_id': dst_ws_id,
+                            'stored_boot_id': stale_dst_boot,
+                            'boot_id': cur_boot,
+                        }
                     if dst_payload is not None and dst_payload.get('id') == dst_ws_id:
                         cur_dst_rev = _coerce_int(cur_dst.get('rev'), 0, minimum=0, maximum=_MAX_REV)
                         inc_dst_rev = _coerce_int(dst_payload.get('rev'), -1, minimum=0, maximum=_MAX_REV) if 'rev' in dst_payload else -1
@@ -623,6 +716,8 @@ def dispatch(argv, stdin_text=''):
                     dst_payload['generation'] = max(cur_dst_gen, _coerce_int(dst_payload.get('generation'), 1, minimum=1, maximum=_MAX_GEN))
                     dst_rev = min(_MAX_REV, max(cur_dst_rev, _coerce_int(dst_payload.get('rev'), 0, minimum=0, maximum=_MAX_REV)) + 1)
                     dst_payload['rev'] = dst_rev
+                    if cur_boot:
+                        dst_payload['boot_id'] = cur_boot
                     dst_payload['updated_at'] = time.time()
                     atomic_write(ws_dir, dst_p, dst_payload)
 
@@ -638,6 +733,8 @@ def dispatch(argv, stdin_text=''):
                     else:
                         src_rev = min(_MAX_REV, _coerce_int(src_d.get('rev'), 0, minimum=0, maximum=_MAX_REV) + 1)
                         src_d['rev'] = src_rev
+                        if cur_boot:
+                            src_d['boot_id'] = cur_boot
                         src_d['updated_at'] = time.time()
                         atomic_write(ws_dir, src_p, src_d)
                 except OSError as exc:
@@ -776,8 +873,11 @@ def dispatch(argv, stdin_text=''):
 
     if op == 'delete_if_owner':
         ws_id, expected_client = argv[2], argv[3]
+        if _is_host_shutting_down():
+            return {'ok': False, 'deleted': False, 'error': 'host_shutting_down'}
+        cur_boot = _detect_boot_id()
         # E-3b: Read manifest & verify owner under lock, run zmx_list_tristate() OUTSIDE lock,
-        # then re-acquire LOCK_EX and re-verify owner + rev before unlinking!
+        # then re-acquire LOCK_EX and re-verify owner + rev + boot_id before unlinking!
         with _workspaces_lock(ws_dir, exclusive=False):
             p = ws_path(ws_dir, ws_id)
             if not os.path.exists(p):
@@ -791,6 +891,15 @@ def dispatch(argv, stdin_text=''):
                     'error': 'taken_over',
                     'owner_client_id': cur_owner,
                     'owner_host': _coerce_str(cur.get('owner_host')),
+                }
+            stale_boot = _boot_mismatch(cur, cur_boot)
+            if stale_boot:
+                return {
+                    'ok': False,
+                    'deleted': False,
+                    'error': 'host_rebooted',
+                    'stored_boot_id': stale_boot,
+                    'boot_id': cur_boot,
                 }
             pre_rev = _coerce_int(cur.get('rev'), 0, minimum=0, maximum=_MAX_REV)
 
@@ -812,6 +921,15 @@ def dispatch(argv, stdin_text=''):
                     'error': 'taken_over',
                     'owner_client_id': cur_owner2,
                     'owner_host': _coerce_str(cur2.get('owner_host')),
+                }
+            stale_boot2 = _boot_mismatch(cur2, cur_boot)
+            if stale_boot2:
+                return {
+                    'ok': False,
+                    'deleted': False,
+                    'error': 'host_rebooted',
+                    'stored_boot_id': stale_boot2,
+                    'boot_id': cur_boot,
                 }
             if _coerce_int(cur2.get('rev'), 0, minimum=0, maximum=_MAX_REV) != pre_rev:
                 return {'ok': True, 'deleted': False, 'reason': 'concurrent_update'}

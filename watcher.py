@@ -638,6 +638,10 @@ def _periodic_tick(boss: Boss) -> None:
         if ver is not None and ver != _LAST_SEEN_TELEMETRY_VERSION:
             _LAST_SEEN_TELEMETRY_VERSION = ver
             dirty = True
+            if mux_config.feature_enabled('workspaces', True):
+                for (ow_id, sn), meta in list(shpool_state.all_workspaces().items()):
+                    if not meta.get('detached') and not meta.get('detaching'):
+                        ws_sync.schedule_save(boss, ow_id, session_name=sn)
 
     if mux_config.feature_enabled('workspaces', True):
         _tick_step('ws_save_tick', lambda: ws_sync.process_save_tick(boss))

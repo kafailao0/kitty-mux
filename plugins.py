@@ -235,6 +235,39 @@ def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
     mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reconnect-{h}')
 
 
+def prepare_host_before_resurrect(
+    boss: Any,
+    host: str,
+    on_ready: Any,
+) -> bool:
+    """Give external plugins a chance to prepare `host` before resurrecting or attaching workspaces.
+
+    Plugins may define ``on_before_resurrect(boss, host, on_ready) -> bool``.
+    Returning True means the plugin takes ownership of invoking ``on_ready(ok: bool)``
+    on Kitty's main thread once preparation (e.g. credential refresh or remote mount
+    readiness) finishes. If no plugin handles it, calls ``on_ready(True)`` immediately
+    and returns False.
+    """
+    h = (host or '').strip()
+    if boss is None or not h:
+        on_ready(True)
+        return False
+    from . import ssh_util
+    if ssh_util.is_local_host(h) or not ssh_util.is_valid_host(h):
+        on_ready(True)
+        return False
+    for mod in get_plugins():
+        fn = getattr(mod, 'on_before_resurrect', None)
+        if callable(fn):
+            try:
+                if fn(boss, h, on_ready):
+                    return True
+            except Exception as err:
+                _log_error(f'kitty_mux: plugin {mod.__name__}.on_before_resurrect failed: {err}')
+    on_ready(True)
+    return False
+
+
 def collect_pills(hook_name: str, ctx: dict[str, Any]) -> list[tuple[int, list[tuple[str, int, bool]], int]]:
     """Collect normalized `(order, segments, bg_rgb)` pills from all plugins.
 

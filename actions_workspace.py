@@ -10,6 +10,7 @@ from . import actions_common as common
 from . import config as mux_config
 from . import mainthread
 from . import mux as shpool_mux
+from . import plugins as mux_plugins
 from . import registry
 from . import state as shpool_state
 from . import telemetry
@@ -26,72 +27,107 @@ def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, w
         existing_wid, existing_sname = found
         existing_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
         if existing_meta and existing_meta.get('detached'):
-            if not registry.mark_attaching(ws_host, ws_id):
-                return
-            cid, ohost = shpool_mux.get_client_identity()
-
-            def _on_reattach(res: Any, err: BaseException | None) -> None:
-                registry.clear_attaching(ws_host, ws_id)
-                cur_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
-                if not cur_meta or not cur_meta.get('detached') or existing_wid not in boss.os_window_map:
+            def _do_reattach(ok_prep: bool) -> None:
+                if not ok_prep:
                     return
-                ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
-                if ws_d is not None:
-                    ok = shpool_mux.rebuild_workspace_in_os_window(
-                        boss, existing_wid, ws_host, ws_d, shpool_state,
-                        client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
-                    )
-                    if not ok:
-                        common.notify(boss, target_window_id, f'Attach failed ({ws_host})', 'Invalid workspace manifest or session build failed')
-                elif claim_err:
-                    common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
+                still_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
+                if not still_meta or not still_meta.get('detached') or existing_wid not in boss.os_window_map:
+                    return
+                if not registry.mark_attaching(ws_host, ws_id):
+                    return
+                cid, ohost = shpool_mux.get_client_identity()
 
-            mainthread.run_async(
-                lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
-                _on_reattach,
-                name=f'kitty-mux-attach-{ws_id}',
-            )
+                def _on_reattach(res: Any, err: BaseException | None) -> None:
+                    registry.clear_attaching(ws_host, ws_id)
+                    cur_meta = shpool_state.get_os_window_workspace(existing_wid, existing_sname)
+                    if not cur_meta or not cur_meta.get('detached') or existing_wid not in boss.os_window_map:
+                        return
+                    ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+                    if ws_d is not None:
+                        ok = shpool_mux.rebuild_workspace_in_os_window(
+                            boss, existing_wid, ws_host, ws_d, shpool_state,
+                            client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                        )
+                        if not ok:
+                            common.notify(boss, target_window_id, f'Attach failed ({ws_host})', 'Invalid workspace manifest or session build failed')
+                        elif isinstance(ws_d.get('_missing_cwds'), list) and ws_d['_missing_cwds']:
+                            missing = ws_d['_missing_cwds']
+                            disp = mux_config.display_host_alias(ws_host)
+                            common.notify(
+                                boss,
+                                target_window_id,
+                                f'Resurrect warning ({disp})',
+                                f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check remote auth/mounts',
+                            )
+                    elif claim_err:
+                        common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
+
+                mainthread.run_async(
+                    lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+                    _on_reattach,
+                    name=f'kitty-mux-attach-{ws_id}',
+                )
+
+            mux_plugins.prepare_host_before_resurrect(boss, ws_host, _do_reattach)
         else:
             shpool_mux.switch_to_workspace_session(boss, existing_wid, existing_sname, focus_tab_idx=focus_idx_at)
         return
 
-    if not registry.mark_attaching(ws_host, ws_id):
-        return
-    cid, ohost = shpool_mux.get_client_identity()
+    def _do_attach(ok_prep: bool) -> None:
+        if not ok_prep:
+            return
+        already_now = shpool_state.find_workspace(ws_host, ws_id)
+        if already_now is not None and already_now[0] in boss.os_window_map:
+            shpool_mux.switch_to_workspace_session(boss, already_now[0], already_now[1], focus_tab_idx=focus_idx_at)
+            return
+        if not registry.mark_attaching(ws_host, ws_id):
+            return
+        cid, ohost = shpool_mux.get_client_identity()
 
-    def _on_attach(res: Any, err: BaseException | None) -> None:
-        registry.clear_attaching(ws_host, ws_id)
-        ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
-        if ws_d is not None:
-            already = shpool_state.find_workspace(ws_host, ws_id)
-            if already is not None and already[0] in boss.os_window_map:
-                shpool_mux.switch_to_workspace_session(boss, already[0], already[1], focus_tab_idx=focus_idx_at)
-                return
-            if target_wid is not None and target_wid in boss.os_window_map:
-                ok = shpool_mux.open_workspace_in_os_window(
-                    boss, target_wid, ws_host, ws_d, shpool_state,
-                    client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
-                )
-            else:
-                ok = shpool_mux.open_workspace_in_new_os_window(
-                    boss, ws_host, ws_d, shpool_state,
-                    client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
-                ) is not None
-            if not ok:
-                reason = (
-                    'Workspace is already open in another window'
-                    if shpool_state.find_workspace(ws_host, ws_id) is not None
-                    else 'Failed to open workspace session'
-                )
-                common.notify(boss, target_window_id, f'Attach failed ({ws_host})', reason)
-        elif claim_err:
-            common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
+        def _on_attach(res: Any, err: BaseException | None) -> None:
+            registry.clear_attaching(ws_host, ws_id)
+            ws_d, claim_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+            if ws_d is not None:
+                already = shpool_state.find_workspace(ws_host, ws_id)
+                if already is not None and already[0] in boss.os_window_map:
+                    shpool_mux.switch_to_workspace_session(boss, already[0], already[1], focus_tab_idx=focus_idx_at)
+                    return
+                if target_wid is not None and target_wid in boss.os_window_map:
+                    ok = shpool_mux.open_workspace_in_os_window(
+                        boss, target_wid, ws_host, ws_d, shpool_state,
+                        client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                    )
+                else:
+                    ok = shpool_mux.open_workspace_in_new_os_window(
+                        boss, ws_host, ws_d, shpool_state,
+                        client_id=cid, owner_host=ohost, focus_tab_idx=focus_idx_at,
+                    ) is not None
+                if not ok:
+                    reason = (
+                        'Workspace is already open in another window'
+                        if shpool_state.find_workspace(ws_host, ws_id) is not None
+                        else 'Failed to open workspace session'
+                    )
+                    common.notify(boss, target_window_id, f'Attach failed ({ws_host})', reason)
+                elif isinstance(ws_d.get('_missing_cwds'), list) and ws_d['_missing_cwds']:
+                    missing = ws_d['_missing_cwds']
+                    disp = mux_config.display_host_alias(ws_host)
+                    common.notify(
+                        boss,
+                        target_window_id,
+                        f'Resurrect warning ({disp})',
+                        f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check remote auth/mounts',
+                    )
+            elif claim_err:
+                common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
 
-    mainthread.run_async(
-        lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
-        _on_attach,
-        name=f'kitty-mux-attach-{ws_id}',
-    )
+        mainthread.run_async(
+            lambda: shpool_mux.claim_workspace(ws_host, ws_id, client_id=cid, owner_host=ohost),
+            _on_attach,
+            name=f'kitty-mux-attach-{ws_id}',
+        )
+
+    mux_plugins.prepare_host_before_resurrect(boss, ws_host, _do_attach)
 
 
 def handle_new_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:

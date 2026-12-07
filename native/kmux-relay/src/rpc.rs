@@ -482,6 +482,32 @@ fn basename_lower(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn select_fg_pid_for_pgrp(
+    spid: u32,
+    tpgid: i32,
+    procs: &HashMap<u32, (u32, i32, i32)>,
+) -> Option<u32> {
+    let cands: Vec<u32> = procs
+        .iter()
+        .filter_map(|(&pid, &(_pp, pg, _tg))| (pg == tpgid && pid != spid).then_some(pid))
+        .collect();
+    if cands.is_empty() {
+        return None;
+    }
+    if let Some(d) = cands
+        .iter()
+        .copied()
+        .filter(|&pid| procs.get(&pid).map(|r| r.0) == Some(spid))
+        .min()
+    {
+        return Some(d);
+    }
+    if cands.contains(&(tpgid as u32)) {
+        return Some(tpgid as u32);
+    }
+    cands.into_iter().min()
+}
+
 fn collect_metrics_blocking(
     home_dir: &Path,
     xdg_runtime: &str,
@@ -620,32 +646,19 @@ fn collect_metrics_blocking(
                 if (!s_comm.is_empty() || !s_argv.is_empty()) && !SHELLS.contains(&base.as_str()) {
                     let obj = json!({"comm": s_comm, "argv": s_argv});
                     lines.push(format!("SESS_CMD_JSON {sess} {obj}"));
-                } else {
-                    lines.push(format!("SESS_IDLE {sess}"));
+                    continue;
                 }
-                continue;
+                if tpgid <= 0 {
+                    lines.push(format!("SESS_IDLE {sess}"));
+                    continue;
+                }
+                // Non-interactive wrapper shells (e.g. `/bin/sh -c 'eval "$1"; ...'` used during
+                // workspace resurrection) run child commands in the same pgrp (tpgid == spgrp).
+                // Fall through to inspect foreground pgrp descendants rather than falsely emitting SESS_IDLE.
             }
-            let cands: Vec<u32> = procs
-                .iter()
-                .filter_map(|(&pid, &(_pp, pg, _tg))| {
-                    (pg == tpgid && pid != spid).then_some(pid)
-                })
-                .collect();
-            if cands.is_empty() {
+            let Some(fg_pid) = select_fg_pid_for_pgrp(spid, tpgid, &procs) else {
                 lines.push(format!("SESS_IDLE {sess}"));
                 continue;
-            }
-            let direct_min = cands
-                .iter()
-                .copied()
-                .filter(|&pid| procs.get(&pid).map(|r| r.0) == Some(spid))
-                .min();
-            let fg_pid = if let Some(d) = direct_min {
-                d
-            } else if cands.contains(&(tpgid as u32)) {
-                tpgid as u32
-            } else {
-                *cands.iter().min().unwrap()
             };
             let comm = read_proc_comm(fg_pid);
             let argv = read_proc_argv(fg_pid);
@@ -990,5 +1003,19 @@ mod tests {
         assert_eq!(res["recycles_total"], 0);
         assert_eq!(res["breaker"]["enabled"], true);
         assert!(res["streams"].is_array());
+    }
+
+    #[test]
+    fn select_fg_pid_finds_child_in_same_pgrp_for_resurrect_wrapper() {
+        let mut procs: HashMap<u32, (u32, i32, i32)> = HashMap::new();
+        // Resurrect wrapper `/bin/sh -c ...` (pid=100, pgid=100, tpgid=100) + child (pid=101, ppid=100, pgid=100)
+        procs.insert(100, (99, 100, 100));
+        procs.insert(101, (100, 100, 100));
+        procs.insert(102, (101, 100, 100));
+        assert_eq!(select_fg_pid_for_pgrp(100, 100, &procs), Some(101));
+
+        // Idle interactive shell (pid=200, pgid=200, tpgid=200) with no child in pgrp 200
+        procs.insert(200, (199, 200, 200));
+        assert_eq!(select_fg_pid_for_pgrp(200, 200, &procs), None);
     }
 }
