@@ -291,7 +291,7 @@ class TestVarSchemaParityAndGenerators(unittest.TestCase):
         )
         self.assertEqual(
             var_schema.RUNTIME_PANE_VARS,
-            ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress'),
+            ('pin_badge', 'tab_badge', 'notify_priority', 'notify_suppress', 'notify_always'),
         )
         self.assertTrue(var_schema.STRUCTURAL_PANE_VARS_SET.isdisjoint(var_schema.RUNTIME_PANE_VARS_SET))
         self.assertEqual(

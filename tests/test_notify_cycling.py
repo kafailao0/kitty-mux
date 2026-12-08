@@ -471,8 +471,8 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
         registry.register_pane(1, host='local', session='kmux_lw1_p1', ws_id='lw1', ws_name='main')
         registry.register_pane(2, host='local', session='kmux_lw1_p2', ws_id='lw1', ws_name='main')
 
-        # Pre-seed stale pane-vars on disk (simulating previous notify_priority='high')
-        actions_nav._persist_local_pane_vars('kmux_lw1_p1', {'pin_icon': 'C', 'notify_priority': 'high'})
+        # Pre-seed pane-vars on disk (simulating app-owned notify_priority='none' + pin_icon)
+        actions_nav._persist_local_pane_vars('kmux_lw1_p1', {'pin_icon': 'C', 'notify_priority': 'none'})
 
         t_other = _FakeTab(10, [_FakeWindow(99, os_window_id=1)])
         t_target = _FakeTab(20, [w1, w2])
@@ -482,41 +482,46 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
         boss = _FakeBoss([tm1, tm2], active_tm_idx=0)
 
         toasts: list[tuple[str, str]] = []
-        with mock.patch.object(actions_nav.common, 'notify', side_effect=lambda _b, _wid, ttl, body: toasts.append((ttl, body))):
-            # 1. regular (or priority='none') -> muted
+        with mock.patch.object(actions_nav.common, 'notify', side_effect=lambda _b, _wid, ttl, body: toasts.append((ttl, body))), \
+             mock.patch.object(actions_nav.ws_sync, 'schedule_save') as m_sched:
+            # 1. regular (or app priority='none') -> muted (app notify_priority preserved!)
             actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], w1.id, boss, w1, t_target)
             self.assertEqual(w1.user_vars.get('notify_suppress'), '1')
             self.assertEqual(w2.user_vars.get('notify_suppress'), '1')
-            self.assertNotIn('notify_priority', w1.user_vars)
+            self.assertNotIn('notify_always', w1.user_vars)
+            self.assertEqual(w1.user_vars.get('notify_priority'), 'none')
             # Alerts cleared immediately on mute
             self.assertFalse(w1.needs_attention)
             self.assertIsNone(telemetry.get_notification(1))
             self.assertEqual(w2.user_vars.get('agent_status'), 'idle')
-            # Both tm2 (owning tab manager) and tm1 dirtied
+            # Both tm2 (owning tab manager) and tm1 dirtied, and manifest save scheduled
             self.assertGreaterEqual(tm2.dirty_count, 1)
             self.assertGreaterEqual(tm1.dirty_count, 1)
-            # Persisted durably to local pane-vars (stale notify_priority='high' cleared; pin_icon preserved)
+            m_sched.assert_called_with(boss, 2)
+            # Persisted durably to local pane-vars (pin_icon & app notify_priority preserved)
             pv1 = self._read_json(os.path.join(self._pv_tmp.name, 'kmux_lw1_p1.json'))
             pv2 = self._read_json(os.path.join(self._pv_tmp.name, 'kmux_lw1_p2.json'))
-            self.assertEqual(pv1, {'pin_icon': 'C', 'notify_suppress': '1'})
+            self.assertEqual(pv1, {'pin_icon': 'C', 'notify_priority': 'none', 'notify_suppress': '1'})
             self.assertEqual(pv2, {'notify_suppress': '1'})
 
-            # 2. muted -> always (low priority)
+            # 2. muted -> always (notify_always='1', decoupled from app notify_priority)
             actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], w1.id, boss, w1, t_target)
             self.assertNotIn('notify_suppress', w1.user_vars)
-            self.assertEqual(w1.user_vars.get('notify_priority'), 'low')
-            self.assertEqual(w2.user_vars.get('notify_priority'), 'low')
+            self.assertEqual(w1.user_vars.get('notify_always'), '1')
+            self.assertEqual(w2.user_vars.get('notify_always'), '1')
+            self.assertEqual(w1.user_vars.get('notify_priority'), 'none')
             pv1 = self._read_json(os.path.join(self._pv_tmp.name, 'kmux_lw1_p1.json'))
             pv2 = self._read_json(os.path.join(self._pv_tmp.name, 'kmux_lw1_p2.json'))
-            self.assertEqual(pv1, {'pin_icon': 'C', 'notify_priority': 'low'})
-            self.assertEqual(pv2, {'notify_priority': 'low'})
+            self.assertEqual(pv1, {'pin_icon': 'C', 'notify_priority': 'none', 'notify_always': '1'})
+            self.assertEqual(pv2, {'notify_always': '1'})
 
             # 3. always -> regular
             actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], w1.id, boss, w1, t_target)
             self.assertNotIn('notify_suppress', w1.user_vars)
-            self.assertNotIn('notify_priority', w1.user_vars)
+            self.assertNotIn('notify_always', w1.user_vars)
+            self.assertEqual(w1.user_vars.get('notify_priority'), 'none')
             pv1 = self._read_json(os.path.join(self._pv_tmp.name, 'kmux_lw1_p1.json'))
-            self.assertEqual(pv1, {'pin_icon': 'C'})
+            self.assertEqual(pv1, {'pin_icon': 'C', 'notify_priority': 'none'})
             # Empty pane-vars file removed cleanly
             self.assertFalse(os.path.exists(os.path.join(self._pv_tmp.name, 'kmux_lw1_p2.json')))
 
@@ -564,14 +569,14 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             self.assertTrue(any(arg.startswith('ProxyCommand=') for arg in argv))
             self.assertIn('--', argv)
             self.assertIn('devbox', argv)
-        # First write muted, second write strictly ordered AFTER first with always (low)
+        # First write muted, second write strictly ordered AFTER first with always
         self.assertEqual(
             json.loads(captured[0][1]),
-            {'kmux_r1_p1': {'notify_suppress': '1', 'notify_priority': ''}},
+            {'kmux_r1_p1': {'notify_suppress': '1', 'notify_always': ''}},
         )
         self.assertEqual(
             json.loads(captured[1][1]),
-            {'kmux_r1_p1': {'notify_suppress': '', 'notify_priority': 'low'}},
+            {'kmux_r1_p1': {'notify_suppress': '', 'notify_always': '1'}},
         )
 
         # End-to-end test the remote Python snippet itself locally against a temp pane-vars dir
@@ -580,7 +585,7 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             env = dict(os.environ, KITTY_MUX_PANE_VARS_DIR=rdir)
             r1 = subprocess.run(
                 [py_bin, '-c', actions_nav._REMOTE_PERSIST_PANE_VARS_SRC],
-                input=json.dumps({'kmux_r1_p1': {'notify_suppress': '1', 'notify_priority': ''}}),
+                input=json.dumps({'kmux_r1_p1': {'notify_suppress': '', 'notify_always': '1'}}),
                 capture_output=True,
                 text=True,
                 env=env,
@@ -588,11 +593,11 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
             pv_path = os.path.join(rdir, 'kmux_r1_p1.json')
-            self.assertEqual(self._read_json(pv_path), {'notify_suppress': '1'})
+            self.assertEqual(self._read_json(pv_path), {'notify_always': '1'})
 
             r2 = subprocess.run(
                 [py_bin, '-c', actions_nav._REMOTE_PERSIST_PANE_VARS_SRC],
-                input=json.dumps({'kmux_r1_p1': {'notify_suppress': '', 'notify_priority': ''}}),
+                input=json.dumps({'kmux_r1_p1': {'notify_suppress': '', 'notify_always': ''}}),
                 capture_output=True,
                 text=True,
                 env=env,
@@ -850,11 +855,66 @@ class TestAuxPaneAndLowPriorityCycling(_BaseNotifyTest):
             actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 1, boss, w_main, tab)
             self.assertEqual(w_main.user_vars.get('notify_suppress'), '1')
             self.assertEqual(w_aux.user_vars.get('notify_suppress'), '1')
-            # Third toggle: muted -> always (sets low ONLY on non-aux, clears aux)
+            # Third toggle: muted -> always (sets notify_always='1' ONLY on non-aux, clears aux)
             actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 1, boss, w_main, tab)
-            self.assertEqual(w_main.user_vars.get('notify_priority'), 'low')
+            self.assertEqual(w_main.user_vars.get('notify_always'), '1')
+            self.assertNotIn('notify_always', w_aux.user_vars)
             self.assertNotIn('notify_priority', w_aux.user_vars)
             self.assertNotIn('notify_suppress', w_aux.user_vars)
+
+    def test_notify_always_survives_app_notify_priority_clear_and_overrides_none(self) -> None:
+        from kitty_mux import kmux_ctl, tab_model
+
+        w = _FakeWindow(31, user_vars={'shpool_session': 'kmux_w1_p31'})
+        registry.register_pane(31, host='local', session='kmux_w1_p31', ws_id='w1', ws_name='main')
+        tab = _FakeTab(30, [w], name='doc-tab')
+        tm = _FakeTabManager(1, [tab])
+        boss = _FakeBoss([tm])
+
+        with mock.patch.object(actions_nav.common, 'notify'), \
+             mock.patch.object(actions_nav.ws_sync, 'schedule_save'):
+            # Toggle twice: regular -> muted -> always
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 31, boss, w, tab)
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 31, boss, w, tab)
+        self.assertEqual(w.user_vars.get('notify_always'), '1')
+        self.assertNotIn('notify_priority', w.user_vars)
+
+        # Simulate app reporting a passive badge (`notify_priority='low'`, `tab_badge='D1'`)
+        # and then clearing its transient priority (`notify_priority=''`, `tab_badge=''`).
+        w.user_vars['tab_badge'] = 'D1'
+        w.user_vars['notify_priority'] = 'low'
+        kmux_ctl.persist_pane_vars('kmux_w1_p31', {'tab_badge': 'D1', 'notify_priority': 'low'}, pane_vars_dir=self._pv_tmp.name)
+        w.user_vars.pop('tab_badge', None)
+        w.user_vars.pop('notify_priority', None)
+        kmux_ctl.persist_pane_vars('kmux_w1_p31', {'tab_badge': '', 'notify_priority': ''}, pane_vars_dir=self._pv_tmp.name)
+
+        # User's `notify_always` MUST remain intact in user_vars AND pane-vars!
+        self.assertEqual(w.user_vars.get('notify_always'), '1')
+        self.assertEqual(self._read_json(os.path.join(self._pv_tmp.name, 'kmux_w1_p31.json')), {'notify_always': '1'})
+        summary = tab_model.summarize_tab(windows=[w], active_window=w)
+        self.assertTrue(summary['notify_always'])
+        self.assertTrue(summary['has_low_alert'])
+        self.assertEqual(actions_nav._classify_alert_window(w, 'doc-tab'), (False, True))
+
+        # User's `notify_always='1'` overrides app-level `notify_priority='none'`
+        w.user_vars['notify_priority'] = 'none'
+        summary_none = tab_model.summarize_tab(windows=[w], active_window=w)
+        self.assertTrue(summary_none['notify_always'])
+        self.assertTrue(summary_none['has_low_alert'])
+        self.assertEqual(actions_nav._classify_alert_window(w, 'doc-tab'), (False, True))
+
+        # App passive alert (`tab_badge` + `notify_priority='low'`) without `notify_always`
+        # must NOT fool toggle_notify_mode into thinking the tab is already Always.
+        w_app = _FakeWindow(32, user_vars={'shpool_session': 'kmux_w1_p32', 'tab_badge': 'D1', 'notify_priority': 'low'})
+        registry.register_pane(32, host='local', session='kmux_w1_p32', ws_id='w1', ws_name='main')
+        tab_app = _FakeTab(31, [w_app], name='passive-doc')
+        tm_app = _FakeTabManager(1, [tab_app])
+        boss_app = _FakeBoss([tm_app])
+        with mock.patch.object(actions_nav.common, 'notify'), \
+             mock.patch.object(actions_nav.ws_sync, 'schedule_save'):
+            actions_nav.handle_toggle_notify_mode(['kitten', 'toggle_notify_mode'], 32, boss_app, w_app, tab_app)
+        self.assertEqual(w_app.user_vars.get('notify_suppress'), '1')
+        self.assertEqual(w_app.user_vars.get('notify_priority'), 'low')
 
     def test_next_alert_skips_same_tab_aux_and_bare_low_priority_splits(self) -> None:
         w_agent = _FakeWindow(10, user_vars={'shpool_session': 'kmux_w1_p1', 'notify_priority': 'low'})

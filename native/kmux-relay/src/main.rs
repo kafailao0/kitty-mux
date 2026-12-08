@@ -14,7 +14,9 @@ use breaker::{
     BreakerConfig, RecycleReason, StreamBreakerState, StreamSample, DAEMON_PID_CACHE_TTL,
     STREAM_RECYCLE_RESET_SEQ,
 };
-use pane_vars::{build_pane_vars_replay_seq, pane_vars_file_path};
+use pane_vars::{
+    build_pane_vars_replay_seq, pane_vars_file_path, prune_transient_pane_vars_on_create,
+};
 use proto::{
     is_valid_session_name, is_valid_ws_id, read_frame_async, write_frame_async, AttachErr,
     AttachOk, AttachReq, FocusHint, Frame, Hello, HelloAck, PriorityWriter, RpcReq, RpcResp,
@@ -1023,7 +1025,7 @@ impl Relay {
             if exists {
                 build_pane_vars_replay_seq(&pv_path)
             } else {
-                let _ = fs::remove_file(&pv_path);
+                prune_transient_pane_vars_on_create(&self.home_dir, &eff_sess);
                 Vec::new()
             }
         } else {
@@ -1756,6 +1758,7 @@ mod tests {
         // Absent runtime vars must be explicitly cleared
         assert!(seq.contains("\x1b]1337;SetUserVar=tab_badge=\x1b\\"));
         assert!(seq.contains("\x1b]1337;SetUserVar=notify_suppress=\x1b\\"));
+        assert!(seq.contains("\x1b]1337;SetUserVar=notify_always=\x1b\\"));
     }
 
     #[tokio::test]

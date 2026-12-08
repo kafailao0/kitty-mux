@@ -668,7 +668,10 @@ def _build_right_pills_with_meta(
                 uv_w = getattr(w, 'user_vars', None) or {}
                 if (
                     (uv_w.get('notify_suppress') or '').strip() == '1'
-                    or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+                    or (
+                        (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+                        and (uv_w.get('notify_always') or '').strip() != '1'
+                    )
                 ):
                     muted_win_ids.add(w.id)
                 if w.id not in seen_wids:
@@ -684,7 +687,10 @@ def _build_right_pills_with_meta(
             uv_w = getattr(w, 'user_vars', None) or {}
             if (
                 (uv_w.get('notify_suppress') or '').strip() == '1'
-                or (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+                or (
+                    (uv_w.get('notify_priority') or '').strip().lower() == 'none'
+                    and (uv_w.get('notify_always') or '').strip() != '1'
+                )
             ):
                 muted_win_ids.add(w.id)
             all_window_entries.append((None, w))
@@ -892,6 +898,9 @@ def _draw_single_tab_pill(
     tab_badge = info.get('tab_badge') or ''
     notify_priority = info.get('notify_priority') or ''
     notify_suppress = bool(info.get('notify_suppress'))
+    notify_always = bool(info.get('notify_always'))
+    eff_none = (notify_priority == 'none') and not notify_always
+    is_always_tint = notify_always or notify_priority in ('low', 'high')
 
     extra_bits: list[str] = []
     if tab_badge:
@@ -902,7 +911,7 @@ def _draw_single_tab_pill(
     has_pin_alert = (
         bool(info.get('has_pin_alert'))
         if 'has_pin_alert' in info
-        else (bool(pin_icon) and pin_badge in ('0m', 'now') and notify_priority != 'none')
+        else (bool(pin_icon) and pin_badge in ('0m', 'now') and not eff_none)
     )
     raw_alert = (
         info['has_bell']
@@ -918,7 +927,7 @@ def _draw_single_tab_pill(
         and tab.has_activity_since_last_focus
         and not raw_alert
         and not notify_suppress
-        and notify_priority != 'none'
+        and not eff_none
     ):
         extra_bits.append('●')
 
@@ -937,7 +946,7 @@ def _draw_single_tab_pill(
                 pin_bg = C_YELLOW
             elif notify_suppress:
                 pin_bg = C_OVERLAY0
-            elif notify_priority in ('low', 'high'):
+            elif is_always_tint:
                 pin_bg = C_PEACH
             else:
                 pin_bg = chip_accent
@@ -945,7 +954,7 @@ def _draw_single_tab_pill(
         elif is_alert:
             _draw_solid_pill(screen, bar_bg, [(pin_text, C_CRUST, True)], C_YELLOW)
         else:
-            pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
+            pin_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if is_always_tint else C_SUBTEXT0)
             _draw_solid_pill(screen, bar_bg, [(pin_text, pin_fg, False)], C_SURFACE1)
         return
 
@@ -954,7 +963,7 @@ def _draw_single_tab_pill(
         label = label[: max(1, budget - 1)] + '…'
 
     if tab.is_active:
-        act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_TEXT)
+        act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if is_always_tint else C_TEXT)
         _draw_twotone_pill(
             screen,
             bar_bg,
@@ -973,7 +982,7 @@ def _draw_single_tab_pill(
             C_YELLOW,
         )
     else:
-        norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if notify_priority in ('low', 'high') else C_SUBTEXT0)
+        norm_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if is_always_tint else C_SUBTEXT0)
         _draw_twotone_pill(
             screen,
             bar_bg,

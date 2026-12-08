@@ -169,8 +169,9 @@ def _parse_agent_statuses(item: dict[str, Any]) -> list[str]:
 def _format_tab_indicators(item: dict[str, Any], bg: str, *, title_text: str = '') -> tuple[str, int]:
     """Return `(styled_suffix, vis_width)` for a tab's live badge/agent/alert/mute/zoom indicators."""
     notify_suppress = bool(item.get('notify_suppress'))
+    notify_always = bool(item.get('notify_always'))
     notify_priority = (item.get('notify_priority') or '').strip().lower()
-    suppressed = notify_suppress or (notify_priority == 'none')
+    suppressed = notify_suppress or (notify_priority == 'none' and not notify_always)
     has_alert = bool(item.get('has_alert')) and not suppressed
     has_bell = bool(item.get('has_bell')) and not suppressed
     pin_badge = (item.get('pin_badge') or '').strip()
@@ -402,8 +403,10 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
             pos_styled = f'{bg}{FG_OVERLAY0}{pos_plain}{RST}' if pos_plain else ''
             prefix_icon = f'{pin} ' if pin else ''
             notify_suppress = bool(tab.get('notify_suppress'))
+            notify_always = bool(tab.get('notify_always'))
             notify_priority = (tab.get('notify_priority') or '').strip().lower()
-            has_alert = bool(tab.get('has_alert')) and not notify_suppress and notify_priority != 'none'
+            eff_none = (notify_priority == 'none') and not notify_always
+            has_alert = bool(tab.get('has_alert')) and not notify_suppress and not eff_none
             ind_styled, ind_w = _format_tab_indicators(tab, bg, title_text=label)
             if vis_len(pos_plain) + vis_len(prefix_icon) + ind_w + 4 > left_budget:
                 ind_styled, ind_w = '', 0
@@ -420,7 +423,7 @@ def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
             elif has_alert:
                 name_fg = f'{bg}{FG_YELLOW}{BOLD}'
                 pin_fg = f'{FG_YELLOW}{BOLD}'
-            elif notify_priority == 'low':
+            elif notify_always or notify_priority == 'low':
                 name_fg = f'{bg}{FG_YELLOW}{BOLD}' if selected else f'{bg}{FG_YELLOW}'
                 pin_fg = FG_YELLOW
             else:
@@ -738,8 +741,10 @@ def _render_tree_row_body(
         t_act = bool(item.get('is_active'))
         pin_icon = (item.get('pin_icon') or '').strip()
         notify_suppress = bool(item.get('notify_suppress'))
+        notify_always = bool(item.get('notify_always'))
         notify_priority = (item.get('notify_priority') or '').strip().lower()
-        has_alert = bool(item.get('has_alert')) and not notify_suppress and notify_priority != 'none'
+        eff_none = (notify_priority == 'none') and not notify_always
+        has_alert = bool(item.get('has_alert')) and not notify_suppress and not eff_none
 
         indent = '      '
         inner_avail = max(10, avail - len(indent))
@@ -778,7 +783,7 @@ def _render_tree_row_body(
             num_fg = f'{FG_YELLOW}{BOLD}'
             pin_fg = f'{FG_YELLOW}{BOLD}'
             tfg = f'{FG_YELLOW}{BOLD}'
-        elif notify_priority == 'low':
+        elif notify_always or notify_priority == 'low':
             num_fg = FG_YELLOW
             pin_fg = FG_YELLOW
             tfg = f'{FG_YELLOW}{BOLD}' if (selected or t_act) else FG_YELLOW

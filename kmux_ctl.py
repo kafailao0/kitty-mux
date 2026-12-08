@@ -55,6 +55,7 @@ PERSISTED_PANE_VARS: frozenset[str] = frozenset((
     'tab_badge',
     'notify_priority',
     'notify_suppress',
+    'notify_always',
     'tab_name',
 ))
 _SESS_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')

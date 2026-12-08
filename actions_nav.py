@@ -40,7 +40,7 @@ _PANE_VAR_THREADS: dict[str, threading.Thread] = {}
 
 _REMOTE_PERSIST_PANE_VARS_SRC = """\
 import fcntl, json, os, re, sys
-ok = {"pin_icon", "pin_badge", "tab_badge", "notify_priority", "notify_suppress", "tab_name"}
+ok = {"pin_icon", "pin_badge", "tab_badge", "notify_priority", "notify_suppress", "notify_always", "tab_name"}
 sre = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")
 batch = json.load(sys.stdin)
 if not isinstance(batch, dict):
@@ -587,6 +587,18 @@ def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window:
     common.notify(boss, target_window_id, 'Kitty', 'No active alerts, pending items, or running agents')
 
 
+def _is_legacy_always_pane(w: Any) -> bool:
+    """Return True if `w` carries a pre-`notify_always` bare `notify_priority='low'` toggle.
+
+    App-emitted passive alerts pair `notify_priority='low'` with `tab_badge` or `pin_badge`;
+    a bare `notify_priority='low'` with neither badge is a legacy user Always toggle.
+    """
+    uv = getattr(w, 'user_vars', None) or {}
+    if (uv.get('notify_priority') or '').strip().lower() != 'low':
+        return False
+    return not ((uv.get('tab_badge') or '').strip() or (uv.get('pin_badge') or '').strip())
+
+
 def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     cur_tab = (window.tabref() if (window is not None and hasattr(window, 'tabref')) else None) or tab
     if cur_tab is None:
@@ -595,35 +607,47 @@ def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any,
     if not live_ws:
         return
     is_muted = any(((getattr(w, 'user_vars', None) or {}).get('notify_suppress') or '').strip() == '1' for w in live_ws)
-    is_always = any(((getattr(w, 'user_vars', None) or {}).get('notify_priority') or '').strip().lower() in ('low', 'high') for w in live_ws)
+    is_always = any(
+        ((getattr(w, 'user_vars', None) or {}).get('notify_always') or '').strip() == '1'
+        or _is_legacy_always_pane(w)
+        for w in live_ws
+    )
     next_mode = 'muted' if (not is_muted and not is_always) else ('always' if is_muted else 'regular')
 
     def _apply_vars(target_ws: list[Any], var_updates: dict[str, str]) -> None:
+        if not target_ws:
+            return
+        normal_ws: list[Any] = []
+        legacy_ws: list[Any] = []
         for w in target_ws:
+            is_legacy = _is_legacy_always_pane(w)
             uv = getattr(w, 'user_vars', None)
-            if not isinstance(uv, dict):
-                continue
-            for k, val in var_updates.items():
-                if val:
-                    uv[k] = val
-                else:
-                    uv.pop(k, None)
-        if target_ws:
-            _persist_pane_vars_for_windows(target_ws, var_updates)
+            if isinstance(uv, dict):
+                eff = {**var_updates, 'notify_priority': ''} if is_legacy else var_updates
+                for k, val in eff.items():
+                    if val:
+                        uv[k] = val
+                    else:
+                        uv.pop(k, None)
+            (legacy_ws if is_legacy else normal_ws).append(w)
+        if normal_ws:
+            _persist_pane_vars_for_windows(normal_ws, var_updates)
+        if legacy_ws:
+            _persist_pane_vars_for_windows(legacy_ws, {**var_updates, 'notify_priority': ''})
 
     if next_mode == 'muted':
-        _apply_vars(live_ws, {'notify_suppress': '1', 'notify_priority': ''})
+        _apply_vars(live_ws, {'notify_suppress': '1', 'notify_always': ''})
     elif next_mode == 'always':
         non_aux = [w for w in live_ws if not registry.is_aux_window(w)]
         aux_ws = [w for w in live_ws if registry.is_aux_window(w)]
         if non_aux:
-            _apply_vars(non_aux, {'notify_suppress': '', 'notify_priority': 'low'})
+            _apply_vars(non_aux, {'notify_suppress': '', 'notify_always': '1'})
             if aux_ws:
-                _apply_vars(aux_ws, {'notify_suppress': '', 'notify_priority': ''})
+                _apply_vars(aux_ws, {'notify_suppress': '', 'notify_always': ''})
         else:
-            _apply_vars(live_ws, {'notify_suppress': '', 'notify_priority': 'low'})
+            _apply_vars(live_ws, {'notify_suppress': '', 'notify_always': '1'})
     else:
-        _apply_vars(live_ws, {'notify_suppress': '', 'notify_priority': ''})
+        _apply_vars(live_ws, {'notify_suppress': '', 'notify_always': ''})
 
     if next_mode == 'muted':
         with suppress(Exception):
@@ -635,6 +659,10 @@ def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any,
                 telemetry.clear_tab_alerts(boss, cur_tab, fallback_window=window, from_draw=False)
 
     tm_cur = _resolve_tab_manager_for_tab(boss, cur_tab, fallback_window=window or live_ws[0])
+    cur_ow = getattr(tm_cur, 'os_window_id', None) if tm_cur is not None else None
+    if cur_ow is not None:
+        with suppress(Exception):
+            ws_sync.schedule_save(boss, cur_ow)
     _mark_all_tab_bars_dirty(boss, extra_tm=tm_cur)
     label_map = {
         'muted': 'Muted (suppressed)',
@@ -949,6 +977,7 @@ def _build_tabs_snapshot(boss: Any, cur_ow: int | None) -> list[dict[str, Any]]:
                 'agent_status': summary['agent_status'],
                 'has_alert': summary['has_alert'],
                 'notify_suppress': summary['notify_suppress'],
+                'notify_always': summary['notify_always'],
                 'notify_priority': summary['notify_priority'],
                 'label': summary['label'],
                 'title': t_title,

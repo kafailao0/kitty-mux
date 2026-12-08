@@ -310,6 +310,7 @@ def classify_pane_alert(
     """Classify a single pane's badges, agent display state, and High/Low alert tiers."""
     uv = user_vars if isinstance(user_vars, dict) else {}
     notify_suppress = (uv.get('notify_suppress') or '').strip() == '1'
+    notify_always = (uv.get('notify_always') or '').strip() == '1'
     raw_prio = (uv.get('notify_priority') or '').strip().lower()
     notify_priority = raw_prio if raw_prio in ('high', 'low', 'none') else ''
     pin_icon = (uv.get('pin_icon') or '').strip()
@@ -326,7 +327,7 @@ def classify_pane_alert(
     display_st = 'idle' if (in_attach_grace and st in ('done', 'error')) else st
     agent_icon = AGENT_ICONS.get(display_st, '')
 
-    suppressed_pane = notify_suppress or (notify_priority == 'none')
+    suppressed_pane = notify_suppress or (notify_priority == 'none' and not notify_always)
     if suppressed_pane:
         has_pin_alert = False
         has_alert_agent = False
@@ -350,11 +351,13 @@ def classify_pane_alert(
             (st == 'running')
             or bool(BADGE_NUM_RE.match(pin_badge))
             or bool(tab_badge)
+            or notify_always
             or (notify_priority == 'low')
         )
 
     return {
         'notify_suppress': notify_suppress,
+        'notify_always': notify_always,
         'notify_priority': notify_priority,
         'pin_icon': pin_icon,
         'pin_badge': pin_badge,
@@ -509,6 +512,7 @@ def summarize_tab(
     tab_badges: list[str] = []
     has_high_prio = False
     has_low_prio = False
+    notify_always = False
     all_none_prio = bool(live_ws)
 
     # Prefer primary_win's pin_icon if present before falling back to siblings.
@@ -552,6 +556,8 @@ def summarize_tab(
         if tb_w and tb_w not in tab_badges:
             tab_badges.append(tb_w)
 
+        if pinfo.get('notify_always'):
+            notify_always = True
         np_w = pinfo['notify_priority']
         if np_w == 'high':
             has_high_prio = True
@@ -603,7 +609,7 @@ def summarize_tab(
         )
         if fallback_pb:
             pin_badge = fallback_pb
-            if pin_badge in ('0m', 'now') and not notify_suppress and notify_priority != 'none':
+            if pin_badge in ('0m', 'now') and not notify_suppress and (notify_priority != 'none' or notify_always):
                 has_pin_alert = True
                 has_high_alert = True
 
@@ -681,4 +687,5 @@ def summarize_tab(
         'tab_badge': ' '.join(tab_badges[:3]),
         'notify_priority': notify_priority,
         'notify_suppress': notify_suppress,
+        'notify_always': notify_always,
     }

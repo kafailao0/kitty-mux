@@ -640,6 +640,8 @@ def serialize_tab_manager_to_workspace(
                 pane_obj['pin_icon'] = pin_icon
             if (uv.get('notify_suppress') or '').strip() == '1':
                 pane_obj['notify_suppress'] = True
+            if (uv.get('notify_always') or '').strip() == '1':
+                pane_obj['notify_always'] = True
             nprio = (uv.get('notify_priority') or '').strip().lower()
             if nprio in ('low', 'normal', 'high', 'none'):
                 pane_obj['notify_priority'] = nprio

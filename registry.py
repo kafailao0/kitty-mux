@@ -59,6 +59,7 @@ ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
     'notify_msg',
     'notify_priority',
     'notify_suppress',
+    'notify_always',
     'tab_name',
     'remote_cwd',
 ))

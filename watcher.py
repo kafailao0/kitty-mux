@@ -152,7 +152,10 @@ def _is_window_notify_suppressed(window: Any) -> bool:
     uv = getattr(window, 'user_vars', None) or {}
     if (
         (uv.get('notify_suppress') or '').strip() == '1'
-        or (uv.get('notify_priority') or '').strip().lower() == 'none'
+        or (
+            (uv.get('notify_priority') or '').strip().lower() == 'none'
+            and (uv.get('notify_always') or '').strip() != '1'
+        )
     ):
         return True
     tabref = getattr(window, 'tabref', None)

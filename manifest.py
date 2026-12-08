@@ -364,6 +364,8 @@ def validate_manifest(ws_data: Any) -> dict[str, Any]:
                 pane_clean['pin_icon'] = pin_icon
             if pane.get('notify_suppress') is True:
                 pane_clean['notify_suppress'] = True
+            if pane.get('notify_always') is True:
+                pane_clean['notify_always'] = True
             nprio = sanitize_display_str(pane.get('notify_priority'), max_len=16, default='').lower()
             if nprio in ('low', 'normal', 'high', 'none'):
                 pane_clean['notify_priority'] = nprio
@@ -655,6 +657,7 @@ def build_managed_pane_launch_args(
     client_id: str = '',
     pin_icon: str = '',
     notify_suppress: bool = False,
+    notify_always: bool = False,
     notify_priority: str = '',
     aux: bool = False,
     aux_role: str = '',
@@ -716,6 +719,8 @@ def build_managed_pane_launch_args(
         argv.append(f'--var=pin_icon={clean_pin}')
     if notify_suppress:
         argv.append('--var=notify_suppress=1')
+    if notify_always:
+        argv.append('--var=notify_always=1')
     if clean_nprio:
         argv.append(f'--var=notify_priority={clean_nprio}')
     if aux:
@@ -779,6 +784,7 @@ def build_kitty_session_spec(
                 client_id=eff_client_id,
                 pin_icon=pane.get('pin_icon') or '',
                 notify_suppress=bool(pane.get('notify_suppress')),
+                notify_always=bool(pane.get('notify_always')),
                 notify_priority=pane.get('notify_priority') or '',
                 aux=bool(pane.get('aux')),
                 aux_role=pane.get('aux_role') or '',

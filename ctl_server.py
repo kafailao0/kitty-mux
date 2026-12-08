@@ -50,7 +50,7 @@ MAIN_THREAD_TIMEOUT_SECS = 8.0
 MAX_WAIT_TIMEOUT_SECS = 3600.0
 MAX_CONCURRENT_CONNS = 32
 _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
-_MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_priority'))
+_MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_always', 'notify_priority'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
 _VALID_EDGES = frozenset(('top', 'bottom', 'left', 'right', ''))
 _TAB_BIAS_MIN = 0.05
@@ -959,7 +959,10 @@ def _is_window_notify_suppressed_fallback(window: Any, tab: Any = None) -> bool:
     uv = getattr(window, 'user_vars', None) or {}
     if (
         (uv.get('notify_suppress') or '').strip() == '1'
-        or (uv.get('notify_priority') or '').strip().lower() == 'none'
+        or (
+            (uv.get('notify_priority') or '').strip().lower() == 'none'
+            and (uv.get('notify_always') or '').strip() != '1'
+        )
     ):
         return True
     t = tab

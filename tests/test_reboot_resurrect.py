@@ -236,7 +236,7 @@ class TestManifestNotifyVarsAndRebootTransition(unittest.TestCase):
                 'panes': [
                     {
                         'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': '/work/a',
-                        'pin_icon': 'X', 'notify_suppress': True, 'notify_priority': 'none',
+                        'pin_icon': 'X', 'notify_suppress': True, 'notify_always': True, 'notify_priority': 'none',
                         'cmd': 'app-tui',
                     },
                     {
@@ -249,13 +249,16 @@ class TestManifestNotifyVarsAndRebootTransition(unittest.TestCase):
         clean = manifest.validate_manifest(raw_ws)
         p1, p2 = clean['tabs'][0]['panes']
         self.assertIs(p1['notify_suppress'], True)
+        self.assertIs(p1['notify_always'], True)
         self.assertEqual(p1['notify_priority'], 'none')
         self.assertNotIn('notify_suppress', p2)
+        self.assertNotIn('notify_always', p2)
         self.assertNotIn('notify_priority', p2)
 
         spec = manifest.build_kitty_session_spec('devbox', clean, client_id='c1')
         argv1 = spec['tabs'][0]['windows'][0]['argv']
         self.assertIn('--var=notify_suppress=1', argv1)
+        self.assertIn('--var=notify_always=1', argv1)
         self.assertIn('--var=notify_priority=none', argv1)
         argv2 = spec['tabs'][0]['windows'][1]['argv']
         self.assertFalse(any(a.startswith('--var=notify_') for a in argv2))

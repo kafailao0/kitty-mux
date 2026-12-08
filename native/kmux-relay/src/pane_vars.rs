@@ -12,6 +12,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const STRUCTURAL_PANE_VARS: &[&str] = &["pin_icon", "tab_name"];
+const TRANSIENT_APP_PANE_VARS: &[&str] = &["pin_badge", "tab_badge", "notify_priority"];
 const PERSISTED_PANE_VARS_ORDER: &[&str] = &[
     "pin_icon",
     "tab_name",
@@ -19,6 +20,7 @@ const PERSISTED_PANE_VARS_ORDER: &[&str] = &[
     "tab_badge",
     "notify_priority",
     "notify_suppress",
+    "notify_always",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -142,9 +144,27 @@ pub fn persist_pane_vars_batch(
     updated_sessions
 }
 
+/// Strip stale transient app vars (`pin_badge`, `tab_badge`, `notify_priority`) when creating a
+/// fresh `zmx` session (e.g. post-reboot resurrect), while preserving user-owned vars
+/// (`pin_icon`, `tab_name`, `notify_suppress`, `notify_always`). Deletes the file if empty.
+pub fn prune_transient_pane_vars_on_create(home_dir: &Path, session: &str) {
+    let pv_path = pane_vars_file_path(home_dir, session);
+    if !pv_path.exists() {
+        return;
+    }
+    let mut inner = HashMap::new();
+    for &k in TRANSIENT_APP_PANE_VARS {
+        inner.insert(k.to_string(), String::new());
+    }
+    let mut batch = HashMap::new();
+    batch.insert(session.to_string(), inner);
+    let _ = persist_pane_vars_batch(home_dir, &batch);
+}
+
 /// Build ST-terminated OSC 1337 SetUserVar replay bytes for an existing `zmx` session.
 /// Structural vars (`pin_icon`, `tab_name`) are preserved when absent; runtime vars
-/// (`pin_badge`, `tab_badge`, `notify_priority`, `notify_suppress`) are explicitly cleared.
+/// (`pin_badge`, `tab_badge`, `notify_priority`, `notify_suppress`, `notify_always`) are
+/// explicitly cleared.
 pub fn build_pane_vars_replay_seq(pv_path: &Path) -> Vec<u8> {
     let map = fs::read_to_string(pv_path)
         .ok()
@@ -184,13 +204,14 @@ mod tests {
         let _ = fs::remove_dir_all(&td);
         fs::create_dir_all(&td).unwrap();
 
-        let keys: [(&str, &str); 6] = [
+        let keys: [(&str, &str); 7] = [
             ("pin_icon", "M"),
             ("tab_name", "docs"),
             ("pin_badge", "4"),
             ("tab_badge", "2"),
             ("notify_priority", "high"),
             ("notify_suppress", "1"),
+            ("notify_always", "1"),
         ];
         let barrier = Arc::new(Barrier::new(keys.len()));
         let mut handles = Vec::new();
@@ -248,6 +269,46 @@ mod tests {
         let pv = pane_vars_file_path(&td, "kmux_w1_p2");
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&pv).unwrap()).unwrap();
         assert_eq!(parsed["pin_badge"], "9");
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn prune_transient_on_create_preserves_user_notify_vars_and_deletes_empty() {
+        let td = std::env::temp_dir().join(format!("kmux-pv-prune-{}", process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let mut batch = HashMap::new();
+        batch.insert(
+            "kmux_w1_p1".to_string(),
+            HashMap::from([
+                ("notify_always".to_string(), "1".to_string()),
+                ("pin_icon".to_string(), "D".to_string()),
+                ("tab_badge".to_string(), "3".to_string()),
+                ("notify_priority".to_string(), "low".to_string()),
+            ]),
+        );
+        batch.insert(
+            "kmux_w1_p2".to_string(),
+            HashMap::from([
+                ("pin_badge".to_string(), "2".to_string()),
+                ("notify_priority".to_string(), "high".to_string()),
+            ]),
+        );
+        assert_eq!(persist_pane_vars_batch(&td, &batch), 2);
+
+        prune_transient_pane_vars_on_create(&td, "kmux_w1_p1");
+        prune_transient_pane_vars_on_create(&td, "kmux_w1_p2");
+
+        let pv1 = pane_vars_file_path(&td, "kmux_w1_p1");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&pv1).unwrap()).unwrap();
+        assert_eq!(parsed["notify_always"], "1");
+        assert_eq!(parsed["pin_icon"], "D");
+        assert!(parsed.get("tab_badge").is_none());
+        assert!(parsed.get("notify_priority").is_none());
+
+        // Session with only transient app vars has its file removed cleanly.
+        assert!(!pane_vars_file_path(&td, "kmux_w1_p2").exists());
         let _ = fs::remove_dir_all(&td);
     }
 }

@@ -718,6 +718,7 @@ def build_tabs_from_host_groups(host_groups: list[dict[str, Any]]) -> list[dict[
                     'has_bell': bool(tab.get('has_bell')),
                     'has_alert': bool(tab.get('has_alert')),
                     'notify_suppress': bool(tab.get('notify_suppress')),
+                    'notify_always': bool(tab.get('notify_always')),
                     'notify_priority': str(tab.get('notify_priority') or ''),
                     'is_zoomed': bool(tab.get('is_zoomed')),
                 }
@@ -961,6 +962,7 @@ def resolve_ls_tab_summary(
         'has_bell': summary['has_bell'],
         'has_alert': summary['has_alert'],
         'notify_suppress': summary['notify_suppress'],
+        'notify_always': summary['notify_always'],
         'notify_priority': summary['notify_priority'],
         'is_zoomed': summary['is_zoomed'],
     }
@@ -980,7 +982,7 @@ def _finalize_session_indicators(sess: dict[str, Any]) -> None:
     alert_tabs = 0
     for tab in tabs:
         is_muted = bool(tab.get('notify_suppress'))
-        is_none = (tab.get('notify_priority') or '').strip().lower() == 'none'
+        is_none = (tab.get('notify_priority') or '').strip().lower() == 'none' and not bool(tab.get('notify_always'))
         if is_muted:
             muted_tabs += 1
         if tab.get('has_alert'):
@@ -1088,6 +1090,7 @@ def _build_unattached_session(host: str, ws: dict[str, Any]) -> dict[str, Any]:
             'has_bell': False,
             'has_alert': False,
             'notify_suppress': False,
+            'notify_always': False,
             'notify_priority': '',
             'is_zoomed': False,
         })
@@ -1304,6 +1307,7 @@ def _collect_kitty_os_windows(
                     'has_bell': tab_info['has_bell'],
                     'has_alert': tab_info['has_alert'],
                     'notify_suppress': tab_info['notify_suppress'],
+                    'notify_always': tab_info['notify_always'],
                     'notify_priority': tab_info['notify_priority'],
                     'is_zoomed': tab_info['is_zoomed'],
                 })
@@ -1387,6 +1391,7 @@ def _collect_kitty_os_windows(
                     'has_bell': tab_info['has_bell'],
                     'has_alert': tab_info['has_alert'],
                     'notify_suppress': tab_info['notify_suppress'],
+                    'notify_always': tab_info['notify_always'],
                     'notify_priority': tab_info['notify_priority'],
                     'is_zoomed': tab_info['is_zoomed'],
                 })

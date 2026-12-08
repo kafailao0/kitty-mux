@@ -25,6 +25,7 @@ RUNTIME_PANE_VARS: tuple[str, ...] = (
     'tab_badge',
     'notify_priority',
     'notify_suppress',
+    'notify_always',
 )
 
 # All durable server-side persisted pane vars (ordered tuple + fast lookup frozensets).
