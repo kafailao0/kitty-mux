@@ -37,6 +37,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'host_colors': {},
         'home_dirs': [],
         'path_workspace_patterns': [],
+        'use_osc_title': False,
+        'ignore_title_patterns': [],
         'agent_commands': ['agy', 'antigravity-cli', 'claude', 'codex'],
     },
     'session_prefill': {

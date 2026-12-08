@@ -126,6 +126,105 @@ class TestTabModelPathAndBadges(unittest.TestCase):
         self.assertTrue(tab_model.is_meaningful_app_title('nvim', '/home/alice/repos/demo'))
         self.assertTrue(tab_model.is_meaningful_app_title('cal-tui·0m'))
 
+    def test_workspace_osc_title_and_ignore_title_patterns(self) -> None:
+        sb_osc = {
+            'home_dirs': ['/srv/home/alice'],
+            'path_workspace_patterns': [r'^/srv/workspaces/[^/]+/([^/]+)(?:/.*)?$'],
+            'use_osc_title': True,
+            'ignore_title_patterns': [r'^Agent(:|$)', r'^\[[^\]]+\]\s'],
+        }
+        # Default (use_osc_title=False): workspace pane ignores OSC title and keeps workspace name.
+        lbl_default, _ = tab_model.resolve_tab_label(
+            raw_tab_title='\U000f0219 Design Doc…',
+            host='box-1.example.net',
+            session='kmux_w1_p1',
+            is_ws_pane=True,
+            remote_cwd='/srv/home/alice',
+            sb_cfg={**sb_osc, 'use_osc_title': False},
+        )
+        self.assertEqual(lbl_default, '~')
+
+        # With use_osc_title=True: meaningful app OSC title wins on workspace panes.
+        lbl_doc, _ = tab_model.resolve_tab_label(
+            raw_tab_title='\U000f0219 Design Doc…',
+            host='box-1.example.net',
+            session='kmux_w1_p1',
+            is_ws_pane=True,
+            remote_cwd='/srv/home/alice',
+            sb_cfg=sb_osc,
+        )
+        self.assertEqual(lbl_doc, '\U000f0219 Design Doc…')
+
+        # Titles matching ignore_title_patterns fall back to workspace/dir name.
+        for noisy in ('Agent', 'Agent: Auto-Repair 9999', '[host] cli -c ~/proj'):
+            self.assertFalse(tab_model.is_meaningful_app_title(noisy, sb_cfg=sb_osc))
+            lbl_ws, _ = tab_model.resolve_tab_label(
+                raw_tab_title=noisy,
+                host='box-1.example.net',
+                session='kmux_w1_p1',
+                is_ws_pane=True,
+                remote_cwd='/srv/workspaces/alice/proj/src',
+                sb_cfg=sb_osc,
+            )
+            self.assertEqual(lbl_ws, 'proj')
+
+        # Explicit user rename still overrides OSC title.
+        lbl_exp, _ = tab_model.resolve_tab_label(
+            explicit_name='custom-tab',
+            raw_tab_title='\U000f0219 Design Doc…',
+            host='box-1.example.net',
+            session='kmux_w1_p1',
+            is_ws_pane=True,
+            remote_cwd='/srv/home/alice',
+            sb_cfg=sb_osc,
+        )
+        self.assertEqual(lbl_exp, 'custom-tab')
+
+        # Secondary split pane OSC title must NEVER leak onto tab when primary pane has empty/ignored title.
+        w_primary = _FakeWin(
+            1,
+            title='Agent: Task',
+            user_vars={'shpool_host': 'box-1.example.net', 'shpool_session': 'kmux_w1_p1', 'shpool_ws_id': 'w1', 'remote_cwd': '/srv/workspaces/alice/lane/src'},
+        )
+        w_secondary = _FakeWin(
+            2,
+            title='\U000f0219 Side Doc…',
+            user_vars={'shpool_host': 'box-1.example.net', 'shpool_session': 'kmux_w1_p2', 'shpool_ws_id': 'w1', 'remote_cwd': '/srv/home/alice'},
+        )
+        summary = tab_model.summarize_tab(
+            [w_primary, w_secondary],
+            active_window=w_secondary,
+            raw_tab_title='\U000f0219 Side Doc…',
+            context_fn=lambda w: {
+                'host': w.user_vars.get('shpool_host'),
+                'session': w.user_vars.get('shpool_session'),
+                'ws_id': w.user_vars.get('shpool_ws_id'),
+                'cwd': w.user_vars.get('remote_cwd'),
+            },
+            sb_cfg=sb_osc,
+        )
+        self.assertEqual(summary['label'], 'lane')
+
+        # Even if primary pane has NO title at all, secondary split OSC title still does not leak.
+        w_primary_empty = _FakeWin(
+            3,
+            title='',
+            user_vars={'shpool_host': 'box-1.example.net', 'shpool_session': 'kmux_w1_p3', 'shpool_ws_id': 'w1', 'remote_cwd': '/srv/workspaces/alice/lane/src'},
+        )
+        summary_empty = tab_model.summarize_tab(
+            [w_primary_empty, w_secondary],
+            active_window=w_secondary,
+            raw_tab_title='\U000f0219 Side Doc…',
+            context_fn=lambda w: {
+                'host': w.user_vars.get('shpool_host'),
+                'session': w.user_vars.get('shpool_session'),
+                'ws_id': w.user_vars.get('shpool_ws_id'),
+                'cwd': w.user_vars.get('remote_cwd'),
+            },
+            sb_cfg=sb_osc,
+        )
+        self.assertEqual(summary_empty['label'], 'lane')
+
     def test_extract_title_badge_is_strictly_gated_on_pin_icon_and_vcs_counts(self) -> None:
         # Unpinned titles never extract badges
         self.assertEqual(tab_model.extract_title_badge('man (1)', pin_icon=''), '')

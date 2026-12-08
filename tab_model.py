@@ -91,6 +91,21 @@ def compile_path_workspace_patterns(
     return list(_compile_patterns_tuple(raw))
 
 
+def compile_ignore_title_patterns(
+    raw_patterns: Sequence[str] | None = None,
+    *,
+    sb_cfg: dict[str, Any] | None = None,
+) -> list[re.Pattern[str]]:
+    """Compile and cache configured `ignore_title_patterns` regexes."""
+    if raw_patterns is None:
+        cfg = sb_cfg if sb_cfg is not None else statusbar_config()
+        src = cfg.get('ignore_title_patterns') or ()
+    else:
+        src = raw_patterns
+    raw = tuple(str(p) for p in src if p)
+    return list(_compile_patterns_tuple(raw))
+
+
 def workspace_or_dir(
     path: str | None,
     *,
@@ -141,6 +156,9 @@ def is_meaningful_app_title(
         return False
     if local_cwd and t in (local_cwd, workspace_or_dir(local_cwd, sb_cfg=sb_cfg)):
         return False
+    for rx in compile_ignore_title_patterns(sb_cfg=sb_cfg):
+        if rx.search(t):
+            return False
     return True
 
 
@@ -419,7 +437,8 @@ def resolve_tab_label(
         short_host = display_host(h, sb_cfg=cfg)
         ws = workspace_or_dir(eff_cwd, sb_cfg=cfg)
         if is_ws_pane:
-            if not sess and is_meaningful_app_title(raw_t, eff_cwd, sb_cfg=cfg):
+            allow_osc = (not sess) or bool(cfg.get('use_osc_title'))
+            if allow_osc and is_meaningful_app_title(raw_t, eff_cwd, sb_cfg=cfg):
                 label = raw_t
             else:
                 label = ws or short_host
@@ -628,9 +647,12 @@ def summarize_tab(
     )
     if primary_is_active:
         effective_raw_title = clean_effective_tab_title or clean_primary_title
+    elif primary_win is not None:
+        # Focus moved to a secondary/aux split pane; anchor title strictly to primary_win
+        # so a secondary split's OSC title never leaks onto the tab label.
+        effective_raw_title = clean_primary_title
     else:
-        # Focus moved to a secondary/aux split pane; anchor title to primary_win.
-        effective_raw_title = clean_primary_title or clean_effective_tab_title
+        effective_raw_title = clean_effective_tab_title
 
     is_loc_host = (
         bool(is_local_host_fn(host))
