@@ -456,8 +456,7 @@ def _has_clearable_alert(w: Any) -> bool:
         return True
     if getattr(w, 'last_cmd_end_notification', None) is not None:
         return True
-    uv = getattr(w, 'user_vars', None) or {}
-    return (uv.get('agent_status') or '').strip() in ('done', 'error')
+    return tab_model.program_status_to_agent_status(w) in ('done', 'error')
 
 
 def _resolve_tab_manager_for_tab(boss: Any, cur_tab: Any, fallback_window: Any = None) -> Any:

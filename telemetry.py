@@ -1853,13 +1853,7 @@ def clear_tab_alerts(
                 nm.close_notification(last_cmd_notif[0])
                 w.last_cmd_end_notification = None
                 dirty = True
-        uv = getattr(w, 'user_vars', None)
-        if isinstance(uv, dict) and uv.get('agent_status') in ('done', 'error'):
-            if from_draw:
-                uv['agent_status'] = 'idle'
-            else:
-                with suppress(Exception):
-                    w.set_user_var('agent_status', 'idle')
+        if clear_window_program_status(w, unseen_only=True, from_draw=from_draw):
             dirty = True
 
     if nm is not None and win_ids:
@@ -1888,6 +1882,63 @@ def clear_tab_alerts(
 # --- Remote context detection & shared agent status (F-5) ---
 
 AGENT_STATUS_VALUES = frozenset({'running', 'idle', 'needs_input', 'done', 'error'})
+
+
+def clear_window_program_status(
+    window: Any,
+    *,
+    unseen_only: bool = False,
+    from_draw: bool = False,
+) -> bool:
+    """Clear Kitty native OSC 7501 `program_status` on `window`.
+
+    When `unseen_only=True`, clears only `done`/`error` records (matching Kitty's
+    `ProgramStatus.on_seen_by_user()`). Otherwise clears all records on the window.
+    """
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    ps = getattr(window, 'program_status', None)
+    if ps is None:
+        return False
+
+    from . import tab_model
+
+    if unseen_only:
+        had_unseen = tab_model.program_status_to_agent_status(ps) in ('done', 'error')
+        if not from_draw:
+            seen_fn = getattr(window, 'program_status_seen_by_user', None)
+            if callable(seen_fn):
+                with suppress(Exception):
+                    seen_fn()
+                return had_unseen
+        on_seen = getattr(ps, 'on_seen_by_user', None)
+        if callable(on_seen):
+            with suppress(Exception):
+                return bool(on_seen())
+        if isinstance(ps, list):
+            kept = [
+                r for r in ps
+                if tab_model.program_status_to_agent_status([r]) not in ('done', 'error')
+            ]
+            if len(kept) != len(ps):
+                ps[:] = kept
+                return True
+        return False
+
+    clear_fn = getattr(ps, 'clear', None)
+    if callable(clear_fn):
+        with suppress(Exception):
+            changed = bool(clear_fn())
+            if changed and not from_draw:
+                chg_fn = getattr(window, 'program_status_changed', None)
+                if callable(chg_fn):
+                    with suppress(Exception):
+                        chg_fn()
+            return changed
+    if isinstance(ps, list) and ps:
+        ps.clear()
+        return True
+    return False
 
 _EXEC_WRAPPERS = frozenset({
     'env', 'nice', 'nohup', 'timeout', 'stdbuf', 'caffeinate', 'setsid', 'time', 'exec', 'sudo',
@@ -2063,20 +2114,56 @@ def _is_remote_agent_cmd(comm: str, args: str, agent_cmds: set[str]) -> bool:
     return _argv_matches_agent(argv, agent_cmds)
 
 
+_LOCAL_SHELL_NAMES = frozenset({
+    'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'mksh', 'tcsh', 'csh', 'ash', 'nu', 'elvish', 'login',
+})
+
+
+def _has_local_non_shell_fg_process(window: Any) -> bool:
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    child = getattr(window, 'child', None)
+    if child is None:
+        return False
+    fg_procs = getattr(child, 'foreground_processes', None) or ()
+    if fg_procs:
+        for proc in fg_procs:
+            cmd = proc.get('cmdline') or ()
+            if not cmd:
+                continue
+            base = os.path.basename(str(cmd[0])).lstrip('-').lower()
+            if base and base not in _LOCAL_SHELL_NAMES:
+                return True
+        return False
+    argv = getattr(child, 'argv', None) or ()
+    if argv:
+        base = os.path.basename(str(argv[0])).lstrip('-').lower()
+        return bool(base and base not in _LOCAL_SHELL_NAMES)
+    return False
+
+
 def effective_agent_status(window: Any) -> str:
-    """Shared effective agent_status for both ``tab_bar.py`` and ``watcher.py`` (F-5).
+    """Shared effective status from Kitty OSC 7501 (`window.program_status`) for `tab_bar.py` and `watcher.py`.
 
     Uses live ``foreground_processes`` locally and ``telemetry``'s ``session_cmds``
-    (with ``SESS_IDLE`` sentinel ``('', '')``) remotely so a dead agent never stays
-    stuck in ``'running'`` suppressing OSC 99 notifications or bells.
+    (with ``SESS_IDLE`` sentinel ``('', '')``) remotely so crashed processes never leave
+    transient states (``working``/``blocked``/``idle``) stuck, while preserving Kitty's
+    native OSC 7501 unseen completion states (``done``/``error``) and arbitrary live
+    OSC 7501 emitters.
     """
     if window is None or getattr(window, 'destroyed', False):
         return ''
-    uv = getattr(window, 'user_vars', None) or {}
-    st = (uv.get('agent_status') or '').strip()
+    from . import tab_model
+
+    rec = tab_model.extract_program_status_record(window)
+    st = tab_model.program_status_to_agent_status([rec] if rec else [])
+    rec_app = (rec.get('app') or '').strip().lower() if rec else ''
     ctx = detect_remote_context(window)
     sb = (mux_config.load_config().get('statusbar') or {})
     agent_cmds = {str(c) for c in (sb.get('agent_commands') or ()) if c}
+    agent_cmds_lower = {c.lower() for c in agent_cmds}
+    # If the OSC 7501 record names an explicit agent app, verify an agent process is still running.
+    app_is_tracked_agent = bool(rec_app and rec_app in agent_cmds_lower)
     sess = (ctx.get('session') or '').strip()
     if sess:
         metrics = get_host_telemetry(ctx['host'])
@@ -2084,9 +2171,10 @@ def effective_agent_status(window: Any) -> str:
         if isinstance(scmds, dict) and sess in scmds:
             rcmd = scmds[sess]
             if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
-                # SESS_IDLE ('', ''): foreground process is the shell itself -> no agent running
+                # SESS_IDLE ('', ''): foreground process is the shell itself -> clear transient states,
+                # preserve unseen completion states (done/error) until focus (matching Kitty OSC 7501).
                 if not rcmd[0] and not rcmd[1]:
-                    return ''
+                    return st if st in ('done', 'error') else ''
                 if agent_cmds:
                     if _is_remote_agent_cmd(str(rcmd[0]), str(rcmd[1]), agent_cmds):
                         return st if st in AGENT_STATUS_VALUES else 'idle'
@@ -2095,7 +2183,9 @@ def effective_agent_status(window: Any) -> str:
                         for c_comm, c_args in schains.get(sess) or ():
                             if _is_remote_agent_cmd(str(c_comm), str(c_args), agent_cmds):
                                 return st if st in AGENT_STATUS_VALUES else 'idle'
-                    return ''
+                    if app_is_tracked_agent:
+                        return ''
+                return st if st in ('running', 'needs_input', 'done', 'error') else ''
         elif is_local_host(ctx['host']) and (bool(scmds) or _is_local_zmx_wrapper(window)):
             # Local zmx telemetry is either active (brand-new session not polled yet) or
             # cold-starting before first poll; don't fall back to inspecting Kitty's
@@ -2104,7 +2194,11 @@ def effective_agent_status(window: Any) -> str:
     if not ctx['host'] or is_local_host(ctx['host']):
         if _is_local_agent_running(window, agent_cmds):
             return st if st in AGENT_STATUS_VALUES else 'idle'
-        return ''
+        if not _has_local_non_shell_fg_process(window):
+            return st if st in ('done', 'error') else ''
+        if app_is_tracked_agent:
+            return ''
+        return st if st in ('running', 'needs_input', 'done', 'error') else ''
     return st if st in AGENT_STATUS_VALUES else ''
 
 

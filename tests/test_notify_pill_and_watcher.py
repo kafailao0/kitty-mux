@@ -39,6 +39,7 @@ class _FakeWin:
         wid: int,
         *,
         user_vars: dict[str, str] | None = None,
+        program_status: list[dict[str, Any]] | None = None,
         is_focused: bool = False,
         needs_attention: bool = False,
         destroyed: bool = False,
@@ -51,6 +52,7 @@ class _FakeWin:
     ) -> None:
         self.id = wid
         self.user_vars = dict(user_vars or {})
+        self.program_status: list[dict[str, Any]] = list(program_status or [])
         self.is_focused = is_focused
         self.needs_attention = needs_attention
         self.destroyed = destroyed
@@ -518,7 +520,7 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
             telemetry._ATTACH_GRACE_TS.clear()
             telemetry._ACTIVE_GRACE_WIDS.clear()
 
-    def test_ctl_set_var_routes_agent_status_and_notify_msg_and_dirties_all_os_windows(self) -> None:
+    def test_ctl_set_var_rejects_removed_agent_and_notify_msg_and_dirties_all_os_windows(self) -> None:
         registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='one', ctl_host='devbox')
         registry.register_pane(11, host='devbox', session='kmux_w1_p2', ws_id='w1', ws_name='one', ctl_host='devbox')
         w_unfoc = _FakeWin(10, is_focused=False, os_window_id=1)
@@ -527,41 +529,107 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
         tm2 = _FakeTM(2, [_FakeTab(2, [w_foc])])
         boss = _FakeBoss([tm1, tm2])
 
-        # 1. Unfocused agent_status=done via kmux-ctl set-var records notif & dirties BOTH OS windows
-        res = ctl_server._op_set_var(boss, 'devbox', {'key': 'agent_status', 'value': 'done', 'target': 'kmux_w1_p1'})
-        self.assertTrue(res['ok'])
-        self.assertIsNotNone(telemetry.get_notification(10))
-        self.assertEqual(telemetry.get_notification(10)['kind'], 'done')
+        # Removed legacy vars are rejected via set-var (agent status uses native OSC 7501)
+        res_ag = ctl_server._op_set_var(boss, 'devbox', {'key': 'agent_status', 'value': 'done', 'target': 'kmux_w1_p1'})
+        self.assertFalse(res_ag['ok'])
+        res_nm = ctl_server._op_set_var(boss, 'devbox', {'key': 'notify_msg', 'value': 'Build failed', 'target': 'kmux_w1_p1'})
+        self.assertFalse(res_nm['ok'])
+
+        # Valid pane var (tab_badge) succeeds and dirties BOTH OS windows
+        res_tb = ctl_server._op_set_var(boss, 'devbox', {'key': 'tab_badge', 'value': '3', 'target': 'kmux_w1_p1'})
+        self.assertTrue(res_tb['ok'])
+        self.assertEqual(w_unfoc.user_vars.get('tab_badge'), '3')
         self.assertGreater(tm1.dirty_count, 0)
         self.assertGreater(tm2.dirty_count, 0)
 
-        # 2. agent_status=running clears stale notification and bell immediately
-        w_unfoc.needs_attention = True
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'agent_status', 'value': 'running', 'target': 'kmux_w1_p1'})
-        self.assertIsNone(telemetry.get_notification(10))
-        self.assertFalse(w_unfoc.needs_attention)
+    def test_osc7501_program_status_notifications_cwd_change_and_plugin_hook(self) -> None:
+        try:
+            from kitty.notifications import OnlyWhen
+            from kitty_mux import watcher
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
 
-        # 3. Focused agent_status=error downgrades to idle (P1-3) and does not record notification
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'agent_status', 'value': 'error', 'target': 'kmux_w1_p2'})
-        self.assertEqual(w_foc.user_vars.get('agent_status'), 'idle')
-        self.assertIsNone(telemetry.get_notification(11))
+        watcher._LAST_PROGRAM_STATUS.clear()
+        nm = _FakeNotifMgr()
+        registry.register_pane(10, host='devbox', session='kmux_w1_p1', ws_id='w1', ws_name='one', ctl_host='devbox')
+        registry.register_pane(11, host='devbox', session='kmux_w1_p2', ws_id='w1', ws_name='one', ctl_host='devbox')
+        w_unfoc = _FakeWin(10, is_focused=False, os_window_id=1, user_vars={'remote_cwd': '/home/alice/repo-a'})
+        w_foc = _FakeWin(11, is_focused=True, os_window_id=2, user_vars={'remote_cwd': '/home/alice/repo-b'})
+        tm1 = _FakeTM(1, [_FakeTab(1, [w_unfoc])])
+        tm2 = _FakeTM(2, [_FakeTab(2, [w_foc])])
+        boss = _FakeBoss([tm1, tm2], nm=nm)
+        watcher._hook_notification_manager(boss, force=True)
 
-        # 4. notify_msg on unfocused pane records kind='user_var'; empty clears; focused/muted ignored
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'notify_msg', 'value': 'Build failed', 'target': 'kmux_w1_p1'})
-        self.assertEqual(telemetry.get_notification(10)['title'], 'Build failed')
-        self.assertEqual(telemetry.get_notification(10)['kind'], 'user_var')
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'notify_msg', 'value': '', 'target': 'kmux_w1_p1'})
-        self.assertIsNone(telemetry.get_notification(10))
+        plugin_events: list[dict[str, Any]] = []
+        with mock.patch.object(
+            watcher.mux_plugins,
+            'dispatch_lifecycle',
+            side_effect=lambda hook, _b, _w, data: plugin_events.append({'hook': hook, **data}) or False,
+        ):
+            # 1. working -> done on unfocused pane records alert, pops unfocused OS notification, & notifies plugins
+            w_unfoc.program_status = [{'state': 'working', 'app': 'agent', 'msg': 'Fix build'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertEqual(len(nm.sent), 0)
 
-        # Focused notify_msg is ignored
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'notify_msg', 'value': 'Should skip', 'target': 'kmux_w1_p2'})
-        self.assertIsNone(telemetry.get_notification(11))
+            w_unfoc.program_status = [{'state': 'done', 'app': 'agent', 'msg': 'Fix build'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            notif = telemetry.get_notification(10)
+            self.assertIsNotNone(notif)
+            self.assertEqual(notif['kind'], 'done')
+            self.assertEqual(notif['body'], 'Fix build')
+            self.assertEqual(len(nm.sent), 1)
+            sent_cmd, sent_wid = nm.sent[0]
+            self.assertEqual(sent_wid, 10)
+            self.assertEqual(sent_cmd.only_when, OnlyWhen.unfocused)
+            self.assertEqual(sent_cmd.identifier, 'kmux-prog-10')
+            self.assertEqual(sent_cmd.body, 'Fix build')
+            self.assertGreater(tm1.dirty_count, 0)
+            self.assertGreater(tm2.dirty_count, 0)
+            self.assertEqual(plugin_events[-1]['hook'], 'on_program_status_change')
+            self.assertEqual(plugin_events[-1]['prev_status'], 'running')
+            self.assertEqual(plugin_events[-1]['status'], 'done')
 
-        # Attach-grace agent_status=done is suppressed and downgraded to idle
-        telemetry.record_window_attach(10)
-        ctl_server._op_set_var(boss, 'devbox', {'key': 'agent_status', 'value': 'done', 'target': 'kmux_w1_p1'})
-        self.assertEqual(w_unfoc.user_vars.get('agent_status'), 'idle')
-        self.assertIsNone(telemetry.get_notification(10))
+            # 2. Duplicate identical done report does NOT spam a second OS notification
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertEqual(len(nm.sent), 1)
+
+            # 3. blocked with kind=permission emits Permission needed desktop notification
+            w_unfoc.program_status = [{'state': 'blocked', 'kind': 'permission', 'app': 'agent', 'msg': 'Run tests?'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertEqual(len(nm.sent), 2)
+            self.assertIn('Permission needed', nm.sent[1][0].title)
+            self.assertEqual(telemetry.get_notification(10)['kind'], 'needs_input')
+
+            # 4. working clears stale notification, bell, and closes in-progress desktop notification
+            w_unfoc.needs_attention = True
+            w_unfoc.program_status = [{'state': 'working', 'app': 'agent', 'msg': 'Running tests'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertIsNone(telemetry.get_notification(10))
+            self.assertFalse(w_unfoc.needs_attention)
+            self.assertTrue(len(nm.closed) >= 1)
+
+            # 5. Focused error clears unseen program_status immediately and emits NO desktop notification
+            prev_sent = len(nm.sent)
+            w_foc.program_status = [{'state': 'error', 'app': 'agent', 'msg': 'Oops'}]
+            watcher.on_program_status_change(boss, w_foc, {'program_status': list(w_foc.program_status)})
+            self.assertEqual(w_foc.program_status, [])
+            self.assertIsNone(telemetry.get_notification(11))
+            self.assertEqual(len(nm.sent), prev_sent)
+
+            # 6. Attach-grace suppresses done alert and clears unseen program_status
+            telemetry.record_window_attach(10)
+            w_unfoc.program_status = [{'state': 'done', 'app': 'agent', 'msg': 'Replayed'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertEqual(w_unfoc.program_status, [])
+            self.assertIsNone(telemetry.get_notification(10))
+            self.assertEqual(len(nm.sent), prev_sent)
+
+            # 7. Native OSC 7 on_cwd_change updates remote_cwd mirror, telemetry CWD, and tab bars
+            tm1.dirty_count = 0
+            watcher.on_cwd_change(boss, w_unfoc, {'cwd': '/home/alice/repo-c', 'host': 'devbox'})
+            self.assertEqual(w_unfoc.user_vars.get('remote_cwd'), '/home/alice/repo-c')
+            self.assertEqual(telemetry.get_cached_session_cwd('devbox', 'kmux_w1_p1'), '/home/alice/repo-c')
+            self.assertGreater(tm1.dirty_count, 0)
 
     def test_watcher_none_deletion_workspaces_gate_sync_and_internal_toast_isolation(self) -> None:
         try:
@@ -571,32 +639,22 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
             self.skipTest('requires Kitty runtime')
 
         nm = _FakeNotifMgr()
-        w_unfoc = _FakeWin(20, is_focused=False, user_vars={'agent_status': 'done'})
+        w_unfoc = _FakeWin(20, is_focused=False, program_status=[{'state': 'done', 'app': 'agent'}])
         w_muted = _FakeWin(21, is_focused=True, user_vars={'notify_suppress': '1'})
         tm = _FakeTM(1, [_FakeTab(1, [w_unfoc]), _FakeTab(2, [w_muted])])
         boss = _FakeBoss([tm], nm=nm)
 
-        # 1. val=None deletes agent_status & notify_msg cleanly
-        telemetry.record_notification(20, 'Old', '', kind='done')
-        w_unfoc.needs_attention = True
-        watcher.on_set_user_var(boss, w_unfoc, {'key': 'agent_status', 'value': None})
-        self.assertIsNone(telemetry.get_notification(20))
-        self.assertFalse(w_unfoc.needs_attention)
-
-        telemetry.record_notification(20, 'Msg', '', kind='user_var')
-        watcher.on_set_user_var(boss, w_unfoc, {'key': 'notify_msg', 'value': None})
-        self.assertIsNone(telemetry.get_notification(20))
-
-        # 2. pin_badge dirties tab bars even when workspaces feature is disabled
+        # 1. pin_badge with val=None and non-empty val dirties tab bars even when workspaces disabled
         tm.dirty_count = 0
         with mock.patch.object(watcher.mux_config, 'feature_enabled', return_value=False):
             watcher.on_set_user_var(boss, w_unfoc, {'key': 'pin_badge', 'value': '3'})
+            watcher.on_set_user_var(boss, w_unfoc, {'key': 'pin_badge', 'value': None})
         self.assertGreater(tm.dirty_count, 0)
 
-        # 3. _sync_local_agent_states clears dead done/error/needs_input AND focused error -> idle
-        w_dead_done = _FakeWin(22, user_vars={'agent_status': 'done'}, is_focused=False)
-        w_dead_ni = _FakeWin(23, user_vars={'agent_status': 'needs_input'}, is_focused=False)
-        w_foc_err = _FakeWin(24, user_vars={'agent_status': 'error'}, is_focused=True)
+        # 2. _sync_local_agent_states clears dead done/needs_input AND focused error program_status
+        w_dead_done = _FakeWin(22, program_status=[{'state': 'done', 'app': 'agent'}], is_focused=False)
+        w_dead_ni = _FakeWin(23, program_status=[{'state': 'blocked', 'app': 'agent'}], is_focused=False)
+        w_foc_err = _FakeWin(24, program_status=[{'state': 'error', 'app': 'agent'}], is_focused=True)
         telemetry.record_notification(22, 'Done', '', kind='done')
         boss2 = _FakeBoss([_FakeTM(1, [_FakeTab(3, [w_dead_done, w_dead_ni, w_foc_err])])])
         with mock.patch.object(
@@ -606,12 +664,12 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
         ):
             changed = watcher._sync_local_agent_states(boss2)
         self.assertTrue(changed)
-        self.assertNotIn('agent_status', w_dead_done.user_vars)
-        self.assertNotIn('agent_status', w_dead_ni.user_vars)
+        self.assertEqual(w_dead_done.program_status, [])
+        self.assertEqual(w_dead_ni.program_status, [])
         self.assertIsNone(telemetry.get_notification(22))
-        self.assertEqual(w_foc_err.user_vars.get('agent_status'), 'idle')
+        self.assertEqual(w_foc_err.program_status, [])
 
-        # 4. _hook_notification_manager: internal toasts NEVER leak into _NOTIFICATIONS
+        # 3. _hook_notification_manager: internal toasts NEVER leak into _NOTIFICATIONS
         watcher._hook_notification_manager(boss, force=True)
         boss.active_window = w_unfoc
         mux_plugins.notify(boss, 'Tunnel Dropped', 'Reconnecting', window_id=20)
@@ -620,20 +678,20 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
         self.assertTrue(all(cmd.identifier.startswith('kmux-internal:') for cmd, _ in nm.sent))
         self.assertIsNone(telemetry.get_notification(20))
 
-        # 5. Non-internal OSC 99 on focused muted pane (only_when != always) is suppressed!
+        # 4. Non-internal OSC 99 on focused muted pane (only_when != always) is suppressed!
         cmd_muted = types.SimpleNamespace(title='Ping', body='', only_when=OnlyWhen.unset, identifier='ext-1')
         res_m = nm.notify_with_command(cmd_muted, 21)
         self.assertIsNone(res_m)
         self.assertIsNone(telemetry.get_notification(21))
 
-        # 6. Non-internal OSC 99 with OnlyWhen.always on muted unfocused pane passes orig but skips _NOTIFICATIONS
+        # 5. Non-internal OSC 99 with OnlyWhen.always on muted unfocused pane passes orig but skips _NOTIFICATIONS
         w_muted.is_focused = False
         cmd_always = types.SimpleNamespace(title='Force', body='', only_when=OnlyWhen.always, identifier='ext-2')
         res_a = nm.notify_with_command(cmd_always, 21)
         self.assertIsNotNone(res_a)
         self.assertIsNone(telemetry.get_notification(21))
 
-        # 7. Normal OSC 99 on unfocused unmuted pane records in _NOTIFICATIONS
+        # 6. Normal OSC 99 on unfocused unmuted pane records in _NOTIFICATIONS
         cmd_ok = types.SimpleNamespace(title='Build OK', body='All green', only_when=OnlyWhen.unfocused, identifier='ext-3')
         with mock.patch.object(telemetry, 'effective_agent_status', return_value=''):
             res_ok = nm.notify_with_command(cmd_ok, 20)
@@ -660,7 +718,7 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
         with mock.patch.object(watcher, 'add_timer') as m_timer:
             watcher.on_load(boss, {})
         m_timer.assert_not_called()
-        self.assertEqual(getattr(nm, '_kitty_mux_notify_hook_rev', 0), 5)
+        self.assertEqual(getattr(nm, '_kitty_mux_notify_hook_rev', 0), 6)
 
         # Re-hooking preserves original unwrapped function (no double wrapping)
         orig_fn = nm._kitty_mux_orig_notify_with_command
@@ -693,8 +751,8 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
 
     def test_clear_tab_alerts_zoomed_stack_preserves_hidden_pane_and_internal_toasts(self) -> None:
         nm = _FakeNotifMgr()
-        w_vis = _FakeWin(61, user_vars={'agent_status': 'done'}, needs_attention=True)
-        w_hid = _FakeWin(62, user_vars={'agent_status': 'error'}, needs_attention=True)
+        w_vis = _FakeWin(61, program_status=[{'state': 'done', 'app': 'agent'}], needs_attention=True)
+        w_hid = _FakeWin(62, program_status=[{'state': 'error', 'app': 'agent'}], needs_attention=True)
         telemetry.record_notification(61, 'Vis', '')
         telemetry.record_notification(62, 'Hid', '')
         cmd_vis = types.SimpleNamespace(channel_id=61, identifier='ext-vis')
@@ -710,21 +768,21 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
         self.assertTrue(dirty)
         self.assertFalse(w_vis.needs_attention)
         self.assertIsNone(telemetry.get_notification(61))
-        self.assertEqual(w_vis.user_vars.get('agent_status'), 'idle')
+        self.assertEqual(w_vis.program_status, [])
         self.assertIn(1, nm.closed)
         self.assertNotIn(2, nm.closed)  # internal toast untouched
         self.assertNotIn(3, nm.closed)  # hidden stacked pane toast untouched
         # Hidden pane alerts preserved!
         self.assertTrue(w_hid.needs_attention)
         self.assertIsNotNone(telemetry.get_notification(62))
-        self.assertEqual(w_hid.user_vars.get('agent_status'), 'error')
+        self.assertEqual(w_hid.program_status[0]['state'], 'error')
 
         # all_panes=True (e.g. mute tab) clears hidden stacked pane too
         dirty2 = telemetry.clear_tab_alerts(boss, tab_stack, all_panes=True)
         self.assertTrue(dirty2)
         self.assertFalse(w_hid.needs_attention)
         self.assertIsNone(telemetry.get_notification(62))
-        self.assertEqual(w_hid.user_vars.get('agent_status'), 'idle')
+        self.assertEqual(w_hid.program_status, [])
         self.assertIn(3, nm.closed)
 
     def test_attach_grace_tracks_reconnect_signal_and_expiry_redraw(self) -> None:
@@ -773,7 +831,7 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
     def test_local_zmx_cold_start_preserves_running_status(self) -> None:
         w_zmx = _FakeWin(
             83,
-            user_vars={'agent_status': 'running'},
+            program_status=[{'state': 'working', 'app': 'claude'}],
             cmdline=['/usr/bin/python3', '/opt/kitty_mux/ssh.py', '--session=kmux_lw1_p1', '--', 'local'],
         )
         ctx = {'host': 'local', 'session': 'kmux_lw1_p1', 'cwd': '/tmp'}

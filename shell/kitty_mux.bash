@@ -13,14 +13,6 @@ case "$__kitty_tty" in
 esac
 unset __kitty_tty
 
-__kitty_remote_os=""
-if [ -r /etc/os-release ]; then
-  __kitty_remote_os="$(awk -F= '/^ID=/{gsub(/["'\'']/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null)"
-fi
-if [ -z "$__kitty_remote_os" ]; then
-  __kitty_remote_os="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-fi
-
 __kitty_set_user_var() {
   local key="$1"
   local val="$2"
@@ -35,19 +27,8 @@ __kitty_report_osc7() {
   printf '\033]7;file://%s%s\033\\' "$__kitty_hostname" "$PWD"
 }
 
-__kitty_report_mux_context() {
-  __kitty_report_osc7
-  __kitty_set_user_var remote_cwd "$PWD"
-  if [ -n "$__kitty_remote_os" ]; then
-    __kitty_set_user_var remote_os "$__kitty_remote_os"
-  fi
-}
-
 __kitty_prompt_hook() {
-  __kitty_report_mux_context
-  if [ -z "${TMUX_PANE:-}" ]; then
-    __kitty_set_user_var agent_status ""
-  fi
+  __kitty_report_osc7
 }
 
 kitty-notify() {
@@ -80,4 +61,4 @@ case ";${PROMPT_COMMAND:-};" in
     ;;
 esac
 
-__kitty_report_mux_context
+__kitty_report_osc7

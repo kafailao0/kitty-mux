@@ -740,6 +740,33 @@ class TestTabRenameAndPinIconInteraction(unittest.TestCase):
         self.assertEqual(w2.user_vars.get('pin_icon'), '󰈙')
         self.assertEqual(persisted, [])
 
+    def test_program_status_extraction_and_urgency_mapping(self) -> None:
+        # Maps OSC 7501 states and prioritizes blocked > error > done > working > idle
+        recs = [
+            {'id': 'a', 'state': 'working', 'app': 'agent', 'msg': 'Step 1'},
+            {'id': 'b', 'state': 'done', 'app': 'agent', 'msg': 'Finished'},
+            {'id': 'c', 'state': 'blocked', 'kind': 'permission', 'app': 'agent', 'msg': 'Approve?'},
+        ]
+        top = tab_model.extract_program_status_record({'program_status': recs})
+        self.assertIsNotNone(top)
+        self.assertEqual(top['state'], 'blocked')
+        self.assertEqual(top['kind'], 'permission')
+        self.assertEqual(top['msg'], 'Approve?')
+        self.assertEqual(tab_model.program_status_to_agent_status({'program_status': recs}), 'needs_input')
+
+        # Equal urgency prefers latest record (matching Kitty OrderedDict recency)
+        tied = [
+            {'id': '1', 'state': 'working', 'msg': 'older'},
+            {'id': '2', 'state': 'working', 'msg': 'newer'},
+        ]
+        self.assertEqual(tab_model.extract_program_status_record(tied)['msg'], 'newer')
+
+        # Legacy user_vars['agent_status'] is ignored when program_status is absent
+        w_legacy = {'id': 1, 'user_vars': {'agent_status': 'done'}}
+        s = tab_model.summarize_tab([w_legacy], active_window=w_legacy)
+        self.assertEqual(s['agent_status'], '')
+        self.assertFalse(s['has_alert_agent'])
+
 
 if __name__ == '__main__':
     unittest.main()

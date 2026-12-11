@@ -1194,9 +1194,6 @@ def _collect_kitty_os_windows(
                 if h and not mux_ssh_util.is_local_host(h) and not mux_ssh_util.is_valid_host(h):
                     h = ''
                 rcwd = (uv.get('remote_cwd') or '').strip()
-                ros = (uv.get('remote_os') or '').strip().lower()
-                if h and ros and not host_os.get(h):
-                    host_os[h] = ros
                 if h and wid:
                     found_host = found_host or h
                     found_ws_id = found_ws_id or wid

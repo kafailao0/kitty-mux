@@ -72,8 +72,8 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   ```
 - **Set a Kitty `user_var` on a pane (triggers tab bar redraw):**
   ```sh
-  kmux set-var agent_status running
-  kmux set-var agent_status done --target <session>
+  kmux set-var tab_badge "3"
+  kmux set-var pin_badge "2" --target <session>
   ```
 
 ## Tips for Live TUI Testing

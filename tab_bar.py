@@ -449,10 +449,7 @@ def _resolve_remote_session_cwd(host: str, session: str) -> str | None:
 def _remote_host_icon(win: Any, host: str) -> str:
     if host == 'local':
         return ICON_LOCAL
-    uv = (getattr(win, 'user_vars', None) or {}) if win is not None else {}
-    os_id = (uv.get('remote_os') or '').strip().lower()
-    if not os_id:
-        os_id = telemetry.get_cached_os_id(host)
+    os_id = telemetry.get_cached_os_id(host)
     if os_id:
         if os_id in REMOTE_OS_ICONS:
             return REMOTE_OS_ICONS[os_id]

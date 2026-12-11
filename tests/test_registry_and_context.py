@@ -219,10 +219,24 @@ class TestRegistryAndContext(unittest.TestCase):
         self.assertEqual(received, [{'op': 'signal', 'window_id': 42, 'kind': 'reconnect_host', 'payload': 'devbox'}])
 
     def test_b1_8_set_var_policy_includes_notify_keys_and_blocks_reserved(self) -> None:
-        for allowed in ('agent_status', 'notify_priority', 'notify_suppress', 'tab_badge', 'pin_icon', 'remote_cwd'):
+        for allowed in ('notify_priority', 'notify_suppress', 'notify_always', 'tab_badge', 'pin_badge', 'pin_icon', 'tab_name', 'remote_cwd'):
             self.assertTrue(registry.is_ctl_writable_var(allowed), msg=allowed)
-        for blocked in ('shpool_host', 'shpool_session', 'shpool_ws_id', 'kmux_ctl_host', 'shpool_reattach', 'open_url'):
+        for blocked in (
+            'agent_status', 'notify_msg', 'shpool_host', 'shpool_session',
+            'shpool_ws_id', 'kmux_ctl_host', 'shpool_reattach', 'open_url',
+        ):
             self.assertFalse(registry.is_ctl_writable_var(blocked), msg=blocked)
+
+    def test_osc7_screen_last_reported_cwd_fallback(self) -> None:
+        win = _fake_window(
+            399,
+            os_wid=1,
+            cmdline=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session', 's1', 'devbox'],
+        )
+        win.screen = types.SimpleNamespace(last_reported_cwd='file://devbox.example.com/home/alice/my%20repo')
+        ctx = remote_context.detect_remote_context(win)
+        self.assertEqual(ctx['host'], 'devbox')
+        self.assertEqual(ctx['cwd'], '/home/alice/my repo')
 
     def test_p0_3_non_workspace_pane_on_host_b_never_resolves_to_workspace_on_host_a(self) -> None:
         registry.register_os_window_workspace(

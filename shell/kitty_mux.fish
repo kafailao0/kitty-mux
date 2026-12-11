@@ -6,15 +6,6 @@ if status is-interactive
         set -gx KITTY_TTY "$__ktty"
     end
 
-    # Detect OS ID once (e.g. ubuntu, arch, darwin) for Kitty's statusbar host icon
-    set -g __kitty_remote_os ""
-    if test -r /etc/os-release
-        set -g __kitty_remote_os (awk -F= '/^ID=/{gsub(/["'"'"']/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null)
-    end
-    if test -z "$__kitty_remote_os"
-        set -g __kitty_remote_os (uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    end
-
     function __kitty_set_user_var --argument-names key val
         set -l b64 (printf '%s' "$val" | base64 | tr -d '\r\n')
         printf '\e]1337;SetUserVar=%s=%s\e\\' "$key" "$b64"
@@ -27,31 +18,12 @@ if status is-interactive
         printf '\e]7;file://%s%s\e\\' "$__kitty_hostname" "$encoded"
     end
 
-    function __kitty_report_mux_context
-        __kitty_report_osc7
-        __kitty_set_user_var remote_cwd "$PWD"
-        if test -n "$__kitty_remote_os"
-            __kitty_set_user_var remote_os "$__kitty_remote_os"
-        end
-    end
-
-    function __kitty_on_preexec --on-event fish_preexec
-        if not set -q TMUX_PANE; or test -z "$TMUX_PANE"
-            if string match -rq '^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:.*/)?(agy|antigravity-cli)(?:\s|$)' -- "$argv[1]"
-                __kitty_set_user_var agent_status "idle"
-            end
-        end
-    end
-
     function __kitty_on_prompt --on-event fish_prompt
-        __kitty_report_mux_context
-        if not set -q TMUX_PANE; or test -z "$TMUX_PANE"
-            __kitty_set_user_var agent_status ""
-        end
+        __kitty_report_osc7
     end
 
     function __kitty_on_pwd --on-variable PWD
-        __kitty_report_mux_context
+        __kitty_report_osc7
     end
 
     # Convenience helper: emit an OSC 99 notification directly to Kitty
@@ -77,8 +49,8 @@ if status is-interactive
     alias spkill='zmx kill'
     alias spdetach='zmx detach'
 
-    # Report context immediately on shell startup
-    __kitty_report_mux_context
+    # Report CWD immediately on shell startup
+    __kitty_report_osc7
 end
 
 # Make remote kitten binary available when installed by kitten ssh

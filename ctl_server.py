@@ -953,76 +953,12 @@ def _op_close(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]
     return res
 
 
-def _is_window_notify_suppressed_fallback(window: Any, tab: Any = None) -> bool:
-    if window is None or getattr(window, 'destroyed', False):
-        return False
-    uv = getattr(window, 'user_vars', None) or {}
-    if (
-        (uv.get('notify_suppress') or '').strip() == '1'
-        or (
-            (uv.get('notify_priority') or '').strip().lower() == 'none'
-            and (uv.get('notify_always') or '').strip() != '1'
-        )
-    ):
-        return True
-    t = tab
-    if t is None:
-        tabref = getattr(window, 'tabref', None)
-        if callable(tabref):
-            with suppress(Exception):
-                t = tabref()
-    if t is not None:
-        for w in getattr(t, 'windows', ()) or ():
-            if getattr(w, 'destroyed', False):
-                continue
-            uv_w = getattr(w, 'user_vars', None) or {}
-            if (uv_w.get('notify_suppress') or '').strip() == '1':
-                return True
-    return False
-
-
 def _fallback_handle_user_var_change(boss: Any, tab: Any, w: Any, key: str, val: str) -> None:
     """Pure-Python fallback for `_op_set_var` when Kitty's `watcher` module is unavailable (e.g. System Python 3.9)."""
-    uv = getattr(w, 'user_vars', None)
-    if key == 'agent_status':
-        status = val.strip()
-        if status in ('done', 'needs_input', 'error'):
-            if telemetry.is_window_in_shpool_attach_grace(w):
-                telemetry.clear_notification(w.id)
-                if getattr(w, 'needs_attention', False):
-                    with suppress(Exception):
-                        w.needs_attention = False
-                if status in ('done', 'error') and isinstance(uv, dict):
-                    uv['agent_status'] = 'idle'
-            elif not getattr(w, 'is_focused', False):
-                if not _is_window_notify_suppressed_fallback(w, tab):
-                    ctx = telemetry.detect_remote_context(w)
-                    label = f"{ctx['host']}:{ctx['session']}" if ctx['host'] and ctx['session'] else (ctx['host'] or 'local')
-                    msg = {'needs_input': 'Needs input', 'error': 'Error'}.get(status, 'Done')
-                    telemetry.record_notification(w.id, f'{msg} ({label})', '', kind=status)
-            elif status in ('done', 'error'):
-                if isinstance(uv, dict):
-                    uv['agent_status'] = 'idle'
-                telemetry.clear_notification(w.id)
-                if getattr(w, 'needs_attention', False):
-                    with suppress(Exception):
-                        w.needs_attention = False
-        elif status in ('', 'idle', 'running'):
-            telemetry.clear_notification(w.id)
-            if getattr(w, 'needs_attention', False):
-                with suppress(Exception):
-                    w.needs_attention = False
-    elif key == 'notify_msg':
-        text = val.strip()
-        if text:
-            if (
-                not getattr(w, 'is_focused', False)
-                and not telemetry.is_window_in_shpool_attach_grace(w)
-                and not _is_window_notify_suppressed_fallback(w, tab)
-            ):
-                telemetry.record_notification(w.id, text, '', kind='user_var')
-        else:
-            telemetry.clear_notification(w.id)
+    if key == 'remote_cwd' and val.strip():
+        ctx = telemetry.detect_remote_context(w)
+        if ctx.get('host') and ctx.get('session'):
+            telemetry.note_session_cwd(ctx['host'], ctx['session'], val)
 
 
 def _mark_all_tab_bars_dirty(boss: Any, fallback_tm: Any = None) -> None:

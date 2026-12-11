@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 from typing import Any, Sequence
+from urllib.parse import unquote, urlsplit
 
 from . import ssh_util
 from . import zmx
@@ -548,6 +549,23 @@ def resolve_detached_fuse_cwd(
     return cwd
 
 
+def extract_osc7_cwd(raw: Any) -> str | None:
+    """Parse an OSC 7 URL (`file://host/path`, `kitty-shell-cwd://host/path`) or raw path into a clean CWD."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith(('file://', 'kitty-shell-cwd://')):
+        try:
+            parsed = urlsplit(text)
+            path = unquote(parsed.path or '')
+        except ValueError:
+            return None
+        return sanitize_cwd(path)
+    return sanitize_cwd(text)
+
+
 def detect_remote_context(window: Any) -> dict[str, str | None]:
     """Return `{'host': str|None, 'session': str|None, 'cwd': str|None}` for a Kitty window.
 
@@ -574,13 +592,15 @@ def detect_remote_context(window: Any) -> dict[str, str | None]:
     uv = getattr(window, 'user_vars', None) or {}
     cwd = sanitize_cwd(uv.get('remote_cwd'))
     if host and not cwd:
-        reported = getattr(window, 'last_reported_cwd', None)
+        screen = getattr(window, 'screen', None)
+        reported = getattr(screen, 'last_reported_cwd', None) if screen is not None else None
+        if not reported:
+            reported = getattr(window, 'last_reported_cwd', None)
         if not reported:
             child = getattr(window, 'child', None)
             if child is not None:
                 reported = getattr(child, 'last_reported_cwd', None)
-        if isinstance(reported, str) and reported.startswith('/'):
-            cwd = sanitize_cwd(reported)
+        cwd = extract_osc7_cwd(reported)
 
     ws_meta = registry.get_workspace_for_window(window)
     if ws_meta and ssh_util.is_local_host(ws_meta.get('host')):

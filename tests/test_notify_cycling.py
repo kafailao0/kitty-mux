@@ -33,6 +33,7 @@ class _FakeWindow:
         wid: int,
         *,
         user_vars: dict[str, str] | None = None,
+        program_status: list[dict[str, Any]] | None = None,
         title: str = '',
         needs_attention: bool = False,
         destroyed: bool = False,
@@ -43,6 +44,7 @@ class _FakeWindow:
         self.id = wid
         self.os_window_id = os_window_id
         self.user_vars: dict[str, str] = dict(user_vars or {})
+        self.program_status: list[dict[str, Any]] = list(program_status or [])
         self.title = title or f'win-{wid}'
         self.needs_attention = needs_attention
         self.destroyed = destroyed
@@ -466,7 +468,7 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             needs_attention=True,
             os_window_id=2,
         )
-        w2 = _FakeWindow(2, user_vars={'agent_status': 'done'}, os_window_id=2)
+        w2 = _FakeWindow(2, program_status=[{'state': 'done', 'app': 'agent'}], os_window_id=2)
         telemetry.record_notification(1, 'Alert')
         registry.register_pane(1, host='local', session='kmux_lw1_p1', ws_id='lw1', ws_name='main')
         registry.register_pane(2, host='local', session='kmux_lw1_p2', ws_id='lw1', ws_name='main')
@@ -493,7 +495,7 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             # Alerts cleared immediately on mute
             self.assertFalse(w1.needs_attention)
             self.assertIsNone(telemetry.get_notification(1))
-            self.assertEqual(w2.user_vars.get('agent_status'), 'idle')
+            self.assertEqual(w2.program_status, [])
             # Both tm2 (owning tab manager) and tm1 dirtied, and manifest save scheduled
             self.assertGreaterEqual(tm2.dirty_count, 1)
             self.assertGreaterEqual(tm1.dirty_count, 1)

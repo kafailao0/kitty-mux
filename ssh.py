@@ -191,8 +191,10 @@ def _tag_kitty_remote(host: str, session: str | None) -> None:
 
 
 def _clear_kitty_remote() -> None:
-    for key in ('remote_cwd', 'remote_os', 'agent_status'):
-        _emit_kitty_user_var(key, '')
+    _emit_kitty_user_var('remote_cwd', '')
+    with suppress(OSError):
+        sys.stdout.write('\033]7501;state=clear\033\\')
+        sys.stdout.flush()
 
 
 def _unlink_dead_cm_sockets() -> list[str]:

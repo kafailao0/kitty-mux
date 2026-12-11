@@ -3,14 +3,13 @@
 
 Shown in-place when another client takes over a remote shpool workspace so the
 Kitty OS window stays open at its current Space/AeroSpace position:
-  - Enter: emits OSC 1337 SetUserVar=shpool_reattach=reconnect so Kitty's
-           kitty_mux's watcher claims the workspace back and rebuilds tabs/splits in-place.
+  - Enter: sends a `reattach` signal over Kitty's local ctl socket so kitty_mux
+           claims the workspace back and rebuilds tabs/splits in-place.
   - q / Esc: exits cleanly, closing this placeholder OS window without touching the server.
 """
 
 from __future__ import annotations
 
-import base64
 from contextlib import suppress
 import os
 import select
@@ -61,12 +60,6 @@ ICON_HOST = '\U000f08c0'
 def _pill(text: str, fg: str, bg: str, bg_fg: str, bold: bool = False) -> tuple[str, int]:
     b = BOLD if bold else ''
     return (f'{bg_fg}{BG_NONE}{CAP_L}{fg}{bg}{b}{text}{NOBOLD}{bg_fg}{BG_NONE}{CAP_R}{RST}', len(text) + 2)
-
-
-def _emit_user_var(key: str, val: str) -> None:
-    b64 = base64.b64encode(val.encode('utf-8')).decode('ascii') if val else ''
-    with suppress(OSError):
-        os.write(sys.stdout.fileno(), f'\033]1337;SetUserVar={key}={b64}\007'.encode('ascii'))
 
 
 def _render(

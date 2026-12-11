@@ -31,6 +31,129 @@ AGENT_STATUS_RANK: dict[str, int] = {
     'idle': 1,
 }
 
+# OSC 7501 (Kitty `window.program_status`) state mapping and urgency order.
+OSC7501_STATE_MAP: dict[str, str] = {
+    'working': 'running',
+    'blocked': 'needs_input',
+    'done': 'done',
+    'error': 'error',
+    'idle': 'idle',
+}
+
+OSC7501_URGENCY: dict[str, int] = {
+    'blocked': 4,
+    'error': 3,
+    'done': 2,
+    'working': 1,
+    'idle': 0,
+}
+
+
+def _enum_or_str(val: Any) -> str:
+    if val is None:
+        return ''
+    raw = getattr(val, 'value', val)
+    return str(raw).strip() if raw is not None else ''
+
+
+def _normalize_program_status_record(rec: Any) -> dict[str, Any] | None:
+    if rec is None:
+        return None
+    if isinstance(rec, dict):
+        state = _enum_or_str(rec.get('state')).lower()
+        if not state:
+            return None
+        prog_raw = rec.get('progress')
+        progress = int(prog_raw) if isinstance(prog_raw, int) and not isinstance(prog_raw, bool) else None
+        return {
+            'id': str(rec.get('id') or '').strip(),
+            'state': state,
+            'kind': _enum_or_str(rec.get('kind')).lower(),
+            'progress': progress,
+            'app': str(rec.get('app') or '').strip(),
+            'title': str(rec.get('title') or '').strip(),
+            'msg': str(rec.get('msg') or '').strip(),
+        }
+    state = _enum_or_str(getattr(rec, 'state', None)).lower()
+    if not state:
+        return None
+    prog_raw = getattr(rec, 'progress', None)
+    progress = int(prog_raw) if isinstance(prog_raw, int) and not isinstance(prog_raw, bool) else None
+    return {
+        'id': str(getattr(rec, 'id', '') or '').strip(),
+        'state': state,
+        'kind': _enum_or_str(getattr(rec, 'kind', None)).lower(),
+        'progress': progress,
+        'app': str(getattr(rec, 'app', '') or '').strip(),
+        'title': str(getattr(rec, 'title', '') or '').strip(),
+        'msg': str(getattr(rec, 'msg', '') or '').strip(),
+    }
+
+
+def extract_program_status_record(source: Any) -> dict[str, Any] | None:
+    """Extract the most urgent OSC 7501 record from a Kitty window, dict, ProgramStatus, or record list."""
+    if source is None:
+        return None
+    ps = source
+    if isinstance(source, dict):
+        if 'program_status' in source:
+            ps = source.get('program_status')
+        elif 'state' in source:
+            return _normalize_program_status_record(source)
+        else:
+            return None
+    elif hasattr(source, 'program_status') and not hasattr(source, 'most_urgent'):
+        ps = getattr(source, 'program_status', None)
+
+    if ps is None:
+        return None
+
+    most_urgent_fn = getattr(ps, 'most_urgent', None)
+    if callable(most_urgent_fn):
+        with suppress(Exception):
+            top = most_urgent_fn()
+            if top is None:
+                return None
+            rec = _normalize_program_status_record(top)
+            if rec is not None and not rec['app']:
+                app_for_fn = getattr(ps, 'app_for', None)
+                if callable(app_for_fn):
+                    with suppress(Exception):
+                        rec['app'] = str(app_for_fn(top) or '').strip()
+            return rec
+
+    as_list_fn = getattr(ps, 'as_list', None)
+    if callable(as_list_fn):
+        with suppress(Exception):
+            ps = as_list_fn()
+
+    if isinstance(ps, dict):
+        return _normalize_program_status_record(ps)
+
+    if isinstance(ps, (list, tuple)):
+        best: dict[str, Any] | None = None
+        best_urg = -1
+        for item in ps:
+            norm = _normalize_program_status_record(item)
+            if norm is None:
+                continue
+            urg = OSC7501_URGENCY.get(norm['state'], -1)
+            # On equal urgency, prefer later records (matching Kitty's OrderedDict recency order).
+            if urg >= best_urg:
+                best_urg = urg
+                best = norm
+        return best
+
+    return _normalize_program_status_record(ps)
+
+
+def program_status_to_agent_status(source: Any) -> str:
+    """Map Kitty OSC 7501 `program_status` to canonical agent status (`running|needs_input|done|error|idle`)."""
+    rec = extract_program_status_record(source)
+    if rec is None:
+        return ''
+    return OSC7501_STATE_MAP.get(rec['state'], '')
+
 # Gated on pin_icon: extracts trailing count/countdown badges like `·0m`, `·now`, `(3)`, `·25m`.
 PIN_TITLE_COUNT_RE = re.compile(r'(?:·|\()([1-9][0-9]*[a-z]*|0m|now)\)?$')
 BADGE_NUM_RE = re.compile(r'^[1-9][0-9]*$')
@@ -546,7 +669,7 @@ def summarize_tab(
         if agent_status_fn is not None:
             st_w = agent_status_fn(w) or ''
         else:
-            st_w = (uv_w.get('agent_status') or '').strip()
+            st_w = program_status_to_agent_status(w)
         if needs_attention_fn is not None:
             na_w = bool(needs_attention_fn(w))
         else:

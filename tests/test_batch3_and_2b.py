@@ -815,7 +815,8 @@ class TestBatch3P1Fixes(unittest.TestCase):
         self.assertNotIn('_probe_remote_session_cwds_async', tb_src)
         try:
             from kitty_mux import tab_bar as _tb
-            w_rem = _FakeWindow(77, user_vars={'agent_status': 'running'})
+            w_rem = _FakeWindow(77)
+            w_rem.program_status = [{'state': 'working', 'app': 'agent'}]
             registry.register_pane(w_rem.id, host='devbox', session='s1')
             # telemetry already has session_cmds={'s1': ('', '')} (SESS_IDLE) above
             self.assertEqual(_tb._effective_agent_status(w_rem), '')

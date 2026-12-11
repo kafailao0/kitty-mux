@@ -52,11 +52,9 @@ FORBIDDEN_USER_VARS: frozenset[str] = (
 )
 
 ALLOWED_CTL_SET_VAR_KEYS: frozenset[str] = frozenset((
-    'agent_status',
     'tab_badge',
     'pin_badge',
     'pin_icon',
-    'notify_msg',
     'notify_priority',
     'notify_suppress',
     'notify_always',

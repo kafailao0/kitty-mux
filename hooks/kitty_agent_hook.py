@@ -2,10 +2,9 @@
 """Unified Antigravity CLI (`agy`) lifecycle hook for Kitty (+ zmx/shpool) and tmux.
 
 Maps agent lifecycle events (PreInvocation, PreToolUse, PostToolUse, Stop) to:
-- Kitty / kitty-mux: OSC 1337 SetUserVar=agent_status (running|idle|needs_input|done|error)
-  terminated with ST (\\x1b\\\\), or `kmux set-var` in remote/detached kmux sessions,
-  plus OSC 99 desktop notifications with o=unfocused (only notifies when unfocused) and a
-  per-pane unique notification identifier (`i=agent-<session>`).
+- Kitty / kitty-mux: native OSC 7501 program_status (`working|blocked|done|error|idle|clear`)
+  terminated with ST (\\x1b\\\\). `kitty-mux` renders tab badges and raises unfocused OS
+  desktop notifications directly from Kitty's `on_program_status_change` watcher event.
 - tmux (when $TMUX_PANE is set): pane & window @agent_status options + status refresh.
 
 Expected `hooks.json` matcher contract:
@@ -35,7 +34,6 @@ from contextlib import suppress
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from typing import Any
@@ -130,14 +128,6 @@ def _has_blocking_background_work(payload: dict[str, Any]) -> bool:
 
 # --- Kitty / kitty-mux / zmx / shpool helpers ---
 
-def _current_kmux_session() -> str:
-    return (
-        os.environ.get('ZMX_SESSION')
-        or os.environ.get('KMUX_SESSION')
-        or ''
-    ).strip()
-
-
 def _pane_session_id() -> str:
     """Return the most specific pane/session identifier available."""
     for key in ('ZMX_SESSION', 'KMUX_SESSION', 'SHPOOL_SESSION_NAME', 'KITTY_WINDOW_ID'):
@@ -145,35 +135,6 @@ def _pane_session_id() -> str:
         if val:
             return val
     return ''
-
-
-def _find_kmux_ctl() -> str:
-    found = shutil.which('kmux')
-    if found and os.path.basename(os.path.realpath(found)) != 'kmux.py':
-        return found
-    cand = os.path.expanduser('~/.local/bin/kmux')
-    if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.basename(os.path.realpath(cand)) != 'kmux.py':
-        return cand
-    return ''
-
-
-def _kmux_ctl_set_var(session: str, key: str, value: str) -> bool:
-    if not session:
-        return False
-    kmux_ctl = _find_kmux_ctl()
-    if not kmux_ctl:
-        return False
-    with suppress(Exception):
-        res = subprocess.run(
-            [kmux_ctl, 'set-var', '--target', session, key, value],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.5,
-            check=False,
-        )
-        return res.returncode == 0
-    return False
 
 
 def _is_kitty_context() -> bool:
@@ -295,55 +256,59 @@ def _sanitize_osc_text(text: str, max_len: int = 80) -> str:
     return clean[:max_len]
 
 
-def _kitty_set_agent_status(status: str, notify_title: str = '', notify_body: str = '') -> None:
-    b64 = base64.b64encode(status.encode('utf-8')).decode('ascii')
+_STATUS_TO_OSC7501: dict[str, str] = {
+    'running': 'working',
+    'needs_input': 'blocked',
+    'done': 'done',
+    'error': 'error',
+    'idle': 'idle',
+    '': 'clear',
+}
+
+
+def _build_osc7501_seq(
+    status: str,
+    *,
+    kind: str = '',
+    title: str = '',
+    msg: str = '',
+    app: str = 'agy',
+) -> bytes:
+    state = _STATUS_TO_OSC7501.get(status, 'clear')
+    if state == 'clear':
+        return b'\x1b]7501;state=clear\x1b\\'
+    parts = [f'state={state}']
+    if state == 'blocked' and kind in ('permission', 'question', 'auth'):
+        parts.append(f'kind={kind}')
+    clean_app = re.sub(r'[^A-Za-z0-9._-]', '', app or '')[:32]
+    if clean_app:
+        parts.append(f'app={clean_app}')
+    clean_title = _sanitize_osc_text(title, 64)
+    if clean_title:
+        t_b64 = base64.b64encode(clean_title.encode('utf-8')).decode('ascii')
+        parts.append(f'title={t_b64}')
+    clean_msg = _sanitize_osc_text(msg, 96)
+    if clean_msg:
+        m_b64 = base64.b64encode(clean_msg.encode('utf-8')).decode('ascii')
+        parts.append(f'msg={m_b64}')
     # Terminate with ST (\x1b\\) instead of BEL (\x07) so concurrent PTY writes can never leak a bell.
-    osc1337 = f'\x1b]1337;SetUserVar=agent_status={b64}\x1b\\'.encode('ascii')
+    return f'\x1b]7501;{":".join(parts)}\x1b\\'.encode('ascii')
 
-    osc99 = b''
-    if notify_title:
-        sess_raw = _pane_session_id()
-        if not sess_raw:
-            try:
-                sess_raw = os.path.basename(os.getcwd().rstrip('/')) or 'agent'
-            except OSError:
-                sess_raw = 'agent'
-        sess = _sanitize_osc_text(sess_raw, 48) or 'agent'
-        nid = re.sub(r'[^a-zA-Z0-9._+-]', '-', f'agent-{sess}')
-        t = _sanitize_osc_text(notify_title, 64)
-        b = _sanitize_osc_text(notify_body, 96)
-        # o=unfocused ensures Kitty only pops a desktop notification when this pane isn't focused.
-        if b:
-            osc99 = (
-                f'\x1b]99;i={nid}:o=unfocused:d=0:p=title;{t}\x1b\\'
-                f'\x1b]99;i={nid}:o=unfocused:d=1:p=body;{b}\x1b\\'
-            ).encode('utf-8')
-        else:
-            osc99 = f'\x1b]99;i={nid}:o=unfocused:d=1:p=title;{t}\x1b\\'.encode('utf-8')
 
-    kmux_sess = _current_kmux_session()
-    prefer_kmux_ctl = bool(
-        kmux_sess
-        and (
-            os.environ.get('KITTY_SSH_HOST')
-            or os.environ.get('SSH_CONNECTION')
-            or os.environ.get('KMUX_CTL_SOCK')
-            or not os.environ.get('KITTY_WINDOW_ID')
-        )
+def _kitty_set_agent_status(
+    status: str,
+    notify_title: str = '',
+    notify_body: str = '',
+    *,
+    kind: str = '',
+) -> None:
+    osc7501 = _build_osc7501_seq(
+        status,
+        kind=kind,
+        title=notify_title,
+        msg=notify_body,
     )
-
-    if prefer_kmux_ctl:
-        set_ok = _kmux_ctl_set_var(kmux_sess, 'agent_status', status)
-        payload_bytes = osc99 if set_ok else (osc1337 + osc99)
-        if payload_bytes:
-            _write_kitty_seq(payload_bytes)
-        return
-
-    # Local Kitty (including local zmx panes): fast direct PTY OSC 1337 (+ OSC 99),
-    # falling back to `kmux set-var` if the hook runner is detached from any PTY.
-    wrote = _write_kitty_seq(osc1337 + osc99)
-    if not wrote and kmux_sess:
-        _kmux_ctl_set_var(kmux_sess, 'agent_status', status)
+    _write_kitty_seq(osc7501)
 
 
 # --- tmux fallback helpers ---
@@ -389,7 +354,7 @@ def _context_label() -> tuple[str, str]:
     return ('local', cwd_name)
 
 
-def _dispatch_status(status: str, notify_kind: str = '') -> None:
+def _dispatch_status(status: str, notify_kind: str = '', *, blocked_kind: str = '') -> None:
     tmux_pane = os.environ.get('TMUX_PANE', '').strip()
     if tmux_pane:
         _tmux_set_agent_status(tmux_pane, status)
@@ -410,7 +375,7 @@ def _dispatch_status(status: str, notify_kind: str = '') -> None:
         elif notify_kind == 'error':
             title = f'Agent error ({ctx})'
             body = f'Error during turn in {cwd_name}'
-    _kitty_set_agent_status(status, notify_title=title, notify_body=body)
+    _kitty_set_agent_status(status, notify_title=title, notify_body=body, kind=blocked_kind)
 
 
 def handle_event(event: str, payload: dict[str, Any]) -> None:
@@ -428,7 +393,8 @@ def handle_event(event: str, payload: dict[str, Any]) -> None:
     if norm in ('pre_tool_use', 'pretooluse', 'needs_input'):
         tool_name = _tool_name(payload)
         if norm == 'needs_input' or _is_interactive_tool(tool_name):
-            _dispatch_status('needs_input', notify_kind='needs_input')
+            bkind = 'permission' if 'permission' in tool_name.lower() else 'question'
+            _dispatch_status('needs_input', notify_kind='needs_input', blocked_kind=bkind)
         elif not subagent:
             _dispatch_status('running')
         return

@@ -38,10 +38,19 @@ from kitty_mux import ws_sync
 
 
 class _FakeWindow:
-    def __init__(self, wid: int, *, user_vars: dict | None = None, cmdline: list[str] | None = None, cwd: str = '/tmp') -> None:
+    def __init__(
+        self,
+        wid: int,
+        *,
+        user_vars: dict | None = None,
+        program_status: list[dict] | None = None,
+        cmdline: list[str] | None = None,
+        cwd: str = '/tmp',
+    ) -> None:
         self.id = wid
         self.destroyed = False
         self.user_vars = dict(user_vars or {})
+        self.program_status = list(program_status or [])
         self.child = types.SimpleNamespace(
             argv=list(cmdline or ['/bin/zsh']),
             foreground_processes=[],
@@ -305,7 +314,7 @@ class TestF4SshHardening(unittest.TestCase):
 
 class TestF5TelemetryAndTabBar(unittest.TestCase):
     def test_effective_agent_status_clears_idle_remote_session(self) -> None:
-        w = _FakeWindow(301, user_vars={'agent_status': 'running'})
+        w = _FakeWindow(301, program_status=[{'state': 'working', 'app': 'claude'}])
         fake_ctx = {'host': 'devbox', 'session': 'kmux_w1_p1', 'cwd': None}
         cfg = {'statusbar': {'agent_commands': ['claude', 'codex']}}
         with mock.patch.object(telemetry, 'detect_remote_context', return_value=fake_ctx), \
@@ -319,7 +328,7 @@ class TestF5TelemetryAndTabBar(unittest.TestCase):
             self.assertEqual(telemetry.effective_agent_status(w), 'running')
 
     def test_effective_agent_status_checks_local_workspace_pane(self) -> None:
-        w = _FakeWindow(302, user_vars={'agent_status': 'running'})
+        w = _FakeWindow(302, program_status=[{'state': 'working', 'app': 'claude'}])
         local_ws_ctx = {'host': 'local', 'session': 'kmux_lw1_p1', 'cwd': '/tmp'}
         cfg = {'statusbar': {'agent_commands': ['claude']}}
         with mock.patch.object(telemetry, 'detect_remote_context', return_value=local_ws_ctx), \
@@ -482,26 +491,38 @@ class TestF5TelemetryAndTabBar(unittest.TestCase):
         parsed = telemetry._parse_host_metrics_output('devbox', remote_stdout)
         self.assertIsNotNone(parsed)
         cfg = {'statusbar': {'agent_commands': ['claude', 'codex']}}
-        w_agent = _FakeWindow(310, user_vars={'agent_status': 'running'})
+        w_agent = _FakeWindow(310, program_status=[{'state': 'working', 'app': 'claude'}])
         with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p1', 'cwd': None}), \
              mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
              mock.patch.object(telemetry, 'get_host_telemetry', return_value=parsed):
             self.assertEqual(telemetry.effective_agent_status(w_agent), 'running')
 
-        # Non-agent chain still clears stale agent_status
-        w_vim = _FakeWindow(311, user_vars={'agent_status': 'running'})
+        # Non-agent chain still clears stale program_status
+        w_vim = _FakeWindow(311, program_status=[{'state': 'working', 'app': 'claude'}])
         with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p4', 'cwd': None}), \
              mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
              mock.patch.object(telemetry, 'get_host_telemetry', return_value=parsed):
             self.assertEqual(telemetry.effective_agent_status(w_vim), '')
 
         # Brand-new local zmx session not yet in populated session_cmds keeps its status
-        w_new_local = _FakeWindow(312, user_vars={'agent_status': 'running'})
+        w_new_local = _FakeWindow(312, program_status=[{'state': 'working', 'app': 'claude'}])
         with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'local', 'session': 'kmux_lw1_p9', 'cwd': '/tmp'}), \
              mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
              mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_lw1_p1': ('', '')}}), \
              mock.patch.object(telemetry, '_is_local_agent_running', return_value=False):
             self.assertEqual(telemetry.effective_agent_status(w_new_local), 'running')
+
+        # Non-agent live OSC 7501 emitter (e.g. build tool) keeps working, and unseen done survives SESS_IDLE
+        w_build = _FakeWindow(313, program_status=[{'state': 'working', 'app': 'pytest'}])
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p4', 'cwd': None}), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value=parsed):
+            self.assertEqual(telemetry.effective_agent_status(w_build), 'running')
+        w_done = _FakeWindow(314, program_status=[{'state': 'done', 'app': 'pytest'}])
+        with mock.patch.object(telemetry, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_w1_p1', 'cwd': None}), \
+             mock.patch.object(telemetry.mux_config, 'load_config', return_value=cfg), \
+             mock.patch.object(telemetry, 'get_host_telemetry', return_value={'session_cmds': {'kmux_w1_p1': ('', '')}}):
+            self.assertEqual(telemetry.effective_agent_status(w_done), 'done')
 
     def test_notification_pill_ignores_muted_tabs_and_windows(self) -> None:
         try:

@@ -86,7 +86,13 @@ class TestKittyAgentHook(unittest.TestCase):
 
     def test_subagent_interactive_pre_and_post_tool_use_transitions(self) -> None:
         """Subagent ask_* tools alert on PreToolUse and clear needs_input -> running on PostToolUse."""
-        for tool in ('ask_question', 'ask_permission', 'ask_custom_permission', 'ask_custom_flow'):
+        cases = (
+            ('ask_question', 'question'),
+            ('ask_permission', 'permission'),
+            ('ask_custom_permission', 'permission'),
+            ('ask_custom_flow', 'question'),
+        )
+        for tool, expected_kind in cases:
             payload = {
                 'parentConversationId': 'root-1',
                 'conversationId': 'sub-1',
@@ -94,7 +100,9 @@ class TestKittyAgentHook(unittest.TestCase):
             }
             with mock.patch.object(self.hook, '_dispatch_status') as m_disp:
                 self.hook.handle_event('pre_tool_use', payload)
-                m_disp.assert_called_once_with('needs_input', notify_kind='needs_input')
+                m_disp.assert_called_once_with(
+                    'needs_input', notify_kind='needs_input', blocked_kind=expected_kind
+                )
 
             with mock.patch.object(self.hook, '_dispatch_status') as m_disp:
                 self.hook.handle_event('post_tool_use', payload)
@@ -246,68 +254,69 @@ class TestKittyAgentHook(unittest.TestCase):
                 self.hook.handle_event('stop', {'terminationReason': reason})
                 m_disp.assert_called_once_with('idle')
 
-    # --- OSC 1337 ST terminator & OSC 99 identifier uniqueness ---
+    # --- OSC 7501 wire format & ST terminator ---
 
-    def test_osc1337_uses_st_terminator_never_bel(self) -> None:
+    def test_osc7501_uses_st_terminator_and_base64_text(self) -> None:
         with mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '9'}, clear=True), \
              mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
             self.hook._kitty_set_agent_status('running')
 
         m_write.assert_called_once()
         raw = m_write.call_args[0][0]
-        expected_b64 = base64.b64encode(b'running').decode('ascii')
-        self.assertEqual(raw, f'\x1b]1337;SetUserVar=agent_status={expected_b64}\x1b\\'.encode('ascii'))
+        self.assertEqual(raw, b'\x1b]7501;state=working:app=agy\x1b\\')
         self.assertNotIn(b'\x07', raw)
 
-    def test_osc99_identifier_precedence_and_no_local_zmx_collision(self) -> None:
-        # 1. ZMX_SESSION beats KMUX_SESSION, SHPOOL_SESSION_NAME, KITTY_WINDOW_ID
-        captured: list[str] = []
-        for zmx_sess in ('kmux_local_workspace_alpha_p1', 'kmux_local_workspace_alpha_p2'):
-            env = {
-                'ZMX_SESSION': zmx_sess,
-                'KMUX_SESSION': 'fallback_kmux',
-                'SHPOOL_SESSION_NAME': 'fallback_shpool',
-                'KITTY_WINDOW_ID': '5',
-            }
-            with mock.patch.dict(os.environ, env, clear=True), \
-                 mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-                self.hook._kitty_set_agent_status('done', notify_title='Agent done', notify_body='Done')
-            decoded = m_write.call_args[0][0].decode('utf-8')
-            self.assertNotIn('\x07', decoded)
-            self.assertIn(f'i=agent-{zmx_sess}:o=unfocused:d=0:p=title;Agent done\x1b\\', decoded)
-            self.assertIn(f'i=agent-{zmx_sess}:o=unfocused:d=1:p=body;Done\x1b\\', decoded)
-            captured.append(decoded)
-        # Distinct long session IDs must not truncate into identical notification IDs
-        self.assertNotEqual(captured[0], captured[1])
-
-        # 2. KMUX_SESSION fallback when ZMX_SESSION unset
-        with mock.patch.dict(
-            os.environ,
-            {'KMUX_SESSION': 'kmux_s2', 'SHPOOL_SESSION_NAME': 'sp1', 'KITTY_WINDOW_ID': '7'},
-            clear=True,
-        ), mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('done', notify_title='Done')
-        self.assertIn('i=agent-kmux_s2:o=unfocused:d=1:p=title;Done\x1b\\', m_write.call_args[0][0].decode('utf-8'))
-
-        # 3. SHPOOL_SESSION_NAME fallback
-        with mock.patch.dict(
-            os.environ, {'SHPOOL_SESSION_NAME': 'sp_dev', 'KITTY_WINDOW_ID': '7'}, clear=True
-        ), mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('done', notify_title='Done')
-        self.assertIn('i=agent-sp_dev:', m_write.call_args[0][0].decode('utf-8'))
-
-        # 4. KITTY_WINDOW_ID fallback
-        with mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '42'}, clear=True), \
+        # Blocked with kind + base64 title/msg
+        with mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '9'}, clear=True), \
              mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('done', notify_title='Done')
-        self.assertIn('i=agent-42:', m_write.call_args[0][0].decode('utf-8'))
+            self.hook._kitty_set_agent_status(
+                'needs_input', notify_title='Agent needs input', notify_body='Waiting in repo', kind='permission'
+            )
+        raw_b = m_write.call_args[0][0]
+        t_b64 = base64.b64encode(b'Agent needs input').decode('ascii')
+        m_b64 = base64.b64encode(b'Waiting in repo').decode('ascii')
+        self.assertEqual(
+            raw_b,
+            f'\x1b]7501;state=blocked:kind=permission:app=agy:title={t_b64}:msg={m_b64}\x1b\\'.encode('ascii'),
+        )
+        self.assertNotIn(b'\x07', raw_b)
 
-        # 5. cwd fallback (never i=agent-agent when cwd has a name)
-        with mock.patch.dict(os.environ, {'TERM': 'xterm-kitty'}, clear=True), \
-             mock.patch('os.getcwd', return_value='/tmp/my proj'), \
+        # Clear emits state=clear
+        with mock.patch.dict(os.environ, {'KITTY_WINDOW_ID': '9'}, clear=True), \
              mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('done', notify_title='Done')
-        self.assertIn('i=agent-my-proj:', m_write.call_args[0][0].decode('utf-8'))
+            self.hook._kitty_set_agent_status('')
+        self.assertEqual(m_write.call_args[0][0], b'\x1b]7501;state=clear\x1b\\')
+
+    def test_osc7501_payload_parses_cleanly_in_kitty_when_available(self) -> None:
+        try:
+            import kitty.program_status as ps
+        except ImportError:
+            self.skipTest('requires Kitty runtime')
+        for status, kind, title, msg, exp_state in (
+            ('running', '', '', '', 'working'),
+            ('needs_input', 'question', 'Needs input', 'Answer prompt', 'blocked'),
+            ('needs_input', 'permission', 'Permission', 'Approve bash', 'blocked'),
+            ('done', '', 'Agent done', 'Task finished in repo', 'done'),
+            ('error', '', 'Agent error', 'Failed turn', 'error'),
+            ('idle', '', '', '', 'idle'),
+        ):
+            seq = self.hook._build_osc7501_seq(status, kind=kind, title=title, msg=msg)
+            self.assertTrue(seq.startswith(b'\x1b]7501;'))
+            self.assertTrue(seq.endswith(b'\x1b\\'))
+            body = seq[len(b'\x1b]7501;'):-2]
+            st = ps.ProgramStatus()
+            _reply, changed = st.handle_escape_code(body)
+            self.assertTrue(changed)
+            recs = st.as_list()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]['state'], exp_state)
+            self.assertEqual(recs[0]['title'], title)
+            self.assertEqual(recs[0]['msg'], msg)
+        clear_seq = self.hook._build_osc7501_seq('')
+        st = ps.ProgramStatus()
+        st.handle_escape_code(b'state=working:app=agy')
+        st.handle_escape_code(clear_seq[len(b'\x1b]7501;'):-2])
+        self.assertEqual(st.as_list(), [])
 
     def test_context_label_uses_session_precedence(self) -> None:
         with mock.patch('os.getcwd', return_value='/work/repo'):
@@ -332,50 +341,19 @@ class TestKittyAgentHook(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(self.hook._context_label(), ('local', 'repo'))
 
-    # --- Direct PTY vs kmux-ctl set-var dispatch ---
-
-    def test_local_kitty_zmx_prefers_fast_direct_pty_and_falls_back_to_kmux_ctl(self) -> None:
-        env = {'ZMX_SESSION': 'kmux_loc_p1', 'KITTY_WINDOW_ID': '11'}
-        # Fast direct PTY succeeds -> kmux-ctl is NOT called
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write, \
-             mock.patch.object(self.hook, '_kmux_ctl_set_var') as m_ctl:
-            self.hook._kitty_set_agent_status('running')
-        m_write.assert_called_once()
-        m_ctl.assert_not_called()
-
-        # Detached hook runner (PTY unavailable) -> falls back to kmux-ctl set-var
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(self.hook, '_write_kitty_seq', return_value=False) as m_write, \
-             mock.patch.object(self.hook, '_kmux_ctl_set_var', return_value=True) as m_ctl:
-            self.hook._kitty_set_agent_status('done')
-        m_write.assert_called_once()
-        m_ctl.assert_called_once_with('kmux_loc_p1', 'agent_status', 'done')
-
-    def test_remote_kmux_prefers_kmux_ctl_and_falls_back_to_st_osc1337(self) -> None:
-        env = {'ZMX_SESSION': 'kmux_rem_p1', 'KITTY_SSH_HOST': 'devbox'}
-        # kmux-ctl succeeds -> skips OSC 1337, still sends OSC 99 notification
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(self.hook, '_kmux_ctl_set_var', return_value=True) as m_ctl, \
-             mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('done', notify_title='Agent done', notify_body='Finished')
-        m_ctl.assert_called_once_with('kmux_rem_p1', 'agent_status', 'done')
-        m_write.assert_called_once()
-        sent = m_write.call_args[0][0].decode('utf-8')
-        self.assertNotIn('\x1b]1337;SetUserVar=', sent)
-        self.assertIn('\x1b]99;i=agent-kmux_rem_p1:', sent)
-
-        # kmux-ctl fails -> falls back to ST-terminated OSC 1337 + OSC 99
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(self.hook, '_kmux_ctl_set_var', return_value=False) as m_ctl, \
-             mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
-            self.hook._kitty_set_agent_status('error', notify_title='Agent error', notify_body='Failed')
-        m_ctl.assert_called_once_with('kmux_rem_p1', 'agent_status', 'error')
-        sent = m_write.call_args[0][0].decode('utf-8')
-        expected_b64 = base64.b64encode(b'error').decode('ascii')
-        self.assertIn(f'\x1b]1337;SetUserVar=agent_status={expected_b64}\x1b\\', sent)
-        self.assertNotIn('\x07', sent)
-        self.assertIn('\x1b]99;i=agent-kmux_rem_p1:', sent)
+    def test_remote_and_local_kitty_write_osc7501_to_pty(self) -> None:
+        for env in (
+            {'ZMX_SESSION': 'kmux_loc_p1', 'KITTY_WINDOW_ID': '11'},
+            {'ZMX_SESSION': 'kmux_rem_p1', 'KITTY_SSH_HOST': 'devbox'},
+        ):
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(self.hook, '_write_kitty_seq', return_value=True) as m_write:
+                self.hook._kitty_set_agent_status('done', notify_title='Agent done', notify_body='Finished')
+            m_write.assert_called_once()
+            sent = m_write.call_args[0][0].decode('ascii')
+            self.assertTrue(sent.startswith('\x1b]7501;state=done:'))
+            self.assertNotIn('1337', sent)
+            self.assertNotIn('\x1b]99;', sent)
 
     def test_is_kitty_context_includes_zmx_and_kmux_session(self) -> None:
         for env in (
@@ -455,15 +433,6 @@ class TestKittyAgentHook(unittest.TestCase):
         self.assertEqual([c.args[0] for c in m_open.call_args_list], ['/dev/tty', '/dev/ttys009', '/dev/ttys012'])
         m_write.assert_called_once_with(12, b'seq')
         m_close.assert_called_once_with(12)
-
-    def test_kmux_ctl_set_var_invokes_cli(self) -> None:
-        with mock.patch.object(self.hook, '_find_kmux_ctl', return_value='/usr/local/bin/kmux-ctl'), \
-             mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as m_run:
-            self.assertTrue(self.hook._kmux_ctl_set_var('kmux_s1', 'agent_status', 'running'))
-        self.assertEqual(
-            m_run.call_args[0][0],
-            ['/usr/local/bin/kmux-ctl', 'set-var', '--target', 'kmux_s1', 'agent_status', 'running'],
-        )
 
     # --- PreToolUse stdout JSON contract (P2-5) ---
 

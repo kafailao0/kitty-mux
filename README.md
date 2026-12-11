@@ -52,7 +52,7 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - Right-aligned global alert pill (`󰂚 ✦N ✔N ?N ✖N N N`, aggregated across all Kitty OS windows and workspaces) + live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
   - **External extensibility outside this repo**: Customize host aliases/colors/rules in `~/.config/kitty/kitty_mux.toml` and drop custom tab-bar chips, async pollers, or custom kitten actions into `~/.config/kitty/kitty_mux.d/*.py`.
 - **AI Agent Status, Alert Jumping (`Cmd+A`) & Per-Tab Notification Modes (`Cmd+Shift+A`)**:
-  - Built-in lifecycle hook ([`hooks/kitty_agent_hook.py`](hooks/kitty_agent_hook.py)) emitting `OSC 1337 SetUserVar=agent_status` + unfocused `OSC 99` desktop notifications (with tmux fallback).
+  - Native **OSC 7501** (`program_status`, Kitty ≥ 0.51) support for agent badges and unfocused desktop notifications, plus a built-in lifecycle hook ([`hooks/kitty_agent_hook.py`](hooks/kitty_agent_hook.py)) emitting OSC 7501 (with tmux fallback).
   - `Cmd+A` (`next_alert`) cycles globally across all tabs, splits, workspaces, and Kitty OS windows — prioritizing High-tier alerts (`needs_attention`, unread OSC 99 notifications, `done`/`needs_input`/`error` agents, `0m`/`now` pinned countdowns, `notify_priority=high`) before Low-tier items (`running` agents, numeric `pin_badge`, `tab_badge`, `notify_priority=low`).
   - `Cmd+Shift+A` (`toggle_notify_mode`) cycles the current tab through `regular` → `muted` (`notify_suppress=1`, immediately clearing active alerts) → `always in Cmd+A` (`notify_priority=low`) → `regular`, persisting durably to per-session `pane-vars` across Kitty restarts and SSH reconnects.
 - **Configurable Link Picker (`Cmd+O`) & Per-Host Browser Routing (`[open_url]`)**:
@@ -190,7 +190,7 @@ p = { icon = "󰓅", label = "workspaces", action = "pick" }
 
 ## Shell Integration
 
-Source the companion script for your shell (on both local and remote hosts) to report `OSC 7` CWDs, remote OS icons, `KITTY_TTY`, and helper commands (`kitty-notify`, `kitty-open-url`):
+Source the companion script for your shell (on both local and remote hosts) to report `OSC 7` CWDs, `KITTY_TTY`, and helper commands (`kitty-notify`, `kitty-open-url`):
 
 - **Fish**: symlink or source `~/.config/kitty/kitty_mux/shell/kitty_mux.fish` in `~/.config/fish/conf.d/`
 - **Zsh** (`~/.zshrc`):
@@ -260,7 +260,7 @@ Source the companion script for your shell (on both local and remote hosts) to r
 
 3. **Enable shell integration** (above) so `KITTY_TTY` is exported — this allows detached `agy` hook processes (and remote SSH/`zmx` sessions) to write OSC sequences back to the exact owning Kitty pane.
 
-> **Using another AI CLI (Claude Code, Codex, etc.)?** Any tool can participate in `kitty-mux` tab badges by emitting `OSC 1337 SetUserVar=agent_status=<base64(running|idle|needs_input|done|error)>` terminated with ST (`\x1b\\`).
+> **Using another AI CLI (Claude Code, Codex, etc.)?** Any tool can participate in `kitty-mux` tab badges and unfocused desktop notifications by emitting native `OSC 7501` (`\x1b]7501;state=working|blocked|done|error|idle|clear\x1b\\`, with optional `kind=permission|question|auth`, `app=...`, and base64-encoded `title`/`msg`).
 
 ---
 

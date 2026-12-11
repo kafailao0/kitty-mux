@@ -2,7 +2,8 @@
 
 Coordinates:
   - Window-level local/remote shpool workspaces (layout saves, takeover/reattach, auto-reattach)
-  - Async telemetry, agent_status badges, OSC 99 notification mirroring & tab-bar auto-hide
+  - Async telemetry, OSC 7501 program_status badges/notifications, OSC 99 mirroring & tab-bar auto-hide
+  - Native OSC 7 CWD tracking (`on_cwd_change`)
   - Session autosave & restored-prompt command prefill
   - OSC 1337 SetUserVar=open_url remote HTTP(S) URL opener
   - External `~/.config/kitty/kitty_mux.d/*.py` plugin lifecycle hooks
@@ -46,6 +47,7 @@ from kitty_mux import registry
 from kitty_mux import remote_context
 from kitty_mux import session_prefill as mux_session_prefill
 from kitty_mux import state as shpool_state
+from kitty_mux import tab_model
 from kitty_mux import telemetry
 from kitty_mux import var_schema
 from kitty_mux import ws_sync
@@ -77,6 +79,8 @@ _LAST_TICK_MONO: float = 0.0
 _POST_WAKE_UNTIL: float = 0.0
 _ALT_SCREEN_NOISE_STATE: dict[int, dict[str, Any]] = {}
 _ALT_SCREEN_BOUNCE_INFLIGHT: set[int] = set()
+_LAST_PROGRAM_STATUS: dict[int, tuple[str, str, str]] = {}
+_PROG_NOTIF_ID_PREFIX = 'kmux-prog-'
 
 
 def _mark_all_tab_bars_dirty(boss: Boss) -> None:
@@ -190,7 +194,7 @@ def _is_window_notify_suppressed(window: Any) -> bool:
 
 def _hook_notification_manager(boss: Boss, *, force: bool = False) -> None:
     nm = getattr(boss, 'notification_manager', None)
-    if nm is None or (not force and getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 5):
+    if nm is None or (not force and getattr(nm, '_kitty_mux_notify_hook_rev', 0) >= 6):
         return
     orig = getattr(nm, '_kitty_mux_orig_notify_with_command', None) or nm.notify_with_command
     nm._kitty_mux_orig_notify_with_command = orig
@@ -210,6 +214,10 @@ def _hook_notification_manager(boss: Boss, *, force: bool = False) -> None:
         ):
             return None
         res = orig(cmd, channel_id, *args, **kwargs)
+        # Program-status desktop notifications emitted by `on_program_status_change`
+        # already recorded their telemetry entry; pass through without overwriting as osc99.
+        if getattr(cmd, '_kmux_program_status', False):
+            return res
         if res is not None:
             with suppress(Exception):
                 if (
@@ -228,35 +236,36 @@ def _hook_notification_manager(boss: Boss, *, force: bool = False) -> None:
         return res
 
     nm.notify_with_command = _wrapped
-    nm._kitty_mux_notify_hook_rev = 5
+    nm._kitty_mux_notify_hook_rev = 6
 
 
 def _sync_local_agent_states(boss: Boss) -> bool:
     changed = False
     for window in boss.all_windows:
-        uv = getattr(window, 'user_vars', None) or {}
-        raw_st = (uv.get('agent_status') or '').strip()
+        raw_st = tab_model.program_status_to_agent_status(window)
         # F-5: Use shared effective_agent_status so dead remote agents don't clear bells forever.
         st = telemetry.effective_agent_status(window)
         if raw_st in ('running', 'idle', 'done', 'error', 'needs_input') and st == '':
-            # P1-8: Telemetry confirmed remote/local agent exited -> clear stale user_var
-            # (including done/error/needs_input so dead agents never resurrect on stale telemetry).
-            _set_window_user_var_safe(window, 'agent_status', '')
+            # Telemetry confirmed remote/local agent exited -> clear stale OSC 7501 state.
+            telemetry.clear_window_program_status(window)
+            wid = getattr(window, 'id', None)
+            if wid is not None:
+                _LAST_PROGRAM_STATUS.pop(wid, None)
             changed = True
             cur_n = telemetry.get_notification(window.id)
             if cur_n is not None and cur_n.get('kind') in ('done', 'error', 'needs_input'):
                 telemetry.clear_notification(window.id)
         elif raw_st in ('done', 'error') and getattr(window, 'is_focused', False):
-            # P1-3: Clear focused 'done' AND 'error' -> 'idle' consistently.
-            _set_window_user_var_safe(window, 'agent_status', 'idle')
-            changed = True
+            # Clear focused 'done' AND 'error' consistently.
+            if telemetry.clear_window_program_status(window, unseen_only=True):
+                changed = True
         elif _in_shpool_attach_grace(window):
             if getattr(window, 'needs_attention', False) or telemetry.get_notification(window.id) is not None:
                 if _clear_window_stale_alerts(boss, window):
                     changed = True
             if raw_st in ('done', 'error'):
-                _set_window_user_var_safe(window, 'agent_status', 'idle')
-                changed = True
+                if telemetry.clear_window_program_status(window, unseen_only=True):
+                    changed = True
         elif st == 'running' and (
             getattr(window, 'needs_attention', False)
             or telemetry.get_notification(window.id) is not None
@@ -1028,6 +1037,146 @@ def on_cmd_startstop(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     mux_plugins.dispatch_lifecycle('on_cmd_startstop', boss, window, data)
 
 
+def on_cwd_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    """Handle native OSC 7 CWD updates from Kitty."""
+    if window is None or getattr(window, 'destroyed', False):
+        return
+    cwd = remote_context.extract_osc7_cwd((data or {}).get('cwd'))
+    if cwd:
+        ctx = telemetry.detect_remote_context(window)
+        host = (ctx.get('host') or '').strip()
+        sess = (ctx.get('session') or '').strip()
+        if host and sess:
+            telemetry.note_session_cwd(host, sess, cwd)
+        if host:
+            uv = getattr(window, 'user_vars', None)
+            if isinstance(uv, dict) and uv.get('remote_cwd') != cwd:
+                uv['remote_cwd'] = cwd
+        if mux_config.feature_enabled('workspaces', True):
+            schedule_workspace_save(
+                boss,
+                _os_window_id_for_window(window),
+                shpool_state.window_session_name(window) or None,
+            )
+        _mark_all_tab_bars_dirty(boss)
+    if mux_plugins.dispatch_lifecycle('on_cwd_change', boss, window, data):
+        _mark_all_tab_bars_dirty(boss)
+
+
+def _program_status_pane_label(window: Any) -> str:
+    ctx = telemetry.detect_remote_context(window)
+    cwd = telemetry.resolve_window_cwd(window, ctx=ctx) or ''
+    ws_label = tab_model.workspace_or_dir(cwd) if cwd else ''
+    if ws_label and ws_label != '~':
+        return ws_label
+    host = (ctx.get('host') or '').strip()
+    sess = (ctx.get('session') or '').strip()
+    if host and sess:
+        return f'{tab_model.display_host(host)}:{sess}'
+    if host:
+        return tab_model.display_host(host)
+    return ws_label or 'local'
+
+
+def _emit_program_status_desktop_notification(
+    boss: Any,
+    window: Any,
+    title: str,
+    body: str,
+) -> None:
+    nm = getattr(boss, 'notification_manager', None)
+    if nm is None or window is None:
+        return
+    wid = getattr(window, 'id', None)
+    if wid is None:
+        return
+    with suppress(Exception):
+        nc = nm.create_notification_cmd()
+        nc.title = title
+        nc.body = body
+        nc.only_when = OnlyWhen.unfocused
+        nc.identifier = f'{_PROG_NOTIF_ID_PREFIX}{wid}'
+        nc._kmux_program_status = True
+        nm.notify_with_command(nc, wid)
+
+
+def on_program_status_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    """Handle Kitty native OSC 7501 (`program_status`) transitions."""
+    if window is None or getattr(window, 'destroyed', False):
+        return
+    wid = getattr(window, 'id', None)
+    raw_records = (data or {}).get('program_status') if isinstance(data, dict) else None
+    if raw_records is None:
+        raw_records = getattr(window, 'program_status', None)
+    rec = tab_model.extract_program_status_record(raw_records)
+    status = tab_model.program_status_to_agent_status([rec] if rec else [])
+    raw_state = (rec.get('state') or '') if rec else ''
+    kind = (rec.get('kind') or '') if rec else ''
+    title = (rec.get('title') or '') if rec else ''
+    msg = (rec.get('msg') or '') if rec else ''
+    app = (rec.get('app') or '') if rec else ''
+
+    prev_status, prev_kind, prev_msg = _LAST_PROGRAM_STATUS.get(wid, ('', '', '')) if wid is not None else ('', '', '')
+    if wid is not None:
+        if status:
+            _LAST_PROGRAM_STATUS[wid] = (status, kind, msg)
+        else:
+            _LAST_PROGRAM_STATUS.pop(wid, None)
+
+    if status in ('done', 'needs_input', 'error'):
+        if _in_shpool_attach_grace(window):
+            _clear_window_stale_alerts(boss, window)
+            if status in ('done', 'error'):
+                telemetry.clear_window_program_status(window, unseen_only=True, from_draw=True)
+                if wid is not None:
+                    _LAST_PROGRAM_STATUS.pop(wid, None)
+        elif not getattr(window, 'is_focused', False):
+            if not _is_window_notify_suppressed(window):
+                pane_label = _program_status_pane_label(window)
+                if status == 'needs_input':
+                    if kind == 'permission':
+                        status_label = 'Permission needed'
+                    elif kind == 'auth':
+                        status_label = 'Auth needed'
+                    else:
+                        status_label = 'Needs input'
+                elif status == 'error':
+                    status_label = 'Error'
+                else:
+                    status_label = 'Done'
+                notif_title = title or f'{status_label} ({pane_label})'
+                notif_body = msg if msg else (pane_label if title else '')
+                if wid is not None:
+                    telemetry.record_notification(wid, notif_title, notif_body, kind=status)
+                if (status, kind, msg) != (prev_status, prev_kind, prev_msg):
+                    _emit_program_status_desktop_notification(boss, window, notif_title, notif_body)
+        elif status in ('done', 'error'):
+            telemetry.clear_window_program_status(window, unseen_only=True, from_draw=True)
+            if wid is not None:
+                _LAST_PROGRAM_STATUS.pop(wid, None)
+            _clear_window_stale_alerts(boss, window)
+    elif status in ('', 'idle', 'running'):
+        _clear_window_stale_alerts(boss, window)
+
+    mux_plugins.dispatch_lifecycle(
+        'on_program_status_change',
+        boss,
+        window,
+        {
+            'program_status': raw_records,
+            'record': rec,
+            'state': raw_state,
+            'status': status,
+            'prev_status': prev_status,
+            'kind': kind,
+            'app': app,
+            'title': title,
+            'msg': msg,
+        },
+    )
+    _mark_all_tab_bars_dirty(boss)
+
+
 def handle_user_var_change(
     boss: Boss,
     window: Window,
@@ -1068,43 +1217,6 @@ def handle_user_var_change(
         _mark_all_tab_bars_dirty(boss)
     elif key in var_schema.RUNTIME_PANE_VARS_SET:
         _mark_all_tab_bars_dirty(boss)
-
-    if key == 'agent_status':
-        status = val_str.strip()
-        if status in ('done', 'needs_input', 'error'):
-            if _in_shpool_attach_grace(window):
-                _clear_window_stale_alerts(boss, window)
-                if status in ('done', 'error'):
-                    _set_window_user_var_safe(window, 'agent_status', 'idle', direct=from_ctl)
-            elif not getattr(window, 'is_focused', False):
-                if not _is_window_notify_suppressed(window):
-                    ctx = telemetry.detect_remote_context(window)
-                    label = f"{ctx['host']}:{ctx['session']}" if ctx['host'] and ctx['session'] else (ctx['host'] or 'local')
-                    msg = {'needs_input': 'Needs input', 'error': 'Error'}.get(status, 'Done')
-                    telemetry.record_notification(window.id, f'{msg} ({label})', '', kind=status)
-            elif status in ('done', 'error'):
-                # P1-3: Clear focused 'done' AND 'error' -> 'idle' consistently.
-                _set_window_user_var_safe(window, 'agent_status', 'idle', direct=from_ctl)
-                _clear_window_stale_alerts(boss, window)
-        elif status in ('', 'idle', 'running'):
-            _clear_window_stale_alerts(boss, window)
-        _mark_all_tab_bars_dirty(boss)
-        return
-
-    if key == 'notify_msg':
-        text = val_str.strip()
-        if text:
-            # P1-8: Apply focus, attach-grace, and mute checks to notify_msg.
-            if (
-                not getattr(window, 'is_focused', False)
-                and not _in_shpool_attach_grace(window)
-                and not _is_window_notify_suppressed(window)
-            ):
-                telemetry.record_notification(window.id, text, '', kind='user_var')
-        else:
-            telemetry.clear_notification(window.id)
-        _mark_all_tab_bars_dirty(boss)
-        return
 
     if mux_plugins.dispatch_lifecycle('on_set_user_var', boss, window, {'key': key, 'value': val}):
         _mark_all_tab_bars_dirty(boss)
@@ -1181,6 +1293,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     if wid_closing is not None:
         _ALT_SCREEN_NOISE_STATE.pop(wid_closing, None)
         _ALT_SCREEN_BOUNCE_INFLIGHT.discard(wid_closing)
+        _LAST_PROGRAM_STATUS.pop(wid_closing, None)
     registry.unregister_pane(wid_closing)
 
     if quitting:
