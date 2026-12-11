@@ -64,10 +64,64 @@ def find_local_zmx() -> str | None:
     return None
 
 
+# Canonical POSIX shell snippet to populate login/user PATH before running
+# `exec_cmd` or `resurrect_cmd` inside `/bin/sh -c` (GUI macOS LaunchServices
+# inherits a stripped `/usr/bin:/bin:/usr/sbin:/sbin` PATH, and non-login SSH
+# commands lack `~/.local/bin`, Homebrew, nvm, etc.). Preserves strict POSIX
+# `/bin/sh` quoting safety for `eval "$1"` (never delegates `eval` to fish).
+POSIX_PATH_BOOTSTRAP_SH = (
+    'if [ -x /usr/libexec/path_helper ]; then eval "$(/usr/libexec/path_helper -s)" 2>/dev/null || true; fi; '
+    'for _d in /usr/local/sbin /usr/local/bin /opt/homebrew/sbin /opt/homebrew/bin '
+    '"$HOME/.cargo/bin" "$HOME/bin" "$HOME/.local/bin"; do '
+    '[ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac; '
+    'done; export PATH; '
+    '_cmd="${1%% *}"; '
+    'case "$_cmd" in ""|exec|env|*=*) _cmd="" ;; esac; '
+    'if [ -n "$_cmd" ] && ! command -v "$_cmd" >/dev/null 2>&1; then '
+    '_sh="${SHELL:-/bin/sh}"; _shb="${_sh##*/}"; _lp=""; '
+    'if [ "$_shb" = "fish" ]; then '
+    '_lp="$("$_sh" -lc \'printf "\\n__KMUX_PATH__%s\\n" (string join : $PATH)\' </dev/null 2>/dev/null '
+    '| sed -n \'s/^__KMUX_PATH__//p\' | tail -n 1)"; '
+    'else '
+    '_lp="$("$_sh" -lic \'printf "\\n__KMUX_PATH__%s\\n" "$PATH"\' </dev/null 2>/dev/null '
+    '| sed -n \'s/^__KMUX_PATH__//p\' | tail -n 1)"; '
+    '[ -n "$_lp" ] || _lp="$("$_sh" -lc \'printf "\\n__KMUX_PATH__%s\\n" "$PATH"\' </dev/null 2>/dev/null '
+    '| sed -n \'s/^__KMUX_PATH__//p\' | tail -n 1)"; '
+    'fi; '
+    '[ -n "$_lp" ] && PATH="$_lp:$PATH" && export PATH; '
+    'fi; unset _d _cmd _sh _shb _lp'
+)
+
+
+def build_posix_wrapper_cmd(*, for_resurrect: bool = False) -> str:
+    """Build the `/bin/sh -c` script body for `exec_cmd` or `resurrect_cmd`."""
+    if for_resurrect:
+        return f'{POSIX_PATH_BOOTSTRAP_SH}; eval "$1"; exec "${{SHELL:-/bin/sh}}" -l'
+    return f'{POSIX_PATH_BOOTSTRAP_SH}; eval "$1"'
+
+
 def local_zmx_env() -> dict[str, str]:
-    """Environment dict for local `zmx` calls (sets XDG_RUNTIME_DIR on Linux only)."""
+    """Environment dict for local `zmx` calls (enriches minimal GUI PATH & Linux XDG_RUNTIME_DIR)."""
     env = dict(os.environ)
     env['ZMX_NO_DETACH_KEY'] = '1'
+    cur_path = env.get('PATH') or ''
+    parts = [p for p in cur_path.split(os.pathsep) if p]
+    seen = set(parts)
+    # Preserve existing PATH priority while ensuring standard user/brew/local dirs exist
+    # when launched from macOS LaunchServices (PATH=/usr/bin:/bin:/usr/sbin:/sbin).
+    extra_dirs = [
+        os.path.expanduser('~/.local/bin'),
+        os.path.expanduser('~/bin'),
+        os.path.expanduser('~/.cargo/bin'),
+        '/opt/homebrew/bin',
+        '/opt/homebrew/sbin',
+        '/usr/local/bin',
+        '/usr/local/sbin',
+    ]
+    missing = [d for d in extra_dirs if d not in seen and os.path.isdir(d)]
+    if missing:
+        parts.extend(missing)
+        env['PATH'] = os.pathsep.join(parts)
     if sys.platform.startswith('linux'):
         env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     return env

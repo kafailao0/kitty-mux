@@ -336,6 +336,16 @@ def create_workspace_in_kitty(
     return _kitty_action(['new_workspace', host, name or 'main', remote_dir or '', target_os_wid or 'current'])
 
 
+def prepare_host_in_kitty(host: str, *, reopen_panel: bool = True) -> tuple[bool, str]:
+    """Ask main Kitty process to run any registered plugin host-prep/auth hook for `host`."""
+    if not host or shpool_mux.is_local_host(host):
+        return (False, 'invalid host')
+    ok_rc, rc_err = _check_kitty_rc()
+    if not ok_rc:
+        return (False, rc_err)
+    return _kitty_action(['prepare_host', host, '1' if reopen_panel else '0'])
+
+
 def switch_session_in_kitty(os_wid: int, session_name: str, tab_id: int | None = None) -> tuple[bool, str]:
     action_args = ['switch_session', str(os_wid), session_name]
     if tab_id is not None:
@@ -1306,6 +1316,9 @@ class _TuiController:
                         )
 
             if err is not None:
+                if not shpool_mux.is_local_host(target_host):
+                    with suppress(Exception):
+                        prepare_host_in_kitty(target_host, reopen_panel=True)
                 self.notify()
                 return
 

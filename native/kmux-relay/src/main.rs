@@ -711,12 +711,30 @@ impl Relay {
             labels.clone(),
             eff_sess.clone(),
         ];
+        const POSIX_PATH_BOOTSTRAP: &str = concat!(
+            r#"if [ -x /usr/libexec/path_helper ]; then eval "$(/usr/libexec/path_helper -s)" 2>/dev/null || true; fi; "#,
+            r#"for _d in /usr/local/sbin /usr/local/bin /opt/homebrew/sbin /opt/homebrew/bin "$HOME/.cargo/bin" "$HOME/bin" "$HOME/.local/bin"; do "#,
+            r#"[ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac; "#,
+            r#"done; export PATH; "#,
+            r#"_cmd="${1%% *}"; "#,
+            r#"case "$_cmd" in ""|exec|env|*=*) _cmd="" ;; esac; "#,
+            r#"if [ -n "$_cmd" ] && ! command -v "$_cmd" >/dev/null 2>&1; then "#,
+            r#"_sh="${SHELL:-/bin/sh}"; _shb="${_sh##*/}"; _lp=""; "#,
+            r#"if [ "$_shb" = "fish" ]; then "#,
+            r#"_lp="$("$_sh" -lc 'printf "\n__KMUX_PATH__%s\n" (string join : $PATH)' </dev/null 2>/dev/null | sed -n 's/^__KMUX_PATH__//p' | tail -n 1)"; "#,
+            r#"else "#,
+            r#"_lp="$("$_sh" -lic 'printf "\n__KMUX_PATH__%s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^__KMUX_PATH__//p' | tail -n 1)"; "#,
+            r#"[ -n "$_lp" ] || _lp="$("$_sh" -lc 'printf "\n__KMUX_PATH__%s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^__KMUX_PATH__//p' | tail -n 1)"; "#,
+            r#"fi; "#,
+            r#"[ -n "$_lp" ] && PATH="$_lp:$PATH" && export PATH; "#,
+            r#"fi; unset _d _cmd _sh _shb _lp"#
+        );
         if !exists {
             if !req.exec_cmd.is_empty() {
                 args.extend([
                     "/bin/sh".to_string(),
                     "-c".to_string(),
-                    r#"eval "$1""#.to_string(),
+                    format!(r#"{POSIX_PATH_BOOTSTRAP}; eval "$1""#),
                     "_".to_string(),
                     req.exec_cmd.clone(),
                 ]);
@@ -724,7 +742,7 @@ impl Relay {
                 args.extend([
                     "/bin/sh".to_string(),
                     "-c".to_string(),
-                    r#"eval "$1"; exec "${SHELL:-/bin/sh}" -l"#.to_string(),
+                    format!(r#"{POSIX_PATH_BOOTSTRAP}; eval "$1"; exec "${{SHELL:-/bin/sh}}" -l"#),
                     "_".to_string(),
                     req.resurrect_cmd.clone(),
                 ]);

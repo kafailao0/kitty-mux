@@ -110,6 +110,24 @@ def maybe_wake_host(host: str, quiet: bool = True) -> bool:
         return False
 
 
+def is_wol_host(host: str) -> bool:
+    """Return True if `host` has Wake-on-LAN configured in ~/.ssh/config."""
+    try:
+        from . import ssh as shpool_ssh
+        return bool(shpool_ssh.is_wol_host(host))
+    except Exception:
+        return False
+
+
+def is_wol_host_awake(host: str) -> bool:
+    """Passively check whether a WoL-configured host is already awake (never sends WoL)."""
+    try:
+        from . import ssh as shpool_ssh
+        return bool(shpool_ssh.is_wol_host_awake(host, ssh_bin=SSH_BIN))
+    except Exception:
+        return True
+
+
 def _run_remote_mux(
     host: str,
     op_args: list[str],
@@ -191,7 +209,8 @@ def _run_remote_mux(
         else:
             cm_ok, _cm_rc = ssh_util.ensure_control_master(host, connect_timeout=4)
             if not cm_ok:
-                return (False, {}, 'control master bootstrap failed')
+                detail = ssh_util.get_last_bootstrap_error(host)
+                return (False, {}, detail or 'control master bootstrap failed')
             use_mux_only = True
     quoted_args = ' '.join(shlex.quote(a) for a in op_args)
     remote_cmd = f'python3 -c {shlex.quote(helper_src)} {quoted_args}'
@@ -279,6 +298,7 @@ def claim_workspace(
     owner_host: str | None = None,
     *,
     timeout: float = 6.0,
+    allow_wake: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     try:
         valid_ws_id = manifest.validate_ws_id(ws_id)
@@ -289,6 +309,7 @@ def claim_workspace(
         host,
         ['claim', valid_ws_id, client_id or cid, owner_host or ohost],
         timeout=timeout,
+        allow_wake=allow_wake,
     )
     if not ok:
         return (None, err or 'failed to claim workspace')

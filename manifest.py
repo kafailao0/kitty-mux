@@ -748,6 +748,8 @@ def build_managed_pane_launch_args(
         argv.append(f'--resurrect-cmd={clean_resurrect}')
     elif clean_prefill:
         argv.append(f'--prefill-cmd={clean_prefill}')
+    if not ssh_util.is_local_host(valid_host):
+        argv.append('--no-auto-wake')
     argv.extend(['--', valid_host])
     return argv
 

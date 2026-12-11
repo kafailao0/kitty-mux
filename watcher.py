@@ -376,7 +376,9 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
                 continue
 
             def _claim_worker(h: str = host, wid: str = ws_id) -> tuple[dict[str, Any] | None, str | None]:
-                return shpool_mux.claim_workspace(h, wid, client_id=cid, owner_host=ohost, timeout=6.0)
+                return shpool_mux.claim_workspace(
+                    h, wid, client_id=cid, owner_host=ohost, timeout=6.0, allow_wake=False
+                )
 
             def _on_claimed(
                 cres: Any,

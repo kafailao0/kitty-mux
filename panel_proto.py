@@ -1121,6 +1121,28 @@ def prewarm_sp_panel(
         return False
 
 
+def hide_panel_if_visible(boss: Any, kind: str = 'sp', kitty_pid: int | None = None) -> bool:
+    """Hide a visible persistent floating panel without restoring main-window focus.
+
+    Useful right before showing another exclusive-focus overlay panel (e.g. an auth panel)
+    so the two overlays never fight for focus and the hidden panel's focus watcher does not
+    yank focus back to the main Kitty window.
+    """
+    kpid = int(kitty_pid or os.getpid())
+    p = paths.panel_paths(kind, kpid)
+    visible_flag = p['visible']
+    rc_sock = p['rc_sock']
+    if not os.path.exists(visible_flag):
+        return False
+    watcher_attr = '_hotkeys_focus_timer_id' if kind == 'hotkeys' else '_sp_focus_timer_id'
+    if boss is not None:
+        stop_focus_watcher(boss, watcher_attr)
+    if os.path.exists(rc_sock):
+        send_panel_rc(rc_sock, 'resize-os-window', {'action': 'hide'}, no_response=False)
+    cleanup_panel_files([visible_flag])
+    return True
+
+
 def open_sp_panel(
     boss: Any,
     window: Any = None,

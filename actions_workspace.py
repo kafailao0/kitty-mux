@@ -137,29 +137,68 @@ def handle_new_workspace(args: list[str], target_window_id: int, boss: Any, wind
     ws_name = args[3] if len(args) > 3 and args[3].strip() else 'main'
     init_cwd = args[4] if len(args) > 4 else ''
     target_wid = common.resolve_target_os_wid(boss, window, args[5] if len(args) > 5 else 'current')
-    cid, ohost = shpool_mux.get_client_identity()
 
-    def _on_new(res: Any, err: BaseException | None) -> None:
-        ws_d, create_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
-        if ws_d is not None:
-            if target_wid is not None and target_wid in boss.os_window_map:
-                ok = shpool_mux.open_workspace_in_os_window(
-                    boss, target_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
+    def _do_new(ok_prep: bool) -> None:
+        if not ok_prep:
+            return
+        cid, ohost = shpool_mux.get_client_identity()
+
+        def _on_new(res: Any, err: BaseException | None) -> None:
+            ws_d, create_err = (res if (err is None and isinstance(res, tuple)) else (None, str(err)))
+            if ws_d is not None:
+                if target_wid is not None and target_wid in boss.os_window_map:
+                    ok = shpool_mux.open_workspace_in_os_window(
+                        boss, target_wid, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
+                    )
+                else:
+                    ok = shpool_mux.open_workspace_in_new_os_window(
+                        boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
+                    ) is not None
+                if not ok:
+                    common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', 'Failed to open workspace session')
+            elif create_err:
+                common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(create_err))
+
+        mainthread.run_async(
+            lambda: shpool_mux.create_workspace(ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd),
+            _on_new,
+            name=f'kitty-mux-new-{ws_host}',
+        )
+
+    mux_plugins.prepare_host_before_resurrect(boss, ws_host, _do_new)
+
+
+def handle_prepare_host(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Invoke plugin auth/prep hook for `host` if registered, then wake panes / resume reattach."""
+    if len(args) < 3:
+        return
+    ws_host = (args[2] or '').strip()
+    reopen_panel = len(args) > 3 and str(args[3]).strip() == '1'
+    if not ws_host or shpool_mux.is_local_host(ws_host):
+        return
+
+    def _on_ready(ok_prep: bool) -> None:
+        if not ok_prep:
+            return
+        with suppress(Exception):
+            mux_plugins.wake_host_panes(boss, ws_host)
+        resumed = 0
+        with suppress(Exception):
+            from . import ws_sync
+            resumed = ws_sync.resume_host_auto_reattach(boss, ws_host)
+        if reopen_panel and resumed == 0:
+            with suppress(Exception):
+                from . import actions_admin
+                from . import panel_proto
+                panel_proto.open_sp_panel(
+                    boss,
+                    boss.active_window,
+                    panel_mode='tree',
+                    pick_host=ws_host,
+                    config_dir=actions_admin._kitty_config_dir(),
                 )
-            else:
-                ok = shpool_mux.open_workspace_in_new_os_window(
-                    boss, ws_host, ws_d, shpool_state, client_id=cid, owner_host=ohost
-                ) is not None
-            if not ok:
-                common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', 'Failed to open workspace session')
-        elif create_err:
-            common.notify(boss, target_window_id, f'Create workspace failed ({ws_host})', str(create_err))
 
-    mainthread.run_async(
-        lambda: shpool_mux.create_workspace(ws_host, ws_name, client_id=cid, owner_host=ohost, initial_cwd=init_cwd),
-        _on_new,
-        name=f'kitty-mux-new-{ws_host}',
-    )
+    mux_plugins.prepare_host_before_resurrect(boss, ws_host, _on_ready, only_if_handled=True)
 
 
 def handle_new_local_tab(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -427,6 +466,7 @@ def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any
 HANDLERS: dict[str, Any] = {
     'attach_workspace': handle_attach_workspace,
     'new_workspace': handle_new_workspace,
+    'prepare_host': handle_prepare_host,
     'new_local_tab': handle_new_local_tab,
     'detach_session': handle_detach_session,
     'detach_workspace': handle_detach_workspace,

@@ -239,6 +239,8 @@ def prepare_host_before_resurrect(
     boss: Any,
     host: str,
     on_ready: Any,
+    *,
+    only_if_handled: bool = False,
 ) -> bool:
     """Give external plugins a chance to prepare `host` before resurrecting or attaching workspaces.
 
@@ -246,15 +248,17 @@ def prepare_host_before_resurrect(
     Returning True means the plugin takes ownership of invoking ``on_ready(ok: bool)``
     on Kitty's main thread once preparation (e.g. credential refresh or remote mount
     readiness) finishes. If no plugin handles it, calls ``on_ready(True)`` immediately
-    and returns False.
+    (unless ``only_if_handled=True``) and returns False.
     """
     h = (host or '').strip()
     if boss is None or not h:
-        on_ready(True)
+        if not only_if_handled:
+            on_ready(True)
         return False
     from . import ssh_util
     if ssh_util.is_local_host(h) or not ssh_util.is_valid_host(h):
-        on_ready(True)
+        if not only_if_handled:
+            on_ready(True)
         return False
     for mod in get_plugins():
         fn = getattr(mod, 'on_before_resurrect', None)
@@ -264,7 +268,8 @@ def prepare_host_before_resurrect(
                     return True
             except Exception as err:
                 _log_error(f'kitty_mux: plugin {mod.__name__}.on_before_resurrect failed: {err}')
-    on_ready(True)
+    if not only_if_handled:
+        on_ready(True)
     return False
 
 

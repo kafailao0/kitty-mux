@@ -774,6 +774,8 @@ def _build_ssh_cmd(
         'fi; '
     )
 
+    exec_wrapper_q = shlex.quote(zmx.build_posix_wrapper_cmd(for_resurrect=False))
+    resurrect_wrapper_q = shlex.quote(zmx.build_posix_wrapper_cmd(for_resurrect=True))
     remote_script = (
         'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
         f'{ctl_setup}'
@@ -784,10 +786,10 @@ def _build_ssh_cmd(
         f'{auto_alloc_snip}'
         f'{pane_vars_replay_snip}'
         'if [ -n "${KMUX_EXEC_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
-        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"\' _ "$KMUX_EXEC_CMD"{attach_suffix}; '
+        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c {exec_wrapper_q} _ "$KMUX_EXEC_CMD"{attach_suffix}; '
         'fi; '
         'if [ -n "${KMUX_RESURRECT_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
-        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c \'eval "$1"; exec "${{SHELL:-/bin/sh}}" -l\' _ "$KMUX_RESURRECT_CMD"{attach_suffix}; '
+        f'{attach_prefix}"$b" attach --labels "$KMUX_LABELS" "$KMUX_SESSION" /bin/sh -c {resurrect_wrapper_q} _ "$KMUX_RESURRECT_CMD"{attach_suffix}; '
         'fi; '
         'if [ -n "${KMUX_PREFILL_CMD:-}" ] && ! "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION"; then '
         '(for _i in 1 2 3 4 5 6 7 8 9 10; do "$b" list --short 2>/dev/null | grep -Fxq "$KMUX_SESSION" && break; sleep 0.15; done; sleep 0.5; printf "%s" "$KMUX_PREFILL_CMD" | "$b" send "$KMUX_SESSION") >/dev/null 2>&1 & '
@@ -897,6 +899,13 @@ def _load_wol_config(host: str, config_path: str | None = None) -> dict[str, Any
     if 'wait' in cfg:
         with suppress(ValueError):
             wait_secs = float(cfg['wait'])
+    auto_wake = True
+    if 'auto' in cfg:
+        raw_auto = str(cfg['auto']).strip().lower()
+        if raw_auto in ('0', 'no', 'false', 'off', 'manual', 'demand'):
+            auto_wake = False
+        elif raw_auto in ('1', 'yes', 'true', 'on', 'auto'):
+            auto_wake = True
 
     return {
         'mac': mac,
@@ -905,7 +914,40 @@ def _load_wol_config(host: str, config_path: str | None = None) -> dict[str, Any
         'mdns': mdns,
         'port': port,
         'wait_secs': wait_secs,
+        'auto_wake': auto_wake,
     }
+
+
+def is_wol_host(host: str, config_path: str | None = None) -> bool:
+    """Return True if `host` has Wake-on-LAN (`# wol-mac`) configured in ~/.ssh/config."""
+    if not host or _is_local_host(host) or not ssh_util.is_valid_host(host):
+        return False
+    return _load_wol_config(host, config_path=config_path) is not None
+
+
+def is_wol_host_awake(
+    host: str,
+    ssh_bin: str | None = None,
+    wol_cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Passively check whether a WoL-configured host is already awake (NEVER sends WoL).
+
+    Returns True for non-WoL hosts or when the host already has an active tunnel/ControlMaster
+    or responds on its SSH TCP port within a short LAN probe timeout.
+    """
+    if not host or _is_local_host(host):
+        return True
+    cfg = wol_cfg if wol_cfg is not None else _load_wol_config(host)
+    if not cfg:
+        return True
+    eff_ssh = ssh_bin or _find_ssh()
+    if ssh_util.is_host_connected(host, timeout=0.8, ssh_bin=eff_ssh):
+        return True
+    probe_target = str(cfg.get('ip') or cfg.get('mdns') or '').strip()
+    port = int(cfg.get('port') or 22)
+    if not probe_target:
+        return False
+    return _tcp_port_open(probe_target, port, timeout=0.4)
 
 
 def _is_same_lan(target_ip: str) -> bool:
@@ -1298,11 +1340,11 @@ def _run_local_loop(
     if exec_cmd or resurrect_cmd or prefill_cmd:
         if not already_live:
             if exec_cmd:
-                cmd.extend(['/bin/sh', '-c', 'eval "$1"', '_', exec_cmd])
+                cmd.extend(['/bin/sh', '-c', zmx.build_posix_wrapper_cmd(for_resurrect=False), '_', exec_cmd])
             elif resurrect_cmd:
                 # E-2: Always execute POSIX shlex-quoted resurrect_cmd under POSIX /bin/sh
                 # (never fish eval, where \' escapes closing single quotes), then exec login shell.
-                cmd.extend(['/bin/sh', '-c', 'eval "$1"; exec "${SHELL:-/bin/sh}" -l', '_', resurrect_cmd])
+                cmd.extend(['/bin/sh', '-c', zmx.build_posix_wrapper_cmd(for_resurrect=True), '_', resurrect_cmd])
             elif prefill_cmd:
                 pending_local_prefill = prefill_cmd
 
@@ -1462,6 +1504,7 @@ def run_loop(
     exec_cmd: str | None = None,
     resurrect_cmd: str | None = None,
     prefill_cmd: str | None = None,
+    auto_wake: bool = True,
 ) -> int:
     if _is_local_host(host):
         return _run_local_loop(
@@ -1479,8 +1522,9 @@ def run_loop(
     wol_cfg = _load_wol_config(host)
     can_wake = wol_cfg is not None
 
-    # Auto-wake ONLY on explicit initial connect (never on background reconnect retries)
-    if can_wake:
+    # Auto-wake ONLY on explicit initial connect when permitted (never on background
+    # reconnect retries, managed workspace panes with --no-auto-wake, or `# wol-auto no`).
+    if can_wake and auto_wake and bool(wol_cfg.get('auto_wake', True)):
         _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
 
     # F-4b: Cached remote ctl dir (probed inside the loop after ControlMaster bootstrap).
@@ -1650,6 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--exec-cmd', dest='exec_cmd', default=None, help='Command to exec as the zmx session root if session does not exist')
     parser.add_argument('--resurrect-cmd', dest='resurrect_cmd', default=None, help='Command to relaunch if zmx session does not exist')
     parser.add_argument('--prefill-cmd', dest='prefill_cmd', default=None, help='Command to prefill at prompt if zmx session does not exist')
+    parser.add_argument('--no-auto-wake', dest='no_auto_wake', action='store_true', help='Do not automatically send Wake-on-LAN on initial connect (still allows [w] wake)')
     parser.add_argument('host', help='SSH host alias (e.g. devbox)')
     ns = parser.parse_args(argv)
 
@@ -1676,6 +1721,7 @@ def main(argv: list[str] | None = None) -> int:
         exec_cmd=ns.exec_cmd,
         resurrect_cmd=ns.resurrect_cmd,
         prefill_cmd=ns.prefill_cmd,
+        auto_wake=not ns.no_auto_wake,
     )
 
 

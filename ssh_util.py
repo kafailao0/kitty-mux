@@ -22,6 +22,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Sequence
@@ -559,6 +560,102 @@ def reset_ssh_control_masters(
 
 _CM_CFG_CACHE: dict[tuple[str, str], dict[str, object]] = {}
 _CM_CFG_LOCK = threading.Lock()
+_LAST_BOOTSTRAP_ERR: dict[str, tuple[float, str]] = {}
+_BOOTSTRAP_ERR_LOCK = threading.Lock()
+
+_LOG_PREFIX_RE = re.compile(r'^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^:\s]+:\d+\]\s*')
+_SSH_ERROR_PRIORITY_TOKENS = (
+    'authentication failed',
+    'permission denied',
+    'unauthorized',
+    'certificate',
+    'sso',
+    'could not resolve',
+    'connection timed out',
+    'operation timed out',
+    'connection refused',
+    'no route to host',
+    'network is unreachable',
+    'host key verification failed',
+    'no such file or directory',
+)
+
+
+def _extract_concise_ssh_error(stderr_text: str, *, max_len: int = 180) -> str:
+    """Extract the most actionable single-line error from SSH/ProxyCommand stderr."""
+    if not stderr_text:
+        return ''
+    candidates: list[str] = []
+    for raw_line in stderr_text.splitlines():
+        line = _LOG_PREFIX_RE.sub('', raw_line.replace('\r', '').strip()).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(('debug1:', 'debug2:', 'debug3:', 'warning: permanently added')):
+            continue
+        candidates.append(line)
+    if not candidates:
+        return ''
+
+    chosen = ''
+    for line in candidates:
+        low = line.lower()
+        if any(tok in low for tok in _SSH_ERROR_PRIORITY_TOKENS):
+            chosen = line
+            break
+    if not chosen:
+        for line in candidates:
+            low = line.lower()
+            if 'connection closed by unknown' not in low and 'kex_exchange_identification' not in low:
+                chosen = line
+                break
+    if not chosen:
+        chosen = candidates[0]
+
+    clean = ''.join(ch if (ord(ch) >= 0x20 and ch != '\x7f') else ' ' for ch in chosen)
+    clean = ' '.join(clean.split())
+    if len(clean) > max_len:
+        clean = clean[: max_len - 1].rstrip() + '…'
+    return clean
+
+
+def _record_bootstrap_error(host: str, err: str, *, ts: float | None = None) -> None:
+    if not host:
+        return
+    clean = _extract_concise_ssh_error(err)
+    with _BOOTSTRAP_ERR_LOCK:
+        if clean:
+            _LAST_BOOTSTRAP_ERR[host] = (time.time() if ts is None else float(ts), clean)
+        else:
+            _LAST_BOOTSTRAP_ERR.pop(host, None)
+
+
+def get_last_bootstrap_error(host: str, *, max_age: float = 15.0) -> str:
+    """Return the most recent concise SSH ControlMaster bootstrap error for `host`, if fresh."""
+    if not host or is_local_host(host) or not is_valid_host(host):
+        return ''
+    now = time.time()
+    with _BOOTSTRAP_ERR_LOCK:
+        cached = _LAST_BOOTSTRAP_ERR.get(host)
+        if cached is not None and (now - cached[0]) <= max_age and cached[1]:
+            return cached[1]
+    try:
+        from . import paths
+        _lock_path, fail_path = paths.ssh_connect_paths(host)
+        with open(fail_path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        if len(lines) >= 2:
+            parts = lines[0].strip().split()
+            if parts:
+                ts = float(parts[0])
+                msg = _extract_concise_ssh_error(lines[1])
+                if msg and (now - ts) <= max_age:
+                    with _BOOTSTRAP_ERR_LOCK:
+                        _LAST_BOOTSTRAP_ERR[host] = (ts, msg)
+                    return msg
+    except (OSError, ValueError):
+        pass
+    return ''
 
 
 def get_control_master_config_cached(
@@ -609,26 +706,35 @@ def ensure_control_master(
     paths.ensure_state_dir()
     lock_path, fail_path = paths.ssh_connect_paths(host)
 
-    def _read_fail() -> tuple[float, int] | None:
+    def _read_fail() -> tuple[float, int, str] | None:
         try:
             with open(fail_path, encoding='utf-8') as f:
-                parts = f.read().strip().split()
+                lines = f.read().splitlines()
+            if not lines:
+                return None
+            parts = lines[0].strip().split()
             if not parts:
                 return None
-            return (float(parts[0]), int(parts[1]) if len(parts) >= 2 else 255)
+            msg = _extract_concise_ssh_error(lines[1]) if len(lines) >= 2 else ''
+            return (float(parts[0]), int(parts[1]) if len(parts) >= 2 else 255, msg)
         except (OSError, ValueError):
             return None
 
-    def _write_fail(ts: float, rc_v: int = 255) -> None:
+    def _write_fail(ts: float, rc_v: int = 255, err_msg: str = '') -> None:
+        clean_err = _extract_concise_ssh_error(err_msg)
         tmp = f'{fail_path}.{os.getpid()}.tmp'
         with suppress(OSError):
             with open(tmp, 'w', encoding='utf-8') as f:
                 f.write(f'{ts:.3f} {int(rc_v)}\n')
+                if clean_err:
+                    f.write(f'{clean_err}\n')
             os.replace(tmp, fail_path)
 
     wait_started = time.time()
     recent = _read_fail()
     if recent is not None and (wait_started - recent[0]) < fail_cooldown:
+        if recent[2]:
+            _record_bootstrap_error(host, recent[2], ts=recent[0])
         return (False, recent[1] or 255)
 
     try:
@@ -668,6 +774,8 @@ def ensure_control_master(
         if recent2 is not None:
             age = time.time() - recent2[0]
             if (waited and recent2[0] >= wait_started - 0.5 and age < fail_cooldown) or age < fail_cooldown:
+                if recent2[2]:
+                    _record_bootstrap_error(host, recent2[2], ts=recent2[0])
                 return (False, recent2[1] or 255)
 
         with suppress(OSError):
@@ -696,21 +804,41 @@ def ensure_control_master(
             connect_timeout=connect_timeout if connect_timeout > 0 else None,
             options=extra_opts,
         )
+        err_detail = ''
+        err_tmp = None
         try:
+            # Use a regular TemporaryFile (NOT subprocess.PIPE) so an inherited stderr FD
+            # in OpenSSH's background ControlPersist master never blocks subprocess.run().
+            err_tmp = tempfile.TemporaryFile(mode='w+b')
             res = subprocess.run(
                 boot_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=err_tmp,
                 timeout=max(float(connect_timeout) + 15.0, 20.0),
                 check=False,
             )
             rc = res.returncode
-        except Exception:
+            with suppress(OSError):
+                err_tmp.seek(0)
+                raw_err = err_tmp.read(8192).decode('utf-8', errors='replace')
+                err_detail = _extract_concise_ssh_error(raw_err)
+        except subprocess.TimeoutExpired:
             rc = 255
+            err_detail = f'SSH connection timed out ({host})'
+        except Exception as exc:
+            rc = 255
+            err_detail = _extract_concise_ssh_error(str(exc))
+        finally:
+            if err_tmp is not None:
+                with suppress(OSError):
+                    err_tmp.close()
         if is_control_master_alive(host, ssh_bin=eff_ssh) or rc == 0:
+            _record_bootstrap_error(host, '')
             return (True, 0)
-        _write_fail(time.time(), 255)
+        now_fail = time.time()
+        _record_bootstrap_error(host, err_detail, ts=now_fail)
+        _write_fail(now_fail, 255, err_detail)
         return (False, rc or 255)
     finally:
         if locked:

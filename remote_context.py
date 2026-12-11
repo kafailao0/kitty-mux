@@ -42,6 +42,7 @@ SSH_PY_VALUE_OPTS = frozenset((
 SSH_PY_FLAG_OPTS = frozenset((
     '--auto',
     '-1', '--once',
+    '--no-auto-wake',
 ))
 
 # Python interpreter options that consume a following argument (e.g. `-W ignore`, `-X utf8`)

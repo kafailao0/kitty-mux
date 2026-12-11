@@ -77,6 +77,9 @@ def _parse_cli(argv: list[str]) -> dict[str, object]:
             out['no_fallback'] = True
             i += 1
             continue
+        if tok == '--no-auto-wake':
+            i += 1
+            continue
         if tok.startswith('--') and '=' in tok:
             k, v = tok.split('=', 1)
             if k == '--session':

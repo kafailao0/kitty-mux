@@ -81,6 +81,7 @@ class _WsSyncStore:
         self.lock = threading.Lock()
         self.slots: dict[tuple[str, str], _SaveSlot] = {}
         self.pending_reattach: dict[tuple[str, str], _ReattachEntry] = {}
+        self.reattach_preparing_hosts: set[str] = set()
         self.reattach_group_os_wids: dict[int, int] = {}
         self.reattach_reused_startup_win: bool = False
         self.startup_loaded: bool = False
@@ -664,15 +665,26 @@ def _drop_pending_reattach(host: str, ws_id: str, *, persist: bool = False) -> N
         save_desired_open_workspaces()
 
 
-def process_auto_reattach_tick(boss: Any, *, now: float | None = None) -> int:
-    """Retry any pending auto-reattach workspaces whose backoff window has elapsed (P0-6)."""
+def process_auto_reattach_tick(
+    boss: Any,
+    *,
+    now: float | None = None,
+    skip_prepare_hosts: set[str] | None = None,
+) -> int:
+    """Retry any pending auto-reattach workspaces whose backoff window has elapsed (P0-6).
+
+    Never sends Wake-on-LAN packets (sleeping WoL hosts are skipped silently and stay
+    preserved in `open-workspaces.json` for on-demand attach). Gives external plugins
+    (via `prepare_host_before_resurrect`) a chance to refresh host auth once per host
+    before claiming remote workspaces.
+    """
     if boss is None:
         return 0
     from . import mux as shpool_mux
     from . import state as shpool_state
 
     t_now = time.monotonic() if now is None else float(now)
-    due: list[_ReattachEntry] = []
+    due_by_host: dict[str, list[_ReattachEntry]] = {}
     with _LOCK:
         for key, entry in list(_STORE.pending_reattach.items()):
             if registry.find_workspace(entry.host, entry.ws_id) is not None:
@@ -680,129 +692,203 @@ def process_auto_reattach_tick(boss: Any, *, now: float | None = None) -> int:
                 continue
             if entry.attempts >= REATTACH_MAX_ATTEMPTS:
                 continue
+            if entry.host in _STORE.reattach_preparing_hosts:
+                continue
             if t_now >= entry.next_try_at:
-                due.append(entry)
+                due_by_host.setdefault(entry.host, []).append(entry)
+
+    if not due_by_host:
+        return 0
 
     launched = 0
     client_id, owner_host = registry.get_client_identity()
-    for entry in due:
-        if not registry.mark_attaching(entry.host, entry.ws_id):
-            continue
-        entry.attempts += 1
-        idx = min(entry.attempts - 1, len(REATTACH_BACKOFF_SECS) - 1)
-        entry.next_try_at = t_now + REATTACH_BACKOFF_SECS[idx]
 
-        def _worker(
-            h: str = entry.host,
-            wid: str = entry.ws_id,
-            cid: str = client_id,
-            oh: str = owner_host,
-        ) -> tuple[dict[str, Any] | None, str | None]:
-            return shpool_mux.claim_workspace(h, wid, client_id=cid, owner_host=oh, timeout=8.0)
+    def _launch_entries(entries: list[_ReattachEntry]) -> int:
+        cnt = 0
+        for entry in entries:
+            if registry.find_workspace(entry.host, entry.ws_id) is not None:
+                _drop_pending_reattach(entry.host, entry.ws_id, persist=True)
+                continue
+            if not registry.mark_attaching(entry.host, entry.ws_id):
+                continue
+            entry.attempts += 1
+            idx = min(entry.attempts - 1, len(REATTACH_BACKOFF_SECS) - 1)
+            entry.next_try_at = time.monotonic() + REATTACH_BACKOFF_SECS[idx]
 
-        def _on_done(
-            res: tuple[dict[str, Any] | None, str | None] | None,
-            exc: BaseException | None,
-            ent: _ReattachEntry = entry,
-        ) -> None:
-            try:
-                if exc is not None or res is None:
-                    ws_data, err = None, str(exc or 'auto-reattach error')
-                else:
-                    ws_data, err = res
+            def _worker(
+                h: str = entry.host,
+                wid: str = entry.ws_id,
+                cid: str = client_id,
+                oh: str = owner_host,
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                if not shpool_mux.is_local_host(h) and shpool_mux.is_wol_host(h) and not shpool_mux.is_wol_host_awake(h):
+                    return (None, 'wol_asleep')
+                return shpool_mux.claim_workspace(
+                    h, wid, client_id=cid, owner_host=oh, timeout=8.0, allow_wake=False
+                )
 
-                if ws_data is not None:
-                    # Re-check in case user manually attached while our claim was in flight (P0-6)
-                    if registry.find_workspace(ent.host, ent.ws_id) is not None:
-                        _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
-                        return
-                    target_os_wid: int | None = None
-                    claimed_startup_win = False
-                    with _LOCK:
-                        if ent.os_window_group and ent.os_window_group in _STORE.reattach_group_os_wids:
-                            cand = _STORE.reattach_group_os_wids[ent.os_window_group]
-                            if cand in (getattr(boss, 'os_window_map', None) or {}):
-                                target_os_wid = cand
-                        elif not _STORE.reattach_reused_startup_win:
-                            active_tm = getattr(boss, 'active_tab_manager', None)
-                            if active_tm is not None:
-                                awid = getattr(active_tm, 'os_window_id', None)
-                                if awid is not None:
-                                    target_os_wid = awid
-                                    _STORE.reattach_reused_startup_win = True
-                                    claimed_startup_win = True
-
-                    if target_os_wid is not None:
-                        opened_ok = shpool_mux.open_workspace_in_os_window(
-                            boss,
-                            target_os_wid,
-                            ent.host,
-                            ws_data,
-                            shpool_state,
-                            client_id=client_id,
-                            owner_host=owner_host,
-                        )
-                        new_owid: int | None = target_os_wid if opened_ok else None
-                        if not opened_ok and claimed_startup_win:
-                            with _LOCK:
-                                _STORE.reattach_reused_startup_win = False
+            def _on_done(
+                res: tuple[dict[str, Any] | None, str | None] | None,
+                exc: BaseException | None,
+                ent: _ReattachEntry = entry,
+            ) -> None:
+                try:
+                    if exc is not None or res is None:
+                        ws_data, err = None, str(exc or 'auto-reattach error')
                     else:
-                        new_owid = shpool_mux.open_workspace_in_new_os_window(
-                            boss,
-                            ent.host,
-                            ws_data,
-                            shpool_state,
-                            client_id=client_id,
-                            owner_host=owner_host,
-                        )
-                    if new_owid is not None:
+                        ws_data, err = res
+
+                    if ws_data is not None:
+                        # Re-check in case user manually attached while our claim was in flight (P0-6)
+                        if registry.find_workspace(ent.host, ent.ws_id) is not None:
+                            _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                            return
+                        target_os_wid: int | None = None
+                        claimed_startup_win = False
                         with _LOCK:
-                            if ent.os_window_group:
-                                _STORE.reattach_group_os_wids[ent.os_window_group] = new_owid
-                        _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
-                        with suppress(Exception):
-                            shpool_state.sync_tab_bar_filter(boss)
-                    else:
-                        if not ent.notified_failure:
-                            ent.notified_failure = True
-                            plugins.notify(
+                            if ent.os_window_group and ent.os_window_group in _STORE.reattach_group_os_wids:
+                                cand = _STORE.reattach_group_os_wids[ent.os_window_group]
+                                if cand in (getattr(boss, 'os_window_map', None) or {}):
+                                    target_os_wid = cand
+                            elif not _STORE.reattach_reused_startup_win:
+                                active_tm = getattr(boss, 'active_tab_manager', None)
+                                if active_tm is not None:
+                                    awid = getattr(active_tm, 'os_window_id', None)
+                                    if awid is not None:
+                                        target_os_wid = awid
+                                        _STORE.reattach_reused_startup_win = True
+                                        claimed_startup_win = True
+
+                        if target_os_wid is not None:
+                            opened_ok = shpool_mux.open_workspace_in_os_window(
                                 boss,
-                                'Workspace auto-reattach',
-                                f'Failed to open {ent.host}:{ent.ws_name}; will retry',
+                                target_os_wid,
+                                ent.host,
+                                ws_data,
+                                shpool_state,
+                                client_id=client_id,
+                                owner_host=owner_host,
                             )
+                            new_owid: int | None = target_os_wid if opened_ok else None
+                            if not opened_ok and claimed_startup_win:
+                                with _LOCK:
+                                    _STORE.reattach_reused_startup_win = False
+                        else:
+                            new_owid = shpool_mux.open_workspace_in_new_os_window(
+                                boss,
+                                ent.host,
+                                ws_data,
+                                shpool_state,
+                                client_id=client_id,
+                                owner_host=owner_host,
+                            )
+                        if new_owid is not None:
+                            with _LOCK:
+                                if ent.os_window_group:
+                                    _STORE.reattach_group_os_wids[ent.os_window_group] = new_owid
+                            _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                            with suppress(Exception):
+                                shpool_state.sync_tab_bar_filter(boss)
+                        else:
+                            if not ent.notified_failure:
+                                ent.notified_failure = True
+                                plugins.notify(
+                                    boss,
+                                    'Workspace auto-reattach',
+                                    f'Failed to open {ent.host}:{ent.ws_name}; will retry',
+                                )
+                        return
+
+                    err_str = str(err or '')
+                    # Sleeping Wake-on-LAN host: defer silently without waking or spamming notifications.
+                    if err_str == 'wol_asleep':
+                        ent.attempts = REATTACH_MAX_ATTEMPTS
+                        ent.notified_failure = True
+                        return
+
+                    # Permanent failure: remove from pending and desired set
+                    if err_str == 'not_found' or err_str.startswith('invalid_manifest'):
+                        _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                        plugins.notify(
+                            boss,
+                            'Workspace auto-reattach',
+                            f'Skipped {ent.host}:{ent.ws_name}: {err_str}',
+                        )
+                        return
+
+                    # Transient failure (network/VPN not up yet): keep in durable snapshot and retry!
+                    if not ent.notified_failure:
+                        ent.notified_failure = True
+                        plugins.notify(
+                            boss,
+                            'Workspace auto-reattach',
+                            f'Waiting for {ent.host}:{ent.ws_name} ({err_str or "unreachable"}); will retry',
+                        )
+                    elif ent.attempts >= REATTACH_MAX_ATTEMPTS:
+                        plugins.notify(
+                            boss,
+                            'Workspace auto-reattach',
+                            f'Could not reach {ent.host}:{ent.ws_name} after {ent.attempts} tries; attach manually when online',
+                        )
+                finally:
+                    registry.clear_attaching(ent.host, ent.ws_id)
+
+            mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reattach-{entry.ws_id}')
+            cnt += 1
+        return cnt
+
+    skip_prep = set(skip_prepare_hosts or ())
+    for host, entries in due_by_host.items():
+        if shpool_mux.is_local_host(host) or host in skip_prep:
+            launched += _launch_entries(entries)
+            continue
+        with _LOCK:
+            _STORE.reattach_preparing_hosts.add(host)
+
+        sync_launched = [0]
+
+        def _on_host_ready(ok_prep: bool, h: str = host, ents: list[_ReattachEntry] = entries, sl: list[int] = sync_launched) -> None:
+            with _LOCK:
+                _STORE.reattach_preparing_hosts.discard(h)
+                still_pending = [
+                    e for e in ents
+                    if _ws_key(e.host, e.ws_id) in _STORE.pending_reattach
+                ]
+                if not ok_prep:
+                    for e in _STORE.pending_reattach.values():
+                        if e.host == h:
+                            e.attempts = REATTACH_MAX_ATTEMPTS
+                            e.notified_failure = True
                     return
+            sl[0] += _launch_entries(still_pending)
 
-                err_str = str(err or '')
-                # Permanent failure: remove from pending and desired set
-                if err_str == 'not_found' or err_str.startswith('invalid_manifest'):
-                    _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
-                    plugins.notify(
-                        boss,
-                        'Workspace auto-reattach',
-                        f'Skipped {ent.host}:{ent.ws_name}: {err_str}',
-                    )
-                    return
+        plugins.prepare_host_before_resurrect(boss, host, _on_host_ready)
+        launched += sync_launched[0]
 
-                # Transient failure (network/VPN not up yet): keep in durable snapshot and retry!
-                if not ent.notified_failure:
-                    ent.notified_failure = True
-                    plugins.notify(
-                        boss,
-                        'Workspace auto-reattach',
-                        f'Waiting for {ent.host}:{ent.ws_name} ({err_str or "unreachable"}); will retry',
-                    )
-                elif ent.attempts >= REATTACH_MAX_ATTEMPTS:
-                    plugins.notify(
-                        boss,
-                        'Workspace auto-reattach',
-                        f'Could not reach {ent.host}:{ent.ws_name} after {ent.attempts} tries; attach manually when online',
-                    )
-            finally:
-                registry.clear_attaching(ent.host, ent.ws_id)
-
-        mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reattach-{entry.ws_id}')
-        launched += 1
     return launched
+
+
+def resume_host_auto_reattach(boss: Any, host: str, *, skip_prepare: bool = True) -> int:
+    """Re-enable and trigger any paused startup auto-reattach workspaces for `host`."""
+    h = (host or '').strip()
+    if boss is None or not h:
+        return 0
+    resumed = 0
+    with _LOCK:
+        if h in _STORE.reattach_preparing_hosts:
+            return 0
+        for entry in _STORE.pending_reattach.values():
+            if entry.host != h:
+                continue
+            if registry.find_workspace(entry.host, entry.ws_id) is not None:
+                continue
+            entry.attempts = 0
+            entry.next_try_at = 0.0
+            entry.notified_failure = False
+            resumed += 1
+    if resumed > 0:
+        process_auto_reattach_tick(boss, skip_prepare_hosts=({h} if skip_prepare else None))
+    return resumed
 
 
 def pending_reattach_count() -> int:
@@ -814,6 +900,7 @@ def reset_for_tests() -> None:
     with _LOCK:
         _STORE.slots.clear()
         _STORE.pending_reattach.clear()
+        _STORE.reattach_preparing_hosts.clear()
         _STORE.reattach_group_os_wids.clear()
         _STORE.reattach_reused_startup_win = False
         _STORE.startup_loaded = False
