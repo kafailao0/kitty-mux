@@ -332,16 +332,6 @@ def _connect_or_start_bridge(sock_path: str, allow_autostart: bool) -> socket.so
             time.sleep(0.015)
 
 
-def _truncate_text(text: str, max_len: int) -> str:
-    if max_len <= 0:
-        return ''
-    if len(text) <= max_len:
-        return text
-    if max_len == 1:
-        return '…'
-    return text[: max_len - 1] + '…'
-
-
 def _format_banner_bytes(
     host: str,
     session: str,
@@ -351,76 +341,59 @@ def _format_banner_bytes(
     *,
     in_place: bool,
     include_cleanup: bool,
+    rows: int = 24,
+    headline: str = '',
+    meta: str = '',
 ) -> bytes:
-    """Format a compact 2-line status banner guaranteed not to wrap or scroll on updates."""
-    max_w = max(20, int(cols) - 1)
+    """Format an alternate-screen TUI frame guaranteed never to wrap or scroll on updates."""
+    import reconnect_ui  # Lazy import so steady-state startup/RSS is unaffected
+
     lbl = session or 'auto'
-    clean_det = ' '.join((detail or '').split())
-
-    if state in ('paused', 'host_rebooted', 'session_gone'):
-        icon = '⏸'
-        icon_col = '\x1b[38;2;249;226;175m'
-    elif state in ('error', 'bridge-down'):
-        icon = '✖'
-        icon_col = '\x1b[38;2;243;139;168m'
-    else:
-        icon = '↻'
-        icon_col = '\x1b[38;2;249;226;175m'
-
-    state_label = {'host_rebooted': 'rebooted', 'session_gone': 'session-gone'}.get(state, state)
-    prefix_plain = f'{icon} kmux [{state_label}] {host} ({lbl})'
-    tail_plain = f': {clean_det}' if clean_det else ''
-    if len(prefix_plain) >= max_w:
-        line1_text = _truncate_text(prefix_plain, max_w)
-        line1 = f'{icon_col}{line1_text[:1]}\x1b[0m\x1b[38;2;166;173;200m{line1_text[1:]}\x1b[0m'
-    else:
-        avail_tail = max_w - len(prefix_plain)
-        shown_tail = _truncate_text(tail_plain, avail_tail) if tail_plain else ''
-        line1 = (
-            f'{icon_col}{icon}\x1b[0m '
-            f'\x1b[38;2;166;173;200mkmux [{state_label}] '
-            f'\x1b[38;2;205;214;244m{host}'
-            f'\x1b[38;2;108;112;134m ({lbl}){shown_tail}\x1b[0m'
-        )
-
     if state == 'host_rebooted':
-        hint_plain = '  [Enter] resurrect · [n] new shell · [q] close'
-        hint_ansi = (
-            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m resurrect · '
-            '\x1b[38;2;180;190;254m[n]\x1b[38;2;108;112;134m new shell · '
-            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
-        )
+        eff_headline = headline or 'Host rebooted — remote sessions lost'
+        actions = [('Enter', 'resurrect'), ('n', 'new shell'), ('q', 'close')]
     elif state == 'session_gone':
-        hint_plain = '  [Enter] new shell · [q] close'
-        hint_ansi = (
-            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m new shell · '
-            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
-        )
+        eff_headline = headline or 'Remote session ended'
+        actions = [('Enter', 'new shell'), ('q', 'close')]
+    elif state == 'paused':
+        eff_headline = headline or 'Auto-reconnect paused'
+        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+    elif state == 'bridge-down':
+        eff_headline = headline or 'Local mux bridge unavailable'
+        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+    elif state == 'disconnected':
+        eff_headline = headline or 'Connection lost'
+        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+    elif state in ('connecting', 'reconnecting'):
+        eff_headline = headline or 'Reconnecting…'
+        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
     else:
-        hint_plain = '  [Enter] retry · [r] reset · [q] close'
-        hint_ansi = (
-            '  \x1b[38;2;180;190;254m[Enter]\x1b[38;2;108;112;134m retry · '
-            '\x1b[38;2;180;190;254m[r]\x1b[38;2;108;112;134m reset · '
-            '\x1b[38;2;180;190;254m[q]\x1b[38;2;108;112;134m close\x1b[0m'
-        )
-    if len(hint_plain) <= max_w:
-        line2 = hint_ansi
-    else:
-        line2 = f'\x1b[38;2;108;112;134m{_truncate_text(hint_plain, max_w)}\x1b[0m'
+        eff_headline = headline or 'Connection error'
+        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+
+    frame = reconnect_ui.render_reconnect_screen(
+        host,
+        lbl,
+        state,
+        cols,
+        rows,
+        headline=eff_headline,
+        detail=detail,
+        meta=meta,
+        actions=actions,
+    ).encode('utf-8')
 
     parts: list[bytes] = []
-    if include_cleanup and not in_place:
-        parts.append(mux_proto.TTY_CLEANUP_SEQ)
-    if in_place:
-        # Overwrite the exact 2 lines previously drawn (cursor sits on line 2).
-        parts.append(f'\x1b[1A\r\x1b[K{line1}\r\n\x1b[K{line2}'.encode('utf-8'))
-    else:
-        parts.append(f'\r\n\x1b[K{line1}\r\n\x1b[K{line2}'.encode('utf-8'))
+    if not in_place:
+        if include_cleanup:
+            parts.append(mux_proto.TTY_CLEANUP_SEQ)
+        parts.append(reconnect_ui.ALT_SCREEN_ENTER.encode('utf-8'))
+    parts.append(frame)
     return b''.join(parts)
 
 
 def _clear_banner_in_place(stdout_fd: int) -> None:
-    _write_all_fd(stdout_fd, b'\r\x1b[K\x1b[1A\r\x1b[K')
+    _write_all_fd(stdout_fd, b'\x1b[?25h\x1b[?1049l')
 
 
 def _write_banner(
@@ -431,16 +404,21 @@ def _write_banner(
     detail: str,
     *,
     in_place: bool = False,
+    headline: str = '',
+    meta: str = '',
 ) -> None:
-    cols, _ = _get_term_size(stdout_fd)
+    cols, rows = _get_term_size(stdout_fd)
     data = _format_banner_bytes(
         host,
         session,
         state,
         detail,
         cols,
+        rows=rows,
         in_place=in_place,
         include_cleanup=not in_place,
+        headline=headline,
+        meta=meta,
     )
     _write_all_fd(stdout_fd, data)
 
@@ -515,21 +493,46 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     fallback_to_ssh = False
     banner_shown = False
-    last_banner_key: tuple[str, str] | None = None
+    last_banner_key: tuple[str, str, str, str] | None = None
+    last_banner_state = ''
+    last_banner_detail = ''
+    last_banner_headline = ''
+    last_banner_meta = ''
     last_disconnect_detail = ''
+    use_tui_banner = is_tty and os.isatty(stdout_fd) and not once
 
-    def _show_banner(state: str, detail: str) -> None:
-        nonlocal banner_shown, last_banner_key
-        key = (state, ' '.join((detail or '').split()))
-        if banner_shown and last_banner_key == key:
+    def _show_banner(
+        state: str,
+        detail: str,
+        *,
+        headline: str = '',
+        meta: str = '',
+        force: bool = False,
+    ) -> None:
+        nonlocal banner_shown, last_banner_key, last_banner_state
+        nonlocal last_banner_detail, last_banner_headline, last_banner_meta
+        clean_det = ' '.join((detail or '').split())
+        clean_hl = ' '.join((headline or '').split())
+        clean_meta = ' '.join((meta or '').split())
+        key = (state, clean_det, clean_hl, clean_meta)
+        last_banner_state = state
+        last_banner_detail = clean_det
+        last_banner_headline = clean_hl
+        last_banner_meta = clean_meta
+        if not use_tui_banner:
+            last_banner_key = key
+            return
+        if not force and banner_shown and last_banner_key == key:
             return
         _write_banner(
             stdout_fd,
             host,
             current_session,
             state,
-            detail,
+            clean_det,
             in_place=banner_shown,
+            headline=clean_hl,
+            meta=clean_meta,
         )
         banner_shown = True
         last_banner_key = key
@@ -629,6 +632,14 @@ def main(argv: list[str] | None = None) -> int:
                         if sb == ord('W'):
                             c, r = _get_term_size(stdout_fd)
                             out_buf.extend(mux_proto.encode_resize(1, c, r))
+                            if banner_shown and last_banner_state:
+                                _show_banner(
+                                    last_banner_state,
+                                    last_banner_detail,
+                                    headline=last_banner_headline,
+                                    meta=last_banner_meta,
+                                    force=True,
+                                )
                         elif sb == ord('U'):
                             if not session_lost_mode:
                                 if attach_retry_at is not None:
@@ -762,6 +773,10 @@ def main(argv: list[str] | None = None) -> int:
                             session_lost_mode = ''
                             banner_shown = False
                             last_banner_key = None
+                            last_banner_state = ''
+                            last_banner_detail = ''
+                            last_banner_headline = ''
+                            last_banner_meta = ''
                             last_disconnect_detail = ''
                             is_reconnect = True
                             attach_retry_at = None
@@ -788,21 +803,26 @@ def main(argv: list[str] | None = None) -> int:
                                 attached = False
                                 pending_in.clear()
                                 disp_det = det
+                                disp_hl = ''
+                                disp_meta = ''
+                                att_num = ts.get('attempt')
+                                if isinstance(att_num, int) and att_num > 1:
+                                    disp_meta = f'attempt #{att_num}'
                                 if st_str == 'disconnected':
                                     if det:
                                         last_disconnect_detail = det
                                     retry_in = ts.get('retry_in')
                                     if isinstance(retry_in, (int, float)) and retry_in > 0:
-                                        suffix = f'retry in {retry_in:g}s'
-                                        disp_det = f'{det} ({suffix})' if det else suffix
+                                        disp_hl = f'Reconnecting in {retry_in:g}s…'
                                 elif st_str == 'paused':
                                     if det:
                                         last_disconnect_detail = det
-                                    if ts.get('auth_failed') and 'auth' not in det.lower():
-                                        disp_det = f'{det} — auth required' if det else 'auth required'
-                                elif st_str == 'connecting' and last_disconnect_detail:
-                                    disp_det = f'{det} ({last_disconnect_detail})' if det else last_disconnect_detail
-                                _show_banner(st_str, disp_det)
+                                    if ts.get('auth_failed'):
+                                        disp_hl = 'Auth required — auto-reconnect paused'
+                                elif st_str == 'connecting':
+                                    disp_hl = f'Reconnecting ({det})…' if det else 'Reconnecting…'
+                                    disp_det = last_disconnect_detail
+                                _show_banner(st_str, disp_det, headline=disp_hl, meta=disp_meta)
                                 if once and st_str in ('error', 'paused'):
                                     exit_code = 255
                                     should_exit = True
@@ -885,10 +905,17 @@ def main(argv: list[str] | None = None) -> int:
                 os.close(pfd)
             except OSError:
                 pass
-        if not fallback_to_ssh and os.isatty(stdout_fd):
+        if os.isatty(stdout_fd):
             if banner_shown:
-                _write_all_fd(stdout_fd, b'\r\n')
-            _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+                _clear_banner_in_place(stdout_fd)
+            if not fallback_to_ssh:
+                _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
+        if not fallback_to_ssh and not banner_shown and exit_code != 0 and last_banner_detail:
+            try:
+                sys.stderr.write(f'mux_attach.py: {host}: {last_banner_detail}\n')
+                sys.stderr.flush()
+            except OSError:
+                pass
 
     if fallback_to_ssh:
         _exec_ssh_py_fallback(raw_argv)

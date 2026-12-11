@@ -1074,36 +1074,49 @@ class TestMuxTransportWiring(unittest.TestCase):
 
     def test_mux_attach_in_place_banner_updates_and_no_flood(self) -> None:
         import importlib.util
+        import re as _re
         spec = importlib.util.spec_from_file_location('mux_attach_mod', manifest.MUX_ATTACH_SCRIPT)
         assert spec is not None and spec.loader is not None
         ma = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ma)
 
-        # 1. Unit check: first banner includes cleanup & leading CRLF, no trailing CRLF;
-        #    in-place update uses CSI 1A + CR + EL and truncates long multi-line details safely.
+        # 1. Unit check: first banner cleans up stale modes & enters alt-screen once;
+        #    subsequent updates repaint in-place via synchronized home+clear without scrolling.
         b1 = ma._format_banner_bytes(
             'devbox', 'kmux_w1_p1', 'disconnected', 'line1\nline2 ' + ('x' * 200), 60,
-            in_place=False, include_cleanup=True,
+            rows=20, in_place=False, include_cleanup=True,
         )
-        self.assertTrue(b1.startswith(mux_proto.TTY_CLEANUP_SEQ))
-        self.assertFalse(b1.endswith(b'\r\n'))
-        self.assertNotIn(b'\x1b[1A', b1)
+        self.assertTrue(b1.startswith(mux_proto.TTY_CLEANUP_SEQ + b'\x1b[?1049h\x1b[?25l'))
+        self.assertIn(b'\x1b[?2026h\x1b[H\x1b[J', b1)
+        self.assertTrue(b1.endswith(b'\x1b[?2026l'))
 
         b2 = ma._format_banner_bytes(
             'devbox', 'kmux_w1_p1', 'paused', 'Permission denied — auth required', 60,
-            in_place=True, include_cleanup=False,
+            rows=20, in_place=True, include_cleanup=False,
         )
         self.assertNotIn(mux_proto.TTY_CLEANUP_SEQ, b2)
-        self.assertTrue(b2.startswith(b'\x1b[1A\r\x1b[K'))
-        self.assertFalse(b2.endswith(b'\r\n'))
+        self.assertNotIn(b'\x1b[?1049h', b2)
+        self.assertTrue(b2.startswith(b'\x1b[?2026h\x1b[H\x1b[J'))
         self.assertIn('⏸'.encode('utf-8'), b2)
-        # Verify visible line 1 width fits within cols - 1 (never wraps!)
-        import re as _re
-        plain_lines = _re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', b1.decode('utf-8')).replace('\r', '').split('\n')
+        # Verify visible lines fit strictly within cols (never wrap!) and rows (never scroll!)
+        plain_body = _re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', b1.decode('utf-8')).replace('\r', '')
+        plain_lines = plain_body.split('\n')
+        self.assertLessEqual(len(plain_lines), 20)
         for ln in plain_lines:
-            self.assertLessEqual(len(ln), 59)
+            self.assertLessEqual(len(ln), 60)
 
-        # 2. End-to-end PTY test: multiple retries + pause update in place and exit cleanly on 'q'
+        # Compact narrow pane check (cols=28, rows=5)
+        b_small = ma._format_banner_bytes(
+            'devbox', 'kmux_w1_p1', 'disconnected', 'very long error message ' * 10, 28,
+            rows=5, in_place=True, include_cleanup=False,
+        )
+        small_lines = _re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', b_small.decode('utf-8')).replace('\r', '').split('\n')
+        self.assertLessEqual(len(small_lines), 5)
+        for ln in small_lines:
+            self.assertLessEqual(len(ln), 27)
+
+        # 2. End-to-end PTY test: multiple retries + pause stay inside one alt-screen session
+        #    and exit alt-screen cleanly on 'q'
         import pty
         import select as _sel
         with tempfile.TemporaryDirectory(prefix='km-', dir='/tmp') as td:
@@ -1153,12 +1166,32 @@ class TestMuxTransportWiring(unittest.TestCase):
                             out.extend(ch)
                             if b'kmux [paused]' in out:
                                 break
-                self.assertIn(b'kmux [paused]', bytes(out))
-                # Subsequent banner transitions MUST use in-place cursor-up rewrite, not stacking cleanups
-                self.assertIn(b'\x1b[1A\r\x1b[K', bytes(out))
+                raw_before_quit = bytes(out)
+                self.assertIn(b'kmux [paused]', raw_before_quit)
+                # Enters alt-screen exactly once and repaints in place via synchronized home+clear
+                self.assertEqual(raw_before_quit.count(b'\x1b[?1049h'), 1)
+                self.assertGreaterEqual(raw_before_quit.count(b'\x1b[?2026h\x1b[H\x1b[J'), 2)
                 os.write(mfd, b'q')
+                # Read PTY output BEFORE wait() so BSD/macOS PTY never drops trailing bytes on slave close
+                tail_end = time.monotonic() + 3.0
+                while time.monotonic() < tail_end:
+                    r, _, _ = _sel.select([mfd], [], [], 0.1)
+                    if not r:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    try:
+                        ch = os.read(mfd, 4096)
+                    except OSError:
+                        break
+                    if not ch:
+                        break
+                    out.extend(ch)
+                    if b'\x1b[?25h\x1b[?1049l' in out:
+                        break
                 rc = proc.wait(timeout=3.0)
                 self.assertEqual(rc, 0)
+                self.assertIn(b'\x1b[?25h\x1b[?1049l', bytes(out))
             finally:
                 if sfd >= 0:
                     os.close(sfd)

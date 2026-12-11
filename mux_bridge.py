@@ -62,6 +62,7 @@ _AUTH_FAIL_RE = re.compile(
     r'permission denied'
     r'|certificate invalid|cert(?:ificate)?\s+expired'
     r'|authentication fail(?:ed|ure)'
+    r'|unauthorized|\bsso\b'
     r'|host key verification failed'
     r'|no more authentication methods'
     r'|too many authentication failures'
@@ -962,9 +963,13 @@ class HostTunnel:
         self._proc = None
         self.ssh_pid = None
         rc = proc.returncode
-        err_msg = ' | '.join(stderr_lines[-2:]) if stderr_lines else ''
-        if rc == 127 or 'kmux-relay not found' in err_msg:
+        raw_stderr = '\n'.join(stderr_lines)
+        if rc == 127 or 'kmux-relay not found' in raw_stderr:
+            err_msg = ' | '.join(stderr_lines[-2:]) if stderr_lines else ''
             return (err_msg or 'kmux-relay not found on remote host', 'relay_not_found')
+        err_msg = ssh_util._extract_concise_ssh_error(raw_stderr) if raw_stderr else ''
+        if not err_msg and stderr_lines:
+            err_msg = ' | '.join(stderr_lines[-2:])
         if not err_msg and self.last_error == 'ping timeout':
             err_msg = 'tunnel ping timeout'
         elif not err_msg:

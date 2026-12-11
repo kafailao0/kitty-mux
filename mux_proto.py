@@ -59,7 +59,7 @@ MSG_EXITED = 0x18
 
 TTY_CLEANUP_SEQ = (
     b'\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'
-    b'\x1b[?2004l\x1b[?1049l\x1b[<u\x1b[?25h\x1b[0m'
+    b'\x1b[?2004l\x1b[?1049l\x1b[<u\x1b[r\x1b[?25h\x1b[0m'
 )
 
 _SESSION_NAME_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}\Z')

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from contextlib import suppress
 import errno
 import fcntl
@@ -32,11 +33,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
 import tty
-from typing import Any
+from typing import Any, Callable
 
 _PKG_PARENT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PKG_PARENT not in sys.path:
@@ -44,6 +46,7 @@ if _PKG_PARENT not in sys.path:
 
 from kitty_mux import ctl_server
 from kitty_mux import paths
+from kitty_mux import reconnect_ui
 from kitty_mux import ssh_util
 from kitty_mux import var_schema
 from kitty_mux import zmx
@@ -74,10 +77,20 @@ FG_BLUE = '\033[38;2;137;180;250m'
 FG_TEAL = '\033[38;2;148;226;213m'
 FG_RED = '\033[38;2;243;139;168m'
 
-# Safe cleanup if SSH drops mid-TUI (nvim, agy, etc.): disable mouse/paste/alt-screen/kitty-kbd
-_TTY_CLEANUP_SEQ = (
-    '\033[?1000l\033[?1002l\033[?1003l\033[?1006l'
-    '\033[?2004l\033[?1049l\033[<u\033[?25h\033[0m'
+# Safe cleanup if SSH drops mid-TUI (nvim, lazygit, etc.): disable mouse/paste/alt-screen/
+# kitty-kbd, reset DECSTBM scroll region, show cursor, and reset SGR attributes.
+_TTY_CLEANUP_SEQ = reconnect_ui.TTY_CLEANUP_SEQ
+
+# Interactive stderr prompt substrings that should surface immediately to the user
+# (e.g. hardware security-key touch or host-key prompt) while other SSH errors stay captured.
+_INTERACTIVE_STDERR_TOKENS = (
+    'confirm user presence',
+    'enter pin',
+    'touch',
+    'passphrase',
+    'password',
+    'verification code',
+    'continue connecting',
 )
 
 REMOTE_ZMX = (
@@ -262,25 +275,91 @@ def _get_cached_cm_config(ssh_bin: str, host: str) -> dict[str, Any]:
     return cfg
 
 
-def _read_bootstrap_fail_stamp(fail_path: str) -> tuple[float, int] | None:
+def _read_bootstrap_fail_stamp(fail_path: str) -> tuple[float, int, str] | None:
     try:
         with open(fail_path, encoding='utf-8') as f:
-            parts = f.read().strip().split()
+            lines = f.read().splitlines()
+        if not lines:
+            return None
+        parts = lines[0].strip().split()
         if not parts:
             return None
         ts = float(parts[0])
         rc = int(parts[1]) if len(parts) >= 2 else 255
-        return (ts, rc)
+        err_msg = ssh_util._extract_concise_ssh_error(lines[1]) if len(lines) >= 2 else ''
+        return (ts, rc, err_msg)
     except (OSError, ValueError):
         return None
 
 
-def _write_bootstrap_fail_stamp(fail_path: str, ts: float, rc: int = 255) -> None:
+def _write_bootstrap_fail_stamp(fail_path: str, ts: float, rc: int = 255, err_msg: str = '') -> None:
+    clean_err = ssh_util._extract_concise_ssh_error(err_msg) if err_msg else ''
     tmp = f'{fail_path}.{os.getpid()}.tmp'
     with suppress(OSError):
         with open(tmp, 'w', encoding='utf-8') as f:
             f.write(f'{ts:.3f} {int(rc)}\n')
+            if clean_err:
+                f.write(f'{clean_err}\n')
         os.replace(tmp, fail_path)
+
+
+def _is_interactive_stderr_line(line: str) -> bool:
+    low = (line or '').lower()
+    return bool(low and any(tok in low for tok in _INTERACTIVE_STDERR_TOKENS))
+
+
+def _run_bootstrap_wait_capture(
+    cmd: list[str],
+    active_proc: list[subprocess.Popen[Any] | None],
+    *,
+    on_live_line: Callable[[str], None] | None = None,
+    on_tick: Callable[[], None] | None = None,
+) -> tuple[int, str]:
+    """Run short-lived ControlMaster bootstrap with stderr captured to a TemporaryFile.
+
+    Uses a regular TemporaryFile (NOT subprocess.PIPE) so OpenSSH's background
+    ControlPersist master never blocks process exit when it inherits fd 2.
+    """
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: None)
+    err_tmp = None
+    last_pos = 0
+    last_live = ''
+    try:
+        err_tmp = tempfile.TemporaryFile(mode='w+b')
+        proc = subprocess.Popen(cmd, stderr=err_tmp)
+        active_proc[0] = proc
+        while True:
+            rc = proc.poll()
+            if on_live_line is not None and err_tmp is not None:
+                with suppress(OSError):
+                    err_tmp.seek(last_pos)
+                    chunk = err_tmp.read(4096)
+                    if chunk:
+                        last_pos += len(chunk)
+                        txt = chunk.decode('utf-8', errors='replace')
+                        for raw_ln in txt.splitlines():
+                            clean_ln = ssh_util._extract_concise_ssh_error(raw_ln)
+                            if clean_ln and _is_interactive_stderr_line(clean_ln) and clean_ln != last_live:
+                                last_live = clean_ln
+                                on_live_line(clean_ln)
+            if rc is not None:
+                break
+            if on_tick is not None:
+                on_tick()
+            time.sleep(0.1)
+        err_detail = ''
+        if err_tmp is not None:
+            with suppress(OSError):
+                err_tmp.seek(0)
+                raw_err = err_tmp.read(16384).decode('utf-8', errors='replace')
+                err_detail = ssh_util._extract_concise_ssh_error(raw_err)
+        return (rc, err_detail)
+    finally:
+        active_proc[0] = None
+        signal.signal(signal.SIGINT, prev_int)
+        if err_tmp is not None:
+            with suppress(OSError):
+                err_tmp.close()
 
 
 def _read_lock_leader_label(lock_path: str) -> str:
@@ -302,6 +381,10 @@ def _ensure_control_master(
     wake_flag: list[bool],
     *,
     ignore_fail_cooldown: bool = False,
+    capture_stderr: bool = False,
+    on_status: Callable[[str, str], None] | None = None,
+    on_tick: Callable[[], None] | None = None,
+    last_error: list[str] | None = None,
 ) -> tuple[bool, int]:
     """Serialize cold/reconnect SSH ControlMaster establishment per host.
 
@@ -334,6 +417,8 @@ def _ensure_control_master(
     if not ignore_fail_cooldown:
         recent = _read_bootstrap_fail_stamp(fail_path)
         if recent is not None and (wait_started - recent[0]) < BOOTSTRAP_FAIL_COOLDOWN_SECS:
+            if last_error is not None and recent[2]:
+                last_error[0] = recent[2]
             return (False, recent[1] or 255)
 
     try:
@@ -358,15 +443,19 @@ def _ensure_control_master(
 
             if not waited:
                 waited = True
-                if sys.stdout.isatty():
-                    leader = _read_lock_leader_label(lock_path)
-                    who = f' (authenticating in {leader})' if leader else ''
+                leader = _read_lock_leader_label(lock_path)
+                who = f' (authenticating in {leader})' if leader else ''
+                if on_status is not None:
+                    on_status('waiting', f'Waiting for shared SSH ControlMaster{who}…')
+                elif sys.stdout.isatty():
                     sys.stdout.write(
                         f'{FG_TEAL}⏳{RST} {FG_SUBTEXT0}Waiting for shared SSH ControlMaster for '
                         f'{FG_TEXT}{host}{FG_SUBTEXT0}{who}…{RST}\n'
                     )
                     sys.stdout.flush()
 
+            if on_tick is not None:
+                on_tick()
             now_m = time.monotonic()
             if wake_flag[0] or (now_m - last_check >= BOOTSTRAP_CHECK_EVERY_SECS):
                 last_check = now_m
@@ -385,11 +474,13 @@ def _ensure_control_master(
         if waited or not ignore_fail_cooldown:
             recent = _read_bootstrap_fail_stamp(fail_path)
             if recent is not None:
-                fail_ts, fail_rc = recent
+                fail_ts, fail_rc, fail_err = recent
                 age = time.time() - fail_ts
                 if (waited and fail_ts >= wait_started - 0.5 and age < BOOTSTRAP_FAIL_COOLDOWN_SECS) or (
                     not ignore_fail_cooldown and age < BOOTSTRAP_FAIL_COOLDOWN_SECS
                 ):
+                    if last_error is not None and fail_err:
+                        last_error[0] = fail_err
                     return (False, fail_rc or 255)
 
         # Single leader establishes the shared ControlMaster once.
@@ -407,7 +498,9 @@ def _ensure_control_master(
         if cpath:
             ssh_util.unlink_dead_unix_socket(cpath)
 
-        if sys.stdout.isatty():
+        if on_status is not None:
+            on_status('connecting', 'Establishing shared SSH ControlMaster…')
+        elif sys.stdout.isatty():
             sys.stdout.write(
                 f'{FG_BLUE}↻{RST} {FG_SUBTEXT0}Establishing shared SSH ControlMaster for '
                 f'{FG_TEXT}{host}{FG_SUBTEXT0} ({label})…{RST}\n'
@@ -426,14 +519,36 @@ def _ensure_control_master(
             connect_timeout=connect_timeout if connect_timeout > 0 else None,
             options=extra_opts,
         )
-        rc = _run_child_wait(bootstrap_cmd, active_proc)
-        if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin):
+        err_detail = ''
+        if capture_stderr:
+            def _on_live(live_msg: str) -> None:
+                if on_status is not None:
+                    on_status('prompt', live_msg)
+                elif sys.stderr.isatty():
+                    with suppress(OSError):
+                        sys.stderr.write(f'{live_msg}\n')
+                        sys.stderr.flush()
+
+            rc, err_detail = _run_bootstrap_wait_capture(
+                bootstrap_cmd,
+                active_proc,
+                on_live_line=_on_live,
+                on_tick=on_tick,
+            )
+        else:
+            rc = _run_child_wait(bootstrap_cmd, active_proc)
+        if ssh_util.is_control_master_alive(host, ssh_bin=ssh_bin) or rc == 0:
+            if last_error is not None:
+                last_error[0] = ''
+            ssh_util._record_bootstrap_error(host, '')
             return (True, 0)
-        if rc == 0:
-            return (True, 0)
+        now_fail = time.time()
+        if last_error is not None and err_detail:
+            last_error[0] = err_detail
+        ssh_util._record_bootstrap_error(host, err_detail, ts=now_fail)
         # Always write 255 for waiters so a Ctrl+C in the leader pane pauses waiters cleanly
         # instead of closing them or triggering N-1 cascading prompts.
-        _write_bootstrap_fail_stamp(fail_path, time.time(), 255)
+        _write_bootstrap_fail_stamp(fail_path, now_fail, 255, err_detail)
         if rc < 0 or rc == 130:
             return (False, rc)
         return (False, 255)
@@ -997,6 +1112,7 @@ def _maybe_wake_host(
     wol_cfg: dict[str, Any] | None = None,
     force: bool = False,
     quiet: bool = False,
+    on_status: Callable[[str, str], None] | None = None,
 ) -> bool:
     """Wake a suspended LAN host via WoL on explicit user connect; returns True if WoL was sent."""
     cfg = wol_cfg if wol_cfg is not None else _load_wol_config(host)
@@ -1029,7 +1145,7 @@ def _maybe_wake_host(
     started = time.monotonic()
     deadline = started + wait_secs
     resent = False
-    is_tty = (not quiet) and sys.stdout.isatty()
+    is_tty = (not quiet) and (on_status is None) and sys.stdout.isatty()
     last_shown = -1
 
     while time.monotonic() < deadline:
@@ -1039,13 +1155,16 @@ def _maybe_wake_host(
             resent = True
 
         secs = int(elapsed)
-        if is_tty and secs != last_shown:
+        if secs != last_shown:
             last_shown = secs
-            sys.stdout.write(
-                f'\r\033[K{FG_YELLOW}⚡{RST} {FG_TEXT}Waking {BOLD}{host}{RST}'
-                f'{FG_SUBTEXT0} via Wake-on-LAN ({secs}s)…{RST}'
-            )
-            sys.stdout.flush()
+            if on_status is not None:
+                on_status('waking', f'Waking {host} via Wake-on-LAN ({secs}s)…')
+            elif is_tty:
+                sys.stdout.write(
+                    f'\r\033[K{FG_YELLOW}⚡{RST} {FG_TEXT}Waking {BOLD}{host}{RST}'
+                    f'{FG_SUBTEXT0} via Wake-on-LAN ({secs}s)…{RST}'
+                )
+                sys.stdout.flush()
 
         if _tcp_port_open(probe_target, port, timeout=0.5):
             # Give Avahi/mDNS a brief moment if needed so HostName <host>.local resolves
@@ -1058,8 +1177,10 @@ def _maybe_wake_host(
                     except OSError:
                         time.sleep(0.2)
             _unlink_dead_cm_sockets()
-            if is_tty:
-                total = time.monotonic() - started
+            total = time.monotonic() - started
+            if on_status is not None:
+                on_status('ok', f'{host} is awake ({total:.1f}s)')
+            elif is_tty:
                 sys.stdout.write(
                     f'\r\033[K{FG_TEAL}✓{RST} {FG_TEXT}{host}{FG_SUBTEXT0} is awake ({total:.1f}s){RST}\n'
                 )
@@ -1067,12 +1188,25 @@ def _maybe_wake_host(
             return True
         time.sleep(0.3)
 
-    if is_tty:
+    if on_status is not None:
+        on_status('disconnected', f'{host} did not respond within {int(wait_secs)}s')
+    elif is_tty:
         sys.stdout.write(
             f'\r\033[K{FG_YELLOW}⚠{RST} {FG_SUBTEXT0}{host} did not respond within {int(wait_secs)}s{RST}\n'
         )
         sys.stdout.flush()
     return True
+
+
+def _build_retry_actions(*, paused: bool, can_wake: bool) -> list[tuple[str, str]]:
+    actions: list[tuple[str, str]] = [('Enter', 'reconnect' if paused else 'now')]
+    if os.environ.get('KITTY_WINDOW_ID'):
+        actions.append(('a', 'all panes'))
+    if can_wake:
+        actions.append(('w', 'wake'))
+    actions.append(('r', 'reset SSH'))
+    actions.append(('q', 'close'))
+    return actions
 
 
 def _wait_for_retry(
@@ -1082,6 +1216,10 @@ def _wait_for_retry(
     attempt: int,
     can_wake: bool = False,
     wake_flag: list[bool] | None = None,
+    *,
+    ui: reconnect_ui.AltScreenUI | None = None,
+    error_detail: str = '',
+    meta: str = '',
 ) -> str:
     """Interactive countdown (or indefinite wait when delay is None).
 
@@ -1093,6 +1231,7 @@ def _wait_for_retry(
         time.sleep(delay)
         return 'retry'
 
+    use_ui = ui is not None and ui.enabled
     fd = sys.stdin.fileno()
     orig = None
     with suppress(termios.error, OSError):
@@ -1102,8 +1241,24 @@ def _wait_for_retry(
         attrs[3] &= ~termios.ECHO
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
 
+    winch_r, winch_w = -1, -1
+    prev_winch = None
+    if use_ui:
+        with suppress(OSError):
+            winch_r, winch_w = os.pipe()
+            for pfd in (winch_r, winch_w):
+                fl = fcntl.fcntl(pfd, fcntl.F_GETFL)
+                fcntl.fcntl(pfd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+
+            def _on_winch(_sig: int, _frame: Any) -> None:
+                with suppress(OSError):
+                    os.write(winch_w, b'W')
+
+            prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
+
     deadline = (time.monotonic() + delay) if delay is not None else None
     last_shown = -1
+    cur_detail = error_detail
     wake_hint = f'[{FG_TEXT}w{FG_OVERLAY0}] wake  ' if can_wake else ''
     all_hint = f'[{FG_TEXT}a{FG_OVERLAY0}] all panes  ' if os.environ.get('KITTY_WINDOW_ID') else ''
     wait_marker = paths.ssh_wait_marker_path()
@@ -1113,67 +1268,110 @@ def _wait_for_retry(
             mf.write(host)
     try:
         if deadline is None:
-            sys.stdout.write(
-                f'\r\033[K{FG_YELLOW}⏸{RST} {FG_TEXT}Auto-reconnect paused for {BOLD}{host}{RST}'
-                f'{FG_SUBTEXT0} ({label})'
-                f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] reconnect  '
-                f'{all_hint}'
-                f'{wake_hint}'
-                f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
-                f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
-            )
-            sys.stdout.flush()
+            if use_ui and ui is not None:
+                ui.render(
+                    host,
+                    label,
+                    'paused',
+                    headline='Auto-reconnect paused',
+                    detail=cur_detail,
+                    meta=meta,
+                    actions=_build_retry_actions(paused=True, can_wake=can_wake),
+                )
+            else:
+                sys.stdout.write(
+                    f'\r\033[K{FG_YELLOW}⏸{RST} {FG_TEXT}Auto-reconnect paused for {BOLD}{host}{RST}'
+                    f'{FG_SUBTEXT0} ({label})'
+                    f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] reconnect  '
+                    f'{all_hint}'
+                    f'{wake_hint}'
+                    f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
+                    f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
+                )
+                sys.stdout.flush()
 
         while True:
             if wake_flag and wake_flag[0]:
                 wake_flag[0] = False
-                sys.stdout.write('\r\033[K')
-                sys.stdout.flush()
+                if not use_ui:
+                    sys.stdout.write('\r\033[K')
+                    sys.stdout.flush()
                 return 'now'
 
             timeout: float | None = 0.15
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    sys.stdout.write('\r\033[K')
-                    sys.stdout.flush()
+                    if not use_ui:
+                        sys.stdout.write('\r\033[K')
+                        sys.stdout.flush()
                     return 'retry'
 
                 secs = max(1, int(rem + 0.999))
                 if secs != last_shown:
                     last_shown = secs
                     attempt_str = f' (attempt #{attempt})' if attempt > 1 else ''
-                    sys.stdout.write(
-                        f'\r\033[K{FG_YELLOW}↻{RST} {FG_TEXT}Reconnecting to {BOLD}{host}{RST}'
-                        f'{FG_SUBTEXT0} ({label}) in {FG_PEACH}{secs}s{FG_SUBTEXT0}…{attempt_str}'
-                        f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] now  '
-                        f'{all_hint}'
-                        f'{wake_hint}'
-                        f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
-                        f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
-                    )
-                    sys.stdout.flush()
+                    if use_ui and ui is not None:
+                        ui.render(
+                            host,
+                            label,
+                            'reconnecting',
+                            headline=f'Reconnecting in {secs}s…{attempt_str}',
+                            detail=cur_detail,
+                            meta=meta,
+                            actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                        )
+                    else:
+                        sys.stdout.write(
+                            f'\r\033[K{FG_YELLOW}↻{RST} {FG_TEXT}Reconnecting to {BOLD}{host}{RST}'
+                            f'{FG_SUBTEXT0} ({label}) in {FG_PEACH}{secs}s{FG_SUBTEXT0}…{attempt_str}'
+                            f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] now  '
+                            f'{all_hint}'
+                            f'{wake_hint}'
+                            f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
+                            f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
+                        )
+                        sys.stdout.flush()
                 timeout = min(0.15, max(0.02, rem))
 
+            rlist = [fd, winch_r] if winch_r >= 0 else [fd]
             try:
-                r, _, _ = select.select([fd], [], [], timeout)
+                r, _, _ = select.select(rlist, [], [], timeout)
             except InterruptedError:
                 continue
-            if not r:
+            if winch_r >= 0 and winch_r in r:
+                with suppress(OSError):
+                    while os.read(winch_r, 256):
+                        pass
+                if use_ui and ui is not None:
+                    ui.redraw()
+            if fd not in r:
                 continue
 
             raw = os.read(fd, 32)
             if not raw:
                 return 'quit'
             if raw in (b'\r', b'\n', b' '):
-                sys.stdout.write('\r\033[K')
-                sys.stdout.flush()
+                if not use_ui:
+                    sys.stdout.write('\r\033[K')
+                    sys.stdout.flush()
                 return 'now'
             if raw in (b'a', b'A') and os.environ.get('KITTY_WINDOW_ID'):
-                sys.stdout.write(
-                    f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}Reconnecting all panes for {FG_TEXT}{host}{FG_SUBTEXT0}…{RST}'
-                )
-                sys.stdout.flush()
+                if use_ui and ui is not None:
+                    ui.render(
+                        host,
+                        label,
+                        'connecting',
+                        headline=f'Reconnecting all panes for {host}…',
+                        detail=cur_detail,
+                        meta=meta,
+                        actions=_build_retry_actions(paused=True, can_wake=can_wake),
+                    )
+                else:
+                    sys.stdout.write(
+                        f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}Reconnecting all panes for {FG_TEXT}{host}{FG_SUBTEXT0}…{RST}'
+                    )
+                    sys.stdout.flush()
                 triggered = False
                 ok_sig, sig_err = _emit_ctl_signal('reconnect_host', host)
                 if ok_sig:
@@ -1199,25 +1397,48 @@ def _wait_for_retry(
                     deadline = None
                 else:
                     # Never park forever if Kitty could not be reached (B1-3)
-                    sys.stdout.write(
-                        f'\r\033[K{FG_RED}✖{RST} {FG_SUBTEXT0}Host reconnect failed ({sig_err or "Kitty unreachable"}); retrying locally…{RST}\n'
-                    )
-                    sys.stdout.flush()
+                    err_txt = f'Host reconnect failed ({sig_err or "Kitty unreachable"}); retrying locally…'
+                    if use_ui and ui is not None:
+                        cur_detail = err_txt
+                        ui.render(
+                            host,
+                            label,
+                            'error',
+                            headline='Retrying locally…',
+                            detail=cur_detail,
+                            meta=meta,
+                            actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                        )
+                    else:
+                        sys.stdout.write(
+                            f'\r\033[K{FG_RED}✖{RST} {FG_SUBTEXT0}{err_txt}{RST}\n'
+                        )
+                        sys.stdout.flush()
                     return 'reset'
                 continue
             if can_wake and raw in (b'w', b'W'):
-                sys.stdout.write('\r\033[K')
-                sys.stdout.flush()
+                if not use_ui:
+                    sys.stdout.write('\r\033[K')
+                    sys.stdout.flush()
                 return 'wake'
             if raw in (b'r', b'R'):
-                sys.stdout.write('\r\033[K')
-                sys.stdout.flush()
+                if not use_ui:
+                    sys.stdout.write('\r\033[K')
+                    sys.stdout.flush()
                 return 'reset'
             if raw in (b'q', b'Q', b'\x03', b'\x04'):
-                sys.stdout.write('\r\033[K')
-                sys.stdout.flush()
+                if not use_ui:
+                    sys.stdout.write('\r\033[K')
+                    sys.stdout.flush()
                 return 'quit'
     finally:
+        if prev_winch is not None:
+            with suppress(Exception):
+                signal.signal(signal.SIGWINCH, prev_winch)
+        for pfd in (winch_r, winch_w):
+            if pfd >= 0:
+                with suppress(OSError):
+                    os.close(pfd)
         with suppress(OSError):
             if os.path.exists(wait_marker):
                 os.unlink(wait_marker)
@@ -1462,9 +1683,72 @@ def _run_child_wait(
         signal.signal(signal.SIGINT, prev_int)
 
 
+def _run_child_wait_capture(
+    cmd: list[str],
+    active_proc: list[subprocess.Popen[Any] | None],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    passthrough_prompts: bool = True,
+) -> tuple[int, str]:
+    """Run interactive `ssh -t` capturing local SSH stderr into a bounded in-memory ring.
+
+    Remote PTY stdout+stderr flows over `stdout`; local SSH diagnostics (`Broken pipe`,
+    `Connection refused`, ProxyCommand logs) stay in the ring buffer instead of flooding
+    the terminal, while interactive key/auth prompts still pass through immediately.
+    Only call when the command cannot spawn a background `ControlPersist` master.
+    """
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: None)
+    lines: deque[str] = deque(maxlen=32)
+    reader_t: threading.Thread | None = None
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, stderr=subprocess.PIPE)
+        active_proc[0] = proc
+        err_stream = getattr(proc, 'stderr', None)
+        if err_stream is not None:
+            def _drain() -> None:
+                try:
+                    for raw_ln in err_stream:
+                        txt = raw_ln.decode('utf-8', errors='replace')
+                        stripped = txt.strip()
+                        if stripped:
+                            lines.append(stripped)
+                            if passthrough_prompts and _is_interactive_stderr_line(stripped):
+                                with suppress(OSError):
+                                    sys.stderr.write(txt)
+                                    sys.stderr.flush()
+                except Exception:
+                    pass
+                finally:
+                    with suppress(Exception):
+                        err_stream.close()
+
+            reader_t = threading.Thread(target=_drain, name='kitty-mux-ssh-stderr', daemon=True)
+            reader_t.start()
+
+        while True:
+            try:
+                rc = proc.wait()
+                break
+            except InterruptedError:
+                continue
+        if reader_t is not None:
+            reader_t.join(timeout=0.08)
+        err_detail = ssh_util._extract_concise_ssh_error('\n'.join(lines)) if lines else ''
+        return (rc, err_detail)
+    finally:
+        active_proc[0] = None
+        signal.signal(signal.SIGINT, prev_int)
+
+
 def _self_code_mtime() -> float:
     best = 0.0
-    for p in (__file__, getattr(ssh_util, '__file__', ''), getattr(var_schema, '__file__', '')):
+    for p in (
+        __file__,
+        getattr(ssh_util, '__file__', ''),
+        getattr(var_schema, '__file__', ''),
+        getattr(reconnect_ui, '__file__', ''),
+    ):
         if not p:
             continue
         with suppress(OSError):
@@ -1474,8 +1758,14 @@ def _self_code_mtime() -> float:
     return best
 
 
-def _maybe_self_reexec(start_mtime: float, tty_fd: int, saved_termios: list[Any] | None) -> None:
-    """Re-exec `ssh.py` on reconnect if `ssh.py` / `ssh_util.py` was upgraded on disk."""
+def _maybe_self_reexec(
+    start_mtime: float,
+    tty_fd: int,
+    saved_termios: list[Any] | None,
+    *,
+    ui: reconnect_ui.AltScreenUI | None = None,
+) -> None:
+    """Re-exec `ssh.py` on reconnect if `ssh.py` / `ssh_util.py` / `reconnect_ui.py` was upgraded on disk."""
     if start_mtime <= 0.0 or not sys.argv:
         return
     try:
@@ -1485,6 +1775,8 @@ def _maybe_self_reexec(start_mtime: float, tty_fd: int, saved_termios: list[Any]
         return
     if _self_code_mtime() <= start_mtime:
         return
+    if ui is not None:
+        ui.leave()
     _restore_tty_state(tty_fd, saved_termios, emit_cleanup=False)
     with suppress(OSError):
         sys.stdout.flush()
@@ -1517,7 +1809,6 @@ def run_loop(
             resurrect_cmd=resurrect_cmd,
             prefill_cmd=prefill_cmd,
         )
-    kitten_bin = _find_kitten()
     ssh_bin = _find_ssh()
     wol_cfg = _load_wol_config(host)
     can_wake = wol_cfg is not None
@@ -1532,15 +1823,20 @@ def run_loop(
 
     # F-4a: Never pre-resolve --auto via racy list-then-attach; allocate atomically inside remote script!
     label = session or 'auto'
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     tty_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    stdout_fd = sys.stdout.fileno() if sys.stdout.isatty() else -1
     saved_termios: list[Any] | None = None
     if tty_fd >= 0:
         with suppress(termios.error, OSError):
             saved_termios = termios.tcgetattr(tty_fd)
 
+    ui = reconnect_ui.AltScreenUI(stdout_fd if stdout_fd >= 0 else None, enabled=(is_tty and not once))
+
     active_proc: list[subprocess.Popen[Any] | None] = [None]
     terminated = [False]
     wake_flag = [False]
+    winch_dirty = [False]
 
     def _on_term(sig: int, _frame: Any) -> None:
         terminated[0] = True
@@ -1553,20 +1849,43 @@ def run_loop(
     def _on_wake(_sig: int, _frame: Any) -> None:
         wake_flag[0] = True
 
+    def _on_winch(_sig: int, _frame: Any) -> None:
+        winch_dirty[0] = True
+
     signal.signal(signal.SIGTERM, _on_term)
     with suppress(Exception):
         signal.signal(signal.SIGHUP, _on_term)
     with suppress(Exception):
         signal.signal(signal.SIGUSR2, _on_wake)
+    if ui.enabled:
+        with suppress(Exception):
+            signal.signal(signal.SIGWINCH, _on_winch)
 
     attempt = 0
     backoff_idx = 0
     disconnect_since: float | None = None
+    disconnect_since_ts = ''
+    last_err_text = ''
     resurrect_pending = bool(resurrect_cmd)
     prefill_pending = bool(prefill_cmd)
     force_bootstrap = False
     auto_key = f'{os.getpid()}_{secrets.token_hex(4)}' if (auto and not session) else None
     start_code_mtime = _self_code_mtime()
+
+    def _make_meta(att: int, *, was_reset: bool = False) -> str:
+        parts: list[str] = []
+        if disconnect_since_ts:
+            parts.append(f'disconnected {disconnect_since_ts}')
+        if att > 1:
+            parts.append(f'attempt #{att}')
+        if was_reset:
+            parts.append('reset wedged SSH master')
+        return ' · '.join(parts)
+
+    def _tick_winch() -> None:
+        if winch_dirty[0]:
+            winch_dirty[0] = False
+            ui.redraw()
 
     try:
         while not terminated[0]:
@@ -1575,6 +1894,23 @@ def run_loop(
             eff_resurrect = resurrect_cmd if resurrect_pending else None
             eff_prefill = prefill_cmd if prefill_pending else None
             started = time.monotonic()
+
+            cm_err = ['']
+
+            def _on_cm_status(st: str, msg: str) -> None:
+                if ui.active or st == 'prompt':
+                    eff_st = 'connecting' if st == 'prompt' else st
+                    ui.render(
+                        host,
+                        label,
+                        eff_st,
+                        headline=msg,
+                        detail=last_err_text,
+                        meta=_make_meta(attempt),
+                        actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                        footer_cursor_below=(eff_st == 'connecting'),
+                    )
+
             cm_ok, cm_rc = _ensure_control_master(
                 ssh_bin,
                 host,
@@ -1584,15 +1920,21 @@ def run_loop(
                 terminated,
                 wake_flag,
                 ignore_fail_cooldown=force_bootstrap,
+                capture_stderr=ui.enabled,
+                on_status=(_on_cm_status if ui.enabled else None),
+                on_tick=(_tick_winch if ui.enabled else None),
+                last_error=cm_err,
             )
             force_bootstrap = False
+            cmd_err = ''
             if not cm_ok:
                 rc = cm_rc
             else:
                 # When ControlMaster is enabled for this host, attach strictly over the
                 # already-established ControlMaster (`mux_only=True`) so a TOCTOU drop on
                 # laptop wake can NEVER trigger concurrent standalone security-key taps.
-                use_mux_only = bool(_CM_CFG_CACHE.get((ssh_bin, host), {}).get('enabled'))
+                cm_cfg = _CM_CFG_CACHE.get((ssh_bin, host), {})
+                use_mux_only = bool(cm_cfg.get('enabled'))
                 if not remote_ctl_dir and _resolve_local_ctl_sock(host)[0]:
                     remote_ctl_dir = _ensure_remote_ctl_dir(ssh_bin, host, mux_only=use_mux_only)
                 cmd = _build_ssh_cmd(
@@ -1602,19 +1944,27 @@ def run_loop(
                     is_reconnect=(attempt > 1),
                 )
 
-                if attempt > 1 and sys.stdout.isatty():
-                    sys.stdout.write(
-                        f'{FG_BLUE}↻{RST} {FG_SUBTEXT0}Connecting to {FG_TEXT}{host}{FG_SUBTEXT0} ({label})…{RST}\n'
-                    )
-                    sys.stdout.flush()
-
+                # Leave alt-screen cleanly right before interactive ssh+zmx attaches on main screen.
+                ui.leave()
                 _notify_kitty_attach()
-                rc = _run_child_wait(cmd, active_proc)
+                # Safe to pipe stderr only when cmd cannot spawn a background ControlPersist master.
+                can_capture_cmd = ui.enabled and (
+                    use_mux_only or (bool(cm_cfg.get('ok')) and not use_mux_only)
+                )
+                if can_capture_cmd:
+                    rc, cmd_err = _run_child_wait_capture(cmd, active_proc)
+                else:
+                    rc = _run_child_wait(cmd, active_proc)
             elapsed = time.monotonic() - started
-            _restore_tty_state(tty_fd, saved_termios, emit_cleanup=(rc == 255))
 
             # Non-255 exit: clean remote shell exit / detach (0..254) or signal kill (<0)
             if rc != 255 or once:
+                ui.leave()
+                _restore_tty_state(tty_fd, saved_termios, emit_cleanup=(rc == 255))
+                if rc != 0 and (cmd_err or cm_err[0]):
+                    with suppress(OSError):
+                        sys.stderr.write(f'{cmd_err or cm_err[0]}\n')
+                        sys.stderr.flush()
                 resurrect_pending = False
                 prefill_pending = False
                 if rc == 0 and _check_takeover_on_exit(host, ws_id, client_id, terminated):
@@ -1622,22 +1972,36 @@ def run_loop(
                 _clear_kitty_remote()
                 return (128 + abs(rc)) if rc < 0 else rc
 
+            # Never emit TTY_CLEANUP_SEQ (which contains CSI ?1049l) while our alt-screen UI is active!
+            _restore_tty_state(
+                tty_fd,
+                saved_termios,
+                emit_cleanup=(not ui.active and not ui.enabled),
+            )
+
             if elapsed >= STABLE_UPTIME_SECS:
                 resurrect_pending = False
                 prefill_pending = False
                 backoff_idx = 0
                 attempt = 1
                 disconnect_since = None
+                disconnect_since_ts = ''
+                last_err_text = ''
 
             now_mono = time.monotonic()
             if disconnect_since is None:
                 disconnect_since = now_mono
+                disconnect_since_ts = time.strftime('%H:%M:%S')
+            new_err = cmd_err or cm_err[0] or ssh_util.get_last_bootstrap_error(host)
+            if new_err:
+                last_err_text = new_err
+
             paused = (now_mono - disconnect_since) >= AUTO_RECONNECT_MAX_SECS
             base_delay = BACKOFF_SECS[min(backoff_idx, len(BACKOFF_SECS) - 1)]
             backoff_idx += 1
 
             was_reset = _reset_control_master(ssh_bin, host, force=False)
-            if sys.stdout.isatty():
+            if not ui.enabled and sys.stdout.isatty():
                 ts = time.strftime('%H:%M:%S')
                 note = f' {FG_TEAL}(reset wedged SSH master){RST}' if was_reset else ''
                 sys.stdout.write(
@@ -1647,34 +2011,98 @@ def run_loop(
                 sys.stdout.flush()
 
             wait_delay: float | None = None if paused else (base_delay + random.uniform(0.0, 0.35))
-            action = _wait_for_retry(wait_delay, host, label, attempt, can_wake=can_wake, wake_flag=wake_flag)
+            meta_str = _make_meta(attempt, was_reset=was_reset)
+            action = _wait_for_retry(
+                wait_delay,
+                host,
+                label,
+                attempt,
+                can_wake=can_wake,
+                wake_flag=wake_flag,
+                ui=ui,
+                error_detail=last_err_text,
+                meta=meta_str,
+            )
             if action == 'quit':
                 _clear_kitty_remote()
                 return 0
             if action == 'wake':
-                _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=True)
+                def _on_wake_status(st: str, msg: str) -> None:
+                    if ui.enabled:
+                        ui.render(
+                            host,
+                            label,
+                            st,
+                            headline=msg,
+                            detail=last_err_text,
+                            meta=meta_str,
+                            actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                        )
+
+                _maybe_wake_host(
+                    host,
+                    ssh_bin,
+                    wol_cfg=wol_cfg,
+                    force=True,
+                    on_status=(_on_wake_status if ui.enabled else None),
+                )
                 _reset_control_master(ssh_bin, host, force=True)
                 force_bootstrap = True
-                backoff_idx, attempt, disconnect_since = 0, 1, None
+                backoff_idx, attempt, disconnect_since, disconnect_since_ts = 0, 1, None, ''
             elif action == 'reset':
-                if sys.stdout.isatty():
+                if ui.enabled:
+                    ui.render(
+                        host,
+                        label,
+                        'connecting',
+                        headline=f'Resetting SSH ControlMaster for {host}…',
+                        detail=last_err_text,
+                        meta=meta_str,
+                        actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                    )
+                elif sys.stdout.isatty():
                     sys.stdout.write(
                         f'{FG_TEAL}↻{RST} {FG_SUBTEXT0}Resetting SSH ControlMaster for {host}…{RST}\n'
                     )
                     sys.stdout.flush()
                 _reset_control_master(ssh_bin, host, force=True)
                 force_bootstrap = True
-                backoff_idx, attempt, disconnect_since = 0, 1, None
+                backoff_idx, attempt, disconnect_since, disconnect_since_ts = 0, 1, None, ''
             elif action == 'now':
+                if ui.enabled:
+                    ui.render(
+                        host,
+                        label,
+                        'connecting',
+                        headline=f'Reconnecting to {host}…',
+                        detail=last_err_text,
+                        meta=meta_str,
+                        actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                    )
                 if paused and can_wake:
-                    _maybe_wake_host(host, ssh_bin, wol_cfg=wol_cfg, force=False)
+                    _maybe_wake_host(
+                        host,
+                        ssh_bin,
+                        wol_cfg=wol_cfg,
+                        force=False,
+                        on_status=(
+                            (lambda st, msg: ui.render(
+                                host, label, st, headline=msg, detail=last_err_text,
+                                meta=meta_str, actions=_build_retry_actions(paused=False, can_wake=can_wake),
+                            ))
+                            if ui.enabled
+                            else None
+                        ),
+                    )
                 force_bootstrap = True
-                backoff_idx, attempt, disconnect_since = 0, 1, None
+                backoff_idx, attempt, disconnect_since, disconnect_since_ts = 0, 1, None, ''
             if not once and not terminated[0]:
-                _maybe_self_reexec(start_code_mtime, tty_fd, saved_termios)
+                _maybe_self_reexec(start_code_mtime, tty_fd, saved_termios, ui=ui)
     except KeyboardInterrupt:
         _clear_kitty_remote()
         return 130
+    finally:
+        ui.leave()
     return 0
 
 
