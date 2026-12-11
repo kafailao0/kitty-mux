@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import suppress
 import atexit
 import os
+import re
 import sys
 import threading
 import time
@@ -52,6 +53,18 @@ from kitty_mux import zmx
 
 _REFRESH_INTERVAL_SECONDS = 2.0
 _FALLBACK_OWNER_POLL_STALE_SECONDS = 10.0
+_WAKE_SLEEP_GAP_SECONDS = 5.0
+_POST_WAKE_WATCH_SECONDS = 90.0
+_POST_WAKE_REDRAW_DELAY_SECONDS = 1.5
+_ALT_SCREEN_BOUNCE_DELAY_SECONDS = 0.08
+_ALT_SCREEN_BOUNCE_COOLDOWN_SECONDS = 1.5
+
+# Kernel TTY injection messages (e.g. macOS/BSD NFS client tprintf()) that write
+# directly to a process's controlling PTY and corrupt full-screen alt-screen TUIs.
+_KERNEL_TTY_NOISE_RE = re.compile(
+    r'\bnfs server [^\s:]+(?::[^\s:]*)?:\s*(?:lockd\s+)?(?:not responding|is alive again)\b',
+    re.IGNORECASE,
+)
 
 _TIMER_STARTED = bool(globals().get('_TIMER_STARTED', False))
 _LAST_SEEN_TELEMETRY_VERSION = int(globals().get('_LAST_SEEN_TELEMETRY_VERSION', -1))
@@ -59,6 +72,11 @@ _LAST_SEEN_PLUGIN_DIRTY_VERSION = int(globals().get('_LAST_SEEN_PLUGIN_DIRTY_VER
 _FALLBACK_POLL_INFLIGHT: set[str] = set()
 _RECOVERY_INFLIGHT: set[str] = set()
 _RECOVERY_BACKOFF: dict[str, float] = {}
+_LAST_TICK_WALL: float = 0.0
+_LAST_TICK_MONO: float = 0.0
+_POST_WAKE_UNTIL: float = 0.0
+_ALT_SCREEN_NOISE_STATE: dict[int, dict[str, Any]] = {}
+_ALT_SCREEN_BOUNCE_INFLIGHT: set[int] = set()
 
 
 def _mark_all_tab_bars_dirty(boss: Boss) -> None:
@@ -612,6 +630,230 @@ def _sync_live_cwds_to_user_vars(boss: Boss) -> bool:
     return changed
 
 
+def _is_window_using_alt_screen(window: Any) -> bool:
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    screen = getattr(window, 'screen', None)
+    if screen is None:
+        return False
+    fn = getattr(screen, 'is_using_alternate_linebuf', None)
+    if callable(fn):
+        with suppress(Exception):
+            return bool(fn())
+    fn_main = getattr(screen, 'is_main_linebuf', None)
+    if callable(fn_main):
+        with suppress(Exception):
+            return not bool(fn_main())
+    return False
+
+
+def _is_local_window(window: Any) -> bool:
+    ctx = telemetry.detect_remote_context(window)
+    host = (ctx.get('host') or '').strip()
+    return (not host) or bool(ctx.get('is_local')) or telemetry.is_local_host(host)
+
+
+def _bounce_window_pty_size(boss: Any, window: Any, *, delay: float = _ALT_SCREEN_BOUNCE_DELAY_SECONDS) -> bool:
+    """Trigger a brief 1-row/1-col PTY resize bounce so alt-screen TUIs perform a full repaint.
+
+    Changes only the child PTY winsize (via Kitty's `window.resize_child`) without altering
+    window/tab geometry or triggering Kitty layout saves. Propagates cleanly through local
+    shells, `zmx`, and `tmux` to force full-screen TUIs to overwrite kernel TTY injections.
+    """
+    if boss is None or window is None or getattr(window, 'destroyed', False):
+        return False
+    if not getattr(window, 'child_is_launched', True):
+        return False
+    if not _is_window_using_alt_screen(window):
+        return False
+    resize_fn = getattr(window, 'resize_child', None)
+    if not callable(resize_fn):
+        return False
+    wid = getattr(window, 'id', None)
+    if wid is None or wid in _ALT_SCREEN_BOUNCE_INFLIGHT:
+        return False
+
+    raw_sz = getattr(window, 'last_reported_pty_size', None)
+    if (
+        isinstance(raw_sz, (tuple, list))
+        and len(raw_sz) == 4
+        and int(raw_sz[0]) >= 3
+        and int(raw_sz[1]) >= 3
+    ):
+        orig = (int(raw_sz[0]), int(raw_sz[1]), int(raw_sz[2]), int(raw_sz[3]))
+    else:
+        screen = getattr(window, 'screen', None)
+        s_rows = int(getattr(screen, 'lines', 0) or 0)
+        s_cols = int(getattr(screen, 'columns', 0) or 0)
+        if s_rows < 3 or s_cols < 3:
+            return False
+        orig = (s_rows, s_cols, 0, 0)
+
+    bounced = (orig[0] - 1, orig[1] - 1, orig[2], orig[3])
+    _ALT_SCREEN_BOUNCE_INFLIGHT.add(wid)
+    try:
+        resize_fn(bounced)
+    except Exception:
+        _ALT_SCREEN_BOUNCE_INFLIGHT.discard(wid)
+        return False
+
+    def _restore(_tid: int = 0) -> None:
+        _ALT_SCREEN_BOUNCE_INFLIGHT.discard(wid)
+        if getattr(window, 'destroyed', False):
+            return
+        win_map = getattr(boss, 'window_id_map', None)
+        if isinstance(win_map, dict) and wid not in win_map:
+            return
+        cur_sz = getattr(window, 'last_reported_pty_size', None)
+        # Never clobber a genuine resize that occurred during the bounce window.
+        if isinstance(cur_sz, (tuple, list)) and len(cur_sz) == 4 and tuple(int(x) for x in cur_sz) != bounced:
+            return
+        with suppress(Exception):
+            window.resize_child(orig)
+        with suppress(Exception):
+            refresh_fn = getattr(window, 'refresh', None)
+            if callable(refresh_fn):
+                refresh_fn()
+
+    try:
+        add_timer(_restore, delay, False)
+    except Exception:
+        _restore(0)
+    return True
+
+
+def _heal_window_alt_screen(
+    boss: Any,
+    window: Any,
+    *,
+    from_focus: bool = False,
+    mono_now: float | None = None,
+) -> bool:
+    """Detect kernel TTY noise (e.g. NFS tprintf) on an alt-screen pane and trigger a full redraw."""
+    if boss is None or window is None or getattr(window, 'destroyed', False):
+        return False
+    wid = getattr(window, 'id', None)
+    if wid is None:
+        return False
+    if not _is_window_using_alt_screen(window):
+        _ALT_SCREEN_NOISE_STATE.pop(wid, None)
+        return False
+    as_text_fn = getattr(window, 'as_text', None)
+    if not callable(as_text_fn):
+        return False
+    try:
+        text = as_text_fn(as_ansi=False, add_history=False) or ''
+    except Exception:
+        return False
+
+    matches = tuple(m.strip().lower() for m in _KERNEL_TTY_NOISE_RE.findall(text))
+    if not matches:
+        _ALT_SCREEN_NOISE_STATE.pop(wid, None)
+        return False
+
+    now_m = time.monotonic() if mono_now is None else float(mono_now)
+    sig = (len(matches), matches[-4:])
+    prev = _ALT_SCREEN_NOISE_STATE.get(wid)
+    is_focused = bool(getattr(window, 'is_focused', False)) or from_focus
+
+    should_bounce = False
+    focus_retry = False
+    if prev is None or prev.get('sig') != sig:
+        last_at = float(prev.get('bounced_at', 0.0)) if prev is not None else 0.0
+        if prev is None or (now_m - last_at) >= _ALT_SCREEN_BOUNCE_COOLDOWN_SECONDS:
+            should_bounce = True
+    elif (
+        from_focus
+        and bool(prev.get('bounced_unfocused'))
+        and not bool(prev.get('focus_retried'))
+        and (now_m - float(prev.get('bounced_at', 0.0))) >= 1.0
+    ):
+        should_bounce = True
+        focus_retry = True
+
+    if not should_bounce:
+        return False
+
+    if not _bounce_window_pty_size(boss, window):
+        return False
+
+    _ALT_SCREEN_NOISE_STATE[wid] = {
+        'sig': sig,
+        'bounced_at': now_m,
+        'bounced_unfocused': (False if focus_retry else (not is_focused)),
+        'focus_retried': focus_retry,
+    }
+    return True
+
+
+def _detect_system_wake_and_heal_alt_screens(
+    boss: Any,
+    *,
+    wall_now: float | None = None,
+    mono_now: float | None = None,
+) -> int:
+    """Detect system sleep/wake via wall-vs-monotonic drift and heal corrupted alt-screens."""
+    global _LAST_TICK_WALL, _LAST_TICK_MONO, _POST_WAKE_UNTIL
+    if boss is None or not mux_config.feature_enabled('alt_screen_heal', True):
+        return 0
+    w_now = time.time() if wall_now is None else float(wall_now)
+    m_now = time.monotonic() if mono_now is None else float(mono_now)
+
+    woke_from_sleep = False
+    if _LAST_TICK_WALL > 0.0 and _LAST_TICK_MONO > 0.0:
+        sleep_gap = (w_now - _LAST_TICK_WALL) - (m_now - _LAST_TICK_MONO)
+        if sleep_gap >= _WAKE_SLEEP_GAP_SECONDS:
+            woke_from_sleep = True
+            _POST_WAKE_UNTIL = max(_POST_WAKE_UNTIL, m_now + _POST_WAKE_WATCH_SECONDS)
+    _LAST_TICK_WALL = w_now
+    _LAST_TICK_MONO = m_now
+
+    if woke_from_sleep:
+        def _post_wake_redraw(_tid: int = 0) -> None:
+            if _is_quitting(boss):
+                return
+            for w in list(getattr(boss, 'all_windows', ()) or ()):
+                if getattr(w, 'destroyed', False):
+                    continue
+                if _is_local_window(w) and _is_window_using_alt_screen(w):
+                    _bounce_window_pty_size(boss, w)
+
+        with suppress(Exception):
+            add_timer(_post_wake_redraw, _POST_WAKE_REDRAW_DELAY_SECONDS, False)
+
+    in_post_wake = m_now <= _POST_WAKE_UNTIL
+    healed = 0
+    live_ids: set[int] = set()
+    for w in list(getattr(boss, 'all_windows', ()) or ()):
+        wid = getattr(w, 'id', None)
+        if wid is not None:
+            live_ids.add(wid)
+        if getattr(w, 'destroyed', False):
+            continue
+        if not _is_window_using_alt_screen(w):
+            if wid is not None:
+                _ALT_SCREEN_NOISE_STATE.pop(wid, None)
+            continue
+        if in_post_wake or _is_local_window(w):
+            if _heal_window_alt_screen(boss, w, from_focus=False, mono_now=m_now):
+                healed += 1
+
+    # Prune closed window ids from noise state
+    for stale_wid in list(_ALT_SCREEN_NOISE_STATE):
+        if stale_wid not in live_ids:
+            _ALT_SCREEN_NOISE_STATE.pop(stale_wid, None)
+    return healed
+
+
+def _reset_alt_screen_heal_for_tests() -> None:
+    global _LAST_TICK_WALL, _LAST_TICK_MONO, _POST_WAKE_UNTIL
+    _LAST_TICK_WALL = 0.0
+    _LAST_TICK_MONO = 0.0
+    _POST_WAKE_UNTIL = 0.0
+    _ALT_SCREEN_NOISE_STATE.clear()
+    _ALT_SCREEN_BOUNCE_INFLIGHT.clear()
+
+
 def _periodic_tick(boss: Boss) -> None:
     """S-4: Per-step error isolation with log_error instead of one blanket suppress."""
     global _LAST_SEEN_TELEMETRY_VERSION, _LAST_SEEN_PLUGIN_DIRTY_VERSION
@@ -624,6 +866,7 @@ def _periodic_tick(boss: Boss) -> None:
     _tick_step('tab_bar_filter', lambda: shpool_state.sync_tab_bar_filter(boss))
     _tick_step('ctl_servers', lambda: ctl_server.sync_servers_for_boss(boss))
     _tick_step('tab_bars', lambda: telemetry.sync_all_tab_bars(boss))
+    _tick_step('alt_screen_heal', lambda: _detect_system_wake_and_heal_alt_screens(boss))
     hosts = _tick_step('active_hosts', lambda: _active_remote_hosts(boss)) or set()
     dirty = False
 
@@ -898,6 +1141,9 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         telemetry.register_poll_hosts(_active_remote_hosts(boss))
         if telemetry.get_host_telemetry(ctx['host']) is None:
             telemetry.request_telemetry_poll()
+    if mux_config.feature_enabled('alt_screen_heal', True):
+        with suppress(Exception):
+            _heal_window_alt_screen(boss, window, from_focus=True)
     if mux_plugins.dispatch_lifecycle('on_focus_change', boss, window, data):
         dirty = True
     if dirty:
@@ -931,7 +1177,11 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             mux_session_prefill.on_close(boss, window, data)
 
     mux_plugins.dispatch_lifecycle('on_close', boss, window, data)
-    registry.unregister_pane(getattr(window, 'id', None))
+    wid_closing = getattr(window, 'id', None)
+    if wid_closing is not None:
+        _ALT_SCREEN_NOISE_STATE.pop(wid_closing, None)
+        _ALT_SCREEN_BOUNCE_INFLIGHT.discard(wid_closing)
+    registry.unregister_pane(wid_closing)
 
     if quitting:
         return
