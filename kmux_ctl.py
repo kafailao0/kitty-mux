@@ -2140,6 +2140,7 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         'title': args.title or '',
         'cmd': _strip_leading_dashdash(args.cmd),
         'env': _parse_env_pairs(args.env),
+        'ephemeral': bool(getattr(args, 'ephemeral', False)),
         'wait': bool(args.wait),
         'in_pane': bool(getattr(args, 'in_pane', False)),
     }
@@ -2294,6 +2295,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_ov.add_argument('--title', default='')
     sp_ov.add_argument('--env', action='append', default=[])
     sp_ov.add_argument('--in-pane', action='store_true', help='Overlay directly over the originating pane (Kitty --type=overlay) instead of a floating popup')
+    sp_ov.add_argument('--ephemeral', action='store_true', help='Run ephemerally without zmx persistence (automatic when --wait is set)')
     sp_ov.add_argument('--wait', action='store_true')
     sp_ov.add_argument('--json', action='store_true')
     sp_ov.add_argument('cmd', nargs=argparse.REMAINDER)

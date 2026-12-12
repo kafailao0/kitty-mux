@@ -785,7 +785,34 @@ def dispatch(argv, stdin_text=''):
                 for pn in (t.get('panes') if isinstance(t.get('panes'), list) else [])
                 if isinstance(pn, dict)
             }
-            allowed_sessions = [s for s in sessions if s in manifest_sessions]
+            # Allow killing un-popped overlay zmx sessions allocated under `ws_id`
+            # (`kmux_<ws_id>_p<seq>`) as long as no other workspace manifest owns them.
+            ws_prefix = f'kmux_{ws_id}_p'
+            prefix_cands = [s for s in sessions if s not in manifest_sessions and s.startswith(ws_prefix)]
+            other_manifest_sessions: set[str] = set()
+            if prefix_cands:
+                try:
+                    for fn in os.listdir(ws_dir):
+                        if not fn.endswith('.json') or fn == f'{ws_id}.json':
+                            continue
+                        with open(os.path.join(ws_dir, fn), encoding='utf-8') as of:
+                            odata = json.load(of)
+                        if not isinstance(odata, dict):
+                            continue
+                        for ot in (odata.get('tabs') if isinstance(odata.get('tabs'), list) else []):
+                            if not isinstance(ot, dict):
+                                continue
+                            for opn in (ot.get('panes') if isinstance(ot.get('panes'), list) else []):
+                                if isinstance(opn, dict):
+                                    osess = _coerce_str(opn.get('shpool_session'))
+                                    if osess:
+                                        other_manifest_sessions.add(osess)
+                except OSError:
+                    pass
+            allowed_sessions = [
+                s for s in sessions
+                if (s in manifest_sessions) or (s.startswith(ws_prefix) and s not in other_manifest_sessions)
+            ]
             if not allowed_sessions:
                 return {'ok': False, 'error': 'requested sessions do not belong to workspace'}
         ok_k, err_k = _zmx_kill(allowed_sessions)

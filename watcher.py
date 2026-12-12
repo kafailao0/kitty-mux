@@ -1266,6 +1266,8 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     if not data.get('focused'):
+        if registry.is_overlay_panel_window(window):
+            _mark_all_tab_bars_dirty(boss)
         mux_plugins.dispatch_lifecycle('on_focus_change', boss, window, data)
         return
     with suppress(Exception):
@@ -1299,6 +1301,8 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     if mux_config.feature_enabled('alt_screen_heal', True):
         with suppress(Exception):
             _heal_window_alt_screen(boss, window, from_focus=True)
+    if registry.is_overlay_window(window, tab):
+        dirty = True
     if mux_plugins.dispatch_lifecycle('on_focus_change', boss, window, data):
         dirty = True
     if dirty:

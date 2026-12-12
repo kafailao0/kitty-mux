@@ -420,7 +420,15 @@ class TestBatch1c(unittest.TestCase):
 
         v_ovl, err = ctl_server._validate_launch_request('overlay', {'cmd': ['/usr/bin/nvim']})
         self.assertEqual(err, '')
-        self.assertTrue(v_ovl['ephemeral'])
+        self.assertFalse(v_ovl['ephemeral'])
+
+        v_ovl_wait, err = ctl_server._validate_launch_request('overlay', {'cmd': ['/usr/bin/nvim'], 'wait': True})
+        self.assertEqual(err, '')
+        self.assertTrue(v_ovl_wait['ephemeral'])
+
+        v_ovl_eph, err = ctl_server._validate_launch_request('overlay', {'cmd': ['/usr/bin/nvim'], 'ephemeral': True})
+        self.assertEqual(err, '')
+        self.assertTrue(v_ovl_eph['ephemeral'])
 
         v_ctrl, err = ctl_server._validate_launch_request('split', {'cmd': ['python3', '-c', 'a\nb']})
         self.assertEqual(err, '')

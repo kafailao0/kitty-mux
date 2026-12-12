@@ -631,7 +631,7 @@ def serialize_tab_manager_to_workspace(
         active_pid = 1
 
         for w in win_list:
-            if registry.is_placeholder_window(w):
+            if registry.is_placeholder_window(w) or registry.is_overlay_window(w, tab):
                 continue
             uv = getattr(w, 'user_vars', None) or {}
             ctx = remote_context.detect_remote_context(w)

@@ -7,11 +7,13 @@ import types
 from typing import Any
 
 from . import actions_common as common
+from . import ctl_server
 from . import mainthread
 from . import mux as shpool_mux
 from . import panel_proto
 from . import registry
 from . import state as shpool_state
+from . import telemetry
 from . import ws_sync
 
 
@@ -577,6 +579,371 @@ def _apply_local_pane_to_tab_move(
     return True
 
 
+def _mark_all_tab_bars_dirty(boss: Any) -> None:
+    if boss is None:
+        return
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    with suppress(Exception):
+        telemetry.sync_all_tab_bars(boss)
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
+
+
+def _promote_overlay_window(
+    boss: Any,
+    window: Any,
+    dst_tm: Any,
+    dst_tab: Any,
+    *,
+    explicit_session_name: str = '',
+) -> None:
+    """Promote a popped overlay window into a first-class pane/tab in `dst_tm`/`dst_tab`."""
+    uv = getattr(window, 'user_vars', None)
+    if isinstance(uv, dict):
+        for k in registry.OVERLAY_PANEL_VARS:
+            uv.pop(k, None)
+        uv.pop('kmux_aux_pane', None)
+    wid = getattr(window, 'id', None)
+    registry.clear_pane_aux(wid)
+
+    dst_ow = getattr(dst_tm, 'os_window_id', None)
+    dst_ws_set = _os_win_ws_set(dst_ow)
+    raw_sname = (explicit_session_name or shpool_state.tab_session_name(dst_tab) or '').strip()
+    dst_key = registry.canonical_session_key(raw_sname, dst_ws_set)
+    dst_ws = (
+        shpool_state.get_os_window_workspace(dst_ow, dst_key)
+        if (dst_ow is not None and dst_key != registry.LOCAL_SESSION_KEY)
+        else None
+    )
+    eff_sname = raw_sname if dst_key != registry.LOCAL_SESSION_KEY else _adopt_local_session_name(dst_tm, dst_ws_set)
+
+    with suppress(Exception):
+        if (getattr(window, 'created_in_session_name', None) or '') != eff_sname:
+            window.created_in_session_name = eff_sname
+    if explicit_session_name:
+        with suppress(Exception):
+            if (getattr(dst_tab, 'created_in_session_name', None) or '') != eff_sname:
+                dst_tab.created_in_session_name = eff_sname
+
+    ident = registry.resolve_pane_identity(window, register=False) or {}
+    pane_sess = (ident.get('session') or '').strip()
+    if dst_ws is not None:
+        ws_host = (dst_ws.get('host') or '').strip()
+        ws_id = (dst_ws.get('ws_id') or '').strip()
+        ws_name = (dst_ws.get('ws_name') or ws_id).strip()
+        if isinstance(uv, dict):
+            if ws_host:
+                uv['shpool_host'] = ws_host
+            if ws_id:
+                uv['shpool_ws_id'] = ws_id
+                uv['shpool_ws_name'] = ws_name
+        if wid is not None:
+            registry.update_pane_workspace(
+                int(wid),
+                ws_id=ws_id,
+                ws_name=ws_name,
+                host=ws_host or None,
+                session=pane_sess or None,
+            )
+
+    if dst_ow is not None:
+        with suppress(Exception):
+            from kitty.fast_data_types import focus_os_window
+            focus_os_window(int(dst_ow))
+    with suppress(Exception):
+        dst_tm.set_active_tab(dst_tab)
+    with suppress(Exception):
+        dst_tab.set_active_window(window)
+    with suppress(Exception):
+        boss.set_active_window(window)
+
+    _mark_all_tab_bars_dirty(boss)
+    if dst_ws is not None and dst_ow is not None and pane_sess:
+        ws_sync.schedule_save(boss, dst_ow, session_name=dst_key)
+
+
+def _pop_overlay_to_tab(
+    boss: Any,
+    src_tab: Any,
+    overlay_win: Any,
+    dst_tm: Any,
+    dst_tab: Any,
+    *,
+    next_to: Any = None,
+    horizontal: bool = True,
+    after: bool = True,
+    move_edge: str = '',
+    new_tab_session_name: str = '',
+) -> None:
+    """Detach ONLY `overlay_win` (floating or in-pane) and attach it into `dst_tab`."""
+    is_panel = registry.is_overlay_panel_window(overlay_win)
+    dst_ow = getattr(dst_tm, 'os_window_id', None)
+    dst_ws_set = _os_win_ws_set(dst_ow)
+    dst_raw_sn = (new_tab_session_name or shpool_state.tab_session_name(dst_tab) or '').strip()
+    dst_key = registry.canonical_session_key(dst_raw_sn, dst_ws_set)
+    dst_ws = (
+        shpool_state.get_os_window_workspace(dst_ow, dst_key)
+        if (dst_ow is not None and dst_key != registry.LOCAL_SESSION_KEY)
+        else None
+    )
+
+    if dst_ws is not None and dst_ow is not None:
+        shpool_state.set_os_window_detaching(dst_ow, True, session_name=dst_key)
+    try:
+        suppress_ctx = (
+            boss.suppress_focus_change_events()
+            if hasattr(boss, 'suppress_focus_change_events')
+            else nullcontext()
+        )
+        with suppress_ctx:
+            dst_has_wins = any(
+                not getattr(w, 'destroyed', False) for w in (getattr(dst_tab, 'windows', ()) or ())
+            )
+            if dst_has_wins:
+                with suppress(Exception):
+                    dst_tab.goto_layout('splits')
+            src_tab.remove_window(overlay_win, destroy=False, do_post_removal_update=True)
+            if (
+                next_to is not None
+                and not getattr(next_to, 'destroyed', False)
+                and hasattr(dst_tab, 'attach_window_at_edge')
+            ):
+                dst_tab.attach_window_at_edge(overlay_win, next_to, horizontal, after)
+            else:
+                dst_tab.attach_window(overlay_win)
+            if is_panel and hasattr(boss, '_cleanup_tab_after_window_removal'):
+                boss._cleanup_tab_after_window_removal(src_tab)
+        _promote_overlay_window(
+            boss,
+            overlay_win,
+            dst_tm,
+            dst_tab,
+            explicit_session_name=new_tab_session_name,
+        )
+        if move_edge:
+            with suppress(Exception):
+                dst_tab.goto_layout('splits')
+                dst_tab.layout_action('move_to_screen_edge', (move_edge,))
+    finally:
+        if dst_ws is not None and dst_ow is not None:
+            shpool_state.set_os_window_detaching(dst_ow, False, session_name=dst_key)
+
+
+def _handle_overlay_pane_geometry(
+    action: str,
+    args: list[str],
+    target_window_id: int,
+    boss: Any,
+    window: Any,
+    tab: Any,
+) -> None:
+    """Handle `move_pane_next_to`, `move_pane_edge`, `break_pane`, and `join_pane` for overlays."""
+    src_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
+    if src_tab is None:
+        return
+    caller = registry.find_overlay_caller(boss, window, src_tab)
+    if caller is None:
+        common.notify(boss, target_window_id, 'Pop Overlay', 'No target workspace window found')
+        return
+    dst_tm, caller_tab, caller_win = caller
+    caller_ow = getattr(dst_tm, 'os_window_id', None)
+    caller_sname = shpool_state.tab_session_name(caller_tab)
+
+    if action == 'move_pane_next_to':
+        raw_dir = (args[2] if len(args) > 2 else '').strip().lower()
+        spec = _MOVE_NEXT_TO_DIRS.get(raw_dir)
+        if spec is None:
+            return
+        horizontal, after, _arrow, _phrase = spec
+        _pop_overlay_to_tab(
+            boss,
+            src_tab,
+            window,
+            dst_tm,
+            caller_tab,
+            next_to=caller_win,
+            horizontal=horizontal,
+            after=after,
+        )
+        return
+
+    if action == 'move_pane_edge':
+        raw_dir = (args[2] if len(args) > 2 else '').strip().lower()
+        edge = {'left': 'left', 'right': 'right', 'up': 'top', 'top': 'top', 'down': 'bottom', 'bottom': 'bottom'}.get(raw_dir)
+        if not edge:
+            return
+        spec = _MOVE_NEXT_TO_DIRS.get(raw_dir) or (True, True, '→', 'right of')
+        horizontal, after, _arrow, _phrase = spec
+        _pop_overlay_to_tab(
+            boss,
+            src_tab,
+            window,
+            dst_tm,
+            caller_tab,
+            next_to=caller_win,
+            horizontal=horizontal,
+            after=after,
+            move_edge=edge,
+        )
+        return
+
+    if action == 'break_pane':
+        with suppress(Exception):
+            if getattr(dst_tm, 'active_tab', None) is not caller_tab:
+                dst_tm.set_active_tab(caller_tab)
+        new_tab = dst_tm.new_tab(empty_tab=True, location='neighbor')
+        if new_tab is None:
+            return
+        _pop_overlay_to_tab(
+            boss,
+            src_tab,
+            window,
+            dst_tm,
+            new_tab,
+            new_tab_session_name=caller_sname,
+        )
+        return
+
+    # join_pane <prev|next|1..9>
+    direction = (args[2] if len(args) > 2 else 'prev').strip().lower()
+    ws_set_j = _os_win_ws_set(caller_ow)
+    cur_tab_key = registry.canonical_session_key(caller_sname, ws_set_j)
+    all_vis = list(getattr(dst_tm, 'tabs_to_be_shown_in_tab_bar', ()) or getattr(dst_tm, 'tabs', ()))
+    visible_tabs = [t for t in all_vis if registry.canonical_session_key(shpool_state.tab_session_name(t), ws_set_j) == cur_tab_key]
+    if not visible_tabs:
+        return
+    if direction.isdigit():
+        want_num = int(direction)
+        if want_num < 1 or want_num > len(visible_tabs):
+            common.notify(boss, target_window_id, 'Pop Overlay', f'No tab {want_num} in current session (only {len(visible_tabs)})')
+            return
+        target_tab = visible_tabs[want_num - 1]
+    else:
+        if len(visible_tabs) <= 1:
+            target_tab = visible_tabs[0]
+        else:
+            delta = 1 if direction in ('next', 'right', '+1', '>', '.') else -1
+            try:
+                cur_idx = visible_tabs.index(caller_tab)
+            except ValueError:
+                cur_idx = 0
+            target_tab = visible_tabs[(cur_idx + delta) % len(visible_tabs)]
+    _pop_overlay_to_tab(
+        boss,
+        src_tab,
+        window,
+        dst_tm,
+        target_tab,
+        next_to=(caller_win if target_tab is caller_tab else None),
+    )
+
+
+def handle_toggle_overlay_float(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Live toggle an overlay between floating `os-panel` and in-pane `--type=overlay`."""
+    mappings = getattr(boss, 'mappings', None)
+    if mappings is not None and hasattr(mappings, 'pop_keyboard_mode_if_is'):
+        with suppress(Exception):
+            mappings.pop_keyboard_mode_if_is('move_pane')
+    if window is None or getattr(window, 'destroyed', False):
+        return
+    src_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
+    if src_tab is None:
+        return
+
+    if registry.is_overlay_panel_window(window):
+        caller = registry.find_overlay_caller(boss, window, src_tab)
+        if caller is None:
+            common.notify(boss, target_window_id, 'Toggle Overlay', 'Originating pane is no longer open')
+            return
+        dst_tm, caller_tab, caller_win = caller
+        caller_ow = getattr(dst_tm, 'os_window_id', None)
+        caller_sname = shpool_state.tab_session_name(caller_tab)
+        suppress_ctx = (
+            boss.suppress_focus_change_events()
+            if hasattr(boss, 'suppress_focus_change_events')
+            else nullcontext()
+        )
+        with suppress_ctx:
+            src_tab.remove_window(window, destroy=False, do_post_removal_update=True)
+            caller_tab.attach_window(window, overlay_for=caller_win.id)
+            if hasattr(boss, '_cleanup_tab_after_window_removal'):
+                boss._cleanup_tab_after_window_removal(src_tab)
+        uv = getattr(window, 'user_vars', None)
+        if isinstance(uv, dict):
+            uv.pop('kmux_ephemeral_panel', None)
+            uv.pop('kmux_overlay_bar', None)
+            uv.pop('kmux_return_os_wid', None)
+            uv.pop('hide_tab_bar', None)
+            uv['kmux_aux_pane'] = '1'
+            uv['kmux_caller_wid'] = str(caller_win.id)
+        with suppress(Exception):
+            if caller_sname and (getattr(window, 'created_in_session_name', None) or '') != caller_sname:
+                window.created_in_session_name = caller_sname
+        if caller_ow is not None:
+            with suppress(Exception):
+                from kitty.fast_data_types import focus_os_window
+                focus_os_window(int(caller_ow))
+        with suppress(Exception):
+            dst_tm.set_active_tab(caller_tab)
+        with suppress(Exception):
+            caller_tab.set_active_window(window)
+        with suppress(Exception):
+            boss.set_active_window(window)
+        _mark_all_tab_bars_dirty(boss)
+        return
+
+    if registry.is_in_pane_overlay_window(src_tab, window):
+        if not ctl_server._can_use_os_panel():
+            common.notify(boss, target_window_id, 'Toggle Overlay', 'Floating os-panel is not supported on this platform')
+            return
+        parent_win = registry.in_pane_overlay_parent(src_tab, window)
+        ref_win = parent_win or window
+        src_ow = shpool_state.os_window_id_for_window(ref_win)
+        panel_opts, return_os_wid = ctl_server.build_overlay_panel_opts(boss, ref_win, src_ow)
+        from kitty.launch import layer_shell_config_from_panel_opts
+        lsc = layer_shell_config_from_panel_opts(panel_opts)
+        panel_os_wid = boss.add_os_panel(lsc)
+        panel_tm = (getattr(boss, 'os_window_map', None) or {}).get(panel_os_wid)
+        if panel_tm is None:
+            return
+        panel_tab = panel_tm.new_tab(empty_tab=True)
+        if panel_tab is None:
+            return
+        suppress_ctx = (
+            boss.suppress_focus_change_events()
+            if hasattr(boss, 'suppress_focus_change_events')
+            else nullcontext()
+        )
+        with suppress_ctx:
+            src_tab.remove_window(window, destroy=False, do_post_removal_update=True)
+            panel_tab.attach_window(window)
+        uv = getattr(window, 'user_vars', None)
+        if isinstance(uv, dict):
+            uv['kmux_ephemeral_panel'] = '1'
+            uv['kmux_overlay_bar'] = '1'
+            uv['kmux_aux_pane'] = '1'
+            uv.pop('hide_tab_bar', None)
+            if parent_win is not None and getattr(parent_win, 'id', None) is not None:
+                uv['kmux_caller_wid'] = str(int(parent_win.id))
+            if return_os_wid is not None:
+                uv['kmux_return_os_wid'] = str(int(return_os_wid))
+        with suppress(Exception):
+            telemetry.apply_tab_bar_visibility_for_tm(panel_tm, False)
+        with suppress(Exception):
+            from kitty.fast_data_types import focus_os_window
+            focus_os_window(int(panel_os_wid))
+        with suppress(Exception):
+            panel_tab.set_active_window(window)
+        with suppress(Exception):
+            boss.set_active_window(window)
+        _mark_all_tab_bars_dirty(boss)
+        return
+
+    common.notify(boss, target_window_id, 'Toggle Overlay', 'Current pane is not an overlay')
+
+
 def _join_pane_into_target_tab(
     boss: Any,
     target_window_id: int,
@@ -592,6 +959,18 @@ def _join_pane_into_target_tab(
         return
     src_tab = src_win.tabref() if hasattr(src_win, 'tabref') else None
     if src_tab is None:
+        return
+    if registry.is_overlay_window(src_win, src_tab):
+        dst_tm = boss.os_window_map.get(dst_ow)
+        if dst_tm is None:
+            return
+        dst_tab = next((t for t in getattr(dst_tm, 'tabs', ()) if getattr(t, 'id', None) == dst_tab_id), None)
+        if dst_tab is None:
+            common.notify(boss, target_window_id, 'Pop Overlay', 'Destination tab is no longer open')
+            return
+        caller = registry.find_overlay_caller(boss, src_win, src_tab)
+        caller_win = caller[2] if (caller is not None and caller[1] is dst_tab) else None
+        _pop_overlay_to_tab(boss, src_tab, src_win, dst_tm, dst_tab, next_to=caller_win)
         return
     src_ow = shpool_state.os_window_id_for_window(src_win) or getattr(boss.active_tab_manager, 'os_window_id', None)
     if src_ow is None:
@@ -842,18 +1221,29 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
     src_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
     if src_tab is None:
         return
+    is_overlay = registry.is_overlay_window(window, src_tab)
+    ref_tab = src_tab
+    ref_win = window
     src_ow = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    if is_overlay:
+        caller = registry.find_overlay_caller(boss, window, src_tab)
+        if caller is None:
+            common.notify(boss, target_window_id, 'Pop Overlay', 'No target workspace window found')
+            return
+        src_ow = getattr(caller[0], 'os_window_id', None)
+        ref_tab = caller[1]
+        ref_win = caller[2]
     if src_ow is None:
         return
     src_ws_set = _os_win_ws_set(src_ow)
-    src_key = registry.canonical_session_key(shpool_state.tab_session_name(src_tab), src_ws_set)
+    src_key = registry.canonical_session_key(shpool_state.tab_session_name(ref_tab), src_ws_set)
     src_ws = shpool_state.get_os_window_workspace(src_ow, src_key) if src_key != registry.LOCAL_SESSION_KEY else None
     if src_ws is not None and src_ws.get('detached'):
         common.notify(boss, target_window_id, 'Move Pane', 'Cannot move a pane out of a detached workspace')
         return
     src_host = (src_ws.get('host') if src_ws else 'local') or 'local'
     pane_ident = registry.resolve_pane_identity(window) or {}
-    pane_host = (pane_ident.get('host') or 'local').strip() or 'local'
+    pane_host = (pane_ident.get('host') or pane_ident.get('ctl_host') or src_host or 'local').strip() or 'local'
     pane_sess = (pane_ident.get('session') or '').strip()
 
     from . import actions_nav
@@ -861,7 +1251,7 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
 
     # Order: (0) current session tabs first, (1) other same-host sessions in current OS window,
     # (2) same-host sessions in other OS windows.
-    src_tab_id = getattr(src_tab, 'id', None)
+    src_tab_id = getattr(ref_tab, 'id', None)
     cur_sess_tabs: list[dict[str, Any]] = []
     same_win_other_tabs: list[dict[str, Any]] = []
     other_win_tabs: list[dict[str, Any]] = []
@@ -880,7 +1270,7 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
 
     for entry in all_tabs:
         e_tid = entry.get('tab_id')
-        if e_tid == src_tab_id:
+        if e_tid == src_tab_id and not is_overlay:
             src_label = str(entry.get('label') or entry.get('title') or '').strip()
             continue
         e_ow = int(entry.get('os_wid') or 0)
@@ -891,7 +1281,7 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
         cand_host = (cand_ws.get('host') if cand_ws else 'local') or 'local'
         if cand_host != src_host:
             continue
-        if cand_ws is not None and not pane_sess:
+        if cand_ws is not None and not pane_sess and not is_overlay:
             continue
         if (cand_ws is not None or src_ws is not None) and pane_host != cand_host:
             continue
@@ -920,7 +1310,7 @@ def handle_join_pane_pick(args: list[str], target_window_id: int, boss: Any, win
     clean_lbl = (src_label or (getattr(window, 'title', '') or '').strip() or 'pane').replace('\n', ' ')[:32]
     panel_proto.open_sp_panel(
         boss,
-        window,
+        ref_win,
         panel_mode='join_pane',
         tabs_snapshot=eligible,
         join_src_wid=int(window.id),
@@ -1063,8 +1453,15 @@ def handle_pane_geometry(args: list[str], target_window_id: int, boss: Any, wind
         if mappings is not None and hasattr(mappings, 'pop_keyboard_mode_if_is'):
             with suppress(Exception):
                 mappings.pop_keyboard_mode_if_is('move_pane')
-    if window is None or tab is None:
+    if window is None:
         return
+    eff_tab = (window.tabref() if hasattr(window, 'tabref') else None) or tab
+    if eff_tab is None:
+        return
+    if registry.is_overlay_window(window, eff_tab):
+        _handle_overlay_pane_geometry(action, args, target_window_id, boss, window, eff_tab)
+        return
+    tab = eff_tab
     os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
     tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
     if tm_cur is None:
@@ -1259,4 +1656,5 @@ HANDLERS: dict[str, Any] = {
     'join_pane': handle_pane_geometry,
     'join_pane_pick': handle_join_pane_pick,
     'join_pane_to_tab': handle_join_pane_to_tab,
+    'toggle_overlay_float': handle_toggle_overlay_float,
 }

@@ -573,7 +573,12 @@ def handle_copy_mode(args: list[str], target_window_id: int, boss: Any, window: 
     if any(os.path.basename(tok) == 'copy_mode.py' for tok in cur_cmd):
         if action == 'copy_mode':
             with suppress(Exception):
-                boss.close_window_no_confirm(window)
+                if hasattr(boss, 'close_windows_no_confirm'):
+                    boss.close_windows_no_confirm([window])
+                elif hasattr(boss, 'mark_window_for_close'):
+                    boss.mark_window_for_close(window)
+                else:
+                    boss.close_window_no_confirm(window)
         else:
             with suppress(Exception):
                 window.write_to_child('/')

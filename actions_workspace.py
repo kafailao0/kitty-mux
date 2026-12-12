@@ -240,6 +240,9 @@ def _close_windows_now(boss: Any, wins: list[Any]) -> None:
     with suppress(Exception):
         if hasattr(boss, 'close_windows_no_confirm'):
             boss.close_windows_no_confirm(wins)
+        elif hasattr(boss, 'mark_window_for_close'):
+            for w in wins:
+                boss.mark_window_for_close(w)
         else:
             for w in wins:
                 boss.close_window_no_confirm(w)
@@ -337,7 +340,7 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
     ws_meta = shpool_state.get_workspace_for_window(window)
     uv = getattr(window, 'user_vars', None) or {}
     if registry.is_placeholder_window(window) or (ws_meta and ws_meta.get('detached')):
-        boss.close_window_no_confirm(window)
+        _close_windows_now(boss, [window])
         return
     pin_icon = (uv.get('pin_icon') or '').strip()
 
@@ -351,7 +354,22 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
                 title='Close Pinned Tab',
             )
             return
+        if registry.is_overlay_window(window, tab):
+            wid_o = window.id
+            boss.confirm(
+                'Close overlay?',
+                lambda ok: _close_windows_now(boss, [boss.window_id_map[wid_o]]) if (ok and wid_o in boss.window_id_map) else None,
+                window=window,
+                title='Close Overlay',
+            )
+            return
         boss.close_window_with_confirmation()
+
+    is_overlay_panel = registry.is_overlay_panel_window(window)
+    if is_overlay_panel and not ws_meta:
+        caller_ctx = registry.find_overlay_caller(boss, window, tab)
+        if caller_ctx is not None:
+            ws_meta = shpool_state.get_workspace_for_window(caller_ctx[2])
 
     if not ws_meta:
         _confirm_pinned_or_default()
@@ -365,20 +383,29 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
         _confirm_pinned_or_default()
         return
 
-    tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
-    total_panes = sum(
-        1
-        for t in (getattr(tm_cur, 'tabs', ()) if tm_cur is not None else ())
-        for w in getattr(t, 'windows', ())
-        if not getattr(w, 'destroyed', False) and shpool_state.window_session_name(w) == sname
-    )
+    is_overlay = is_overlay_panel or registry.is_in_pane_overlay_window(tab, window)
+    if is_overlay:
+        total_panes = 2
+    else:
+        tm_cur = boss.os_window_map.get(os_wid_cur) if os_wid_cur is not None else None
+        total_panes = sum(
+            1
+            for t in (getattr(tm_cur, 'tabs', ()) if tm_cur is not None else ())
+            for w in getattr(t, 'windows', ())
+            if not getattr(w, 'destroyed', False) and shpool_state.window_session_name(w) == sname
+        )
     ws_label = ws_meta.get('ws_name') or ws_meta['ws_id']
     pin_prefix = f'PINNED ({pin_icon}) — ' if pin_icon else ''
-    msg = (
-        f"{pin_prefix}Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
-        if total_panes <= 1
-        else f"{pin_prefix}Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
-    )
+    if is_overlay:
+        msg = f"Close overlay and kill remote process in workspace '{ws_label}' ({p_host})?"
+        confirm_title = 'Close Overlay'
+    else:
+        msg = (
+            f"{pin_prefix}Close final pane and DELETE workspace '{ws_label}' on {p_host}?"
+            if total_panes <= 1
+            else f"{pin_prefix}Close pane and kill remote shell in workspace '{ws_label}' ({p_host})?"
+        )
+        confirm_title = 'Close Pinned Tab' if pin_icon else 'Close Workspace Pane'
     win_id = window.id
 
     def _on_confirm_pane(confirmed: bool) -> None:
@@ -389,8 +416,7 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
         def _on_kill_pane_done(res: Any, exc: BaseException | None) -> None:
             w_target = boss.window_id_map.get(win_id)
             if w_target is not None:
-                with suppress(Exception):
-                    boss.close_window_no_confirm(w_target)
+                _close_windows_now(boss, [w_target])
             err_msg = str(exc) if exc is not None else (str(res[2]) if (isinstance(res, tuple) and not res[0] and len(res) > 2 and res[2]) else '')
             if err_msg:
                 common.notify(boss, target_window_id, f'Kill pane warning ({p_host})', err_msg)
@@ -401,7 +427,7 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
             name=f'kitty-mux-kill-pane-{p_host}',
         )
 
-    boss.confirm(msg, _on_confirm_pane, window=window, title='Close Pinned Tab' if pin_icon else 'Close Workspace Pane')
+    boss.confirm(msg, _on_confirm_pane, window=window, title=confirm_title)
 
 
 def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:

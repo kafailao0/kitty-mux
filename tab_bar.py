@@ -136,6 +136,7 @@ def get_cached_session_cmds(host: str) -> dict[str, tuple[str, str]]:
     return {}
 
 ICON_ZOOM = '\U000f004c'     # 󰁌
+ICON_OVERLAY = '\U000f0328'  # 󰌨
 ICON_BELL = '\U000f009a'     # 󰂚
 ICON_PREFIX = '\U000f030c'   # 󰌌
 ICON_CPU = '\uf4bc'          # 
@@ -288,6 +289,13 @@ def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
                     seen_wids.add(w.id)
                     all_windows.append(w)
     agent_status_by_wid = {w.id: telemetry.effective_agent_status(w) for w in all_windows}
+    overlay_tab_ids, panel_overlay_tab_ids = registry.collect_overlay_tab_ids(boss)
+    is_overlay_panel_os_win = registry.is_overlay_panel_window(active_win)
+    active_is_in_pane_overlay = registry.is_in_pane_overlay_window(active_tab, active_win)
+    active_tid = getattr(active_tab, 'id', None)
+    active_tab_has_panel_overlay = (
+        active_tid is not None and int(active_tid) in panel_overlay_tab_ids
+    )
     snap = {
         'tm': tm,
         'all_tab_managers': all_tms,
@@ -301,6 +309,11 @@ def _build_os_window_snapshot(os_window_id: int) -> dict[str, Any]:
         'os_windows': os_windows,
         'all_windows': all_windows,
         'agent_status_by_wid': agent_status_by_wid,
+        'overlay_tab_ids': overlay_tab_ids,
+        'panel_overlay_tab_ids': panel_overlay_tab_ids,
+        'is_overlay_panel_os_win': is_overlay_panel_os_win,
+        'active_is_in_pane_overlay': active_is_in_pane_overlay,
+        'active_tab_has_panel_overlay': active_tab_has_panel_overlay,
     }
     _DRAW_SNAPSHOTS[os_window_id] = snap
     return snap
@@ -400,6 +413,8 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
     primary_win = summary['primary_window']
     host = summary['host']
     summary['os_icon'] = _remote_host_icon(primary_win, host) if host else ''
+    ov_tabs = (snapshot or {}).get('overlay_tab_ids') or ()
+    summary['has_overlay'] = bool(tab.tab_id in ov_tabs)
     return summary
 
 
@@ -613,13 +628,23 @@ def _build_right_pills_with_meta(
     seq = 0
     snap = snapshot or _DRAW_SNAPSHOTS.get(os_window_id) or _build_os_window_snapshot(os_window_id)
 
-    # 0. Active keyboard mode indicator (order=5, evict_rank=200 — kept last on narrow bars)
+    # 0. Active overlay & keyboard mode indicators (high evict_rank so they survive narrow bars)
     kb_mode = snap['kb_mode']
+    active_is_in_pane_overlay = bool(snap.get('active_is_in_pane_overlay'))
+    active_tab_has_panel_overlay = bool(snap.get('active_tab_has_panel_overlay'))
+    if active_is_in_pane_overlay:
+        ov_text = f'{ICON_OVERLAY} overlay' if kb_mode else f'{ICON_OVERLAY} overlay · ⌘M pop'
+        ordered_pills.append((4, seq, 190, [(ov_text, C_CRUST, True)], C_MAUVE))
+        seq += 1
+    elif active_tab_has_panel_overlay:
+        ordered_pills.append((4, seq, 190, [(f'{ICON_OVERLAY} overlay', C_CRUST, True)], C_MAUVE))
+        seq += 1
+
     if kb_mode:
         if kb_mode == 'prefix':
             mode_text = f'{ICON_PREFIX}'
         elif kb_mode == 'move_pane':
-            mode_text = f'{ICON_PREFIX} move'
+            mode_text = f'{ICON_PREFIX} pop (hjkl/!/f)' if active_is_in_pane_overlay else f'{ICON_PREFIX} move'
         elif kb_mode == '__visual_select__':
             vs_label = mux_state.get_visual_select_label(os_window_id)
             mode_text = f'{ICON_PREFIX} {vs_label or "pick pane"}'
@@ -904,6 +929,8 @@ def _draw_single_tab_pill(
         extra_bits.append(tab_badge)
     if info['is_zoomed']:
         extra_bits.append(ICON_ZOOM)
+    if info.get('has_overlay'):
+        extra_bits.append(ICON_OVERLAY)
 
     has_pin_alert = (
         bool(info.get('has_pin_alert'))
@@ -992,6 +1019,77 @@ def _draw_single_tab_pill(
         )
 
 
+def _overlay_panel_title(window: Any, max_len: int = 36) -> str:
+    if window is None:
+        return 'overlay'
+    ident = registry.resolve_pane_identity(window, register=False) or {}
+    raw = (ident.get('pane_title') or '').strip()
+    if not raw:
+        raw = (getattr(window, 'title', '') or '').strip()
+    if not raw or raw.lower() in ('bash', 'zsh', 'sh', 'fish', 'ssh'):
+        raw = 'overlay'
+    raw = raw.replace('\n', ' ').replace('\r', ' ').strip()
+    if len(raw) > max_len:
+        raw = raw[: max(1, max_len - 1)] + '…'
+    return raw
+
+
+def _draw_overlay_panel_footer(
+    screen: Screen,
+    bar_bg: int,
+    os_window_id: int,
+    snap: dict[str, Any],
+    *,
+    is_last: bool,
+    for_layout: bool,
+) -> int:
+    """Render a minimal 1-line Catppuccin Mocha modal footer for floating `os-panel` overlays."""
+    kb_mode = snap['kb_mode']
+    active_win = snap.get('active_win')
+    title_budget = max(12, min(36, screen.columns // 3))
+    title = _overlay_panel_title(active_win, max_len=title_budget)
+    left_bg = C_YELLOW if kb_mode else C_MAUVE
+    _draw_solid_pill(screen, bar_bg, [(f'{ICON_OVERLAY} {title}', C_CRUST, True)], left_bg)
+    left_end = screen.cursor.x
+
+    if is_last and not for_layout:
+        avail = screen.columns - (left_end + 1)
+        if kb_mode == 'move_pane':
+            full_segs = [(f'{ICON_PREFIX} pop: hjkl split · ! tab · f dock', C_CRUST, True)]
+            short_segs = [(f'{ICON_PREFIX} pop (hjkl/!/f)', C_CRUST, True)]
+            right_bg = C_YELLOW
+        elif kb_mode == 'prefix':
+            full_segs = [(f'{ICON_PREFIX} ! tab · w close', C_CRUST, True)]
+            short_segs = [(f'{ICON_PREFIX} ! tab', C_CRUST, True)]
+            right_bg = C_YELLOW
+        elif kb_mode:
+            full_segs = [(f'{ICON_PREFIX} {kb_mode}', C_CRUST, True)]
+            short_segs = full_segs
+            right_bg = C_YELLOW
+        else:
+            full_segs = [
+                ('⌘M', C_TEXT, True),
+                (' hjkl split · ', C_SUBTEXT0, False),
+                ('!', C_TEXT, True),
+                (' tab · ', C_SUBTEXT0, False),
+                ('f', C_TEXT, True),
+                (' dock', C_SUBTEXT0, False),
+            ]
+            short_segs = [('⌘M', C_TEXT, True), (' pop', C_SUBTEXT0, False)]
+            right_bg = C_SURFACE0
+
+        chosen = full_segs if _pill_width(full_segs) <= avail else (short_segs if _pill_width(short_segs) <= avail else None)
+        if chosen is not None:
+            pill_w = _pill_width(chosen)
+            start_x = max(left_end + 1, screen.columns - pill_w)
+            gap = start_x - screen.cursor.x
+            if gap > 0:
+                _draw_seg(screen, ' ' * gap, C_TEXT, bar_bg)
+            _draw_solid_pill(screen, bar_bg, chosen, right_bg)
+        _DRAW_SNAPSHOTS.pop(os_window_id, None)
+    return left_end
+
+
 def draw_tab(
     draw_data: DrawData,
     screen: Screen,
@@ -1006,6 +1104,16 @@ def draw_tab(
     bar_bg = _bar_bg(draw_data)
     os_wid = draw_data.os_window_id
     snap = _build_os_window_snapshot(os_wid) if index == 1 else (_DRAW_SNAPSHOTS.get(os_wid) or _build_os_window_snapshot(os_wid))
+
+    if snap.get('is_overlay_panel_os_win'):
+        return _draw_overlay_panel_footer(
+            screen,
+            bar_bg,
+            os_wid,
+            snap,
+            is_last=is_last,
+            for_layout=bool(extra_data.for_layout),
+        )
 
     if index == 1:
         _draw_left_chips(screen, bar_bg, os_wid, snap)

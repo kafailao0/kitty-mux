@@ -385,6 +385,31 @@ def find_pane_by_token(pane_token: str) -> dict[str, Any] | None:
     return None
 
 
+def find_pane_by_session(session: str) -> dict[str, Any] | None:
+    """Find a registered pane by its ``zmx`` session name."""
+    sess = (session or '').strip()
+    if not sess:
+        return None
+    with _LOCK:
+        for rec in _STORE.panes.values():
+            if rec.get('session') == sess:
+                return dict(rec)
+    return None
+
+
+def clear_pane_aux(window_id: int | None) -> None:
+    """Clear auxiliary pane flags on a registered pane (e.g. when promoting an overlay)."""
+    if window_id is None:
+        return
+    wid = int(window_id)
+    with _LOCK:
+        rec = _STORE.panes.get(wid)
+        if rec is not None and (rec.get('aux') or rec.get('aux_role')):
+            rec['aux'] = False
+            rec['aux_role'] = ''
+            _mark_snapshot_dirty_locked()
+
+
 def update_pane_session(window_id: int, session: str) -> dict[str, Any] | None:
     """Update only the zmx session name on an existing registered pane (preserving ws_id/ws_name)."""
     wid = int(window_id)
@@ -694,6 +719,164 @@ def is_aux_window(window: Any) -> bool:
         if ident and ident.get('aux'):
             return True
     return False
+
+
+OVERLAY_PANEL_VARS: tuple[str, ...] = (
+    'kmux_ephemeral_panel',
+    'kmux_overlay_bar',
+    'kmux_caller_wid',
+    'kmux_return_os_wid',
+    'hide_tab_bar',
+)
+
+
+def is_overlay_panel_window(window: Any) -> bool:
+    """Return True if `window` is an in-process floating `os-panel` overlay."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    uv = getattr(window, 'user_vars', None) or {}
+    return str(uv.get('kmux_ephemeral_panel') or '').strip() == '1'
+
+
+def is_transient_ui_overlay(window: Any, tab: Any = None) -> bool:
+    """Return True for built-in transient UI overlays (copy mode, inline rename prompt)."""
+    if window is None:
+        return False
+    wid = getattr(window, 'id', None)
+    if tab is None and hasattr(window, 'tabref'):
+        with suppress(Exception):
+            tab = window.tabref()
+    if tab is not None and wid is not None and getattr(tab, 'renaming_in_window', None) == wid:
+        return True
+    child = getattr(window, 'child', None)
+    for seq in (getattr(child, 'argv', None), getattr(child, 'cmdline', None)):
+        if not isinstance(seq, (list, tuple)):
+            continue
+        for tok in seq:
+            if os.path.basename(str(tok)) == 'copy_mode.py':
+                return True
+    return False
+
+
+def in_pane_overlay_parent(tab: Any, window: Any) -> Any:
+    """Return the underlying base window when `window` is an in-pane `--type=overlay`, else None."""
+    if window is None or getattr(window, 'destroyed', False):
+        return None
+    if hasattr(window, 'tabref'):
+        with suppress(Exception):
+            wtab = window.tabref()
+            if wtab is not None:
+                tab = wtab
+    if tab is None:
+        return None
+    wlist = getattr(tab, 'windows', None)
+    if wlist is None or not hasattr(wlist, 'windows_in_group_of'):
+        return None
+    try:
+        g_wins = [w for w in wlist.windows_in_group_of(window) if not getattr(w, 'destroyed', False)]
+    except Exception:
+        return None
+    if len(g_wins) <= 1:
+        return None
+    base = g_wins[0]
+    if base is window or getattr(base, 'id', None) == getattr(window, 'id', None):
+        return None
+    return base
+
+
+def is_in_pane_overlay_window(tab: Any, window: Any) -> bool:
+    """Return True if `window` is a poppable in-pane `--type=overlay` stacked above another window."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    if is_transient_ui_overlay(window, tab=tab):
+        return False
+    return in_pane_overlay_parent(tab, window) is not None
+
+
+def is_overlay_window(window: Any, tab: Any = None) -> bool:
+    """Return True if `window` is either a floating `os-panel` or an in-pane `--type=overlay`."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    return is_overlay_panel_window(window) or is_in_pane_overlay_window(tab, window)
+
+
+def find_overlay_caller(boss: Any, window: Any, tab: Any = None) -> tuple[Any, Any, Any] | None:
+    """Resolve the originating `(tm, tab, caller_window)` for a floating or in-pane overlay."""
+    if boss is None or window is None or getattr(window, 'destroyed', False):
+        return None
+    if tab is None and hasattr(window, 'tabref'):
+        with suppress(Exception):
+            tab = window.tabref()
+
+    if is_overlay_panel_window(window):
+        uv = getattr(window, 'user_vars', None) or {}
+        wmap = getattr(boss, 'window_id_map', None) or {}
+        raw_caller = str(uv.get('kmux_caller_wid') or '').strip()
+        if raw_caller.isdigit():
+            cwin = wmap.get(int(raw_caller))
+            if cwin is not None and not getattr(cwin, 'destroyed', False) and not is_overlay_panel_window(cwin):
+                ctab = cwin.tabref() if hasattr(cwin, 'tabref') else None
+                cow = os_window_id_for_window(cwin)
+                ctm = (getattr(boss, 'os_window_map', None) or {}).get(cow) if cow is not None else None
+                if ctm is not None and ctab is not None:
+                    return (ctm, ctab, cwin)
+        raw_ret = str(uv.get('kmux_return_os_wid') or '').strip()
+        if raw_ret.isdigit():
+            ctm = (getattr(boss, 'os_window_map', None) or {}).get(int(raw_ret))
+            if ctm is not None:
+                ctab = getattr(ctm, 'active_tab', None)
+                cwin = getattr(ctab, 'active_window', None) if ctab is not None else None
+                if ctab is not None and cwin is not None and not is_overlay_panel_window(cwin):
+                    return (ctm, ctab, cwin)
+        for ctm in getattr(boss, 'all_tab_managers', ()) or ():
+            ctab = getattr(ctm, 'active_tab', None)
+            cwin = getattr(ctab, 'active_window', None) if ctab is not None else None
+            if ctab is not None and cwin is not None and not is_overlay_panel_window(cwin):
+                return (ctm, ctab, cwin)
+        return None
+
+    parent = in_pane_overlay_parent(tab, window)
+    if parent is not None and tab is not None:
+        ow = os_window_id_for_window(parent) or os_window_id_for_window(window)
+        tm = (getattr(boss, 'os_window_map', None) or {}).get(ow) if ow is not None else None
+        if tm is not None:
+            return (tm, tab, parent)
+    return None
+
+
+def collect_overlay_tab_ids(boss: Any) -> tuple[set[int], set[int]]:
+    """Return `(all_overlay_tab_ids, panel_overlay_tab_ids)` across all live tab managers."""
+    all_overlay_tabs: set[int] = set()
+    panel_overlay_tabs: set[int] = set()
+    if boss is None:
+        return (all_overlay_tabs, panel_overlay_tabs)
+    wmap = getattr(boss, 'window_id_map', None) or {}
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        for t in getattr(tm, 'tabs', ()) or ():
+            tid = getattr(t, 'id', None)
+            wlist = getattr(t, 'windows', None)
+            groups = getattr(wlist, 'groups', None) if wlist is not None else None
+            if tid is not None and groups:
+                for g in groups:
+                    g_wins = [w for w in (getattr(g, 'windows', None) or ()) if not getattr(w, 'destroyed', False)]
+                    if len(g_wins) > 1:
+                        if any(not is_transient_ui_overlay(w, tab=t) for w in g_wins[1:]):
+                            all_overlay_tabs.add(int(tid))
+                            break
+            for w in (wlist or ()):
+                if not is_overlay_panel_window(w):
+                    continue
+                uv = getattr(w, 'user_vars', None) or {}
+                raw_caller = str(uv.get('kmux_caller_wid') or '').strip()
+                if raw_caller.isdigit():
+                    cwin = wmap.get(int(raw_caller))
+                    if cwin is not None and not getattr(cwin, 'destroyed', False):
+                        ctab = cwin.tabref() if hasattr(cwin, 'tabref') else None
+                        ctid = getattr(ctab, 'id', None) if ctab is not None else None
+                        if ctid is not None:
+                            all_overlay_tabs.add(int(ctid))
+                            panel_overlay_tabs.add(int(ctid))
+    return (all_overlay_tabs, panel_overlay_tabs)
 
 
 def sanitize_reserved_user_var(window: Any, key: str) -> None:

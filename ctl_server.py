@@ -318,10 +318,10 @@ def _find_caller_context(
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('pane_token') or '').strip() == caller_token:
                 return (tm, t, w)
-        if not include_ephemeral_panels and not strict_match:
+        if not include_ephemeral_panels:
             # An os-panel overlay stores its originating window id in `kmux_caller_wid`
-            # so nested split/new_tab launches target the exact originating tab even if
-            # the remote CLI did not forward `KMUX_CALLER_WID`.
+            # so nested split/new_tab/overlay launches target the exact originating tab even
+            # if the remote CLI did not forward `KMUX_CALLER_WID`.
             panel_rec = registry.find_pane_by_token(caller_token)
             panel_wid = panel_rec.get('window_id') if panel_rec else None
             panel_win = (getattr(boss, 'window_id_map', None) or {}).get(panel_wid) if panel_wid is not None else None
@@ -339,6 +339,17 @@ def _find_caller_context(
             ident = registry.resolve_pane_identity(w) or {}
             if (ident.get('session') or '').strip() == caller_session:
                 return (tm, t, w)
+        if not include_ephemeral_panels:
+            panel_rec = registry.find_pane_by_session(caller_session)
+            panel_wid = panel_rec.get('window_id') if panel_rec else None
+            panel_win = (getattr(boss, 'window_id_map', None) or {}).get(panel_wid) if panel_wid is not None else None
+            if panel_win is not None and registry.is_overlay_panel_window(panel_win):
+                raw_orig = (getattr(panel_win, 'user_vars', None) or {}).get('kmux_caller_wid', '')
+                if isinstance(raw_orig, str) and raw_orig.strip().isdigit():
+                    orig_wid = int(raw_orig.strip())
+                    for tm, t, w in candidates:
+                        if getattr(w, 'id', None) == orig_wid:
+                            return (tm, t, w)
         if strict_match:
             return None
     if caller_wid is not None:
@@ -507,9 +518,9 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
     wait_mode = bool(req.get('wait'))
-    # Non-wait `split`/`new_tab` launches with a command stay zmx-backed so sibling
-    # discovery (`kmux-ctl ls`), pane reuse, and restart persistence work automatically.
-    ephemeral = bool(req.get('ephemeral')) or (op == 'overlay') or (wait_mode and bool(cmd_args))
+    # Non-wait launches stay zmx-backed (including overlays) so sibling discovery,
+    # pane reuse, and restart persistence work automatically once popped to a pane/tab.
+    ephemeral = bool(req.get('ephemeral')) or (wait_mode and bool(cmd_args))
     if not ephemeral and (cmd_args or env_map):
         cand_exec = _build_managed_exec_cmd(cmd_args, env_map)
         if len(cand_exec) > manifest.MAX_EXEC_CMD_LEN or manifest.has_control_chars(cand_exec):
@@ -1067,13 +1078,48 @@ def _compute_overlay_panel_size(os_wid: int | None, req: dict[str, Any]) -> tupl
                 win_cols = max(60, int(w_raw / cw))
             if h_raw > 0 and ch > 0:
                 win_rows = max(20, int(h_raw / ch))
-    cols = max(84, min(160, int(round(win_cols * 0.80))))
-    lines = max(24, min(72, int(round(win_rows * 0.75))))
+    cols = max(96, min(220, int(round(win_cols * 0.90))))
+    lines = max(28, min(88, int(round(win_rows * 0.88))))
     if isinstance(req_cols, int) and not isinstance(req_cols, bool):
-        cols = max(40, min(220, req_cols))
+        cols = max(40, min(240, req_cols))
     if isinstance(req_lines, int) and not isinstance(req_lines, bool):
-        lines = max(10, min(80, req_lines))
+        lines = max(10, min(92, req_lines))
     return (cols, lines)
+
+
+def build_overlay_panel_opts(
+    boss: Any,
+    orig_win: Any,
+    os_wid: int | None,
+    req: dict[str, Any] | None = None,
+) -> tuple[list[str], int | None]:
+    """Return `(panel_opts, return_os_wid)` for Kitty `--os-panel` / `layer_shell_config_from_panel_opts`."""
+    cols, lines = _compute_overlay_panel_size(os_wid, req or {})
+    # Reserve 1 extra row for the minimal 1-line overlay modal footer bar.
+    panel_lines = min(92, lines + 1)
+    placed_os_wid, placement = panel_proto.compute_centered_panel_placement(
+        boss, cols, panel_lines, window=orig_win
+    )
+    return_os_wid = placed_os_wid if placed_os_wid is not None else os_wid
+    edge = str(placement.get('edge') or 'center-sized')
+    opts: list[str] = [
+        f'edge={edge}',
+        'layer=overlay',
+        'focus-policy=exclusive',
+        f'lines={panel_lines}',
+        f'columns={cols}',
+    ]
+    if edge == 'none':
+        opts.extend([
+            f"margin-left={int(placement.get('margin_left', 0))}",
+            f"margin-top={int(placement.get('margin_top', 0))}",
+            'margin-right=0',
+            'margin-bottom=0',
+        ])
+        out_name = str(placement.get('output_name') or '').strip()
+        if out_name:
+            opts.append(f'output-name={out_name}')
+    return (opts, return_os_wid)
 
 
 def _build_overlay_panel_launch_args(
@@ -1082,37 +1128,19 @@ def _build_overlay_panel_launch_args(
     os_wid: int | None,
     req: dict[str, Any],
 ) -> list[str]:
-    cols, lines = _compute_overlay_panel_size(os_wid, req)
-    placed_os_wid, placement = panel_proto.compute_centered_panel_placement(
-        boss, cols, lines, window=orig_win
-    )
-    return_os_wid = placed_os_wid if placed_os_wid is not None else os_wid
-    edge = str(placement.get('edge') or 'center-sized')
-    args: list[str] = [
-        '--type=os-panel',
-        '--os-panel', f'edge={edge}',
-        '--os-panel', 'layer=overlay',
-        '--os-panel', 'focus-policy=exclusive',
-        '--os-panel', f'lines={lines}',
-        '--os-panel', f'columns={cols}',
-        '--var=hide_tab_bar=1',
+    panel_opts, return_os_wid = build_overlay_panel_opts(boss, orig_win, os_wid, req)
+    args: list[str] = ['--type=os-panel']
+    for opt in panel_opts:
+        args.extend(['--os-panel', opt])
+    args.extend([
         '--var=kmux_ephemeral_panel=1',
+        '--var=kmux_overlay_bar=1',
         '--var=kmux_aux_pane=1',
-    ]
+    ])
     if return_os_wid is not None:
         args.append(f'--var=kmux_return_os_wid={int(return_os_wid)}')
     if getattr(orig_win, 'id', None) is not None:
         args.append(f'--var=kmux_caller_wid={int(orig_win.id)}')
-    if edge == 'none':
-        args.extend([
-            '--os-panel', f"margin-left={int(placement.get('margin_left', 0))}",
-            '--os-panel', f"margin-top={int(placement.get('margin_top', 0))}",
-            '--os-panel', 'margin-right=0',
-            '--os-panel', 'margin-bottom=0',
-        ])
-        out_name = str(placement.get('output_name') or '').strip()
-        if out_name:
-            args.extend(['--os-panel', f'output-name={out_name}'])
     return args
 
 
@@ -1638,10 +1666,14 @@ def on_window_closed(boss: Any, window: Any) -> None:
     wid = getattr(window, 'id', None)
     if wid is not None:
         _STORE.tab_bias_state.pop(int(wid), None)
+    uv = getattr(window, 'user_vars', None) or {}
+    was_overlay_panel = str(uv.get('kmux_ephemeral_panel') or '').strip() == '1'
     tabref = getattr(window, 'tabref', None)
     tab = tabref() if callable(tabref) else None
     if tab is not None and _tab_has_tab_bias_windows(tab, exclude_wid=wid):
         schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_CLOSE_DEBOUNCE_SECS)
+    if was_overlay_panel or (tab is not None and registry.in_pane_overlay_parent(tab, window) is not None):
+        _mark_all_tab_bars_dirty(boss)
 
 
 def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
@@ -1660,6 +1692,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
         if resolved is not None and (getattr(resolved[2], 'user_vars', None) or {}).get('kmux_ephemeral_panel') != '1':
             ctx = resolved
     if ctx is None:
+        strict_overlay = (op == 'overlay')
         ctx = _find_caller_context(
             boss,
             bound_host,
@@ -1667,10 +1700,13 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             caller_wid=caller_wid,
             caller_session=caller_sess,
             caller_ws_id=caller_ws_id,
-            allow_fallback=True,
-            allow_ws_id_fallback=True,
+            allow_fallback=(not strict_overlay),
+            allow_ws_id_fallback=(not strict_overlay),
+            strict_match=strict_overlay,
         )
     if ctx is None:
+        if op == 'overlay':
+            return {'ok': False, 'error': f'caller pane is not attached in Kitty for host {bound_host}'}
         return {'ok': False, 'error': f'no open Kitty window for host {bound_host}'}
     tm, tab, orig_win = ctx
 
@@ -1743,8 +1779,11 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
         )
         seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
         new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-        if cmd_args or env_map:
-            managed_exec_cmd = _build_managed_exec_cmd(cmd_args, env_map)
+        managed_env = dict(env_map)
+        if use_os_panel and getattr(orig_win, 'id', None) is not None:
+            managed_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
+        if cmd_args or managed_env:
+            managed_exec_cmd = _build_managed_exec_cmd(cmd_args, managed_env)
         launch_args = manifest.build_managed_pane_launch_args(
             ws_meta['host'],
             new_sess_name,
@@ -1752,6 +1791,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             ws_id=ws_meta['ws_id'],
             ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
             client_id=ws_meta.get('client_id') or '',
+            aux=(op == 'overlay'),
             title=title,
             exec_cmd=managed_exec_cmd,
             extra_opts=launch_args,
@@ -1820,12 +1860,13 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                 n_wid,
                 host=(ws_meta['host'] if ws_meta else bound_host),
                 session=new_sess_name,
-                ws_id=(ws_meta['ws_id'] if (ws_meta and op in ('new_tab', 'split')) else ''),
-                ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and op in ('new_tab', 'split')) else ''),
+                ws_id=(ws_meta['ws_id'] if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
+                ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
                 is_placeholder=False,
                 ctl_host=bound_host,
                 wait_token=wait_token,
                 pane_token=pane_token,
+                aux=(op == 'overlay'),
                 exec_cmd=managed_exec_cmd,
                 pane_title=title,
             )
@@ -1850,9 +1891,11 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                     tmref = getattr(ptab, 'tab_manager_ref', None) if ptab is not None else None
                     panel_tm = tmref() if callable(tmref) else None
                 if panel_tm is not None:
-                    telemetry.apply_tab_bar_visibility_for_tm(panel_tm, True)
+                    telemetry.apply_tab_bar_visibility_for_tm(panel_tm, False)
+                    panel_tm.mark_tab_bar_dirty()
             with suppress(Exception):
                 telemetry.sync_all_tab_bars(boss)
+            _mark_all_tab_bars_dirty(boss, fallback_tm=tm)
         if op == 'new_tab' and title:
             with suppress(Exception):
                 tref = getattr(new_win, 'tabref', None)
@@ -1924,7 +1967,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                 from kitty.fast_data_types import focus_os_window
                 focus_os_window(os_wid)
 
-    if not ephemeral and ws_meta and os_wid is not None and new_win is not None:
+    if not ephemeral and ws_meta and os_wid is not None and new_win is not None and op in ('new_tab', 'split'):
         save_sname = (
             ws_meta.get('session_name')
             or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])

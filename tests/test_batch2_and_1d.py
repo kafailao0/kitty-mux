@@ -336,11 +336,11 @@ class TestBatch1dDeltas(unittest.TestCase):
         self.assertTrue(res2b['ok'])
         p_args = captured_args[-1]
         self.assertIn('--type=os-panel', p_args)
-        self.assertIn('--var=hide_tab_bar=1', p_args)
+        self.assertIn('--var=kmux_overlay_bar=1', p_args)
         self.assertIn('--var=kmux_ephemeral_panel=1', p_args)
         self.assertIn('--var=kmux_return_os_wid=1', p_args)
         self.assertTrue(panel_launch_kw[-1].get('use_os_panel'))
-        self.assertEqual(panel_tm_hidden, [True])
+        self.assertEqual(panel_tm_hidden, [False])
         self.assertFalse(hasattr(w_panel, 'created_in_session_name'))
         # Ephemeral panel is excluded from _find_host_windows so nested splits never split the popup
         found_wins = [w.id for _tm, _t, w in ctl_server._find_host_windows(boss, 'devbox')]

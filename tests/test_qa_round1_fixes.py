@@ -324,11 +324,11 @@ class TestQARound1Fixes(unittest.TestCase):
 
         with mock.patch.dict(sys.modules, extra):
             with mock.patch.object(ctl_server.sys, 'platform', 'darwin'):
-                # 193 cols * 0.80 = 154.4 -> 154; 49 rows * 0.75 = 36.75 -> 37
-                self.assertEqual(ctl_server._compute_overlay_panel_size(1, {}), (154, 37))
+                # 193 cols * 0.90 = 173.7 -> 174; 49 rows * 0.88 = 43.12 -> 43
+                self.assertEqual(ctl_server._compute_overlay_panel_size(1, {}), (174, 43))
             fake_fdt.get_os_window_size = lambda _wid: linux_sz
             with mock.patch.object(ctl_server.sys, 'platform', 'linux'):
-                self.assertEqual(ctl_server._compute_overlay_panel_size(1, {}), (154, 37))
+                self.assertEqual(ctl_server._compute_overlay_panel_size(1, {}), (174, 43))
             # Explicit overrides still honored
             self.assertEqual(ctl_server._compute_overlay_panel_size(1, {'columns': 100, 'lines': 25}), (100, 25))
 

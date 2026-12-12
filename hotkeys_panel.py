@@ -110,7 +110,7 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py join_pane prev': ('splits', 'Join pane into previous tab', 60),
     'kitten kitty_mux/kitten.py join_pane next': ('splits', 'Join pane into next tab', 61),
     'kitten kitty_mux/kitten.py join_pane_pick': ('splits', 'Join pane into any target tab (picker)', 62),
-    'kitten kitty_mux/kitten.py break_pane': ('splits', 'Break pane into new tab', 63),
+    'kitten kitty_mux/kitten.py break_pane': ('splits', 'Break pane / pop overlay into new tab', 63),
     # Tabs
     'kitten kitty_mux/kitten.py new_tab': ('tabs', 'New tab (same workspace / cwd)', 10),
     'kitten kitty_mux/kitten.py new_local_tab': ('tabs', 'New local tab (~)', 12),
@@ -471,7 +471,7 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     if resize_mode_chord:
         by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
     if move_pane_mode_chord:
-        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane (h/j/k/l target, H/J/K/L edge, ,/., 1-9, t, !)'))
+        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane / pop overlay (h/j/k/l split, H/J/K/L edge, ,/., 1-9, t, !, f float/dock)'))
     for (cat, order, desc), chords in grouped.items():
         by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
 
