@@ -170,6 +170,7 @@ class _BaseNotifyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         registry.reset_for_tests()
+        actions_nav.reset_alert_cycle_for_tests()
         self._pv_tmp = tempfile.TemporaryDirectory(prefix='kmux-pv-test-')
         self._env_patch = mock.patch.dict(os.environ, {'KITTY_MUX_PANE_VARS_DIR': self._pv_tmp.name})
         self._env_patch.start()
@@ -178,6 +179,7 @@ class _BaseNotifyTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         actions_nav._wait_remote_pane_vars_for_tests(timeout=2.0)
+        actions_nav.reset_alert_cycle_for_tests()
         with telemetry._LOCK:
             telemetry._NOTIFICATIONS.clear()
         self._env_patch.stop()
@@ -421,6 +423,100 @@ class TestHandleNextAlert(_BaseNotifyTest):
             actions_nav.handle_next_alert(['kitten', 'next_alert'], w1.id, boss, w1, t1)
 
         self.assertIs(tm.active_tab, t2)
+
+    def test_persistent_high_cycles_through_all_low_tabs_without_ping_pong(self) -> None:
+        w_dash1 = _FakeWindow(17, user_vars={'pin_icon': 'R', 'pin_badge': '10'})
+        w_dash2 = _FakeWindow(21, user_vars={'pin_icon': 'D', 'pin_badge': '1'})
+        # Dual-tier pane: persistent High (needs_input) AND Low (notify_always='1')
+        w_blocked = _FakeWindow(24, user_vars={'notify_always': '1'})
+        w_run1 = _FakeWindow(25)
+        w_run2 = _FakeWindow(33)
+
+        t_dash1 = _FakeTab(17, [w_dash1], name='review-dash')
+        t_dash2 = _FakeTab(21, [w_dash2], name='docs-dash')
+        t_blocked = _FakeTab(24, [w_blocked], name='blocked-agent')
+        t_run1 = _FakeTab(25, [w_run1], name='worker-a')
+        t_run2 = _FakeTab(33, [w_run2], name='worker-b')
+
+        tm = _FakeTabManager(1, [t_dash1, t_dash2, t_blocked, t_run1, t_run2], active_tab_idx=4)
+        boss = _FakeBoss([tm])
+
+        statuses = {24: 'needs_input', 25: 'running', 33: 'running'}
+        visited: list[int] = []
+        with mock.patch.object(telemetry, 'effective_agent_status', side_effect=lambda w: statuses.get(w.id, '')), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(ctl_server, 'sync_servers_for_boss'), \
+             mock.patch.object(shpool_state, 'sync_tab_bar_filter'):
+            # Lap 1 (started on 33): visits 24 (High) -> 25 -> 17 -> 21, then wraps cleanly to 24
+            # Lap 2: visits 25 -> 33 -> 17 -> 21 -> 24 (every alert tab once, no ping-pong or double-visit)
+            for _ in range(10):
+                cur_t = tm.active_tab
+                cur_w = cur_t.active_window
+                actions_nav.handle_next_alert(['kitten', 'next_alert'], cur_w.id, boss, cur_w, cur_t)
+                visited.append(tm.active_tab.id)
+
+        self.assertEqual(visited, [24, 25, 17, 21, 24, 25, 33, 17, 21, 24])
+
+    def test_multiple_persistent_high_tabs_reach_low_preempt_and_reset(self) -> None:
+        w_idle = _FakeWindow(1)
+        w_hi1 = _FakeWindow(2, user_vars={'pin_icon': 'C', 'pin_badge': 'now'})
+        w_hi2 = _FakeWindow(3)
+        w_lo1 = _FakeWindow(4, user_vars={'pin_icon': 'R', 'pin_badge': '4'})
+        w_lo2 = _FakeWindow(5)
+        t_idle = _FakeTab(1, [w_idle], name='home')
+        t_hi1 = _FakeTab(2, [w_hi1], name='cal')
+        t_hi2 = _FakeTab(3, [w_hi2], name='blocked')
+        t_lo1 = _FakeTab(4, [w_lo1], name='review-dash')
+        t_lo2 = _FakeTab(5, [w_lo2], name='worker')
+
+        tm = _FakeTabManager(1, [t_idle, t_hi1, t_hi2, t_lo1, t_lo2], active_tab_idx=0)
+        boss = _FakeBoss([tm])
+
+        statuses = {3: 'needs_input', 5: 'running'}
+        now_box = [100.0]
+
+        def _press() -> int:
+            cur_t = tm.active_tab
+            cur_w = cur_t.active_window
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], cur_w.id, boss, cur_w, cur_t)
+            return tm.active_tab.id
+
+        with mock.patch.object(telemetry, 'effective_agent_status', side_effect=lambda w: statuses.get(w.id, '')), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(actions_nav.time, 'monotonic', side_effect=lambda: now_box[0]), \
+             mock.patch.object(ctl_server, 'sync_servers_for_boss'), \
+             mock.patch.object(shpool_state, 'sync_tab_bar_filter'):
+            # 1. Two persistent High tabs followed by two Low tabs -> visits ALL 4 before wrapping
+            seq = [_press() for _ in range(5)]
+            self.assertEqual(seq, [2, 3, 4, 5, 2])
+
+            # 2. Mid-cycle preemption: advance to 3 -> 4 (Low) -> 5 (Low); if 4 becomes High (done),
+            #    the very next press preempts immediately to 4!
+            self.assertEqual(_press(), 3)
+            self.assertEqual(_press(), 4)
+            self.assertEqual(_press(), 5)
+            statuses[4] = 'done'
+            self.assertEqual(_press(), 4)
+            # Simulate focus clearing transient 'done' on 4
+            statuses.pop(4, None)
+
+            # 3. Manual tab switch resets cycle -> jumps to first High (2)
+            tm.set_active_tab(t_lo2)
+            self.assertEqual(_press(), 2)
+
+            # 4. Idle timeout resets cycle -> after waiting > timeout on 3, jumps back to High (2)
+            self.assertEqual(_press(), 3)
+            now_box[0] += actions_nav._ALERT_CYCLE_TIMEOUT_SECONDS + 1.0
+            self.assertEqual(_press(), 2)
+
+            # 5. Transient High ('done') cleared on focus can preempt again if a new 'done' arrives
+            #    (3 was the starting High pane of this cycle, 2 is current -> new High on 5 wins immediately!)
+            statuses[5] = 'done'
+            self.assertEqual(_press(), 5)
+            statuses[5] = 'running'  # cleared on focus
+            self.assertEqual(_press(), 4)
+            statuses[5] = 'done'  # new completion arrives mid-cycle!
+            self.assertEqual(_press(), 5)
 
     def test_p1_10_cross_workspace_bookkeeping_canonical_key_history_and_ctl_sync(self) -> None:
         sn_a = shpool_state.make_kitty_session_name('devbox', 'wsA')

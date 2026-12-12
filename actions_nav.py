@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from . import actions_common as common
@@ -37,6 +38,20 @@ _PANE_VAR_PERSIST_LOCK = threading.Lock()
 _PANE_VAR_PENDING: dict[tuple[str, str], dict[str, str]] = {}
 _PANE_VAR_WORKERS: set[str] = set()
 _PANE_VAR_THREADS: dict[str, threading.Thread] = {}
+
+_ALERT_CYCLE_TIMEOUT_SECONDS = 15.0
+# window_id -> tier visited in the active `next_alert` cycle ('high' or 'low')
+_ALERT_CYCLE_VISITED: dict[int, str] = {}
+_ALERT_CYCLE_LAST_WID: int | None = None
+_ALERT_CYCLE_LAST_TS: float = 0.0
+
+
+def reset_alert_cycle_for_tests() -> None:
+    """Clear in-memory `next_alert` cycle state (for deterministic unit tests)."""
+    global _ALERT_CYCLE_LAST_WID, _ALERT_CYCLE_LAST_TS
+    _ALERT_CYCLE_VISITED.clear()
+    _ALERT_CYCLE_LAST_WID = None
+    _ALERT_CYCLE_LAST_TS = 0.0
 
 _REMOTE_PERSIST_PANE_VARS_SRC = """\
 import fcntl, json, os, re, sys
@@ -484,7 +499,102 @@ def _mark_all_tab_bars_dirty(boss: Any, extra_tm: Any = None) -> None:
             dtm.mark_tab_bar_dirty()
 
 
+def _win_id(w: Any) -> int | None:
+    return getattr(w, 'id', None) if w is not None else None
+
+
+def _is_unvisited_high(w: Any, visited: dict[int, str]) -> bool:
+    wid = _win_id(w)
+    return wid is None or visited.get(wid) != 'high'
+
+
+def _is_unvisited_low(w: Any, visited: dict[int, str]) -> bool:
+    wid = _win_id(w)
+    return wid is None or wid not in visited
+
+
+def _find_unvisited_tab_split(cand_tab: Any, visited: dict[int, str], *, want_high: bool) -> Any:
+    """Find an unvisited High or Low split pane in a multi-pane tab when its primary match was already visited."""
+    t_name = (getattr(cand_tab, 'name', '') or '').strip()
+    t_title = (getattr(cand_tab, 'title', '') or '').strip()
+    live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if len(live_ws) <= 1 or _is_tab_muted(live_ws):
+        return None
+    non_aux_cand = None
+    aux_cand = None
+    for w in live_ws:
+        is_high, is_low = _classify_alert_window(w, t_title, tab_name=t_name)
+        if want_high:
+            if not is_high or not _is_unvisited_high(w, visited):
+                continue
+        else:
+            if not is_low or not _is_unvisited_low(w, visited):
+                continue
+        if not registry.is_aux_window(w):
+            non_aux_cand = w
+            break
+        if aux_cand is None:
+            aux_cand = w
+    if non_aux_cand is not None:
+        return non_aux_cand
+    return aux_cand if want_high else None
+
+
+def _classify_cur_tab_splits_for_cycle(
+    cur_tab: Any,
+    cur_active_win: Any,
+    visited: dict[int, str],
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
+    """Scan non-active splits in `cur_tab` around `cur_active_win`, tracking unvisited vs fallback candidates."""
+    t_name = (getattr(cur_tab, 'name', '') or '').strip()
+    t_title = (getattr(cur_tab, 'title', '') or '').strip()
+    live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+    if not live_ws or _is_tab_muted(live_ws):
+        return (None, None, None, None, None, None, None, None)
+    if cur_active_win is None:
+        hw, lw = _classify_alert_tab(cur_tab)
+        uhw = hw if (hw is not None and _is_unvisited_high(hw, visited)) else None
+        ulw = lw if (lw is not None and _is_unvisited_low(lw, visited)) else None
+        return (uhw, hw, ulw, lw, None, None, None, None)
+
+    split_idx = -1
+    for idx, w in enumerate(live_ws):
+        if _same_window(w, cur_active_win):
+            split_idx = idx
+            break
+    if split_idx >= 0:
+        after_ws = live_ws[split_idx + 1:]
+        before_ws = live_ws[:split_idx]
+    else:
+        after_ws = [w for w in live_ws if not _same_window(w, cur_active_win)]
+        before_ws = []
+
+    def _scan(ws: list[Any]) -> tuple[Any, Any, Any, Any]:
+        unvis_hw = any_hw = unvis_lw = any_lw = None
+        for w in ws:
+            is_high, _is_low, has_pane_low = _classify_alert_window_detail(w, t_title, tab_name=t_name)
+            is_aux = registry.is_aux_window(w)
+            if is_high:
+                if any_hw is None:
+                    any_hw = w
+                if unvis_hw is None and _is_unvisited_high(w, visited):
+                    unvis_hw = w
+            if has_pane_low and not is_aux:
+                if any_lw is None:
+                    any_lw = w
+                if unvis_lw is None and _is_unvisited_low(w, visited):
+                    unvis_lw = w
+            if unvis_hw is not None and unvis_lw is not None:
+                break
+        return (unvis_hw, any_hw, unvis_lw, any_lw)
+
+    a_uhw, a_hw, a_ulw, a_lw = _scan(after_ws)
+    b_uhw, b_hw, b_ulw, b_lw = _scan(before_ws)
+    return (a_uhw, a_hw, a_ulw, a_lw, b_uhw, b_hw, b_ulw, b_lw)
+
+
 def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    global _ALERT_CYCLE_LAST_WID, _ALERT_CYCLE_LAST_TS
     all_tms = list(getattr(boss, 'all_tab_managers', ()) or ())
     tm = getattr(boss, 'active_tab_manager', None)
     if tm is None and tab is not None:
@@ -530,7 +640,49 @@ def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window:
     if cur_tab is None and not other_tab_entries:
         return
 
-    def _jump_to(target_tm: Any, cand_tab: Any, cand_win: Any) -> None:
+    now_m = time.monotonic()
+    cur_wid = _win_id(cur_active_win)
+    continuing_cycle = (
+        _ALERT_CYCLE_LAST_WID is not None
+        and cur_wid is not None
+        and cur_wid == _ALERT_CYCLE_LAST_WID
+        and (now_m - _ALERT_CYCLE_LAST_TS) <= _ALERT_CYCLE_TIMEOUT_SECONDS
+    )
+    if not continuing_cycle:
+        _ALERT_CYCLE_VISITED.clear()
+
+    if cur_active_win is not None and cur_wid is not None:
+        cur_t_name = (getattr(cur_tab, 'name', '') or '').strip() if cur_tab is not None else ''
+        cur_t_title = (getattr(cur_tab, 'title', '') or '').strip() if cur_tab is not None else ''
+        cur_is_high, cur_is_low = _classify_alert_window(cur_active_win, cur_t_title, tab_name=cur_t_name)
+        if cur_is_high:
+            _ALERT_CYCLE_VISITED[cur_wid] = 'high'
+        elif cur_is_low:
+            # Demote transient High alerts that cleared on focus to 'low' if still Low.
+            _ALERT_CYCLE_VISITED[cur_wid] = 'low'
+        else:
+            # Cleared on focus -> remove from visited so any new alert preempts immediately.
+            _ALERT_CYCLE_VISITED.pop(cur_wid, None)
+
+    def _jump_to(
+        target_tm: Any,
+        cand_tab: Any,
+        cand_win: Any,
+        tier: str,
+        *,
+        wrapped: bool = False,
+    ) -> None:
+        global _ALERT_CYCLE_LAST_WID, _ALERT_CYCLE_LAST_TS
+        if wrapped:
+            _ALERT_CYCLE_VISITED.clear()
+        twid = _win_id(cand_win)
+        if twid is not None:
+            _ALERT_CYCLE_VISITED[twid] = tier
+            _ALERT_CYCLE_LAST_WID = twid
+            _ALERT_CYCLE_LAST_TS = now_m
+        else:
+            _ALERT_CYCLE_LAST_WID = None
+            _ALERT_CYCLE_LAST_TS = 0.0
         _activate_matched_tab(
             boss,
             target_tm,
@@ -539,35 +691,79 @@ def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window:
             focus_os_window=(target_tm is not tm),
         )
 
-    after_hw = after_lw = before_hw = before_lw = None
+    after_uhw = after_hw = after_ulw = after_lw = None
+    before_uhw = before_hw = before_ulw = before_lw = None
     if cur_tab is not None:
-        after_hw, after_lw, before_hw, before_lw = _classify_cur_tab_splits(cur_tab, cur_active_win)
-    if after_hw is not None:
-        _jump_to(tm, cur_tab, after_hw)
+        (
+            after_uhw,
+            after_hw,
+            after_ulw,
+            after_lw,
+            before_uhw,
+            before_hw,
+            before_ulw,
+            before_lw,
+        ) = _classify_cur_tab_splits_for_cycle(cur_tab, cur_active_win, _ALERT_CYCLE_VISITED)
+    if after_uhw is not None:
+        _jump_to(tm, cur_tab, after_uhw, 'high')
         return
 
-    low_candidates: list[tuple[Any, Any, Any]] = []
-    if after_lw is not None:
-        low_candidates.append((tm, cur_tab, after_lw))
+    fallback_high: tuple[Any, Any, Any] | None = (tm, cur_tab, after_hw) if after_hw is not None else None
+    unvisited_low: tuple[Any, Any, Any] | None = (tm, cur_tab, after_ulw) if after_ulw is not None else None
+    fallback_low: tuple[Any, Any, Any] | None = (tm, cur_tab, after_lw) if after_lw is not None else None
 
     for cand_tm, cand_tab in other_tab_entries:
         hw, lw = _classify_alert_tab(cand_tab)
         if hw is not None:
-            _jump_to(cand_tm, cand_tab, hw)
-            return
+            if _is_unvisited_high(hw, _ALERT_CYCLE_VISITED):
+                _jump_to(cand_tm, cand_tab, hw, 'high')
+                return
+            if fallback_high is None:
+                fallback_high = (cand_tm, cand_tab, hw)
+            alt_hw = _find_unvisited_tab_split(cand_tab, _ALERT_CYCLE_VISITED, want_high=True)
+            if alt_hw is not None:
+                _jump_to(cand_tm, cand_tab, alt_hw, 'high')
+                return
         if lw is not None:
-            low_candidates.append((cand_tm, cand_tab, lw))
+            if _is_unvisited_low(lw, _ALERT_CYCLE_VISITED):
+                if unvisited_low is None:
+                    unvisited_low = (cand_tm, cand_tab, lw)
+            else:
+                if fallback_low is None:
+                    fallback_low = (cand_tm, cand_tab, lw)
+                if unvisited_low is None:
+                    alt_lw = _find_unvisited_tab_split(cand_tab, _ALERT_CYCLE_VISITED, want_high=False)
+                    if alt_lw is not None:
+                        unvisited_low = (cand_tm, cand_tab, alt_lw)
 
-    if before_hw is not None:
-        _jump_to(tm, cur_tab, before_hw)
+    if before_uhw is not None:
+        _jump_to(tm, cur_tab, before_uhw, 'high')
         return
-    if before_lw is not None:
-        low_candidates.append((tm, cur_tab, before_lw))
+    if before_hw is not None and fallback_high is None:
+        fallback_high = (tm, cur_tab, before_hw)
+    if before_ulw is not None and unvisited_low is None:
+        unvisited_low = (tm, cur_tab, before_ulw)
+    if before_lw is not None and fallback_low is None:
+        fallback_low = (tm, cur_tab, before_lw)
 
-    if low_candidates:
-        target_tm, target_tab, target_win = low_candidates[0]
-        _jump_to(target_tm, target_tab, target_win)
+    if unvisited_low is not None:
+        target_tm, target_tab, target_win = unvisited_low
+        _jump_to(target_tm, target_tab, target_win, 'low')
         return
+
+    if fallback_high is not None:
+        target_tm, target_tab, target_win = fallback_high
+        _jump_to(target_tm, target_tab, target_win, 'high', wrapped=True)
+        return
+
+    if fallback_low is not None:
+        target_tm, target_tab, target_win = fallback_low
+        _jump_to(target_tm, target_tab, target_win, 'low', wrapped=True)
+        return
+
+    _ALERT_CYCLE_VISITED.clear()
+    _ALERT_CYCLE_LAST_WID = None
+    _ALERT_CYCLE_LAST_TS = 0.0
 
     if cur_tab is not None:
         cur_live_ws = [w for w in getattr(cur_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]

@@ -324,6 +324,35 @@ class TestRegistryAndContext(unittest.TestCase):
         self.assertEqual(cid1, cid2)
         self.assertEqual(host1, host2)
 
+    def test_extract_osc7_cwd_handles_bytes_file_and_kitty_shell_cwd(self) -> None:
+        self.assertEqual(remote_context.extract_osc7_cwd('/home/alice/proj'), '/home/alice/proj')
+        self.assertEqual(
+            remote_context.extract_osc7_cwd('file://devbox/home/alice/my%20proj'),
+            '/home/alice/my proj',
+        )
+        # Kitty Screen.last_reported_cwd can be bytes
+        self.assertEqual(
+            remote_context.extract_osc7_cwd(b'file://devbox/home/alice/my%20proj'),
+            '/home/alice/my proj',
+        )
+        # kitty-shell-cwd:// carries raw (non-percent-encoded) paths including '#' and '%'
+        self.assertEqual(
+            remote_context.extract_osc7_cwd(b'kitty-shell-cwd://devbox/home/alice/dir#1/100%'),
+            '/home/alice/dir#1/100%',
+        )
+        self.assertIsNone(remote_context.extract_osc7_cwd('kitty-shell-cwd://devbox'))
+        self.assertIsNone(remote_context.extract_osc7_cwd(None))
+
+        # detect_remote_context decodes bytes screen.last_reported_cwd when remote_cwd is unset
+        w = _fake_window(
+            401,
+            cmdline=['/usr/bin/python3', remote_context._SSH_SCRIPT_REALPATH, '--session', 'main', 'devbox'],
+            user_vars={},
+        )
+        w.screen = types.SimpleNamespace(last_reported_cwd=b'kitty-shell-cwd://devbox/srv/work#2')
+        ctx = remote_context.detect_remote_context(w)
+        self.assertEqual(ctx['cwd'], '/srv/work#2')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -626,10 +626,56 @@ class TestCtlSetVarWatcherAndReload(unittest.TestCase):
 
             # 7. Native OSC 7 on_cwd_change updates remote_cwd mirror, telemetry CWD, and tab bars
             tm1.dirty_count = 0
-            watcher.on_cwd_change(boss, w_unfoc, {'cwd': '/home/alice/repo-c', 'host': 'devbox'})
-            self.assertEqual(w_unfoc.user_vars.get('remote_cwd'), '/home/alice/repo-c')
-            self.assertEqual(telemetry.get_cached_session_cwd('devbox', 'kmux_w1_p1'), '/home/alice/repo-c')
-            self.assertGreater(tm1.dirty_count, 0)
+            watcher._LAST_REPORTED_CWD.clear()
+            with mock.patch.object(watcher, 'schedule_workspace_save') as m_save:
+                watcher.on_cwd_change(boss, w_unfoc, {'cwd': '/home/alice/repo-c', 'host': 'devbox'})
+                self.assertEqual(w_unfoc.user_vars.get('remote_cwd'), '/home/alice/repo-c')
+                self.assertEqual(telemetry.get_cached_session_cwd('devbox', 'kmux_w1_p1'), '/home/alice/repo-c')
+                self.assertEqual(tm1.dirty_count, 1)
+                self.assertEqual(m_save.call_count, 1)
+
+                # 8. Repeated identical OSC 7 (every shell prompt) does NOT spam workspace save or redraws
+                watcher.on_cwd_change(boss, w_unfoc, {'cwd': '/home/alice/repo-c', 'host': 'devbox'})
+                self.assertEqual(tm1.dirty_count, 1)
+                self.assertEqual(m_save.call_count, 1)
+
+                # Changing to a different CWD DOES save and dirty tab bars
+                watcher.on_cwd_change(boss, w_unfoc, {'cwd': '/home/alice/repo-d', 'host': 'devbox'})
+                self.assertEqual(w_unfoc.user_vars.get('remote_cwd'), '/home/alice/repo-d')
+                self.assertEqual(tm1.dirty_count, 2)
+                self.assertEqual(m_save.call_count, 2)
+
+            # 9. Multi-record OSC 7501: focused sub-task 'done' clears only 'done' & preserves root 'running'
+            w_foc.program_status = [
+                {'id': 'root', 'state': 'working', 'app': 'agent', 'msg': 'Main task'},
+                {'id': 'root/sub', 'state': 'done', 'app': 'agent', 'msg': 'Sub-task'},
+            ]
+            watcher.on_program_status_change(boss, w_foc, {'program_status': list(w_foc.program_status)})
+            self.assertEqual(len(w_foc.program_status), 1)
+            self.assertEqual(w_foc.program_status[0]['state'], 'working')
+            self.assertEqual(watcher._LAST_PROGRAM_STATUS.get(11), ('running', '', 'Main task'))
+
+            # Subsequent root completion sees prev_status == 'running'
+            w_foc.program_status = [{'id': 'root', 'state': 'done', 'app': 'agent', 'msg': 'Main task'}]
+            watcher.on_program_status_change(boss, w_foc, {'program_status': list(w_foc.program_status)})
+            self.assertEqual(plugin_events[-1]['prev_status'], 'running')
+            self.assertEqual(plugin_events[-1]['status'], 'done')
+            self.assertNotIn(11, watcher._LAST_PROGRAM_STATUS)
+
+            # 10. _seed_program_status_cache restores running/blocked state after reload_config
+            watcher._LAST_PROGRAM_STATUS.clear()
+            w_unfoc.program_status = [{'state': 'working', 'app': 'agent', 'msg': 'Active run'}]
+            watcher._seed_program_status_cache(boss)
+            self.assertEqual(watcher._LAST_PROGRAM_STATUS.get(10), ('running', '', 'Active run'))
+
+            # on_focus_change syncs _LAST_PROGRAM_STATUS when clearing unfocused done alert
+            telemetry.clear_window_attach(10)
+            w_unfoc.program_status = [{'state': 'done', 'app': 'agent', 'msg': 'Finished'}]
+            watcher.on_program_status_change(boss, w_unfoc, {'program_status': list(w_unfoc.program_status)})
+            self.assertEqual(watcher._LAST_PROGRAM_STATUS.get(10), ('done', '', 'Finished'))
+            watcher.on_focus_change(boss, w_unfoc, {'focused': True})
+            self.assertEqual(w_unfoc.program_status, [])
+            self.assertNotIn(10, watcher._LAST_PROGRAM_STATUS)
 
     def test_watcher_none_deletion_workspaces_gate_sync_and_internal_toast_isolation(self) -> None:
         try:

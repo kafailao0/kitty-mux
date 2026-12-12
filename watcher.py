@@ -80,7 +80,34 @@ _POST_WAKE_UNTIL: float = 0.0
 _ALT_SCREEN_NOISE_STATE: dict[int, dict[str, Any]] = {}
 _ALT_SCREEN_BOUNCE_INFLIGHT: set[int] = set()
 _LAST_PROGRAM_STATUS: dict[int, tuple[str, str, str]] = {}
+_LAST_REPORTED_CWD: dict[int, str] = {}
 _PROG_NOTIF_ID_PREFIX = 'kmux-prog-'
+
+
+def _sync_last_program_status(window: Any) -> None:
+    """Recompute `_LAST_PROGRAM_STATUS[window.id]` from the window's remaining OSC 7501 records."""
+    wid = getattr(window, 'id', None)
+    if wid is None:
+        return
+    rem = tab_model.extract_program_status_record(window)
+    rem_status = tab_model.program_status_to_agent_status([rem] if rem else [])
+    if rem_status and rem is not None:
+        _LAST_PROGRAM_STATUS[wid] = (rem_status, rem.get('kind') or '', rem.get('msg') or '')
+    else:
+        _LAST_PROGRAM_STATUS.pop(wid, None)
+
+
+def _seed_program_status_cache(boss: Any) -> None:
+    """Seed `_LAST_PROGRAM_STATUS` for live windows (e.g. after reload_config)."""
+    if boss is None:
+        return
+    for w in list(getattr(boss, 'all_windows', ()) or ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        wid = getattr(w, 'id', None)
+        if wid is None or wid in _LAST_PROGRAM_STATUS:
+            continue
+        _sync_last_program_status(w)
 
 
 def _mark_all_tab_bars_dirty(boss: Boss) -> None:
@@ -258,6 +285,7 @@ def _sync_local_agent_states(boss: Boss) -> bool:
         elif raw_st in ('done', 'error') and getattr(window, 'is_focused', False):
             # Clear focused 'done' AND 'error' consistently.
             if telemetry.clear_window_program_status(window, unseen_only=True):
+                _sync_last_program_status(window)
                 changed = True
         elif _in_shpool_attach_grace(window):
             if getattr(window, 'needs_attention', False) or telemetry.get_notification(window.id) is not None:
@@ -265,6 +293,7 @@ def _sync_local_agent_states(boss: Boss) -> bool:
                     changed = True
             if raw_st in ('done', 'error'):
                 if telemetry.clear_window_program_status(window, unseen_only=True):
+                    _sync_last_program_status(window)
                     changed = True
         elif st == 'running' and (
             getattr(window, 'needs_attention', False)
@@ -635,6 +664,9 @@ def _sync_live_cwds_to_user_vars(boss: Boss) -> bool:
             continue
         if uv.get('remote_cwd') != live_cwd:
             uv['remote_cwd'] = live_cwd
+            wid = getattr(window, 'id', None)
+            if wid is not None:
+                _LAST_REPORTED_CWD[wid] = live_cwd
             changed = True
     return changed
 
@@ -925,6 +957,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
     already_loaded = _TIMER_STARTED or bool(getattr(boss, '_kitty_mux_watcher_timer_started', False))
     _hook_notification_manager(boss, force=already_loaded)
     with suppress(Exception):
+        _seed_program_status_cache(boss)
+    with suppress(Exception):
         mux_open_url.install_open_url_hook(boss)
     if already_loaded:
         _TIMER_STARTED = True
@@ -1041,24 +1075,30 @@ def on_cwd_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     """Handle native OSC 7 CWD updates from Kitty."""
     if window is None or getattr(window, 'destroyed', False):
         return
+    wid = getattr(window, 'id', None)
     cwd = remote_context.extract_osc7_cwd((data or {}).get('cwd'))
     if cwd:
+        prev_cwd = _LAST_REPORTED_CWD.get(wid) if wid is not None else None
+        if wid is not None:
+            _LAST_REPORTED_CWD[wid] = cwd
         ctx = telemetry.detect_remote_context(window)
         host = (ctx.get('host') or '').strip()
         sess = (ctx.get('session') or '').strip()
-        if host and sess:
-            telemetry.note_session_cwd(host, sess, cwd)
+        session_cwd_changed = bool(host and sess and telemetry.note_session_cwd(host, sess, cwd))
+        uv_changed = False
         if host:
             uv = getattr(window, 'user_vars', None)
             if isinstance(uv, dict) and uv.get('remote_cwd') != cwd:
                 uv['remote_cwd'] = cwd
-        if mux_config.feature_enabled('workspaces', True):
-            schedule_workspace_save(
-                boss,
-                _os_window_id_for_window(window),
-                shpool_state.window_session_name(window) or None,
-            )
-        _mark_all_tab_bars_dirty(boss)
+                uv_changed = True
+        if cwd != prev_cwd or uv_changed or session_cwd_changed:
+            if mux_config.feature_enabled('workspaces', True):
+                schedule_workspace_save(
+                    boss,
+                    _os_window_id_for_window(window),
+                    shpool_state.window_session_name(window) or None,
+                )
+            _mark_all_tab_bars_dirty(boss)
     if mux_plugins.dispatch_lifecycle('on_cwd_change', boss, window, data):
         _mark_all_tab_bars_dirty(boss)
 
@@ -1128,8 +1168,7 @@ def on_program_status_change(boss: Boss, window: Window, data: dict[str, Any]) -
             _clear_window_stale_alerts(boss, window)
             if status in ('done', 'error'):
                 telemetry.clear_window_program_status(window, unseen_only=True, from_draw=True)
-                if wid is not None:
-                    _LAST_PROGRAM_STATUS.pop(wid, None)
+                _sync_last_program_status(window)
         elif not getattr(window, 'is_focused', False):
             if not _is_window_notify_suppressed(window):
                 pane_label = _program_status_pane_label(window)
@@ -1152,8 +1191,7 @@ def on_program_status_change(boss: Boss, window: Window, data: dict[str, Any]) -
                     _emit_program_status_desktop_notification(boss, window, notif_title, notif_body)
         elif status in ('done', 'error'):
             telemetry.clear_window_program_status(window, unseen_only=True, from_draw=True)
-            if wid is not None:
-                _LAST_PROGRAM_STATUS.pop(wid, None)
+            _sync_last_program_status(window)
             _clear_window_stale_alerts(boss, window)
     elif status in ('', 'idle', 'running'):
         _clear_window_stale_alerts(boss, window)
@@ -1239,6 +1277,11 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         with suppress(Exception):
             tab = tabref()
     dirty = telemetry.clear_tab_alerts(boss, tab, fallback_window=window, from_draw=False)
+    if dirty:
+        sync_ws = list(getattr(tab, 'windows', ()) or ()) if tab is not None else [window]
+        for sw in sync_ws:
+            if sw is not None and not getattr(sw, 'destroyed', False):
+                _sync_last_program_status(sw)
     ctx = telemetry.detect_remote_context(window)
     if ctx['host'] and ctx.get('session') and not ctx.get('is_local'):
         with suppress(Exception):
@@ -1294,6 +1337,7 @@ def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         _ALT_SCREEN_NOISE_STATE.pop(wid_closing, None)
         _ALT_SCREEN_BOUNCE_INFLIGHT.discard(wid_closing)
         _LAST_PROGRAM_STATUS.pop(wid_closing, None)
+        _LAST_REPORTED_CWD.pop(wid_closing, None)
     registry.unregister_pane(wid_closing)
 
     if quitting:

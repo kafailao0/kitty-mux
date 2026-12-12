@@ -152,26 +152,50 @@ def _reload_telemetry_module() -> None:
 
 
 def _reload_watcher_module(boss: Any) -> None:
-    """Safely reload `kitty_mux.watcher`, preserve timer state, refresh GlobalWatchers & notification hook (P1-12)."""
+    """Safely reload `kitty_mux.watcher`, preserve timer/status state, refresh GlobalWatchers & notification hook (P1-12)."""
     wmod = sys.modules.get('kitty_mux.watcher')
     saved_timer = False
     saved_tver = -1
     saved_pver = -1
+    saved_prog_status: dict[int, tuple[str, str, str]] = {}
+    saved_reported_cwd: dict[int, str] = {}
     if wmod is not None:
         saved_timer = bool(getattr(wmod, '_TIMER_STARTED', False))
         saved_tver = int(getattr(wmod, '_LAST_SEEN_TELEMETRY_VERSION', -1))
         saved_pver = int(getattr(wmod, '_LAST_SEEN_PLUGIN_DIRTY_VERSION', -1))
+        saved_prog_status.update(dict(getattr(wmod, '_LAST_PROGRAM_STATUS', None) or {}))
+        saved_reported_cwd.update(dict(getattr(wmod, '_LAST_REPORTED_CWD', None) or {}))
+
+    # Capture live state from Kitty's runpy-loaded watcher globals before popping it.
+    w_path = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'watcher.py'))
+    with suppress(Exception):
+        import kitty.launch as _kl
+        wm = getattr(_kl, 'watcher_modules', None)
+        if isinstance(wm, dict):
+            for k, mod_obj in list(wm.items()):
+                if os.path.realpath(str(k)) == w_path:
+                    g = mod_obj if isinstance(mod_obj, dict) else getattr(mod_obj, '__dict__', None)
+                    if isinstance(g, dict):
+                        saved_prog_status.update(dict(g.get('_LAST_PROGRAM_STATUS') or {}))
+                        saved_reported_cwd.update(dict(g.get('_LAST_REPORTED_CWD') or {}))
+
+    if wmod is not None:
         try:
             wmod = importlib.reload(wmod)
             wmod._TIMER_STARTED = saved_timer or bool(getattr(boss, '_kitty_mux_watcher_timer_started', False))
             wmod._LAST_SEEN_TELEMETRY_VERSION = saved_tver
             wmod._LAST_SEEN_PLUGIN_DIRTY_VERSION = saved_pver
+            if hasattr(wmod, '_LAST_PROGRAM_STATUS'):
+                wmod._LAST_PROGRAM_STATUS.update(saved_prog_status)
+            if hasattr(wmod, '_LAST_REPORTED_CWD'):
+                wmod._LAST_REPORTED_CWD.update(saved_reported_cwd)
+            if hasattr(wmod, '_seed_program_status_cache'):
+                wmod._seed_program_status_cache(boss)
         except Exception as err:
             _log_error(f'kitty_mux reload kitty_mux.watcher failed: {err}')
 
     # Invalidate Kitty's cached runpy watcher globals and GlobalWatchers instance so
     # both existing and future windows dispatch to the newly loaded watcher code.
-    w_path = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'watcher.py'))
     old_ans = None
     new_ans = None
     with suppress(Exception):
@@ -187,6 +211,18 @@ def _reload_watcher_module(boss: Any) -> None:
             old_ans = getattr(gw, 'ans', None)
             gw.options_spec = None
             new_ans = gw()
+        if isinstance(wm, dict):
+            for k, mod_obj in list(wm.items()):
+                if os.path.realpath(str(k)) == w_path:
+                    g = mod_obj if isinstance(mod_obj, dict) else getattr(mod_obj, '__dict__', None)
+                    if isinstance(g, dict):
+                        if isinstance(g.get('_LAST_PROGRAM_STATUS'), dict):
+                            g['_LAST_PROGRAM_STATUS'].update(saved_prog_status)
+                        if isinstance(g.get('_LAST_REPORTED_CWD'), dict):
+                            g['_LAST_REPORTED_CWD'].update(saved_reported_cwd)
+                        seed_fn = g.get('_seed_program_status_cache')
+                        if callable(seed_fn):
+                            seed_fn(boss)
     if old_ans is not None and new_ans is not None and new_ans is not old_ans and boss is not None:
         for w in list(getattr(boss, 'all_windows', ()) or ()):
             if getattr(w, 'watchers', None) is old_ans:

@@ -551,12 +551,23 @@ def resolve_detached_fuse_cwd(
 
 def extract_osc7_cwd(raw: Any) -> str | None:
     """Parse an OSC 7 URL (`file://host/path`, `kitty-shell-cwd://host/path`) or raw path into a clean CWD."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode('utf-8', 'replace')
+        except Exception:
+            return None
     if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
         return None
-    if text.startswith(('file://', 'kitty-shell-cwd://')):
+    if text.startswith('kitty-shell-cwd://'):
+        # Kitty's kitty-shell-cwd:// URI carries a raw (non-percent-encoded) path after the host.
+        parts = text.split('/', 3)
+        if len(parts) < 4:
+            return None
+        return sanitize_cwd('/' + parts[3])
+    if text.startswith('file://'):
         try:
             parsed = urlsplit(text)
             path = unquote(parsed.path or '')
