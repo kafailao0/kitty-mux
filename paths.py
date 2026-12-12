@@ -100,6 +100,10 @@ def ssh_wait_marker_path(pid: int | None = None) -> str:
     return state_path(f'ssh-wait-{int(pid or os.getpid())}')
 
 
+def ssh_pause_marker_path(pid: int | None = None) -> str:
+    return state_path(f'ssh-wait-{int(pid or os.getpid())}.pause')
+
+
 def ssh_reset_paths(key: str) -> tuple[str, str]:
     safe = safe_host_slug(key)
     return (

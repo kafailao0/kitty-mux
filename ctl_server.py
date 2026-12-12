@@ -577,11 +577,48 @@ def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any
     raw_wid = req.get('window_id')
     if isinstance(raw_wid, bool) or not isinstance(raw_wid, int):
         return {'ok': False, 'error': 'missing or invalid window_id'}
-    w = (getattr(boss, 'window_id_map', None) or {}).get(raw_wid)
-    if w is None or getattr(w, 'destroyed', False):
-        return {'ok': False, 'error': f'window {raw_wid} not found'}
     kind = str(req.get('kind') or '').strip().lower()
     payload = str(req.get('payload') or '').strip()
+    w = (getattr(boss, 'window_id_map', None) or {}).get(raw_wid) if raw_wid > 0 else None
+    if w is not None and getattr(w, 'destroyed', False):
+        w = None
+
+    if kind == 'before_reconnect':
+        meta_obj: dict[str, Any] = {}
+        if payload.startswith('{'):
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(payload)
+                if isinstance(parsed, dict):
+                    meta_obj = parsed
+        target_host = ''
+        if w is not None:
+            ident_w = registry.resolve_pane_identity(w) or {}
+            ctx_w = remote_context.detect_remote_context(w)
+            ws_meta_w = registry.get_workspace_for_window(w)
+            target_host = (
+                (ws_meta_w.get('host') if ws_meta_w else '')
+                or ident_w.get('host')
+                or ctx_w.get('host')
+                or ''
+            ).strip()
+        if not target_host:
+            target_host = str(meta_obj.get('host') or ('' if payload.startswith('{') else payload)).strip()
+        if not target_host or ssh_util.is_local_host(target_host) or not ssh_util.is_valid_host(target_host):
+            return {'ok': False, 'error': 'missing or invalid remote host'}
+        handled = mux_plugins.trigger_reconnect_host(
+            boss,
+            target_host,
+            w,
+            reset=bool(meta_obj.get('reset')),
+            auth_failed=bool(meta_obj.get('auth_failed')),
+            auto=bool(meta_obj.get('auto')),
+            reason=str(meta_obj.get('reason') or ''),
+            only_if_handled=True,
+        )
+        return {'ok': True, 'host': target_host, 'handled': bool(handled)}
+
+    if w is None:
+        return {'ok': False, 'error': f'window {raw_wid} not found'}
     ident = registry.resolve_pane_identity(w) or {}
 
     if kind == 'reconnect_host':
@@ -2329,23 +2366,27 @@ def reset_for_tests() -> None:
         _STORE.boss_ref[0] = None
 
 
-def send_local_signal(kind: str, payload: str = '', timeout: float = 18.0) -> tuple[bool, str]:
-    """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3 / C-7)."""
+def send_local_signal_ex(
+    kind: str,
+    payload: str = '',
+    timeout: float = 18.0,
+) -> tuple[bool, dict[str, Any], str]:
+    """Out-of-band authenticated helper signal returning `(ok, response_dict, error)`."""
     try:
         raw_wid = os.environ.get('KITTY_WINDOW_ID', '').strip()
         if not raw_wid.isdigit():
-            return (False, 'not running inside a Kitty window')
+            return (False, {}, 'not running inside a Kitty window')
         kpid = os.environ.get('KITTY_PID', '').strip()
         if not kpid.isdigit():
             listen_on = os.environ.get('KITTY_LISTEN_ON', '')
             m = re.search(r'kitty-(\d+)$', listen_on)
             kpid = m.group(1) if m else ''
         if not kpid.isdigit():
-            return (False, 'cannot determine Kitty PID for local ctl socket')
+            return (False, {}, 'cannot determine Kitty PID for local ctl socket')
 
         sock_path = local_ctl_sock_path('local', int(kpid))
         if not os.path.exists(sock_path):
-            return (False, f'local ctl socket not found ({sock_path})')
+            return (False, {}, f'local ctl socket not found ({sock_path})')
 
         req = {
             'op': 'signal',
@@ -2365,10 +2406,17 @@ def send_local_signal(kind: str, payload: str = '', timeout: float = 18.0) -> tu
                     break
                 buf += chunk
         if not buf:
-            return (False, 'empty response from Kitty ctl socket')
+            return (False, {}, 'empty response from Kitty ctl socket')
         resp = json.loads(buf.split(b'\n', 1)[0].decode('utf-8', errors='replace'))
         if isinstance(resp, dict) and resp.get('ok'):
-            return (True, '')
-        return (False, str(resp.get('error') or 'signal rejected') if isinstance(resp, dict) else 'invalid reply')
+            return (True, resp, '')
+        err = str(resp.get('error') or 'signal rejected') if isinstance(resp, dict) else 'invalid reply'
+        return (False, resp if isinstance(resp, dict) else {}, err)
     except Exception as err:
-        return (False, str(err))
+        return (False, {}, str(err))
+
+
+def send_local_signal(kind: str, payload: str = '', timeout: float = 18.0) -> tuple[bool, str]:
+    """Out-of-band authenticated helper signal to Kitty's local 0600 ctl socket (B1-3 / C-7)."""
+    ok, _resp, err = send_local_signal_ex(kind, payload=payload, timeout=timeout)
+    return (ok, err)

@@ -169,6 +169,28 @@ def _emit_ctl_signal(kind: str, payload: str = '') -> tuple[bool, str]:
     return ctl_server.send_local_signal(kind, payload)
 
 
+def _request_kitty_before_reconnect(
+    host: str,
+    *,
+    reset: bool,
+    auth_failed: bool,
+    auto: bool,
+    reason: str = '',
+) -> bool:
+    """Ask Kitty's local ctl socket if an external plugin handles pre-reconnect prep for `host`."""
+    if not os.environ.get('KITTY_WINDOW_ID'):
+        return False
+    payload_str = json.dumps({
+        'host': host,
+        'reset': bool(reset),
+        'auth_failed': bool(auth_failed),
+        'auto': bool(auto),
+        'reason': str(reason or '')[:240],
+    }, separators=(',', ':'))
+    ok, resp, _err = ctl_server.send_local_signal_ex('before_reconnect', payload_str, timeout=0.6)
+    return bool(ok and isinstance(resp, dict) and resp.get('handled'))
+
+
 def _notify_kitty_attach() -> None:
     """Signal Kitty to refresh this pane's attach-grace timestamp before replayed PTY output arrives (P1-7)."""
     if not os.environ.get('KITTY_WINDOW_ID'):
@@ -1264,8 +1286,12 @@ def _wait_for_retry(
     wake_hint = f'[{FG_TEXT}w{FG_OVERLAY0}] wake  ' if can_wake else ''
     all_hint = f'[{FG_TEXT}a{FG_OVERLAY0}] all panes  ' if os.environ.get('KITTY_WINDOW_ID') else ''
     wait_marker = paths.ssh_wait_marker_path()
+    pause_marker = paths.ssh_pause_marker_path()
+    auto_hook_tried = False
     with suppress(OSError):
         paths.ensure_state_dir()
+        if os.path.exists(pause_marker):
+            os.unlink(pause_marker)
         with open(wait_marker, 'w', encoding='utf-8') as mf:
             mf.write(host)
     try:
@@ -1292,6 +1318,23 @@ def _wait_for_retry(
                 )
                 sys.stdout.flush()
 
+        def _render_preparing(headline_txt: str) -> None:
+            if use_ui and ui is not None:
+                ui.render(
+                    host,
+                    label,
+                    'connecting',
+                    headline=headline_txt,
+                    detail=cur_detail,
+                    meta=meta,
+                    actions=_build_retry_actions(paused=True, can_wake=can_wake),
+                )
+            else:
+                sys.stdout.write(
+                    f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}{headline_txt}{RST}'
+                )
+                sys.stdout.flush()
+
         while True:
             if wake_flag and wake_flag[0]:
                 wake_flag[0] = False
@@ -1300,10 +1343,58 @@ def _wait_for_retry(
                     sys.stdout.flush()
                 return 'now'
 
+            if os.path.exists(pause_marker):
+                p_auth = False
+                p_det = ''
+                with suppress(OSError):
+                    with open(pause_marker, encoding='utf-8') as pf:
+                        plines = pf.read().splitlines()
+                    if plines:
+                        p_auth = plines[0].strip() == '1'
+                    if len(plines) >= 2 and plines[1].strip():
+                        p_det = plines[1].strip()
+                    os.unlink(pause_marker)
+                if p_det:
+                    cur_detail = p_det
+                deadline = None
+                p_hl = 'Auth required — auto-reconnect paused' if p_auth else 'Auto-reconnect paused'
+                if use_ui and ui is not None:
+                    ui.render(
+                        host,
+                        label,
+                        'paused',
+                        headline=p_hl,
+                        detail=cur_detail,
+                        meta=meta,
+                        actions=_build_retry_actions(paused=True, can_wake=can_wake),
+                    )
+                else:
+                    sys.stdout.write(
+                        f'\r\033[K{FG_YELLOW}⏸{RST} {FG_TEXT}{p_hl} for {BOLD}{host}{RST}'
+                        f'{FG_SUBTEXT0} ({label})'
+                        f'  {FG_OVERLAY0}[{FG_TEXT}Enter{FG_OVERLAY0}] reconnect  '
+                        f'{all_hint}'
+                        f'{wake_hint}'
+                        f'[{FG_TEXT}r{FG_OVERLAY0}] reset SSH  '
+                        f'[{FG_TEXT}q{FG_OVERLAY0}] close{RST}'
+                    )
+                    sys.stdout.flush()
+
             timeout: float | None = 0.15
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
+                    if not auto_hook_tried and _request_kitty_before_reconnect(
+                        host,
+                        reset=False,
+                        auth_failed=ssh_util.is_auth_failure(cur_detail),
+                        auto=True,
+                        reason=cur_detail,
+                    ):
+                        auto_hook_tried = True
+                        deadline = None
+                        _render_preparing(f'Preparing connection to {host}…')
+                        continue
                     if not use_ui:
                         sys.stdout.write('\r\033[K')
                         sys.stdout.flush()
@@ -1354,26 +1445,22 @@ def _wait_for_retry(
             if not raw:
                 return 'quit'
             if raw in (b'\r', b'\n', b' '):
+                if _request_kitty_before_reconnect(
+                    host,
+                    reset=False,
+                    auth_failed=ssh_util.is_auth_failure(cur_detail),
+                    auto=False,
+                    reason=cur_detail,
+                ):
+                    deadline = None
+                    _render_preparing(f'Preparing connection to {host}…')
+                    continue
                 if not use_ui:
                     sys.stdout.write('\r\033[K')
                     sys.stdout.flush()
                 return 'now'
             if raw in (b'a', b'A') and os.environ.get('KITTY_WINDOW_ID'):
-                if use_ui and ui is not None:
-                    ui.render(
-                        host,
-                        label,
-                        'connecting',
-                        headline=f'Reconnecting all panes for {host}…',
-                        detail=cur_detail,
-                        meta=meta,
-                        actions=_build_retry_actions(paused=True, can_wake=can_wake),
-                    )
-                else:
-                    sys.stdout.write(
-                        f'\r\033[K{FG_TEAL}↻{RST} {FG_SUBTEXT0}Reconnecting all panes for {FG_TEXT}{host}{FG_SUBTEXT0}…{RST}'
-                    )
-                    sys.stdout.flush()
+                _render_preparing(f'Reconnecting all panes for {host}…')
                 triggered = False
                 ok_sig, sig_err = _emit_ctl_signal('reconnect_host', host)
                 if ok_sig:
@@ -1424,6 +1511,16 @@ def _wait_for_retry(
                     sys.stdout.flush()
                 return 'wake'
             if raw in (b'r', b'R'):
+                if _request_kitty_before_reconnect(
+                    host,
+                    reset=True,
+                    auth_failed=ssh_util.is_auth_failure(cur_detail),
+                    auto=False,
+                    reason=cur_detail,
+                ):
+                    deadline = None
+                    _render_preparing(f'Preparing connection & resetting SSH for {host}…')
+                    continue
                 if not use_ui:
                     sys.stdout.write('\r\033[K')
                     sys.stdout.flush()
@@ -1441,9 +1538,10 @@ def _wait_for_retry(
             if pfd >= 0:
                 with suppress(OSError):
                     os.close(pfd)
-        with suppress(OSError):
-            if os.path.exists(wait_marker):
-                os.unlink(wait_marker)
+        for mp in (wait_marker, pause_marker):
+            with suppress(OSError):
+                if os.path.exists(mp):
+                    os.unlink(mp)
         if orig is not None:
             with suppress(termios.error, OSError):
                 termios.tcsetattr(fd, termios.TCSANOW, orig)

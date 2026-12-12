@@ -151,8 +151,14 @@ def dispatch_lifecycle(hook_name: str, *args: Any, **kwargs: Any) -> bool:
     return any_truthy
 
 
-def wake_host_panes(boss: Any, host: str) -> int:
-    """Send SIGUSR2 to `ssh.py` panes for `host` that are currently waiting in `_wait_for_retry`.
+def wake_host_panes(
+    boss: Any,
+    host: str,
+    *,
+    reset: bool = False,
+    skip_hook: bool = True,
+) -> int:
+    """Wake `mux_bridge` and send SIGUSR2 to waiting `mux_attach.py` / `ssh.py` panes for `host`.
 
     Must access `boss` only on Kitty's main thread; if invoked from a background
     thread (e.g. by an external plugin), marshals execution onto the main thread.
@@ -161,7 +167,7 @@ def wake_host_panes(boss: Any, host: str) -> int:
         return 0
     if threading.current_thread() is not threading.main_thread():
         from . import mainthread
-        mainthread.call_on_main(lambda: wake_host_panes(boss, host))
+        mainthread.call_on_main(lambda: wake_host_panes(boss, host, reset=reset, skip_hook=skip_hook))
         return 0
 
     from . import mux_bridge
@@ -171,7 +177,10 @@ def wake_host_panes(boss: Any, host: str) -> int:
     from . import remote_context
 
     woken = 0
-    if mux_bridge.notify_bridge_control(mux_proto.MSG_RETRY_NOW, {'host': host, 'reset': False}):
+    bridge_payload: dict[str, Any] = {'host': host, 'reset': bool(reset)}
+    if skip_hook:
+        bridge_payload['skip_hook'] = True
+    if mux_bridge.notify_bridge_control(mux_proto.MSG_RETRY_NOW, bridge_payload):
         woken += 1
     for w in list(getattr(boss, 'all_windows', ()) or ()):
         if getattr(w, 'destroyed', False):
@@ -198,19 +207,153 @@ def wake_host_panes(boss: Any, host: str) -> int:
         wait_marker = paths.ssh_wait_marker_path(int(pid))
         if not os.path.exists(wait_marker):
             continue
+        pause_marker = paths.ssh_pause_marker_path(int(pid))
+        with suppress(OSError):
+            if os.path.exists(pause_marker):
+                os.unlink(pause_marker)
         with suppress(OSError):
             os.kill(int(pid), signal.SIGUSR2)
             woken += 1
     return woken
 
 
-def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
-    """Coordinate a single host-wide reconnect across all `ssh.py` panes for `host`.
+def pause_host_panes(
+    boss: Any,
+    host: str,
+    *,
+    detail: str = '',
+    auth_failed: bool = False,
+) -> int:
+    """Pause pending reconnects for `host` on `mux_bridge` and waiting `ssh.py` panes.
 
-    Gives external plugins first chance via `on_reconnect_host(boss, host, window)`
-    (e.g., to refresh auth / warm a ControlMaster once before waking panes); otherwise
-    resets stale ControlMasters for `host` off the main thread and wakes all matching
-    panes on the main thread via `mainthread.run_async`.
+    Used when a pre-reconnect plugin hook is cancelled, fails, or defers an automatic
+    auth prompt so panes return immediately to a clean paused prompt instead of hanging.
+    """
+    if boss is None or not host:
+        return 0
+    if threading.current_thread() is not threading.main_thread():
+        from . import mainthread
+        mainthread.call_on_main(
+            lambda: pause_host_panes(boss, host, detail=detail, auth_failed=auth_failed)
+        )
+        return 0
+
+    from . import mux_bridge
+    from . import mux_proto
+    from . import paths
+    from . import registry
+    from . import remote_context
+
+    paused = 0
+    bridge_payload: dict[str, Any] = {
+        'host': host,
+        'pause': True,
+        'detail': str(detail or ''),
+        'auth_failed': bool(auth_failed),
+    }
+    if mux_bridge.notify_bridge_control(mux_proto.MSG_RETRY_NOW, bridge_payload):
+        paused += 1
+    for w in list(getattr(boss, 'all_windows', ()) or ()):
+        if getattr(w, 'destroyed', False):
+            continue
+        ctx = remote_context.detect_remote_context(w)
+        ws = registry.get_workspace_for_window(w)
+        w_host = (ws.get('host') if ws else None) or ctx.get('host') or ''
+        if w_host != host:
+            continue
+        child = getattr(w, 'child', None)
+        pid = getattr(child, 'pid', None) if child is not None else None
+        cmdline = list(getattr(child, 'cmdline', ()) or ()) if child is not None else []
+        if not pid:
+            continue
+        bases = {os.path.basename(str(tok)) for tok in cmdline}
+        if 'ssh.py' not in bases:
+            continue
+        wait_marker = paths.ssh_wait_marker_path(int(pid))
+        if not os.path.exists(wait_marker):
+            continue
+        pause_marker = paths.ssh_pause_marker_path(int(pid))
+        tmp_path = f'{pause_marker}.{os.getpid()}.tmp'
+        with suppress(OSError):
+            paths.ensure_state_dir()
+            with open(tmp_path, 'w', encoding='utf-8') as pf:
+                pf.write(('1\n' if auth_failed else '0\n') + str(detail or '').replace('\n', ' ').strip() + '\n')
+            os.replace(tmp_path, pause_marker)
+            paused += 1
+    return paused
+
+
+def prepare_host_before_reconnect(
+    boss: Any,
+    host: str,
+    on_ready: Any,
+    *,
+    reset: bool = False,
+    auth_failed: bool = False,
+    auto: bool = False,
+    window: Any = None,
+    reason: str = '',
+    only_if_handled: bool = False,
+) -> bool:
+    """Give external plugins a chance to prepare `host` before reconnecting SSH/mux panes.
+
+    Plugins may define ``on_before_reconnect(boss, host, on_ready, ctx) -> bool``, where
+    ``ctx`` contains ``reset`` (bool), ``auth_failed`` (bool), ``auto`` (bool),
+    ``window`` (optional Kitty Window), and ``reason`` (concise disconnect error).
+    Returning True means the plugin takes ownership of invoking ``on_ready(ok: bool, ...)``
+    on Kitty's main thread once preparation (e.g. local credential/cert refresh) finishes.
+    If no plugin handles it, calls ``on_ready(True)`` immediately (unless
+    ``only_if_handled=True``) and returns False.
+    """
+    h = (host or '').strip()
+    if boss is None or not h:
+        if not only_if_handled:
+            on_ready(True)
+        return False
+    from . import ssh_util
+    if ssh_util.is_local_host(h) or not ssh_util.is_valid_host(h):
+        if not only_if_handled:
+            on_ready(True)
+        return False
+    ctx: dict[str, Any] = {
+        'reset': bool(reset),
+        'auth_failed': bool(auth_failed),
+        'auto': bool(auto),
+        'window': window,
+        'reason': str(reason or ''),
+    }
+    for mod in get_plugins():
+        fn = getattr(mod, 'on_before_reconnect', None)
+        if callable(fn):
+            try:
+                if fn(boss, h, on_ready, ctx):
+                    return True
+            except Exception as err:
+                _log_error(f'kitty_mux: plugin {mod.__name__}.on_before_reconnect failed: {err}')
+    if not only_if_handled:
+        on_ready(True)
+    return False
+
+
+def trigger_reconnect_host(
+    boss: Any,
+    host: str,
+    window: Any = None,
+    *,
+    reset: bool = False,
+    auth_failed: bool = False,
+    auto: bool = False,
+    reason: str = '',
+    only_if_handled: bool = False,
+) -> bool:
+    """Coordinate a single host-wide reconnect across `mux_bridge` and `ssh.py` panes for `host`.
+
+    Gives external plugins first chance via `on_before_reconnect(boss, host, on_ready, ctx)`
+    (or legacy `on_reconnect_host(boss, host, window)` for explicit reconnects). When
+    `only_if_handled=True` and no plugin claims `host`, returns False without modifying
+    ControlMasters so callers can proceed directly with their normal reconnect path.
+    Otherwise resets stale ControlMasters for `host` off the main thread and wakes all
+    matching panes on the main thread via `mainthread.run_async`.
     """
     from . import mainthread
     from . import ssh_util
@@ -218,11 +361,43 @@ def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
 
     h = (host or '').strip()
     if boss is None or not h:
-        return
+        return False
     if not ssh_util.is_local_host(h) and not ssh_util.is_valid_host(h):
-        return
-    if dispatch_lifecycle('on_reconnect_host', boss, h, window):
-        return
+        return False
+
+    def _on_ready(ok: bool, detail: str = '', *, wake_reset: bool | None = None) -> None:
+        if ok:
+            eff_reset = bool(reset) if wake_reset is None else bool(wake_reset)
+            if eff_reset:
+                wake_host_panes(boss, h, reset=True, skip_hook=True)
+            else:
+                wake_host_panes(boss, h)
+        else:
+            pause_host_panes(
+                boss,
+                h,
+                detail=detail or reason or 'Pre-reconnect hook cancelled',
+                auth_failed=True,
+            )
+
+    if prepare_host_before_reconnect(
+        boss,
+        h,
+        _on_ready,
+        reset=reset,
+        auth_failed=auth_failed,
+        auto=auto,
+        window=window,
+        reason=reason,
+        only_if_handled=True,
+    ):
+        return True
+
+    if not auto and dispatch_lifecycle('on_reconnect_host', boss, h, window):
+        return True
+
+    if only_if_handled:
+        return False
 
     def _worker() -> list[str]:
         return telemetry.reset_ssh_control_masters({h}, include_all_config_hosts=False)
@@ -230,9 +405,13 @@ def trigger_reconnect_host(boss: Any, host: str, window: Any = None) -> None:
     def _on_done(_res: Any, err: BaseException | None) -> None:
         if err is not None:
             _log_error(f'kitty_mux: reconnect reset for {h} failed: {err}')
-        wake_host_panes(boss, h)
+        if reset:
+            wake_host_panes(boss, h, reset=True, skip_hook=True)
+        else:
+            wake_host_panes(boss, h)
 
     mainthread.run_async(_worker, _on_done, name=f'kitty-mux-reconnect-{h}')
+    return True
 
 
 def prepare_host_before_resurrect(

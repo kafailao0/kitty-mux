@@ -130,3 +130,14 @@ def handle_action(action: str, args: list[str], target_window_id: int, boss: Any
     mux_plugins.mark_tab_bars_dirty(boss)
     mux_plugins.notify(boss, 'Auth status', 'Refreshing auth chip…', window_id=target_window_id)
     return True
+
+
+def on_before_reconnect(boss: Any, host: str, on_ready: Any, ctx: dict[str, Any]) -> bool:
+    """Optional pre-reconnect hook called before `mux_bridge.py` / `mux_attach.py` / `ssh.py` reconnects.
+
+    Return True to take ownership of invoking `on_ready(ok: bool, detail: str = '')` on
+    Kitty's main thread after refreshing local credentials or SSO tokens for `host`.
+    Return False to let kitty-mux reconnect immediately without intervention.
+    """
+    _ = (boss, host, on_ready, ctx)
+    return False

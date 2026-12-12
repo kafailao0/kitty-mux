@@ -580,6 +580,28 @@ _SSH_ERROR_PRIORITY_TOKENS = (
     'no such file or directory',
 )
 
+_AUTH_FAIL_RE = re.compile(
+    r'(?i)(?:'
+    r'permission denied'
+    r'|certificate invalid|cert(?:ificate)?\s+expired'
+    r'|authentication fail(?:ed|ure)'
+    r'|unauthorized|\bsso\b'
+    r'|host key verification failed'
+    r'|no more authentication methods'
+    r'|too many authentication failures'
+    r'|unknown error[:\s]+-?65535'
+    r'|sign_and_send_pubkey[^\n]*fail'
+    r'|sk_sign failed'
+    r'|touch[^\n]*security key'
+    r'|passphrase'
+    r')'
+)
+
+
+def is_auth_failure(detail: str) -> bool:
+    """Return True if an SSH stderr message indicates a non-interactive auth/cert failure."""
+    return bool(detail and _AUTH_FAIL_RE.search(detail))
+
 
 def _extract_concise_ssh_error(stderr_text: str, *, max_len: int = 180) -> str:
     """Extract the most actionable single-line error from SSH/ProxyCommand stderr."""

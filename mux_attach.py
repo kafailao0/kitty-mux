@@ -191,15 +191,21 @@ def _kitty_pid_str() -> str:
     return tail if tail.isdigit() else ''
 
 
+def _kitty_state_dir() -> str:
+    override = (os.environ.get('KITTY_MUX_STATE_DIR') or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
+    return os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
+
+
 def _notify_kitty_local_signal(kind: str, payload: str = '') -> bool:
     """Best-effort local ctl signal to Kitty (`pane_attach`, `host_rebooted`, etc.)."""
     raw_wid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
     kpid = _kitty_pid_str()
     if not raw_wid.isdigit() or not kpid.isdigit():
         return False
-    xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
-    state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
-    sock_path = os.path.join(state_dir, f'kmux-ctl-{kpid}-local.sock')
+    sock_path = os.path.join(_kitty_state_dir(), f'kmux-ctl-{kpid}-local.sock')
     if not os.path.exists(sock_path):
         return False
     req = (json.dumps({
@@ -226,9 +232,57 @@ def _notify_kitty_pane_attach() -> None:
     _notify_kitty_local_signal('pane_attach', '')
 
 
+def _request_kitty_before_reconnect(
+    host: str,
+    *,
+    reset: bool,
+    auth_failed: bool,
+    reason: str = '',
+) -> bool:
+    """Ask Kitty's local ctl socket if an external plugin handles pre-reconnect prep for `host`."""
+    raw_wid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
+    kpid = _kitty_pid_str()
+    if not raw_wid.isdigit() or not kpid.isdigit():
+        return False
+    sock_path = os.path.join(_kitty_state_dir(), f'kmux-ctl-{kpid}-local.sock')
+    if not os.path.exists(sock_path):
+        return False
+    payload_str = json.dumps({
+        'host': host,
+        'reset': bool(reset),
+        'auth_failed': bool(auth_failed),
+        'auto': False,
+        'reason': str(reason or '')[:240],
+    }, separators=(',', ':'))
+    req = (json.dumps({
+        'op': 'signal',
+        'window_id': int(raw_wid),
+        'kind': 'before_reconnect',
+        'payload': payload_str,
+    }, separators=(',', ':')) + '\n').encode('utf-8')
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(sock_path)
+        s.sendall(req)
+        buf = bytearray()
+        while b'\n' not in buf and len(buf) < 4096:
+            chunk = s.recv(1024)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if not buf:
+            return False
+        resp = json.loads(buf.decode('utf-8', errors='replace').splitlines()[0])
+        return bool(isinstance(resp, dict) and resp.get('ok') and resp.get('handled'))
+    except (OSError, ValueError):
+        return False
+    finally:
+        s.close()
+
+
 def _resolve_local_ctl_sock(host: str) -> str:
-    xdg = (os.environ.get('XDG_STATE_HOME') or '').strip()
-    state_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.local/state'), 'kitty')
+    state_dir = _kitty_state_dir()
     clean_h = ''.join(c if (c.isalnum() or c in '._-') else '_' for c in host) or 'host'
     kpid = _kitty_pid_str()
     if kpid.isdigit():
@@ -499,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     last_banner_headline = ''
     last_banner_meta = ''
     last_disconnect_detail = ''
+    last_auth_failed = False
     use_tui_banner = is_tty and os.isatty(stdout_fd) and not once
 
     def _show_banner(
@@ -645,9 +700,10 @@ def main(argv: list[str] | None = None) -> int:
                                 if attach_retry_at is not None:
                                     attach_retry_at = None
                                     out_buf.extend(_make_attach_frame(True))
-                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
-                                    'host': host, 'reset': False,
-                                }))
+                                if not attached:
+                                    out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                        'host': host, 'reset': False, 'skip_hook': True,
+                                    }))
                         elif sb == ord('T'):
                             out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
                             _flush_best_effort(active_sock, out_buf)
@@ -692,10 +748,22 @@ def main(argv: list[str] | None = None) -> int:
                                     if attach_retry_at is not None:
                                         attach_retry_at = None
                                         out_buf.extend(_make_attach_frame(is_reconnect))
-                                    out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
-                                        'host': host, 'reset': False,
-                                    }))
-                                    _show_banner('connecting', 'retrying…')
+                                    if _request_kitty_before_reconnect(
+                                        host,
+                                        reset=False,
+                                        auth_failed=last_auth_failed,
+                                        reason=last_disconnect_detail,
+                                    ):
+                                        _show_banner(
+                                            'connecting',
+                                            last_disconnect_detail,
+                                            headline='Preparing connection…',
+                                        )
+                                    else:
+                                        out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                            'host': host, 'reset': False,
+                                        }))
+                                        _show_banner('connecting', last_disconnect_detail, headline='Reconnecting…')
                             elif session_lost_mode and ch in (ord('n'), ord('N')):
                                 session_lost_mode = ''
                                 out_buf.extend(_make_attach_frame(False, force_create=True, bare_shell=True))
@@ -704,10 +772,22 @@ def main(argv: list[str] | None = None) -> int:
                                 if attach_retry_at is not None:
                                     attach_retry_at = None
                                     out_buf.extend(_make_attach_frame(is_reconnect))
-                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
-                                    'host': host, 'reset': True,
-                                }))
-                                _show_banner('connecting', 'resetting SSH…')
+                                if _request_kitty_before_reconnect(
+                                    host,
+                                    reset=True,
+                                    auth_failed=last_auth_failed,
+                                    reason=last_disconnect_detail,
+                                ):
+                                    _show_banner(
+                                        'connecting',
+                                        last_disconnect_detail,
+                                        headline='Preparing connection & resetting SSH…',
+                                    )
+                                else:
+                                    out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                        'host': host, 'reset': True,
+                                    }))
+                                    _show_banner('connecting', last_disconnect_detail, headline='Resetting SSH…')
                             elif ch in (ord('q'), ord('Q'), 3):
                                 out_buf.extend(mux_proto.encode_frame(1, mux_proto.MSG_DETACH))
                                 _flush_best_effort(active_sock, out_buf)
@@ -778,6 +858,7 @@ def main(argv: list[str] | None = None) -> int:
                             last_banner_headline = ''
                             last_banner_meta = ''
                             last_disconnect_detail = ''
+                            last_auth_failed = False
                             is_reconnect = True
                             attach_retry_at = None
                             attach_retry_attempt = 0
@@ -811,17 +892,23 @@ def main(argv: list[str] | None = None) -> int:
                                 if st_str == 'disconnected':
                                     if det:
                                         last_disconnect_detail = det
+                                    last_auth_failed = bool(ts.get('auth_failed'))
                                     retry_in = ts.get('retry_in')
                                     if isinstance(retry_in, (int, float)) and retry_in > 0:
                                         disp_hl = f'Reconnecting in {retry_in:g}s…'
                                 elif st_str == 'paused':
                                     if det:
                                         last_disconnect_detail = det
-                                    if ts.get('auth_failed'):
+                                    last_auth_failed = bool(ts.get('auth_failed'))
+                                    if last_auth_failed:
                                         disp_hl = 'Auth required — auto-reconnect paused'
                                 elif st_str == 'connecting':
-                                    disp_hl = f'Reconnecting ({det})…' if det else 'Reconnecting…'
-                                    disp_det = last_disconnect_detail
+                                    if ts.get('preparing'):
+                                        disp_hl = 'Preparing connection…'
+                                        disp_det = det or last_disconnect_detail
+                                    else:
+                                        disp_hl = f'Reconnecting ({det})…' if det else 'Reconnecting…'
+                                        disp_det = last_disconnect_detail
                                 _show_banner(st_str, disp_det, headline=disp_hl, meta=disp_meta)
                                 if once and st_str in ('error', 'paused'):
                                     exit_code = 255

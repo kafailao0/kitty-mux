@@ -4,27 +4,37 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import os
 import pty
 import re
 import select
 import shutil
+import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import _bootstrap  # noqa: E402,F401
 
+from kitty_mux import ctl_server
 from kitty_mux import manifest
 from kitty_mux import mux_bridge
+from kitty_mux import mux_proto
+from kitty_mux import paths
+from kitty_mux import plugins as mux_plugins
 from kitty_mux import reconnect_ui
 from kitty_mux import ssh as mux_ssh
 
@@ -327,6 +337,554 @@ class TestMuxBridgeConciseErrors(unittest.TestCase):
             self.assertEqual(fatal_code, '')
             self.assertIn('Proxy error: SSO session expired', err_msg)
             self.assertNotIn('UNKNOWN port 65535', err_msg)
+
+
+class TestBeforeReconnectHook(unittest.TestCase):
+    def _start_fake_ctl_server(self, sock_path: str, handler: object) -> tuple[socket.socket, threading.Event, threading.Thread]:
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(0.1)
+        stop = threading.Event()
+
+        def _loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(1.0)
+                    buf = bytearray()
+                    while b'\n' not in buf and len(buf) < 8192:
+                        ch = conn.recv(4096)
+                        if not ch:
+                            break
+                        buf.extend(ch)
+                    if buf:
+                        req = json.loads(buf.split(b'\n', 1)[0].decode('utf-8'))
+                        resp = handler(req)  # type: ignore[operator]
+                        conn.sendall((json.dumps(resp) + '\n').encode('utf-8'))
+                except Exception:
+                    pass
+                finally:
+                    conn.close()
+
+        thr = threading.Thread(target=_loop, daemon=True)
+        thr.start()
+        return (srv, stop, thr)
+
+    def test_plugins_prepare_and_trigger_before_reconnect_wake_and_pause(self) -> None:
+        captured: list[tuple[str, object, dict[str, object]]] = []
+
+        def _hook(_boss: object, host: str, on_ready: object, ctx: dict[str, object]) -> bool:
+            if host != 'authbox.example.com':
+                return False
+            captured.append((host, on_ready, dict(ctx)))
+            return True
+
+        fake_mod = types.SimpleNamespace(__name__='fake_auth_plugin', on_before_reconnect=_hook)
+        boss = types.SimpleNamespace(all_windows=[])
+
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[fake_mod]), \
+             mock.patch.object(mux_plugins, 'wake_host_panes') as m_wake, \
+             mock.patch.object(mux_plugins, 'pause_host_panes') as m_pause:
+            # Unhandled host returns False with only_if_handled=True (no side effects)
+            handled_plain = mux_plugins.trigger_reconnect_host(
+                boss, 'plainbox', only_if_handled=True
+            )
+            self.assertFalse(handled_plain)
+            m_wake.assert_not_called()
+            m_pause.assert_not_called()
+
+            # Handled host captures ctx and delegates wake/pause via on_ready
+            handled_auth = mux_plugins.trigger_reconnect_host(
+                boss,
+                'authbox.example.com',
+                reset=True,
+                auth_failed=True,
+                auto=False,
+                reason='SSO session expired',
+                only_if_handled=True,
+            )
+            self.assertTrue(handled_auth)
+            self.assertEqual(len(captured), 1)
+            h, on_ready, ctx = captured[0]
+            self.assertEqual(h, 'authbox.example.com')
+            self.assertTrue(ctx['reset'])
+            self.assertTrue(ctx['auth_failed'])
+            self.assertFalse(ctx['auto'])
+            self.assertEqual(ctx['reason'], 'SSO session expired')
+
+            on_ready(True, wake_reset=False)  # type: ignore[operator]
+            m_wake.assert_called_once_with(boss, 'authbox.example.com')
+
+            m_wake.reset_mock()
+            on_ready(True)  # type: ignore[operator]  # inherits reset=True from trigger_reconnect_host
+            m_wake.assert_called_once_with(boss, 'authbox.example.com', reset=True, skip_hook=True)
+
+            on_ready(False, 'Auth cancelled')  # type: ignore[operator]
+            m_pause.assert_called_once_with(
+                boss, 'authbox.example.com', detail='Auth cancelled', auth_failed=True
+            )
+
+    def test_ctl_server_before_reconnect_signal_window_and_bridge_fallback(self) -> None:
+        fake_win = types.SimpleNamespace(
+            id=7,
+            destroyed=False,
+            user_vars={},
+            child=types.SimpleNamespace(cmdline=['python3', 'mux_attach.py', 'authbox.example.com']),
+        )
+        boss = types.SimpleNamespace(window_id_map={7: fake_win})
+
+        with mock.patch.object(mux_plugins, 'trigger_reconnect_host', return_value=True) as m_trig:
+            # Window-based signal resolves host from window identity/context
+            r1 = ctl_server._op_signal(
+                boss,
+                'local',
+                {
+                    'window_id': 7,
+                    'kind': 'before_reconnect',
+                    'payload': json.dumps({'reset': True, 'auth_failed': True, 'auto': False, 'reason': 'expired'}),
+                },
+            )
+            self.assertEqual(r1, {'ok': True, 'host': 'authbox.example.com', 'handled': True})
+            m_trig.assert_called_once_with(
+                boss,
+                'authbox.example.com',
+                fake_win,
+                reset=True,
+                auth_failed=True,
+                auto=False,
+                reason='expired',
+                only_if_handled=True,
+            )
+
+        with mock.patch.object(mux_plugins, 'trigger_reconnect_host', return_value=False) as m_trig2:
+            # Bridge fallback (window_id=0) resolves host from JSON payload
+            r2 = ctl_server._op_signal(
+                boss,
+                'local',
+                {
+                    'window_id': 0,
+                    'kind': 'before_reconnect',
+                    'payload': json.dumps({'host': 'plainbox.example.com', 'auto': True}),
+                },
+            )
+            self.assertEqual(r2, {'ok': True, 'host': 'plainbox.example.com', 'handled': False})
+            m_trig2.assert_called_once_with(
+                boss,
+                'plainbox.example.com',
+                None,
+                reset=False,
+                auth_failed=False,
+                auto=True,
+                reason='',
+                only_if_handled=True,
+            )
+
+        # Local or invalid host is rejected cleanly
+        r_bad = ctl_server._op_signal(
+            boss,
+            'local',
+            {'window_id': 0, 'kind': 'before_reconnect', 'payload': json.dumps({'host': 'local'})},
+        )
+        self.assertFalse(r_bad['ok'])
+
+    def test_mux_bridge_calls_before_reconnect_hook_proceed_and_pause(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-mb-hook-', dir='/tmp') as td:
+            auth_flag = os.path.join(td, 'auth.ok')
+            relay_py = os.path.join(td, 'fake_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(
+                    f'#!{_PY_BIN}\n'
+                    'import os, sys\n'
+                    f'sys.path.insert(0, {os.path.dirname(mux_proto.__file__)!r})\n'
+                    'import mux_proto\n'
+                    f'if not os.path.exists({auth_flag!r}):\n'
+                    '    sys.stderr.write("Proxy error: SSO session expired\\n")\n'
+                    '    sys.stderr.flush()\n'
+                    '    sys.exit(255)\n'
+                    'buf = bytearray()\n'
+                    'while True:\n'
+                    '    chunk = os.read(0, 4096)\n'
+                    '    if not chunk:\n'
+                    '        break\n'
+                    '    buf.extend(chunk)\n'
+                    '    for sid, mtype, _fl, payload in mux_proto.drain_frames(buf):\n'
+                    '        if mtype == mux_proto.MSG_HELLO:\n'
+                    '            os.write(1, mux_proto.encode_json_frame(0, mux_proto.MSG_HELLO_ACK, {"version": 1, "server_pid": os.getpid(), "caps": []}))\n'
+                    '        elif mtype == mux_proto.MSG_ATTACH:\n'
+                    '            os.write(1, mux_proto.encode_json_frame(sid, mux_proto.MSG_ATTACH_OK, {"session": "p1", "reconnected": False}))\n'
+                    '        elif mtype == mux_proto.MSG_SHUTDOWN:\n'
+                    '            sys.exit(0)\n'
+                )
+            os.chmod(relay_py, stat.S_IRWXU)
+
+            bridge_sock = os.path.join(td, 'kmux-bridge.sock')
+            ctl_sock = os.path.join(td, f'kmux-ctl-{os.getpid()}-local.sock')
+            hook_reqs: list[dict[str, object]] = []
+            mode = ['proceed']
+
+            def _ctl_handler(req: dict[str, object]) -> dict[str, object]:
+                if req.get('kind') == 'before_reconnect':
+                    payload = json.loads(str(req.get('payload') or '{}'))
+                    hook_reqs.append(payload)
+
+                    def _complete() -> None:
+                        time.sleep(0.05)
+                        if mode[0] == 'proceed':
+                            with open(auth_flag, 'w', encoding='utf-8') as af:
+                                af.write('ok')
+                            mux_bridge.notify_bridge_control(
+                                mux_proto.MSG_RETRY_NOW,
+                                {'host': 'authbox.example.com', 'reset': False, 'skip_hook': True},
+                                sock_path=bridge_sock,
+                            )
+                        else:
+                            mux_bridge.notify_bridge_control(
+                                mux_proto.MSG_RETRY_NOW,
+                                {
+                                    'host': 'authbox.example.com',
+                                    'pause': True,
+                                    'detail': 'Auth cancelled',
+                                    'auth_failed': True,
+                                },
+                                sock_path=bridge_sock,
+                            )
+
+                    threading.Thread(target=_complete, daemon=True).start()
+                    return {'ok': True, 'host': 'authbox.example.com', 'handled': True}
+                return {'ok': True}
+
+            srv, srv_stop, srv_thr = self._start_fake_ctl_server(ctl_sock, _ctl_handler)
+
+            async def _run() -> None:
+                bridge = mux_bridge.MuxBridge(
+                    bridge_sock,
+                    auth_fail_pause_after=1,
+                    auto_reconnect_max_secs=180.0,
+                    hook_wait_timeout=5.0,
+                    relay_cmd_override=[_PY_BIN, relay_py],
+                )
+                serve_task = asyncio.create_task(bridge.serve())
+                for _ in range(100):
+                    if os.path.exists(bridge_sock):
+                        break
+                    await asyncio.sleep(0.02)
+
+                try:
+                    # Part 1: auth failure triggers before_reconnect -> plugin creates auth.ok & wakes -> attaches!
+                    r, w = await asyncio.open_unix_connection(bridge_sock)
+                    w.write(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                        'host': 'authbox.example.com', 'session': 'p1', 'cols': 80, 'rows': 24,
+                        'kitty_window_id': '42',
+                    }))
+                    await w.drain()
+
+                    saw_preparing = False
+                    saw_attach_ok = False
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        frame = await asyncio.wait_for(mux_bridge._read_frame_async(r), timeout=2.0)
+                        if frame is None:
+                            break
+                        _sid, mtype, _fl, payload = frame
+                        if mtype == mux_proto.MSG_TUNNEL_STATE:
+                            ts = mux_proto.decode_json_payload(payload)
+                            if ts.get('preparing'):
+                                saw_preparing = True
+                        elif mtype == mux_proto.MSG_ATTACH_OK:
+                            saw_attach_ok = True
+                            break
+                    self.assertTrue(saw_preparing)
+                    self.assertTrue(saw_attach_ok)
+                    self.assertEqual(len(hook_reqs), 1)
+                    self.assertTrue(hook_reqs[0].get('auth_failed'))
+                    self.assertTrue(hook_reqs[0].get('auto'))
+                    w.close()
+                    await w.wait_closed()
+
+                    # Part 2: auth cancel sends pause=True -> bridge transitions immediately to paused
+                    os.unlink(auth_flag)
+                    mode[0] = 'pause'
+                    tunnel = bridge.tunnels['authbox.example.com']
+                    await tunnel.shutdown()
+                    bridge.tunnels.pop('authbox.example.com', None)
+
+                    r2, w2 = await asyncio.open_unix_connection(bridge_sock)
+                    w2.write(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                        'host': 'authbox.example.com', 'session': 'p1', 'cols': 80, 'rows': 24,
+                        'kitty_window_id': '42',
+                    }))
+                    await w2.drain()
+                    paused_msg = None
+                    deadline2 = time.monotonic() + 5.0
+                    while time.monotonic() < deadline2:
+                        frame = await asyncio.wait_for(mux_bridge._read_frame_async(r2), timeout=2.0)
+                        if frame is None:
+                            break
+                        _sid, mtype, _fl, payload = frame
+                        if mtype == mux_proto.MSG_TUNNEL_STATE:
+                            ts = mux_proto.decode_json_payload(payload)
+                            if ts.get('state') == 'paused':
+                                paused_msg = ts
+                                break
+                    self.assertIsNotNone(paused_msg)
+                    assert paused_msg is not None
+                    self.assertTrue(paused_msg.get('auth_failed'))
+                    self.assertIn('Auth cancelled', str(paused_msg.get('detail') or ''))
+                    w2.close()
+                    await w2.wait_closed()
+                finally:
+                    if bridge._stop_ev is not None:
+                        bridge._stop_ev.set()
+                    await asyncio.wait_for(serve_task, timeout=4.0)
+
+            try:
+                with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td}):
+                    asyncio.run(_run())
+            finally:
+                srv_stop.set()
+                srv.close()
+                srv_thr.join(timeout=2.0)
+
+    def test_mux_attach_enter_and_reset_invoke_before_reconnect_hook(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-ma-hook-', dir='/tmp') as td:
+            bridge_sock = os.path.join(td, 'bridge.sock')
+            ctl_sock = os.path.join(td, f'kmux-ctl-{os.getpid()}-local.sock')
+            ctl_calls: list[dict[str, object]] = []
+            bridge_retries: list[dict[str, object]] = []
+            ctl_handled = [True]
+
+            def _ctl_handler(req: dict[str, object]) -> dict[str, object]:
+                if req.get('kind') == 'before_reconnect':
+                    ctl_calls.append(json.loads(str(req.get('payload') or '{}')))
+                    return {'ok': True, 'host': 'authbox.example.com', 'handled': ctl_handled[0]}
+                return {'ok': True}
+
+            ctl_srv, ctl_stop, ctl_thr = self._start_fake_ctl_server(ctl_sock, _ctl_handler)
+
+            bsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bsrv.bind(bridge_sock)
+            bsrv.listen(4)
+            bsrv.settimeout(0.1)
+            bstop = threading.Event()
+
+            def _bridge_loop() -> None:
+                while not bstop.is_set():
+                    try:
+                        conn, _ = bsrv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conn.settimeout(0.2)
+                    buf = bytearray()
+                    sent_paused = False
+                    try:
+                        while not bstop.is_set():
+                            try:
+                                chunk = conn.recv(4096)
+                            except socket.timeout:
+                                continue
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            for _sid, mtype, _fl, payload in mux_proto.drain_frames(buf):
+                                if mtype == mux_proto.MSG_ATTACH and not sent_paused:
+                                    sent_paused = True
+                                    conn.sendall(mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
+                                        'host': 'authbox.example.com',
+                                        'state': 'paused',
+                                        'detail': 'SSO session expired',
+                                        'paused': True,
+                                        'auth_failed': True,
+                                    }))
+                                elif mtype == mux_proto.MSG_RETRY_NOW:
+                                    bridge_retries.append(mux_proto.decode_json_payload(payload))
+                                elif mtype == mux_proto.MSG_DETACH:
+                                    return
+                    finally:
+                        conn.close()
+
+            bthr = threading.Thread(target=_bridge_loop, daemon=True)
+            bthr.start()
+
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env['KITTY_WINDOW_ID'] = '99'
+            env['KITTY_PID'] = str(os.getpid())
+            mfd, sfd = pty.openpty()
+            _set_pty_winsize(mfd, 24, 80)
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [
+                        _PY_BIN,
+                        os.path.join(os.path.dirname(mux_proto.__file__), 'mux_attach.py'),
+                        '--no-autostart', '--no-fallback', '--bridge-sock', bridge_sock,
+                        '--session', 'p1', 'authbox.example.com',
+                    ],
+                    stdin=sfd, stdout=sfd, stderr=sfd, env=env, close_fds=True,
+                )
+                os.close(sfd)
+                sfd = -1
+
+                out = bytearray(_read_pty_until(mfd, b'Auth required', timeout=4.0))
+                self.assertIn(b'Auth required', bytes(out))
+
+                # 1. Enter when plugin handles -> invokes before_reconnect (reset=False), NO premature MSG_RETRY_NOW
+                os.write(mfd, b'\r')
+                out.extend(_read_pty_until(mfd, b'Preparing connection', timeout=3.0))
+                self.assertEqual(len(ctl_calls), 1)
+                self.assertFalse(ctl_calls[0]['reset'])
+                self.assertTrue(ctl_calls[0]['auth_failed'])
+                self.assertFalse(ctl_calls[0]['auto'])
+                self.assertEqual(bridge_retries, [])
+
+                # 2. 'r' when plugin handles -> invokes before_reconnect (reset=True), NO premature MSG_RETRY_NOW
+                os.write(mfd, b'r')
+                out.extend(_read_pty_until(mfd, b'resetting SSH', timeout=3.0))
+                self.assertEqual(len(ctl_calls), 2)
+                self.assertTrue(ctl_calls[1]['reset'])
+                self.assertEqual(bridge_retries, [])
+
+                # 3. Enter when plugin does NOT handle -> sends MSG_RETRY_NOW directly to bridge
+                ctl_handled[0] = False
+                os.write(mfd, b'\r')
+                out.extend(_read_pty_until(mfd, b'Reconnecting', timeout=3.0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not bridge_retries:
+                    time.sleep(0.02)
+                self.assertEqual(len(bridge_retries), 1)
+                self.assertEqual(bridge_retries[0].get('host'), 'authbox.example.com')
+                self.assertFalse(bridge_retries[0].get('reset'))
+
+                os.write(mfd, b'q')
+                rc = proc.wait(timeout=4.0)
+                self.assertEqual(rc, 0)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+                os.close(mfd)
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                bstop.set()
+                bsrv.close()
+                bthr.join(timeout=2.0)
+                ctl_stop.set()
+                ctl_srv.close()
+                ctl_thr.join(timeout=2.0)
+
+    def test_ssh_py_enter_invokes_before_reconnect_hook_pause_and_wake(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-ssh-hook-', dir='/tmp') as td:
+            fake_ssh = os.path.join(td, 'fake-ssh')
+            alive_file = os.path.join(td, 'cm.alive')
+            with open(fake_ssh, 'w', encoding='utf-8') as f:
+                f.write(
+                    f'#!{_PY_BIN}\n'
+                    'import os, sys\n'
+                    'args = sys.argv[1:]\n'
+                    'if "-G" in args:\n'
+                    '    print("controlmaster auto")\n'
+                    f'    print("controlpath {os.path.join(td, "cm-sock")}")\n'
+                    '    print("controlpersist 600")\n'
+                    '    sys.exit(0)\n'
+                    'if "-O" in args and "check" in args:\n'
+                    f'    sys.exit(0 if os.path.exists({alive_file!r}) else 255)\n'
+                    'if "-O" in args and "exit" in args:\n'
+                    '    sys.exit(0)\n'
+                    'if args and args[-1] == "true":\n'
+                    f'    if os.path.exists({alive_file!r}):\n'
+                    '        sys.exit(0)\n'
+                    '    sys.stderr.write("Proxy error: SSO session expired\\n")\n'
+                    '    sys.exit(255)\n'
+                    'sys.stdout.write("SSH_HOOK_OK\\n")\n'
+                    'sys.stdout.flush()\n'
+                    'sys.exit(0)\n'
+                )
+            os.chmod(fake_ssh, stat.S_IRWXU)
+
+            ctl_sock = os.path.join(td, f'kmux-ctl-{os.getpid()}-local.sock')
+            hook_calls: list[dict[str, object]] = []
+            proc_ref: list[subprocess.Popen[bytes] | None] = [None]
+
+            def _ctl_handler(req: dict[str, object]) -> dict[str, object]:
+                if req.get('kind') == 'before_reconnect':
+                    payload = json.loads(str(req.get('payload') or '{}'))
+                    hook_calls.append(payload)
+                    call_num = len(hook_calls)
+
+                    def _finish() -> None:
+                        time.sleep(0.08)
+                        p = proc_ref[0]
+                        if p is None:
+                            return
+                        if call_num == 1:
+                            # First call cancels -> writes pause marker so ssh.py returns cleanly to paused
+                            pm = os.path.join(td, f'ssh-wait-{p.pid}.pause')
+                            with open(pm, 'w', encoding='utf-8') as pf:
+                                pf.write('1\nAuth cancelled by user\n')
+                        else:
+                            # Second call succeeds -> marks CM alive and wakes ssh.py via SIGUSR2
+                            with open(alive_file, 'w', encoding='utf-8') as af:
+                                af.write('1')
+                            os.kill(p.pid, signal.SIGUSR2)
+
+                    threading.Thread(target=_finish, daemon=True).start()
+                    return {'ok': True, 'host': 'devbox', 'handled': True}
+                return {'ok': True}
+
+            ctl_srv, ctl_stop, ctl_thr = self._start_fake_ctl_server(ctl_sock, _ctl_handler)
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env['KITTY_MUX_SSH_BIN'] = fake_ssh
+            env['KITTY_WINDOW_ID'] = '55'
+            env['KITTY_PID'] = str(os.getpid())
+            mfd, sfd = pty.openpty()
+            _set_pty_winsize(mfd, 24, 80)
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [_PY_BIN, manifest.SHPOOL_SSH_SCRIPT, '--no-auto-wake', '--session', 'main', 'devbox'],
+                    stdin=sfd, stdout=sfd, stderr=sfd, env=env, close_fds=True,
+                )
+                proc_ref[0] = proc
+                os.close(sfd)
+                sfd = -1
+
+                out = bytearray(_read_pty_until(mfd, b'Reconnecting in', timeout=6.0))
+                self.assertIn(b'SSO session expired', bytes(out))
+
+                # Press Enter -> hook runs and cancels -> ssh.py transitions to paused card
+                os.write(mfd, b'\r')
+                out.extend(_read_pty_until(mfd, b'Auth cancelled by user', timeout=4.0))
+                self.assertIn(b'Auth required', bytes(out))
+                self.assertEqual(len(hook_calls), 1)
+                self.assertTrue(hook_calls[0]['auth_failed'])
+                self.assertFalse(hook_calls[0]['auto'])
+
+                # Press Enter again -> hook succeeds and sends SIGUSR2 -> ssh.py connects!
+                os.write(mfd, b'\r')
+                out.extend(_read_pty_until(mfd, b'SSH_HOOK_OK', timeout=5.0))
+                rc = proc.wait(timeout=4.0)
+                self.assertEqual(rc, 0)
+                self.assertIn(b'SSH_HOOK_OK', bytes(out))
+                self.assertEqual(len(hook_calls), 2)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+                os.close(mfd)
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                ctl_stop.set()
+                ctl_srv.close()
+                ctl_thr.join(timeout=2.0)
 
 
 if __name__ == '__main__':

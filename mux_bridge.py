@@ -56,28 +56,9 @@ DEFAULT_AUTH_FAIL_PAUSE_AFTER = 2
 DEFAULT_HOST_IDLE_SECS = 30.0
 DEFAULT_BRIDGE_IDLE_SECS = 120.0
 HELLO_TIMEOUT_SECS = 15.0
+HOOK_WAIT_TIMEOUT_SECS = 180.0
 
-_AUTH_FAIL_RE = re.compile(
-    r'(?i)(?:'
-    r'permission denied'
-    r'|certificate invalid|cert(?:ificate)?\s+expired'
-    r'|authentication fail(?:ed|ure)'
-    r'|unauthorized|\bsso\b'
-    r'|host key verification failed'
-    r'|no more authentication methods'
-    r'|too many authentication failures'
-    r'|unknown error[:\s]+-?65535'
-    r'|sign_and_send_pubkey[^\n]*fail'
-    r'|sk_sign failed'
-    r'|touch[^\n]*security key'
-    r'|passphrase'
-    r')'
-)
-
-
-def is_auth_failure(detail: str) -> bool:
-    """Return True if an SSH stderr message indicates a non-interactive auth/cert failure."""
-    return bool(detail and _AUTH_FAIL_RE.search(detail))
+is_auth_failure = ssh_util.is_auth_failure
 
 REMOTE_RELAY_SH = (
     'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
@@ -414,6 +395,10 @@ class HostTunnel:
         self._pending_rpcs: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._retry_ev = asyncio.Event()
         self._force_reset = False
+        self._skip_next_hook = False
+        self._hook_wake_proceed = False
+        self._manual_retry_requested = False
+        self._hook_pause_req: tuple[str, bool] | None = None
         self._stop = False
         self._proc: asyncio.subprocess.Process | None = None
         self._hello_ack_ev = asyncio.Event()
@@ -473,9 +458,36 @@ class HostTunnel:
         if not self.clients:
             self._empty_since = time.monotonic()
 
-    def request_retry(self, *, reset: bool = False) -> None:
+    def request_retry(
+        self,
+        *,
+        reset: bool = False,
+        skip_hook: bool = False,
+        pause: bool = False,
+        detail: str = '',
+        auth_failed: bool = False,
+        manual: bool = False,
+    ) -> None:
+        if pause:
+            if self.state != 'connected':
+                self._hook_pause_req = (str(detail or ''), bool(auth_failed))
+                self._retry_ev.set()
+            return
+        self._hook_pause_req = None
+        if skip_hook:
+            self._skip_next_hook = True
+            self._hook_wake_proceed = True
+            self._manual_retry_requested = False
+        elif manual:
+            self._manual_retry_requested = True
         if reset:
             self._force_reset = True
+            proc = self._proc
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    proc.terminate()
+        elif skip_hook and self.state != 'connected':
+            # Post-hook wakeup (e.g. fresh auth just completed): interrupt any stale pre-auth SSH attempt
             proc = self._proc
             if proc is not None and proc.returncode is None:
                 with suppress(ProcessLookupError, OSError):
@@ -682,12 +694,153 @@ class HostTunnel:
         argv = [ssh_bin, '-T', *extra_opts, '--', self.host, REMOTE_RELAY_SH]
         return (argv, ctl_remote_abs, ctl_remote_dir)
 
+    async def _request_kitty_before_reconnect(
+        self,
+        *,
+        reset: bool,
+        auth_failed: bool,
+        auto: bool,
+        reason: str,
+    ) -> bool:
+        """Ask Kitty's local ctl socket if an external plugin handles pre-reconnect prep for `self.host`."""
+        sock_path = _resolve_kitty_local_ctl_sock(self.local_ctl_hint or self.active_local_ctl_sock)
+        if not sock_path:
+            return False
+        wid = 0
+        for cl in list(self.clients.values()):
+            raw_wid = str(cl.req.get('kitty_window_id') or '').strip()
+            if raw_wid.isdigit():
+                wid = int(raw_wid)
+                break
+        payload_str = json.dumps({
+            'host': self.host,
+            'reset': bool(reset),
+            'auth_failed': bool(auth_failed),
+            'auto': bool(auto),
+            'reason': str(reason or '')[:240],
+        }, separators=(',', ':'))
+        req = (json.dumps({
+            'op': 'signal',
+            'window_id': wid,
+            'kind': 'before_reconnect',
+            'payload': payload_str,
+        }, separators=(',', ':')) + '\n').encode('utf-8')
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(sock_path), timeout=0.5)
+            writer.write(req)
+            await asyncio.wait_for(writer.drain(), timeout=0.5)
+            raw = await asyncio.wait_for(reader.readline(), timeout=0.5)
+            if not raw:
+                return False
+            resp = json.loads(raw.decode('utf-8', errors='replace'))
+            return bool(isinstance(resp, dict) and resp.get('ok') and resp.get('handled'))
+        except Exception:
+            return False
+        finally:
+            if writer is not None:
+                with suppress(Exception):
+                    writer.close()
+                    await writer.wait_closed()
+
+    async def _run_before_reconnect_hook(
+        self,
+        *,
+        reset: bool,
+        auth_failed: bool,
+        auto: bool,
+        reason: str,
+    ) -> tuple[str, str, bool]:
+        """Coordinate pre-reconnect plugin preparation for `self.host` before spawning SSH.
+
+        Returns `(outcome, detail, auth_failed)` where `outcome` is `'proceed'`, `'paused'`, or `'stop'`.
+        """
+        # Clear before awaiting the ctl socket so synchronous plugin wakeups are never lost.
+        self._retry_ev.clear()
+        self._hook_pause_req = None
+        self._hook_wake_proceed = False
+        handled = await self._request_kitty_before_reconnect(
+            reset=reset,
+            auth_failed=auth_failed,
+            auto=auto,
+            reason=reason,
+        )
+        if not handled:
+            return ('proceed', '', False)
+
+        self._broadcast_state(
+            'connecting',
+            reason or '',
+            preparing=True,
+        )
+        deadline = time.monotonic() + max(0.5, float(self.bridge.hook_wait_timeout))
+        while not self._stop:
+            if self._hook_pause_req is not None:
+                p_det, p_auth = self._hook_pause_req
+                self._hook_pause_req = None
+                self._retry_ev.clear()
+                return ('paused', p_det or reason or 'Pre-reconnect hook cancelled', p_auth)
+            if self._hook_wake_proceed:
+                self._hook_wake_proceed = False
+                self._retry_ev.clear()
+                return ('proceed', '', False)
+            if self._manual_retry_requested:
+                self._manual_retry_requested = False
+                self._retry_ev.clear()
+                rehandled = await self._request_kitty_before_reconnect(
+                    reset=self._force_reset,
+                    auth_failed=auth_failed,
+                    auto=False,
+                    reason=reason,
+                )
+                if not rehandled:
+                    return ('proceed', '', False)
+                deadline = time.monotonic() + max(0.5, float(self.bridge.hook_wait_timeout))
+                continue
+            if not self.clients:
+                if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
+                    return ('stop', '', False)
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return ('paused', reason or 'Pre-reconnect hook timed out — press Enter to retry', True)
+            try:
+                await asyncio.wait_for(self._retry_ev.wait(), timeout=min(1.0, rem))
+                self._retry_ev.clear()
+            except asyncio.TimeoutError:
+                pass
+        return ('stop', '', False)
+
+    async def _park_paused(self, detail: str, *, auth_failed: bool) -> bool:
+        """Broadcast `paused` and wait until woken by `MSG_RETRY_NOW`, stop, or idle timeout."""
+        self._broadcast_state(
+            'paused',
+            detail or 'connection closed',
+            paused=True,
+            auth_failed=bool(auth_failed),
+        )
+        while not self._stop and not self._retry_ev.is_set():
+            if not self.clients:
+                if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
+                    self.state = 'idle'
+                    return False
+            try:
+                await asyncio.wait_for(self._retry_ev.wait(), timeout=1.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+        if self._stop:
+            return False
+        self._retry_ev.clear()
+        return True
+
     async def _run_loop(self) -> None:
         backoff_idx = 0
         total_attempts = 0
         disconnect_attempt = 0
         disconnect_since: float | None = None
         auth_fail_count = 0
+        last_reason = ''
+        last_was_auth_fail = False
         while not self._stop:
             if not self.clients:
                 if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
@@ -699,6 +852,52 @@ class HostTunnel:
                 except asyncio.TimeoutError:
                     pass
                 continue
+
+            if self._hook_pause_req is not None:
+                p_det, p_auth = self._hook_pause_req
+                self._hook_pause_req = None
+                if not await self._park_paused(p_det or last_reason, auth_failed=p_auth):
+                    return
+                backoff_idx = 0
+                disconnect_attempt = 0
+                disconnect_since = None
+                auth_fail_count = 0
+                continue
+
+            skip_hook = self._skip_next_hook
+            self._skip_next_hook = False
+            self._hook_wake_proceed = False
+            manual_retry = self._manual_retry_requested
+            self._manual_retry_requested = False
+            should_run_hook = (
+                not skip_hook
+                and (
+                    total_attempts > 0
+                    or manual_retry
+                    or any(cl.attached_once for cl in self.clients.values())
+                )
+            )
+            if should_run_hook:
+                outcome, p_det, p_auth = await self._run_before_reconnect_hook(
+                    reset=self._force_reset,
+                    auth_failed=last_was_auth_fail,
+                    auto=not manual_retry,
+                    reason=last_reason,
+                )
+                if outcome == 'stop':
+                    self.state = 'idle'
+                    return
+                if outcome == 'paused':
+                    if not await self._park_paused(p_det or last_reason, auth_failed=p_auth):
+                        return
+                    backoff_idx = 0
+                    disconnect_attempt = 0
+                    disconnect_since = None
+                    auth_fail_count = 0
+                    continue
+                self._skip_next_hook = False
+                self._hook_wake_proceed = False
+                self._manual_retry_requested = False
 
             total_attempts += 1
             disconnect_attempt += 1
@@ -746,41 +945,55 @@ class HostTunnel:
                 disconnect_attempt = 0
                 disconnect_since = None
                 auth_fail_count = 0
+                last_was_auth_fail = False
             if disconnect_since is None:
                 disconnect_since = now
 
+            last_reason = reason or 'connection closed'
             mux_opts = self._effective_mux_opts()
             max_auto_secs = float(mux_opts.get('auto_reconnect_max_secs', self.bridge.auto_reconnect_max_secs))
             auth_pause_after = int(mux_opts.get('auth_fail_pause_after', self.bridge.auth_fail_pause_after))
 
             if is_auth_failure(reason):
                 auth_fail_count += 1
+                last_was_auth_fail = True
             else:
                 auth_fail_count = 0
+                last_was_auth_fail = False
+
+            if self._skip_next_hook:
+                backoff_idx = 0
+                disconnect_attempt = 0
+                disconnect_since = None
+                auth_fail_count = 0
+                last_was_auth_fail = False
+                continue
 
             auth_paused = auth_pause_after > 0 and auth_fail_count >= auth_pause_after
             time_paused = max_auto_secs > 0.0 and (now - disconnect_since) >= max_auto_secs
 
             if auth_paused or time_paused:
-                self._broadcast_state(
-                    'paused',
-                    reason or 'connection closed',
-                    paused=True,
-                    auth_failed=auth_paused,
-                )
-                while not self._stop and not self._retry_ev.is_set():
-                    if not self.clients:
-                        if self._empty_since is not None and (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
-                            self.state = 'idle'
-                            return
-                    try:
-                        await asyncio.wait_for(self._retry_ev.wait(), timeout=1.0)
-                        break
-                    except asyncio.TimeoutError:
-                        pass
-                if self._stop:
-                    break
-                self._retry_ev.clear()
+                if auth_paused and not should_run_hook:
+                    outcome, p_det, p_auth = await self._run_before_reconnect_hook(
+                        reset=False,
+                        auth_failed=True,
+                        auto=True,
+                        reason=last_reason,
+                    )
+                    if outcome == 'stop':
+                        self.state = 'idle'
+                        return
+                    if outcome == 'proceed' and self._skip_next_hook:
+                        backoff_idx = 0
+                        disconnect_attempt = 0
+                        disconnect_since = None
+                        auth_fail_count = 0
+                        last_was_auth_fail = False
+                        continue
+                    if outcome == 'paused' and p_det:
+                        last_reason = p_det
+                if not await self._park_paused(last_reason, auth_failed=auth_paused):
+                    return
                 backoff_idx = 0
                 disconnect_attempt = 0
                 disconnect_since = None
@@ -794,7 +1007,7 @@ class HostTunnel:
                 backoff_idx = min(backoff_idx + 1, len(BACKOFF_SECS) - 1)
             self._broadcast_state(
                 'disconnected',
-                reason or 'connection closed',
+                last_reason,
                 retry_in=delay,
                 attempt=disconnect_attempt,
             )
@@ -1104,6 +1317,7 @@ class MuxBridge:
         auth_fail_pause_after: int = DEFAULT_AUTH_FAIL_PAUSE_AFTER,
         host_idle_secs: float = DEFAULT_HOST_IDLE_SECS,
         bridge_idle_secs: float = DEFAULT_BRIDGE_IDLE_SECS,
+        hook_wait_timeout: float = HOOK_WAIT_TIMEOUT_SECS,
         relay_cmd_override: list[str] | None = None,
     ) -> None:
         self.sock_path = sock_path
@@ -1115,6 +1329,7 @@ class MuxBridge:
         self.auth_fail_pause_after = auth_fail_pause_after
         self.host_idle_secs = host_idle_secs
         self.bridge_idle_secs = bridge_idle_secs
+        self.hook_wait_timeout = hook_wait_timeout
         self.relay_cmd_override = relay_cmd_override
 
         self.started_at = time.monotonic()
@@ -1192,15 +1407,23 @@ class MuxBridge:
                     cmd = mux_proto.decode_json_payload(payload)
                     host = str(cmd.get('host') or '').strip()
                     reset = bool(cmd.get('reset'))
-                    if host:
-                        t = self.tunnels.get(host)
-                        if t is not None:
-                            t.request_retry(reset=reset)
-                    else:
-                        for t in self.tunnels.values():
-                            t.request_retry(reset=reset)
+                    skip_hook = bool(cmd.get('skip_hook'))
+                    pause = bool(cmd.get('pause'))
+                    detail = str(cmd.get('detail') or '')
+                    auth_failed = bool(cmd.get('auth_failed'))
+                    manual = not skip_hook and not pause
+                    targets = [self.tunnels[host]] if (host and host in self.tunnels) else ([] if host else list(self.tunnels.values()))
+                    for t in targets:
+                        t.request_retry(
+                            reset=reset,
+                            skip_hook=skip_hook,
+                            pause=pause,
+                            detail=detail,
+                            auth_failed=auth_failed,
+                            manual=manual,
+                        )
                     if client is None:
-                        # Control-only client (e.g. wake_host_panes)
+                        # Control-only client (e.g. wake_host_panes / pause_host_panes)
                         break
                     continue
 
