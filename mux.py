@@ -332,6 +332,8 @@ def claim_workspace(
         missing_cwds = [str(c).strip() for c in raw_missing if isinstance(c, str) and str(c).strip()]
         if missing_cwds:
             pruned['_missing_cwds'] = missing_cwds
+    if data.get('rebooted'):
+        pruned['_rebooted'] = True
     return (pruned, None)
 
 
@@ -959,6 +961,137 @@ def open_workspace_in_os_window(
     return True
 
 
+def open_rebooted_workspace_placeholder(
+    boss: Any,
+    os_wid: int | None,
+    host: str,
+    ws_data: dict[str, Any],
+    shpool_state_mod: Any,
+    client_id: str | None = None,
+    owner_host: str | None = None,
+) -> int | None:
+    """Open a workspace in paused `'rebooted'` placeholder state so saved manifest CWDs stay intact."""
+    from kitty.fast_data_types import focus_os_window, get_options
+    from kitty.session import append_to_session_history
+
+    cid, ohost = get_client_identity()
+    eff_cid = client_id or cid
+    try:
+        clean_ws = manifest.validate_manifest(ws_data)
+        ws_id = clean_ws['id']
+        ws_name = clean_ws['name']
+        if shpool_state_mod.find_workspace(host, ws_id) is not None:
+            return None
+        sname = shpool_state_mod.make_kitty_session_name(host, ws_id)
+        os_map = getattr(boss, 'os_window_map', None) or {}
+        target_ow = os_wid if (os_wid is not None and os_wid in os_map) else None
+        session_obj, spec = manifest.build_reattach_session(
+            host=host,
+            ws_id=ws_id,
+            ws_name=ws_name,
+            new_owner_host='',
+            os_wid=target_ow or 0,
+            opts=get_options(),
+            session_name=sname,
+            reason='rebooted',
+        )
+    except (manifest.ManifestValidationError, ValueError):
+        return None
+
+    with suppress(Exception):
+        from . import ctl_server
+        ctl_server.ensure_host_server(boss, LOCAL_HOST_ALIAS)
+        ctl_server.ensure_host_server(boss, host)
+
+    ws_sync.clear_save_slot(host, ws_id)
+    tm = None
+    if target_ow is not None:
+        tm = os_map.get(target_ow)
+        if tm is None:
+            return None
+        prev_tab_ids = {t.id for t in getattr(tm, 'tabs', ())}
+        for prev_t in getattr(tm, 'tabs', ()):
+            for prev_w in getattr(prev_t, 'windows', ()):
+                if getattr(prev_w, 'destroyed', False):
+                    continue
+                if not (getattr(prev_w, 'created_in_session_name', None) or '').strip():
+                    p_sname = shpool_state_mod.window_session_name(prev_w)
+                    if p_sname:
+                        with suppress(Exception):
+                            prev_w.created_in_session_name = p_sname
+        reg_sn = shpool_state_mod.register_os_window_workspace(
+            target_ow,
+            host=host,
+            ws_id=ws_id,
+            ws_name=spec['ws_name'],
+            client_id=eff_cid,
+            owner_host=owner_host or ohost,
+            generation=int(clean_ws.get('generation') or 1),
+            next_pane_seq=int(clean_ws.get('next_pane_seq') or 2),
+            rev=int(clean_ws.get('rev') or 0),
+            detached=True,
+            detaching=True,
+            rebooted=True,
+            session_name=sname,
+        )
+        if not reg_sn:
+            return None
+        try:
+            tm.add_tabs_from_session(session_obj, session_name=sname)
+            new_tabs = [t for t in getattr(tm, 'tabs', ()) if t.id not in prev_tab_ids]
+            _tag_session_windows(new_tabs, sname)
+            registry.register_tabs_panes(
+                new_tabs,
+                host=host,
+                ws_id=ws_id,
+                ws_name=spec['ws_name'],
+                is_placeholder=True,
+            )
+            if new_tabs:
+                with suppress(Exception):
+                    tm.set_active_tab(new_tabs[0])
+        finally:
+            shpool_state_mod.set_os_window_detaching(target_ow, False, session_name=sname)
+        actual_ow = target_ow
+    else:
+        actual_ow = boss.add_os_window(startup_session=session_obj)
+        tm = (getattr(boss, 'os_window_map', None) or {}).get(actual_ow)
+        if tm is not None:
+            tabs = list(getattr(tm, 'tabs', ()))
+            _tag_session_windows(tabs, sname)
+            registry.register_tabs_panes(
+                tabs,
+                host=host,
+                ws_id=ws_id,
+                ws_name=spec['ws_name'],
+                is_placeholder=True,
+            )
+        shpool_state_mod.register_os_window_workspace(
+            actual_ow,
+            host=host,
+            ws_id=ws_id,
+            ws_name=spec['ws_name'],
+            client_id=eff_cid,
+            owner_host=owner_host or ohost,
+            generation=int(clean_ws.get('generation') or 1),
+            next_pane_seq=int(clean_ws.get('next_pane_seq') or 2),
+            rev=int(clean_ws.get('rev') or 0),
+            detached=True,
+            rebooted=True,
+            session_name=sname,
+        )
+
+    ws_sync.save_desired_open_workspaces()
+    with suppress(Exception):
+        append_to_session_history(sname)
+    with suppress(Exception):
+        focus_os_window(actual_ow)
+    if tm is not None:
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
+    return actual_ow
+
+
 def detach_workspace_session(
     boss: Any,
     os_wid: int,
@@ -1398,10 +1531,11 @@ def reattach_workspace_in_place(
                     if isinstance(missing_cwds, list) and missing_cwds:
                         disp_host = mux_config.display_host_alias(host)
                         sample = str(missing_cwds[0])
+                        scope = 'local' if is_local_host(host) else 'remote'
                         mux_plugins.notify(
                             boss,
                             f'Resurrect warning ({disp_host})',
-                            f'{len(missing_cwds)} saved dir(s) unavailable (e.g. {sample}) — started in $HOME; check remote auth/mounts',
+                            f'{len(missing_cwds)} saved dir(s) unavailable (e.g. {sample}) — started in $HOME; check {scope} auth/mounts',
                         )
                 else:
                     mux_plugins.notify(boss, f'Reconnect failed ({host})', 'Failed to rebuild workspace session')

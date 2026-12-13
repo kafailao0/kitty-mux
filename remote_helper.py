@@ -270,12 +270,30 @@ def _owner_mismatch(cur_owner, expected_client):
 
 
 def _detect_boot_id() -> str:
-    """Return Linux kernel boot_id UUID (empty string on non-Linux / unavailable)."""
+    """Return per-boot host UUID (Linux ``boot_id`` or macOS ``kern.bootsessionuuid``)."""
     try:
         with open('/proc/sys/kernel/random/boot_id', encoding='utf-8') as f:
-            return f.read().strip()
+            val = f.read().strip()
+            if val:
+                return val
     except OSError:
-        return ''
+        pass
+    if sys.platform == 'darwin':
+        sysctl_bin = '/usr/sbin/sysctl' if os.path.exists('/usr/sbin/sysctl') else 'sysctl'
+        try:
+            res = subprocess.run(
+                [sysctl_bin, '-n', 'kern.bootsessionuuid'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return (res.stdout or '').strip()
+        except Exception:
+            pass
+    return ''
 
 
 def _is_host_shutting_down() -> bool:
@@ -309,7 +327,7 @@ def _find_missing_cwds(doc) -> list[str]:
             if cwd and os.path.isabs(cwd) and cwd not in seen:
                 seen.add(cwd)
                 try:
-                    if not os.path.isdir(cwd):
+                    if not (os.path.isdir(cwd) and os.access(cwd, os.X_OK)):
                         out.append(cwd)
                 except OSError:
                     out.append(cwd)
@@ -558,6 +576,7 @@ def dispatch(argv, stdin_text=''):
             err = _validate_identity_before_claim(d, ws_id)
             if err:
                 return {'ok': False, 'error': 'invalid_manifest: ' + err}
+            prev_boot = _boot_mismatch(d, cur_boot)
             d['owner_client_id'] = client_id
             d['owner_host'] = owner_host
             d['generation'] = min(_MAX_GEN, _coerce_int(d.get('generation'), 0, minimum=0, maximum=_MAX_GEN) + 1)
@@ -574,6 +593,7 @@ def dispatch(argv, stdin_text=''):
             'live_sessions': sorted(live_map.keys()),
             'zmx_ok': zmx_ok,
             'missing_cwds': missing_cwds,
+            'rebooted': bool(prev_boot),
         }
 
     if op == 'save':

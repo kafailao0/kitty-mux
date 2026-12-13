@@ -435,7 +435,9 @@ def prepare_host_before_resurrect(
             on_ready(True)
         return False
     from . import ssh_util
-    if ssh_util.is_local_host(h) or not ssh_util.is_valid_host(h):
+    if ssh_util.is_local_host(h):
+        h = ssh_util.LOCAL_HOST_ALIAS
+    elif not ssh_util.is_valid_host(h):
         if not only_if_handled:
             on_ready(True)
         return False

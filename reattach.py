@@ -79,6 +79,7 @@ def _render(
         return f'{FG_SURFACE1}│{RST} {content}{" " * gap} {FG_SURFACE1}│{RST}'
 
     is_rebooted = reason == 'rebooted'
+    is_local = (host or '').strip().lower() == 'local'
     title_pill, title_w = _pill(f'{ICON_HOST}  {host}:{ws_name}', FG_CRUST, BG_MAUVE, FG_MAUVE, bold=True)
     badge_pill, badge_w = _pill('rebooted' if is_rebooted else 'detached', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
     top_fill = max(1, card_w - title_w - 5)
@@ -86,7 +87,11 @@ def _render(
     bot_border = f'{FG_SURFACE1}╰{"─" * (card_w - 2)}╯{RST}'
     blank = pad_row('', 0)
 
-    msg = 'Host rebooted — remote sessions lost' if is_rebooted else f'Taken over by {owner}'
+    msg = (
+        ('Host rebooted — local sessions lost' if is_local else 'Host rebooted — remote sessions lost')
+        if is_rebooted
+        else f'Taken over by {owner}'
+    )
     if len(msg) > inner_w:
         msg = msg[: inner_w - 1] + '…'
 
@@ -97,7 +102,7 @@ def _render(
     act_all_txt = f'Resurrect all workspaces on {host}'
     if len(act_all_txt) > inner_w - kw_all - 2:
         act_all_txt = 'Resurrect all workspaces on host'
-    act2_txt = 'Close window (workspace stays on server)'
+    act2_txt = 'Close window (workspace stays saved)' if is_local else 'Close window (workspace stays on server)'
     if len(act2_txt) > inner_w - kw_q - 2:
         act2_txt = 'Close window'
 
@@ -107,7 +112,11 @@ def _render(
         pad_row(f'{badge_pill}  {FG_TEXT}{BOLD}{msg}{RST}', badge_w + 2 + len(msg)),
     ]
     if is_rebooted:
-        tip = 'Ensure remote auth / mounts are ready before resurrecting'
+        tip = (
+            'Ensure local auth / mounts are ready before resurrecting'
+            if is_local
+            else 'Ensure remote auth / mounts are ready before resurrecting'
+        )
         if len(tip) > inner_w:
             tip = tip[: inner_w - 1] + '…'
         rows.append(pad_row(f'{FG_SUBTEXT0}{tip}{RST}', len(tip)))

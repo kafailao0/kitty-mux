@@ -370,6 +370,96 @@ sys.exit(255)
             actions_workspace.handle_new_workspace(['kitten', 'new_workspace', 'authhost', 'dev'], 1, boss, None, None)
         self.assertEqual(prep_calls, ['authhost'])
 
+    def test_prepare_host_before_resurrect_supports_local_in_plugins_ws_sync_and_actions(self) -> None:
+        boss = _FakeBoss()
+        seen_hosts: list[str] = []
+        held_cbs: list[Any] = []
+
+        class _LocalPrepPlugin:
+            __name__ = 'local_prep_test'
+
+            @staticmethod
+            def on_before_resurrect(_b: Any, host: str, on_ready: Any) -> bool:
+                seen_hosts.append(host)
+                if host == 'local':
+                    held_cbs.append(on_ready)
+                    return True
+                return False
+
+        # plugins.prepare_host_before_resurrect normalizes LOCAL -> local and invokes plugin
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[_LocalPrepPlugin]):
+            deferred = mux_plugins.prepare_host_before_resurrect(boss, 'LOCAL', lambda _ok: None)
+        self.assertTrue(deferred)
+        self.assertEqual(seen_hosts, ['local'])
+        self.assertEqual(len(held_cbs), 1)
+        held_cbs.clear()
+        seen_hosts.clear()
+
+        # ws_sync invokes prepare_host_before_resurrect for local workspaces too (does not bypass local)
+        ws_sync._write_desired_open_workspaces([
+            {'host': 'local', 'ws_id': 'wloc', 'ws_name': 'main', 'os_window_group': 1},
+        ])
+        claimed: list[str] = []
+
+        def _fake_claim(_h: str, wid: str, **_kw: Any) -> tuple[dict[str, Any] | None, str | None]:
+            claimed.append(wid)
+            return (None, 'not ready')
+
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[_LocalPrepPlugin]), \
+             mock.patch.object(mux, 'claim_workspace', side_effect=_fake_claim), \
+             mock.patch.object(ws_sync.plugins, 'notify'), \
+             mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            ws_sync.begin_startup_auto_reattach(boss)
+            self.assertEqual(seen_hosts, ['local'])
+            self.assertEqual(len(held_cbs), 1)
+            self.assertEqual(claimed, [])
+
+            # Completing local prep unblocks claim_workspace
+            held_cbs[0](True)
+            self.assertEqual(claimed, ['wloc'])
+
+        # actions_workspace.handle_prepare_host routes local through prepare_host_before_resurrect
+        seen_hosts.clear()
+        held_cbs.clear()
+        with mock.patch.object(mux_plugins, 'get_plugins', return_value=[_LocalPrepPlugin]):
+            actions_workspace.handle_prepare_host(['kitten', 'prepare_host', 'local'], 1, boss, None, None)
+        self.assertEqual(seen_hosts, ['local'])
+        self.assertEqual(len(held_cbs), 1)
+
+    def test_ssh_local_loop_checks_cwd_traversability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            good_dir = os.path.join(td, 'good')
+            blocked_dir = os.path.join(td, 'blocked')
+            os.makedirs(good_dir)
+            os.makedirs(blocked_dir)
+
+            seen_cwds: list[str | None] = []
+
+            def _fake_run_child(_cmd: list[str], _ap: Any, *, env: Any = None, cwd: str | None = None) -> int:
+                seen_cwds.append(cwd)
+                return 0
+
+            fake_list = types.SimpleNamespace(returncode=0, stdout='')
+            orig_access = os.access
+            with mock.patch.object(mux_ssh, '_find_local_zmx', return_value='/usr/bin/true'), \
+                 mock.patch.object(mux_ssh.subprocess, 'run', return_value=fake_list), \
+                 mock.patch.object(mux_ssh, '_notify_kitty_attach'), \
+                 mock.patch.object(mux_ssh, '_replay_local_pane_vars'), \
+                 mock.patch.object(mux_ssh, '_restore_tty_state'), \
+                 mock.patch.object(mux_ssh, '_check_takeover_on_exit', return_value=False), \
+                 mock.patch.object(mux_ssh, '_clear_kitty_remote'), \
+                 mock.patch.object(mux_ssh, '_run_child_wait', side_effect=_fake_run_child), \
+                 mock.patch.object(
+                     mux_ssh.os,
+                     'access',
+                     side_effect=lambda p, m: False if p == blocked_dir else orig_access(p, m),
+                 ):
+                mux_ssh._run_local_loop(session='kmux_w1_p1', remote_dir=good_dir)
+                mux_ssh._run_local_loop(session='kmux_w1_p1', remote_dir=blocked_dir)
+                mux_ssh._run_local_loop(session='kmux_w1_p1', remote_dir=os.path.join(td, 'missing'))
+
+            self.assertEqual(seen_cwds, [good_dir, None, None])
+
 
 if __name__ == '__main__':
     unittest.main()

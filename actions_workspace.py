@@ -53,11 +53,12 @@ def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, w
                         elif isinstance(ws_d.get('_missing_cwds'), list) and ws_d['_missing_cwds']:
                             missing = ws_d['_missing_cwds']
                             disp = mux_config.display_host_alias(ws_host)
+                            scope = 'local' if shpool_mux.is_local_host(ws_host) else 'remote'
                             common.notify(
                                 boss,
                                 target_window_id,
                                 f'Resurrect warning ({disp})',
-                                f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check remote auth/mounts',
+                                f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check {scope} auth/mounts',
                             )
                     elif claim_err:
                         common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
@@ -112,11 +113,12 @@ def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, w
                 elif isinstance(ws_d.get('_missing_cwds'), list) and ws_d['_missing_cwds']:
                     missing = ws_d['_missing_cwds']
                     disp = mux_config.display_host_alias(ws_host)
+                    scope = 'local' if shpool_mux.is_local_host(ws_host) else 'remote'
                     common.notify(
                         boss,
                         target_window_id,
                         f'Resurrect warning ({disp})',
-                        f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check remote auth/mounts',
+                        f'{len(missing)} saved dir(s) unavailable (e.g. {missing[0]}) — started in $HOME; check {scope} auth/mounts',
                     )
             elif claim_err:
                 common.notify(boss, target_window_id, f'Attach failed ({ws_host})', str(claim_err))
@@ -174,14 +176,17 @@ def handle_prepare_host(args: list[str], target_window_id: int, boss: Any, windo
         return
     ws_host = (args[2] or '').strip()
     reopen_panel = len(args) > 3 and str(args[3]).strip() == '1'
-    if not ws_host or shpool_mux.is_local_host(ws_host):
+    if not ws_host:
         return
+    if shpool_mux.is_local_host(ws_host):
+        ws_host = shpool_mux.LOCAL_HOST_ALIAS
 
     def _on_ready(ok_prep: bool) -> None:
         if not ok_prep:
             return
-        with suppress(Exception):
-            mux_plugins.wake_host_panes(boss, ws_host)
+        if not shpool_mux.is_local_host(ws_host):
+            with suppress(Exception):
+                mux_plugins.wake_host_panes(boss, ws_host)
         resumed = 0
         with suppress(Exception):
             from . import ws_sync

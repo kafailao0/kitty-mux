@@ -563,6 +563,163 @@ class TestManifestNotifyVarsAndRebootTransition(unittest.TestCase):
 
         card = reattach._render('devbox', 'dev', '', 80, 24, reason='rebooted')
         self.assertIn('auth / mounts', card)
+        self.assertIn('remote sessions lost', card)
+
+        local_card = reattach._render('local', 'main', '', 80, 24, reason='rebooted')
+        self.assertIn('local sessions lost', local_card)
+        self.assertIn('Ensure local auth / mounts', local_card)
+
+    def test_remote_helper_macos_boot_id_and_non_traversable_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ok_dir = os.path.join(td, 'ok')
+            no_exec_dir = os.path.join(td, 'noexec')
+            missing_dir = os.path.join(td, 'missing')
+            os.makedirs(ok_dir)
+            os.makedirs(no_exec_dir)
+            doc = {
+                'tabs': [{
+                    'panes': [
+                        {'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': ok_dir},
+                        {'id': 2, 'shpool_session': 'kmux_w1_p2', 'cwd': no_exec_dir},
+                        {'id': 3, 'shpool_session': 'kmux_w1_p3', 'cwd': missing_dir},
+                    ],
+                }],
+            }
+            orig_access = os.access
+            with mock.patch.object(
+                remote_helper.os,
+                'access',
+                side_effect=lambda p, mode: False if p == no_exec_dir else orig_access(p, mode),
+            ):
+                missing = remote_helper._find_missing_cwds(doc)
+            self.assertEqual(missing, [no_exec_dir, missing_dir])
+
+            # macOS kern.bootsessionuuid fallback when /proc boot_id is unavailable
+            fake_sysctl = types.SimpleNamespace(returncode=0, stdout='11111111-2222-3333-4444-555555555555\n')
+            with mock.patch.object(remote_helper.sys, 'platform', 'darwin'), \
+                 mock.patch('builtins.open', side_effect=FileNotFoundError), \
+                 mock.patch.object(remote_helper.subprocess, 'run', return_value=fake_sysctl) as m_run:
+                bid = remote_helper._detect_boot_id()
+            self.assertEqual(bid, '11111111-2222-3333-4444-555555555555')
+            self.assertIn('kern.bootsessionuuid', m_run.call_args[0][0])
+
+    def test_open_rebooted_workspace_placeholder_and_ws_sync_pause_on_missing_cwds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': td}):
+                registry.reset_for_tests()
+                ws_sync.reset_for_tests()
+
+                class _FakeWin:
+                    def __init__(self, wid: int, sname: str) -> None:
+                        self.id = wid
+                        self.destroyed = False
+                        self.created_in_session_name = sname
+                        self.user_vars: dict[str, str] = {}
+
+                class _FakeTab:
+                    def __init__(self, tid: int, sname: str, wins: list[_FakeWin]) -> None:
+                        self.id = tid
+                        self.created_in_session_name = sname
+                        self.windows = wins
+                        self.active_window = wins[0] if wins else None
+
+                class _FakeTM:
+                    def __init__(self, ow_id: int) -> None:
+                        self.os_window_id = ow_id
+                        self.tabs: list[_FakeTab] = []
+                        self.active_tab: _FakeTab | None = None
+                        self._next_tid = 10
+                        self.dirty = 0
+
+                    def add_tabs_from_session(self, _sess: Any, session_name: str = '') -> None:
+                        self._next_tid += 1
+                        w = _FakeWin(self._next_tid * 10, session_name)
+                        w.user_vars['shpool_reattach_placeholder'] = '1'
+                        self.tabs.append(_FakeTab(self._next_tid, session_name, [w]))
+
+                    def set_active_tab(self, t: _FakeTab) -> None:
+                        self.active_tab = t
+
+                    def mark_tab_bar_dirty(self) -> None:
+                        self.dirty += 1
+
+                class _FakeBoss:
+                    def __init__(self) -> None:
+                        self.tm1 = _FakeTM(1)
+                        self.os_window_map = {1: self.tm1}
+                        self.active_tab_manager = self.tm1
+
+                boss = _FakeBoss()
+                ws_sync._write_desired_open_workspaces([
+                    {'host': 'local', 'ws_id': 'w1', 'ws_name': 'main', 'os_window_group': 1},
+                ])
+                ws_payload = {
+                    'version': 1,
+                    'id': 'w1',
+                    'name': 'main',
+                    'owner_client_id': 'c1',
+                    'owner_host': 'workstation',
+                    'generation': 2,
+                    'rev': 5,
+                    'next_pane_seq': 3,
+                    'active_tab_idx': 0,
+                    'tabs': [{
+                        'title': 'work',
+                        'layout_name': 'splits:split_axis=vertical',
+                        'active_pane_id': 1,
+                        'panes': [{'id': 1, 'shpool_session': 'kmux_w1_p1', 'cwd': '/mnt/unmounted/repo', 'cmd': 'nvim'}],
+                    }],
+                    '_resurrecting': True,
+                    '_missing_cwds': ['/mnt/unmounted/repo'],
+                }
+
+                fake_kitty = types.ModuleType('kitty')
+                fake_fdt = types.ModuleType('kitty.fast_data_types')
+                fake_fdt.get_options = lambda: object()  # type: ignore[attr-defined]
+                fake_fdt.focus_os_window = lambda _ow: None  # type: ignore[attr-defined]
+                fake_sess = types.ModuleType('kitty.session')
+                fake_sess.append_to_session_history = lambda _s: None  # type: ignore[attr-defined]
+                fake_kitty.fast_data_types = fake_fdt  # type: ignore[attr-defined]
+                fake_kitty.session = fake_sess  # type: ignore[attr-defined]
+
+                with mock.patch.dict(
+                    sys.modules,
+                    {'kitty': fake_kitty, 'kitty.fast_data_types': fake_fdt, 'kitty.session': fake_sess},
+                ), \
+                     mock.patch.object(
+                         manifest,
+                         'build_reattach_session',
+                         side_effect=lambda host, ws_id, ws_name, new_owner_host, os_wid, opts, session_name='', reason='taken_over': (
+                             object(),
+                             manifest.build_reattach_session_spec(host, ws_id, ws_name, new_owner_host, os_wid, reason=reason),
+                         ),
+                     ), \
+                     mock.patch.object(mux, 'claim_workspace', return_value=(ws_payload, None)), \
+                     mock.patch.object(mux, 'open_workspace_in_os_window', side_effect=AssertionError('must pause instead of clobbering CWDs')), \
+                     mock.patch.object(mux, 'open_workspace_in_new_os_window', side_effect=AssertionError('must pause instead of clobbering CWDs')), \
+                     mock.patch.object(ws_sync.plugins, 'get_plugins', return_value=[]), \
+                     mock.patch.object(ws_sync.plugins, 'notify') as m_notify, \
+                     mock.patch.object(shpool_state, 'sync_tab_bar_filter'), \
+                     mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+                    ws_sync.begin_startup_auto_reattach(boss)
+
+                sn = shpool_state.make_kitty_session_name('local', 'w1')
+                meta = shpool_state.get_os_window_workspace(1, sn)
+                self.assertIsNotNone(meta)
+                assert meta is not None
+                self.assertTrue(meta['detached'])
+                self.assertTrue(meta['rebooted'])
+                self.assertEqual(len(boss.tm1.tabs), 1)
+                self.assertEqual(ws_sync.pending_reattach_count(), 0)
+                # Desired set on disk preserves rebooted workspace
+                desired = ws_sync._read_desired_open_workspaces()
+                self.assertEqual([(r['host'], r['ws_id']) for r in desired], [('local', 'w1')])
+                # Notification informs the user why resurrection paused
+                m_notify.assert_called_once()
+                self.assertIn('Resurrect paused', m_notify.call_args[0][1])
+                self.assertIn('/mnt/unmounted/repo', m_notify.call_args[0][2])
+                ws_sync.reset_for_tests()
+                registry.reset_for_tests()
 
     def test_telemetry_detects_child_under_resurrect_sh_wrapper(self) -> None:
         # Resurrected pane: `/bin/sh -c 'eval "$1"; ...'` runs child in same pgrp (tpgid == spgrp == spid)

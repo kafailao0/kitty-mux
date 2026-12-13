@@ -1672,12 +1672,17 @@ def _run_local_loop(
     if pending_local_prefill:
         _send_local_prefill_async(zmx_bin, eff_session, pending_local_prefill)
 
+    eff_cwd = (
+        remote_dir
+        if (remote_dir and os.path.isdir(remote_dir) and os.access(remote_dir, os.X_OK))
+        else None
+    )
     try:
         rc = _run_child_wait(
             cmd,
             active_proc,
             env=_local_zmx_env(),
-            cwd=remote_dir if (remote_dir and os.path.isdir(remote_dir)) else None,
+            cwd=eff_cwd,
         )
     except KeyboardInterrupt:
         _clear_kitty_remote()

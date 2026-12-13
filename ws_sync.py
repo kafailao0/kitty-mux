@@ -759,7 +759,26 @@ def process_auto_reattach_tick(
                                         _STORE.reattach_reused_startup_win = True
                                         claimed_startup_win = True
 
-                        if target_os_wid is not None:
+                        missing_cwds = ws_data.get('_missing_cwds')
+                        pause_missing = bool(
+                            ws_data.get('_resurrecting')
+                            and isinstance(missing_cwds, list)
+                            and missing_cwds
+                        )
+                        if pause_missing:
+                            new_owid = shpool_mux.open_rebooted_workspace_placeholder(
+                                boss,
+                                target_os_wid,
+                                ent.host,
+                                ws_data,
+                                shpool_state,
+                                client_id=client_id,
+                                owner_host=owner_host,
+                            )
+                            if new_owid is None and claimed_startup_win:
+                                with _LOCK:
+                                    _STORE.reattach_reused_startup_win = False
+                        elif target_os_wid is not None:
                             opened_ok = shpool_mux.open_workspace_in_os_window(
                                 boss,
                                 target_os_wid,
@@ -769,7 +788,7 @@ def process_auto_reattach_tick(
                                 client_id=client_id,
                                 owner_host=owner_host,
                             )
-                            new_owid: int | None = target_os_wid if opened_ok else None
+                            new_owid = target_os_wid if opened_ok else None
                             if not opened_ok and claimed_startup_win:
                                 with _LOCK:
                                     _STORE.reattach_reused_startup_win = False
@@ -789,6 +808,15 @@ def process_auto_reattach_tick(
                             _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
                             with suppress(Exception):
                                 shpool_state.sync_tab_bar_filter(boss)
+                            if pause_missing and isinstance(missing_cwds, list) and missing_cwds:
+                                from . import config as mux_config
+                                disp_host = mux_config.display_host_alias(ent.host)
+                                scope = 'local' if shpool_mux.is_local_host(ent.host) else 'remote'
+                                plugins.notify(
+                                    boss,
+                                    f'Resurrect paused ({disp_host})',
+                                    f'{len(missing_cwds)} saved dir(s) unavailable (e.g. {missing_cwds[0]}) — press Enter once {scope} auth/mounts are ready',
+                                )
                         else:
                             if not ent.notified_failure:
                                 ent.notified_failure = True
@@ -839,7 +867,7 @@ def process_auto_reattach_tick(
 
     skip_prep = set(skip_prepare_hosts or ())
     for host, entries in due_by_host.items():
-        if shpool_mux.is_local_host(host) or host in skip_prep:
+        if host in skip_prep:
             launched += _launch_entries(entries)
             continue
         with _LOCK:
