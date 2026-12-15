@@ -1265,6 +1265,8 @@ def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
 
 
 def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    if ctl_server.is_screenshot_switching():
+        return
     if not data.get('focused'):
         if registry.is_overlay_panel_window(window):
             _mark_all_tab_bars_dirty(boss)

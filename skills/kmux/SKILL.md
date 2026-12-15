@@ -1,6 +1,6 @@
 ---
 name: kmux
-description: Control and inspect kitty-mux workspaces, tabs, and zmx panes via the `kmux` CLI. Use when running inside a kitty-mux managed session (`KMUX_MANAGED=1` or `ZMX_SESSION=kmux_*`) or over raw SSH to list/attach panes, capture TUI output, send commands/input to panes, open splits/tabs/overlay popups in Kitty, or focus/close panes.
+description: Control and inspect kitty-mux workspaces, tabs, and zmx panes via the `kmux` CLI. Use when running inside a kitty-mux managed session (`KMUX_MANAGED=1` or `ZMX_SESSION=kmux_*`) or over raw SSH to list/attach panes, capture TUI text or PNG screenshots, send commands/input to panes, open splits/tabs/overlay popups in Kitty, or focus/close panes.
 ---
 
 # `kmux` — Kitty-Mux Pane Introspection, Attach Picker & UI Bridge
@@ -75,9 +75,18 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux set-var tab_badge "3"
   kmux set-var pin_badge "2" --target <session>
   ```
+- **Take a PNG screenshot of a pane or tab in Kitty (works for inactive tabs too; restores previous tab automatically):**
+  ```sh
+  kmux screenshot                                    # caller pane -> prints temp PNG path
+  kmux screenshot <session> -o /tmp/tui.png          # specific pane on this host
+  kmux screenshot <session> --tab                    # full tab (all splits)
+  kmux screenshot <session> --tab-bar --max-width 1600  # full tab + Kitty tab bar, scaled to max width
+  kmux screenshot <session> --tab --json             # JSON metadata with saved `path`, `width`, `height`
+  kmux screenshot <session> --focus                  # switch to tab and keep focus
+  ```
 
 ## Tips for Live TUI Testing
 
 1. Prefer `kmux ls --json` to discover target `<session>` names (e.g. `kmux_<ws>_p2`).
-2. To test a TUI cleanly without disturbing the user's active pane, spawn an ephemeral split or overlay (`kmux split --dir right --dont-take-focus --ephemeral -- <cmd>`) or a managed `zmx` tab (`kmux new-tab --cwd "$PWD"`), then inspect output with `kmux capture <session> --lines 40` and clean up with `kmux close <session>`.
+2. To test a TUI cleanly without disturbing the user's active pane, spawn an ephemeral split or overlay (`kmux split --dir right --dont-take-focus --ephemeral -- <cmd>`) or a managed `zmx` tab (`kmux new-tab --cwd "$PWD"`), then inspect text with `kmux capture <session> --lines 40` or visual rendering with `kmux screenshot <session> --max-width 1600`, and clean up with `kmux close <session>`.
 3. If `kmux ping` reports the socket is unavailable (e.g. client detached), 0-RTT commands (`ls`, `attach`, `capture`, `send`, `wait`) still work normally.

@@ -17,15 +17,19 @@ Lifecycle & concurrency model (P0-7 / P1-5 / C-7):
 
 from __future__ import annotations
 
+import base64
 from contextlib import suppress
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -49,6 +53,9 @@ MAX_REQUEST_BYTES = 65536
 MAIN_THREAD_TIMEOUT_SECS = 8.0
 MAX_WAIT_TIMEOUT_SECS = 3600.0
 MAX_CONCURRENT_CONNS = 32
+DEFAULT_SCREENSHOT_TIMEOUT_SECS = 8.0
+MAX_SCREENSHOT_TIMEOUT_SECS = 30.0
+SCREENSHOT_SEND_TIMEOUT_SECS = 30.0
 _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
 _MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_always', 'notify_priority'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
@@ -96,6 +103,8 @@ class _CtlStore:
         self.conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
         self.tab_bias_state: dict[int, dict[str, Any]] = {}
         self.tab_bias_timers: dict[int, int] = {}
+        self.screenshot_lock = threading.Lock()
+        self.screenshot_switch_depth: int = 0
 
 
 def _migrate_store(prev: Any) -> _CtlStore:
@@ -123,6 +132,11 @@ safe_host_slug = paths.safe_host_slug
 
 def local_ctl_sock_path(host: str, kitty_pid: int | None = None) -> str:
     return paths.ctl_sock_path(host, kitty_pid)
+
+
+def is_screenshot_switching() -> bool:
+    """Return True while `screenshot` is performing a transient tab/pane switch-and-restore."""
+    return int(getattr(_STORE, 'screenshot_switch_depth', 0) or 0) > 0
 
 
 def _waitstatus_to_exitcode(exit_status: Any, exc: BaseException | None = None) -> int:
@@ -1079,6 +1093,484 @@ def _op_set_var(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, An
     _mark_all_tab_bars_dirty(boss, fallback_tm=tm)
     ident = registry.resolve_pane_identity(w) or {}
     return {'ok': True, 'window_id': w.id, 'key': key, 'session': (ident.get('session') or '').strip()}
+
+
+def _validate_screenshot_request(req: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    target = str(req.get('target') or '').strip()
+    include_tab_bar = bool(req.get('include_tab_bar'))
+    raw_scope = str(req.get('scope') or '').strip().lower()
+    if raw_scope not in ('', 'pane', 'tab'):
+        return (None, f'invalid scope {raw_scope!r} (expected pane or tab)')
+    scope = 'tab' if (include_tab_bar or bool(req.get('tab')) or raw_scope == 'tab') else 'pane'
+    focus = bool(req.get('focus'))
+
+    max_width: int | None = None
+    raw_mw = req.get('max_width')
+    if raw_mw is not None and raw_mw != '':
+        if isinstance(raw_mw, bool):
+            return (None, 'max_width must be an integer')
+        try:
+            mw_i = int(raw_mw)
+        except (ValueError, TypeError):
+            return (None, 'max_width must be an integer')
+        if mw_i < 16 or mw_i > 16384:
+            return (None, 'max_width must be between 16 and 16384')
+        max_width = mw_i
+
+    scale: float | None = None
+    raw_sc = req.get('scale')
+    if raw_sc is not None and raw_sc != '':
+        if isinstance(raw_sc, bool):
+            return (None, 'scale must be a number')
+        try:
+            sc_f = float(raw_sc)
+        except (ValueError, TypeError):
+            return (None, 'scale must be a number')
+        if not math.isfinite(sc_f) or sc_f < 0.05 or sc_f > 4.0:
+            return (None, 'scale must be between 0.05 and 4.0')
+        scale = sc_f
+
+    timeout = DEFAULT_SCREENSHOT_TIMEOUT_SECS
+    raw_to = req.get('timeout')
+    if raw_to is not None and raw_to != '':
+        if isinstance(raw_to, bool):
+            return (None, 'timeout must be a number')
+        try:
+            to_f = float(raw_to)
+        except (ValueError, TypeError):
+            return (None, 'timeout must be a number')
+        if not math.isfinite(to_f) or to_f <= 0:
+            return (None, 'timeout must be a positive number')
+        timeout = max(1.0, min(MAX_SCREENSHOT_TIMEOUT_SECS, to_f))
+
+    return (
+        {
+            'target': target,
+            'scope': scope,
+            'include_tab_bar': include_tab_bar,
+            'focus': focus,
+            'max_width': max_width,
+            'scale': scale,
+            'timeout': timeout,
+        },
+        '',
+    )
+
+
+def _encode_rgba_png(pixels: bytes, width: int, height: int) -> bytes:
+    """Encode bottom-up 32-bit RGBA framebuffer bytes from Kitty into a PNG."""
+    try:
+        from kitty.fast_data_types import png_from_32bit_rgba_data
+        return bytes(png_from_32bit_rgba_data(pixels, width, height, True))
+    except ImportError:
+        pass
+    import zlib
+    stride = width * 4
+    rows = [b'\x00' + pixels[y * stride:(y + 1) * stride] for y in range(height - 1, -1, -1)]
+    raw = b''.join(rows)
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack('>I', len(data)) + ctype + data + struct.pack('>I', crc)
+
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + _chunk(b'IHDR', ihdr)
+        + _chunk(b'IDAT', zlib.compress(raw, 6))
+        + _chunk(b'IEND', b'')
+    )
+
+
+def _compute_scaled_size(
+    width: int,
+    height: int,
+    *,
+    scale: float | None = None,
+    max_width: int | None = None,
+) -> tuple[int, int]:
+    """Compute aspect-preserving target dimensions for screenshot resizing."""
+    factor = float(scale) if scale is not None else 1.0
+    if max_width is not None and width * factor > max_width:
+        factor = float(max_width) / float(width)
+    dst_w = max(1, int(round(width * factor)))
+    dst_h = max(1, int(round(height * factor)))
+    return (dst_w, dst_h)
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int] | None:
+    if len(png_bytes) >= 24 and png_bytes[:8] == b'\x89PNG\r\n\x1a\n' and png_bytes[12:16] == b'IHDR':
+        w, h = struct.unpack('>II', png_bytes[16:24])
+        if w > 0 and h > 0:
+            return (w, h)
+    return None
+
+
+def _scale_rgba_nearest(pixels: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
+    """Zero-dependency pure-Python nearest-neighbor fallback on bottom-up RGBA buffers."""
+    src_stride = src_w * 4
+    mv = memoryview(pixels)
+    x_offsets = [min(src_w - 1, (x * src_w) // dst_w) * 4 for x in range(dst_w)]
+    out = bytearray(dst_w * dst_h * 4)
+    out_pos = 0
+    for y in range(dst_h):
+        sy = min(src_h - 1, (y * src_h) // dst_h)
+        row = mv[sy * src_stride:(sy + 1) * src_stride]
+        for xo in x_offsets:
+            out[out_pos:out_pos + 4] = row[xo:xo + 4]
+            out_pos += 4
+    return bytes(out)
+
+
+def _resize_screenshot_png(
+    png_bytes: bytes,
+    pixels: bytes,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> tuple[bytes, int, int]:
+    """Resize PNG cleanly preserving aspect ratio (`sips` on macOS, Pillow/ImageMagick, or RGBA fallback)."""
+    if dst_w == src_w and dst_h == src_h:
+        return (png_bytes, src_w, src_h)
+
+    if sys.platform == 'darwin':
+        sips_bin = '/usr/bin/sips' if os.path.isfile('/usr/bin/sips') else (shutil.which('sips') or '')
+        if sips_bin:
+            try:
+                with tempfile.TemporaryDirectory(prefix='kmux-shot-') as td:
+                    os.chmod(td, 0o700)
+                    src_p = os.path.join(td, 'src.png')
+                    dst_p = os.path.join(td, 'dst.png')
+                    with open(src_p, 'wb') as f:
+                        f.write(png_bytes)
+                    res = subprocess.run(
+                        [sips_bin, '--resampleHeightWidth', str(dst_h), str(dst_w), src_p, '--out', dst_p],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10.0,
+                        check=False,
+                    )
+                    if res.returncode == 0 and os.path.isfile(dst_p):
+                        with open(dst_p, 'rb') as f:
+                            resized = f.read()
+                        dims = _png_dimensions(resized)
+                        if dims is not None:
+                            return (resized, dims[0], dims[1])
+            except Exception:
+                pass
+
+    for tool in ('magick', 'convert'):
+        tool_bin = shutil.which(tool)
+        if not tool_bin:
+            continue
+        try:
+            with tempfile.TemporaryDirectory(prefix='kmux-shot-') as td:
+                os.chmod(td, 0o700)
+                src_p = os.path.join(td, 'src.png')
+                dst_p = os.path.join(td, 'dst.png')
+                with open(src_p, 'wb') as f:
+                    f.write(png_bytes)
+                res = subprocess.run(
+                    [tool_bin, src_p, '-resize', f'{dst_w}x{dst_h}!', dst_p],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if res.returncode == 0 and os.path.isfile(dst_p):
+                    with open(dst_p, 'rb') as f:
+                        resized = f.read()
+                    dims = _png_dimensions(resized)
+                    if dims is not None:
+                        return (resized, dims[0], dims[1])
+        except Exception:
+            pass
+
+    scaled_rgba = _scale_rgba_nearest(pixels, src_w, src_h, dst_w, dst_h)
+    return (_encode_rgba_png(scaled_rgba, dst_w, dst_h), dst_w, dst_h)
+
+
+def _switch_tab_for_screenshot(boss: Any, tm: Any, tab: Any, os_wid: int, *, silent: bool) -> None:
+    """Activate ``tab`` inside ``tm`` (silently when ``silent=True`` to avoid focus/history churn)."""
+    tabs = list(getattr(tm, 'tabs', ()) or ())
+    idx = tabs.index(tab)
+    visible_before: bool | None = None
+    if silent:
+        with suppress(Exception):
+            from kitty.fast_data_types import is_tab_bar_visible
+            visible_before = bool(is_tab_bar_visible(os_wid))
+        if hasattr(tm, '_set_active_tab'):
+            tm._set_active_tab(idx, store_in_history=False)
+            with suppress(Exception):
+                tab.relayout_borders()
+        else:
+            tm.set_active_tab(tab)
+    else:
+        tm.set_active_tab(tab)
+    with suppress(Exception):
+        shpool_state.sync_tab_bar_filter(boss)
+    if (
+        silent
+        and visible_before is not None
+        and hasattr(tm, 'tab_bar_should_be_visible')
+        and not getattr(tm, 'tab_bar_hidden', False)
+        and visible_before != bool(tm.tab_bar_should_be_visible)
+    ):
+        with suppress(Exception):
+            tm.layout_tab_bar()
+        with suppress(Exception):
+            tm.resize(only_tabs=True)
+    with suppress(Exception):
+        if hasattr(tm, 'update_tab_bar_data'):
+            tm.update_tab_bar_data()
+    with suppress(Exception):
+        tm.mark_tab_bar_dirty()
+    with suppress(Exception):
+        from kitty.fast_data_types import mark_os_window_dirty
+        mark_os_window_dirty(os_wid)
+
+
+def _op_screenshot_start(
+    boss: Any,
+    bound_host: str,
+    parsed: dict[str, Any],
+    req: dict[str, Any],
+    capture_box: dict[str, Any],
+    done_event: threading.Event,
+) -> dict[str, Any]:
+    """Resolve target, switch tab/pane if inactive, and enqueue Kitty GPU thumbnail readback."""
+    req_thumb = getattr(boss, 'request_thumbnail', None)
+    if not callable(req_thumb):
+        return {'ok': False, 'error': 'this Kitty version does not support in-process screenshots'}
+
+    target = parsed['target']
+    if target:
+        found = _resolve_target_window(boss, bound_host, target, include_workspace_names=True)
+        if found is None:
+            return {'ok': False, 'error': f'target {target!r} not found on host {bound_host}'}
+    else:
+        found = _find_caller_context(
+            boss,
+            bound_host,
+            caller_token=str(req.get('caller_token') or '').strip(),
+            caller_wid=_parse_caller_wid(req),
+            caller_session=str(req.get('caller_session') or req.get('session') or '').strip(),
+            caller_ws_id=str(req.get('caller_ws_id') or '').strip(),
+            allow_fallback=True,
+            allow_ws_id_fallback=True,
+            include_ephemeral_panels=True,
+        )
+        if found is None:
+            return {'ok': False, 'error': f'no attached pane found on host {bound_host}'}
+
+    tm, t, w = found
+    if getattr(w, 'destroyed', False):
+        return {'ok': False, 'error': 'target pane is closed'}
+    tm_tabs = list(getattr(tm, 'tabs', ()) or ())
+    if t not in tm_tabs:
+        return {'ok': False, 'error': 'target tab is no longer open'}
+
+    os_wid = getattr(tm, 'os_window_id', None)
+    if os_wid is None:
+        os_wid = getattr(w, 'os_window_id', None)
+    os_map = getattr(boss, 'os_window_map', None)
+    if os_wid is None or (isinstance(os_map, dict) and os_wid not in os_map):
+        return {'ok': False, 'error': 'target OS window is not open'}
+
+    scope = parsed['scope']
+    include_tab_bar = bool(parsed['include_tab_bar'])
+    if scope == 'tab' and bound_host != 'local':
+        for pw in getattr(t, 'windows', ()) or ():
+            if getattr(pw, 'destroyed', False):
+                continue
+            if not _host_matches(_window_host(pw), bound_host):
+                return {
+                    'ok': False,
+                    'error': 'cannot capture mixed-host tab from remote host; capture a pane without --tab',
+                }
+
+    keep_focus = bool(parsed['focus'])
+    prev_tab = getattr(tm, 'active_tab', None)
+    prev_win = getattr(t, 'active_window', None)
+    need_tab_switch = (prev_tab is not t)
+    need_win_switch = (scope == 'pane' and not bool(getattr(w, 'is_visible_in_layout', True)))
+    need_restore = (need_tab_switch or need_win_switch) and not keep_focus
+    used_silent_guard = False
+    prev_history: list[Any] | None = None
+    if need_restore and need_tab_switch and not hasattr(tm, '_set_active_tab'):
+        raw_hist = getattr(tm, 'active_tab_history', None)
+        if isinstance(raw_hist, list):
+            prev_history = list(raw_hist)
+
+    restored = [False]
+
+    def _restore_once() -> None:
+        if restored[0]:
+            return
+        restored[0] = True
+        try:
+            if need_restore:
+                if need_win_switch and prev_win is not None and not getattr(prev_win, 'destroyed', False):
+                    cur_wins = list(getattr(t, 'windows', ()) or ())
+                    if prev_win in cur_wins:
+                        with suppress(Exception):
+                            t.set_active_window(prev_win, for_keep_focus=prev_win)
+                if need_tab_switch and prev_tab is not None:
+                    cur_tabs = list(getattr(tm, 'tabs', ()) or ())
+                    if prev_tab in cur_tabs:
+                        with suppress(Exception):
+                            _switch_tab_for_screenshot(boss, tm, prev_tab, os_wid, silent=True)
+                        if prev_history is not None:
+                            hist = getattr(tm, 'active_tab_history', None)
+                            if isinstance(hist, list):
+                                hist[:] = prev_history
+        finally:
+            if used_silent_guard:
+                _STORE.screenshot_switch_depth = max(0, int(getattr(_STORE, 'screenshot_switch_depth', 0) or 0) - 1)
+
+    if need_tab_switch or need_win_switch:
+        if need_restore:
+            _STORE.screenshot_switch_depth = int(getattr(_STORE, 'screenshot_switch_depth', 0) or 0) + 1
+            used_silent_guard = True
+        try:
+            if need_tab_switch:
+                _switch_tab_for_screenshot(boss, tm, t, os_wid, silent=need_restore)
+            if need_win_switch:
+                if need_restore:
+                    try:
+                        t.set_active_window(w, for_keep_focus=prev_win)
+                    except TypeError:
+                        t.set_active_window(w)
+                else:
+                    t.set_active_window(w)
+                with suppress(Exception):
+                    from kitty.fast_data_types import mark_os_window_dirty
+                    mark_os_window_dirty(os_wid)
+        except Exception as err:
+            _restore_once()
+            return {'ok': False, 'error': f'failed to activate target for screenshot: {err}'}
+
+    # Always use `no_scaling=True` (Kitty's full-res screenshot path); `no_scaling=False`
+    # uses Kitty's drag-thumbnail path which flips Y and clamps height for drag icons.
+    target_window_id = int(w.id) if scope == 'pane' else 0
+    thumb_kwargs: dict[str, Any] = {
+        'window_id': target_window_id,
+        'include_tab_bar': include_tab_bar,
+        'no_scaling': True,
+    }
+
+    def _on_thumbnail(cb_os_wid: int, cb_wid: int, pixels: bytes, width: int, height: int) -> None:
+        try:
+            _restore_once()
+            capture_box['pixels'] = pixels
+            capture_box['width'] = int(width or 0)
+            capture_box['height'] = int(height or 0)
+        except Exception as err:
+            capture_box['error'] = str(err)
+        finally:
+            done_event.set()
+
+    try:
+        req_thumb(os_wid, _on_thumbnail, **thumb_kwargs)
+    except Exception as err:
+        _restore_once()
+        return {'ok': False, 'error': f'request_thumbnail failed: {err}'}
+
+    capture_box['restore_fn'] = _restore_once
+    ident = registry.resolve_pane_identity(w) or {}
+    return {
+        'ok': True,
+        'window_id': int(w.id),
+        'tab_id': int(getattr(t, 'id', 0) or 0),
+        'os_window_id': int(os_wid),
+        'session': (ident.get('session') or '').strip(),
+        'scope': scope,
+        'include_tab_bar': include_tab_bar,
+        'was_inactive': bool(need_tab_switch or need_win_switch),
+    }
+
+
+def _handle_screenshot_conn(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+    """Run an asynchronous GPU screenshot capture from a ctl_server worker thread."""
+    parsed, err = _validate_screenshot_request(req)
+    if parsed is None:
+        return {'ok': False, 'error': err}
+
+    shot_timeout = float(parsed['timeout'])
+    lock = getattr(_STORE, 'screenshot_lock', None)
+    if lock is None:
+        lock = threading.Lock()
+        _STORE.screenshot_lock = lock
+    if not lock.acquire(timeout=min(shot_timeout, 15.0)):
+        return {'ok': False, 'error': 'another screenshot is already in progress'}
+    try:
+        capture_box: dict[str, Any] = {}
+        done_event = threading.Event()
+        ok, start_res = _run_on_main_thread(
+            boss,
+            lambda b: _op_screenshot_start(b, bound_host, parsed, req, capture_box, done_event),
+            timeout=MAIN_THREAD_TIMEOUT_SECS,
+        )
+        if not ok:
+            return {'ok': False, 'error': str(start_res)}
+        if not isinstance(start_res, dict) or not start_res.get('ok'):
+            return start_res if isinstance(start_res, dict) else {'ok': False, 'error': 'screenshot failed'}
+
+        if not done_event.wait(timeout=shot_timeout):
+            restore_fn = capture_box.get('restore_fn')
+            if callable(restore_fn):
+                _run_on_main_thread(boss, lambda _b: restore_fn(), timeout=MAIN_THREAD_TIMEOUT_SECS)
+            return {'ok': False, 'error': 'screenshot timed out (OS window may be minimized or hidden)'}
+
+        if capture_box.get('error'):
+            return {'ok': False, 'error': str(capture_box['error'])}
+
+        pixels = capture_box.get('pixels') or b''
+        width = int(capture_box.get('width') or 0)
+        height = int(capture_box.get('height') or 0)
+        if not pixels or width <= 0 or height <= 0:
+            return {'ok': False, 'error': 'failed to capture screenshot (OS window may have been closed or hidden)'}
+        if len(pixels) < width * height * 4:
+            return {'ok': False, 'error': 'incomplete screenshot pixel buffer'}
+
+        try:
+            png_bytes = _encode_rgba_png(pixels, width, height)
+            if parsed['scale'] is not None or parsed['max_width'] is not None:
+                dst_w, dst_h = _compute_scaled_size(
+                    width,
+                    height,
+                    scale=parsed['scale'],
+                    max_width=parsed['max_width'],
+                )
+                png_bytes, width, height = _resize_screenshot_png(
+                    png_bytes,
+                    pixels,
+                    width,
+                    height,
+                    dst_w,
+                    dst_h,
+                )
+        except Exception as enc_err:
+            return {'ok': False, 'error': f'failed to encode PNG: {enc_err}'}
+
+        return {
+            'ok': True,
+            'mime': 'image/png',
+            'width': width,
+            'height': height,
+            'bytes': len(png_bytes),
+            'window_id': start_res['window_id'],
+            'tab_id': start_res['tab_id'],
+            'os_window_id': start_res['os_window_id'],
+            'session': start_res['session'],
+            'scope': start_res['scope'],
+            'include_tab_bar': start_res['include_tab_bar'],
+            'was_inactive': start_res['was_inactive'],
+            'png_b64': base64.b64encode(png_bytes).decode('ascii'),
+        }
+    finally:
+        lock.release()
 
 
 def _can_use_os_panel() -> bool:
@@ -2217,6 +2709,13 @@ def _dispatch_server_conn(
             srv._send_json(conn, {'ok': False, 'error': 'Kitty boss not ready'})
             return
 
+        if op == 'screenshot':
+            shot_res = _handle_screenshot_conn(boss, srv.bound_host, req)
+            with suppress(OSError):
+                conn.settimeout(SCREENSHOT_SEND_TIMEOUT_SECS)
+            srv._send_json(conn, shot_res)
+            return
+
         if op == 'close':
             ok, res = _run_on_main_thread(
                 boss,
@@ -2364,6 +2863,7 @@ def reset_for_tests() -> None:
     stop_all_servers()
     with _LOCK:
         _STORE.boss_ref[0] = None
+        _STORE.screenshot_switch_depth = 0
 
 
 def send_local_signal_ex(

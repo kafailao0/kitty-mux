@@ -18,11 +18,13 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
   kmux focus <session_or_ws>
   kmux close [session]
   kmux set-var <key> <value> [--target SESSION]
+  kmux screenshot [target] [--tab] [--tab-bar] [-o PATH] [--max-width N | --scale F] [--focus]
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import suppress
 import fcntl
 import glob
@@ -37,6 +39,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -45,7 +48,9 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '3'
+KMUX_CTL_VERSION = '4'
+_DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
+_SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 # Durable per-session pane vars persisted server-side so badges & notification
 # state survive Kitty restarts, workspace reattach, and headless background updates.
@@ -259,7 +264,13 @@ def _default_ctl_sock() -> str:
     return os.path.join(runtime_dir, 'kmux-ctl.sock')
 
 
-def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -> dict[str, Any]:
+def _rpc_call(
+    req: dict[str, Any],
+    timeout: float = 18.0,
+    sock_path: str = '',
+    *,
+    max_response_bytes: int = _DEFAULT_RPC_MAX_RESPONSE_BYTES,
+) -> dict[str, Any]:
     paths_list = [sock_path] if sock_path else _candidate_ctl_socks()
     if not paths_list:
         return {'ok': False, 'error': f'kmux-ctl socket not found ({_default_ctl_sock()})'}
@@ -318,17 +329,25 @@ def _rpc_call(req: dict[str, Any], timeout: float = 18.0, sock_path: str = '') -
                 continue
             try:
                 s.sendall(raw)
-                buf = b''
-                while b'\n' not in buf and len(buf) < 1048576:
-                    chunk = s.recv(4096)
+                chunks: list[bytes] = []
+                total_bytes = 0
+                recv_size = 65536 if max_response_bytes > _DEFAULT_RPC_MAX_RESPONSE_BYTES else 4096
+                while total_bytes < max_response_bytes:
+                    chunk = s.recv(recv_size)
                     if not chunk:
                         break
-                    buf += chunk
+                    chunks.append(chunk)
+                    total_bytes += len(chunk)
+                    if b'\n' in chunk:
+                        break
+                buf = b''.join(chunks)
             except OSError as err:
                 if idempotent and has_more:
                     last_err = f'{path}: {err}'
                     continue
                 return {'ok': False, 'error': f'{path}: {err}'}
+            if total_bytes >= max_response_bytes and b'\n' not in buf:
+                return {'ok': False, 'error': f'response exceeded {max_response_bytes} bytes'}
             line = buf.split(b'\n', 1)[0].decode('utf-8', errors='replace').strip()
             if not line:
                 if idempotent and has_more:
@@ -2209,6 +2228,90 @@ def cmd_set_var(args: argparse.Namespace) -> int:
     return _print_rpc_result(res, args.json)
 
 
+def _write_png_file(out_path: str, png_bytes: bytes, *, tag: str = 'pane') -> str:
+    """Write ``png_bytes`` to ``out_path`` (atomically) or a 0600 temp file when omitted."""
+    if out_path:
+        expanded = os.path.abspath(os.path.expanduser(out_path))
+        parent = os.path.dirname(expanded)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f'{expanded}.{os.getpid()}.tmp'
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as tf:
+                tf.write(png_bytes)
+            os.replace(tmp_path, expanded)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return expanded
+    safe_tag = re.sub(r'[^A-Za-z0-9_.-]+', '_', (tag or 'pane').strip()).strip('._')[:40] or 'pane'
+    with tempfile.NamedTemporaryFile(prefix=f'kmux-screenshot-{safe_tag}-', suffix='.png', delete=False) as tf:
+        tf.write(png_bytes)
+        return os.path.abspath(tf.name)
+
+
+def cmd_screenshot(args: argparse.Namespace) -> int:
+    out_path = (getattr(args, 'out', '') or '').strip()
+    if out_path == '-' and args.json:
+        sys.stderr.write('kmux: --out - cannot be combined with --json\n')
+        return 2
+    include_tab_bar = bool(getattr(args, 'include_tab_bar', False))
+    scope = 'tab' if (bool(getattr(args, 'tab', False)) or include_tab_bar) else 'pane'
+    req: dict[str, Any] = {
+        'op': 'screenshot',
+        'target': (getattr(args, 'target', '') or '').strip(),
+        'scope': scope,
+        'include_tab_bar': include_tab_bar,
+        'focus': bool(getattr(args, 'focus', False)),
+    }
+    if getattr(args, 'max_width', None) is not None:
+        req['max_width'] = args.max_width
+    if getattr(args, 'scale', None) is not None:
+        req['scale'] = args.scale
+    if getattr(args, 'timeout', None) is not None:
+        req['timeout'] = args.timeout
+    rpc_timeout = max(20.0, float(getattr(args, 'timeout', None) or 8.0) + 15.0)
+
+    res = _rpc_call(req, timeout=rpc_timeout, max_response_bytes=_SCREENSHOT_MAX_RESPONSE_BYTES)
+    if not res.get('ok'):
+        return _print_rpc_result(res, args.json)
+
+    raw_b64 = res.pop('png_b64', '')
+    if not isinstance(raw_b64, str) or not raw_b64:
+        return _print_rpc_result({'ok': False, 'error': 'missing screenshot image data in response'}, args.json)
+    try:
+        png_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as err:
+        return _print_rpc_result({'ok': False, 'error': f'invalid screenshot base64 payload: {err}'}, args.json)
+    if not png_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+        return _print_rpc_result({'ok': False, 'error': 'invalid PNG payload returned by Kitty'}, args.json)
+
+    if out_path == '-':
+        try:
+            sys.stdout.buffer.write(png_bytes)
+            sys.stdout.buffer.flush()
+        except OSError as err:
+            sys.stderr.write(f'kmux: failed to write PNG to stdout: {err}\n')
+            return 1
+        return 0
+
+    tag = str(res.get('session') or req['target'] or scope)
+    try:
+        saved_path = _write_png_file(out_path, png_bytes, tag=tag)
+    except OSError as err:
+        return _print_rpc_result({'ok': False, 'error': f'failed to write screenshot: {err}'}, args.json)
+
+    res['path'] = saved_path
+    res['bytes'] = len(png_bytes)
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(saved_path)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog='kmux',
@@ -2317,6 +2420,41 @@ def main(argv: list[str] | None = None) -> int:
     sp_var.add_argument('--target', default='')
     sp_var.add_argument('--json', action='store_true')
     sp_var.set_defaults(func=cmd_set_var)
+
+    sp_shot = sub.add_parser(
+        'screenshot',
+        help='Capture a PNG screenshot of a pane or tab in Kitty, including inactive tabs and optional tab bar (UI bridge)',
+    )
+    sp_shot.add_argument(
+        'target',
+        nargs='?',
+        default='',
+        help='Optional session, Kitty window ID, tab ID, or workspace name/ID on this host (defaults to caller pane)',
+    )
+    sp_shot.add_argument('--tab', action='store_true', help='Capture the entire tab (all splits) instead of only the target pane')
+    sp_shot.add_argument(
+        '--tab-bar',
+        '--include-tab-bar',
+        dest='include_tab_bar',
+        action='store_true',
+        help='Include the Kitty tab bar in the screenshot (implies --tab)',
+    )
+    sp_shot.add_argument(
+        '-o',
+        '--out',
+        default='',
+        help='Output PNG path ("-" writes raw PNG bytes to stdout; when omitted, saves to a 0600 temp file and prints its path)',
+    )
+    sp_shot.add_argument('--max-width', type=int, default=None, help='Optional aspect-preserving max pixel width (16..16384)')
+    sp_shot.add_argument('--scale', type=float, default=None, help='Optional aspect-preserving scale factor (0.05..4.0)')
+    sp_shot.add_argument(
+        '--focus',
+        action='store_true',
+        help='Keep target tab/pane focused instead of restoring the previously active tab/pane',
+    )
+    sp_shot.add_argument('--timeout', type=float, default=None, help='Optional capture timeout in seconds (1..30, default 8)')
+    sp_shot.add_argument('--json', action='store_true', help='Output JSON metadata (including saved file path)')
+    sp_shot.set_defaults(func=cmd_screenshot)
 
     args = p.parse_args(argv)
     if not args.subcmd:

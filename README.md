@@ -273,6 +273,7 @@ kmux                              # Interactive workspace/tab/pane attach picker
 kmux attach [query]               # Same (attaches directly on unique match; alias: `kmux a`)
 kmux ls [--all] [--json]          # List panes in current workspace (or all workspaces on this host)
 kmux capture <session> --lines 40 # Capture pane output via zmx history
+kmux screenshot [target] [--tab] [--tab-bar] [-o out.png] # Capture PNG screenshot from Kitty (works over SSH & for inactive tabs)
 kmux send <session> "pytest -q"   # Send input to pane PTY
 kmux split --dir right -- htop    # Open a split in Kitty via host-scoped UI bridge
 ```
