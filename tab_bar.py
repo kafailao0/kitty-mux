@@ -1046,7 +1046,8 @@ def _draw_overlay_panel_footer(
     """Render a minimal 1-line Catppuccin Mocha modal footer for floating `os-panel` overlays."""
     kb_mode = snap['kb_mode']
     active_win = snap.get('active_win')
-    title_budget = max(12, min(36, screen.columns // 3))
+    max_title = max(1, screen.columns - 6)
+    title_budget = min(max_title, max(12, min(36, screen.columns // 3)))
     title = _overlay_panel_title(active_win, max_len=title_budget)
     left_bg = C_YELLOW if kb_mode else C_MAUVE
     _draw_solid_pill(screen, bar_bg, [(f'{ICON_OVERLAY} {title}', C_CRUST, True)], left_bg)

@@ -724,6 +724,8 @@ def is_aux_window(window: Any) -> bool:
 OVERLAY_PANEL_VARS: tuple[str, ...] = (
     'kmux_ephemeral_panel',
     'kmux_overlay_bar',
+    'kmux_overlay_cols',
+    'kmux_overlay_lines',
     'kmux_caller_wid',
     'kmux_return_os_wid',
     'hide_tab_bar',

@@ -61,9 +61,11 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   ```sh
   kmux new-tab --cwd "$PWD" --title "logs" -- tail -f app.log
   ```
-- **Open a modal overlay popup (optionally blocking until it closes):**
+- **Open a modal overlay popup (optionally sized in cells or `%` of the originating OS window, and optionally blocking until it closes):**
   ```sh
   kmux overlay --title "Review" --wait -- bash -lc "git diff | less -R"
+  kmux overlay --title "Confirm" --columns 60 --lines 5 --wait -- ./confirm.sh
+  kmux overlay --title "Preview" --width 80% --height 70% --wait -- ./preview.sh
   ```
 - **Focus or close a pane/session on the same host:**
   ```sh

@@ -14,7 +14,8 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
   kmux split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
              [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
              [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
-  kmux overlay [--cwd DIR] [--title TITLE] [--wait] [-- CMD...]
+  kmux overlay [--columns N|P%] [--lines N|P%] [--cwd DIR] [--title TITLE]
+               [--in-pane] [--ephemeral] [--wait] [-- CMD...]
   kmux focus <session_or_ws>
   kmux close [session]
   kmux set-var <key> <value> [--target SESSION]
@@ -29,6 +30,7 @@ from contextlib import suppress
 import fcntl
 import glob
 import json
+import math
 import os
 import re
 import select
@@ -48,7 +50,7 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '4'
+KMUX_CTL_VERSION = '5'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
@@ -2152,6 +2154,34 @@ def cmd_split(args: argparse.Namespace) -> int:
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
 
+def _parse_overlay_dim(raw: str) -> int | str:
+    """Parse an overlay dimension (`N` cells or `P%` of originating OS window)."""
+    s = (raw or '').strip()
+    if not s:
+        raise argparse.ArgumentTypeError('size cannot be empty')
+    if s.endswith('%'):
+        num_s = s[:-1].strip()
+        if not num_s:
+            raise argparse.ArgumentTypeError(f'invalid percentage {raw!r}')
+        try:
+            pct = float(num_s)
+        except ValueError as err:
+            raise argparse.ArgumentTypeError(f'invalid percentage {raw!r}') from err
+        if not math.isfinite(pct) or not (0.0 < pct <= 100.0):
+            raise argparse.ArgumentTypeError(f'percentage must be in (0, 100], got {raw!r}')
+        return f'{pct:g}%'
+    if s.startswith('+'):
+        s = s[1:]
+    if not s.isdigit():
+        raise argparse.ArgumentTypeError(
+            f'expected positive integer cells or percentage (e.g. 60 or 80%), got {raw!r}'
+        )
+    val = int(s)
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f'size must be > 0, got {raw!r}')
+    return val
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     req: dict[str, Any] = {
         'op': 'overlay',
@@ -2163,6 +2193,10 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         'wait': bool(args.wait),
         'in_pane': bool(getattr(args, 'in_pane', False)),
     }
+    if getattr(args, 'columns', None) is not None:
+        req['columns'] = args.columns
+    if getattr(args, 'lines', None) is not None:
+        req['lines'] = args.lines
     timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
@@ -2394,6 +2428,22 @@ def main(argv: list[str] | None = None) -> int:
     sp_split.set_defaults(func=cmd_split)
 
     sp_ov = sub.add_parser('overlay', help='Open a modal overlay popup in Kitty (UI bridge)')
+    sp_ov.add_argument(
+        '--columns',
+        '--width',
+        dest='columns',
+        type=_parse_overlay_dim,
+        default=None,
+        help='Floating popup width in cells (e.g. 60) or percentage of originating OS window (e.g. 80%%)',
+    )
+    sp_ov.add_argument(
+        '--lines',
+        '--height',
+        dest='lines',
+        type=_parse_overlay_dim,
+        default=None,
+        help='Floating popup height in content rows (e.g. 5) or percentage of originating OS window (e.g. 60%%)',
+    )
     sp_ov.add_argument('--cwd', default='')
     sp_ov.add_argument('--title', default='')
     sp_ov.add_argument('--env', action='append', default=[])

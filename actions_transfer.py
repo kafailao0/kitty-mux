@@ -901,7 +901,13 @@ def handle_toggle_overlay_float(args: list[str], target_window_id: int, boss: An
         parent_win = registry.in_pane_overlay_parent(src_tab, window)
         ref_win = parent_win or window
         src_ow = shpool_state.os_window_id_for_window(ref_win)
-        panel_opts, return_os_wid = ctl_server.build_overlay_panel_opts(boss, ref_win, src_ow)
+        uv_cur = getattr(window, 'user_vars', None) or {}
+        size_req: dict[str, Any] = {}
+        if uv_cur.get('kmux_overlay_cols'):
+            size_req['columns'] = uv_cur['kmux_overlay_cols']
+        if uv_cur.get('kmux_overlay_lines'):
+            size_req['lines'] = uv_cur['kmux_overlay_lines']
+        panel_opts, return_os_wid = ctl_server.build_overlay_panel_opts(boss, ref_win, src_ow, size_req)
         from kitty.launch import layer_shell_config_from_panel_opts
         lsc = layer_shell_config_from_panel_opts(panel_opts)
         panel_os_wid = boss.add_os_panel(lsc)

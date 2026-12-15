@@ -480,6 +480,65 @@ def _build_managed_exec_cmd(cmd_args: list[str], env_map: dict[str, str]) -> str
     return '; '.join(parts)
 
 
+_OVERLAY_MIN_COLS = 16
+_OVERLAY_MAX_COLS = 240
+_OVERLAY_MIN_LINES = 1
+_OVERLAY_MAX_LINES = 92
+
+
+def _parse_overlay_dim_spec(raw: Any, field: str) -> tuple[int | str | None, str]:
+    """Validate an overlay dimension (`N` cells or `P%` of originating OS window)."""
+    if raw is None or raw == '':
+        return (None, '')
+    if isinstance(raw, bool):
+        return (None, f'{field} must be a positive integer or percentage (e.g. 60 or 80%)')
+    if isinstance(raw, int):
+        if raw <= 0:
+            return (None, f'{field} must be > 0, got {raw!r}')
+        return (raw, '')
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return (None, '')
+        if s.endswith('%'):
+            num_s = s[:-1].strip()
+            if not num_s:
+                return (None, f'invalid {field} {raw!r}')
+            try:
+                pct = float(num_s)
+            except ValueError:
+                return (None, f'invalid {field} {raw!r}')
+            if not math.isfinite(pct) or not (0.0 < pct <= 100.0):
+                return (None, f'{field} percentage must be in (0, 100], got {raw!r}')
+            return (f'{pct:g}%', '')
+        if s.startswith('+'):
+            s = s[1:]
+        if not s.isdigit():
+            return (None, f'invalid {field} {raw!r}; expected positive integer or percentage')
+        val = int(s)
+        if val <= 0:
+            return (None, f'{field} must be > 0, got {raw!r}')
+        return (val, '')
+    return (None, f'invalid {field} {raw!r}')
+
+
+def _extract_overlay_dim_spec(
+    req: dict[str, Any],
+    primary: str,
+    alias: str,
+) -> tuple[int | str | None, str]:
+    """Extract and validate an overlay dimension from `primary` or `alias`."""
+    val_p, err_p = _parse_overlay_dim_spec(req.get(primary), primary)
+    if err_p:
+        return (None, err_p)
+    val_a, err_a = _parse_overlay_dim_spec(req.get(alias), alias)
+    if err_a:
+        return (None, err_a)
+    if val_p is not None and val_a is not None and val_p != val_a:
+        return (None, f'conflicting {primary} ({req.get(primary)!r}) and {alias} ({req.get(alias)!r})')
+    return (val_p if val_p is not None else val_a, '')
+
+
 def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """Validate ALL launch request fields before any UI or pane-seq side effect (P0-7 / D-4)."""
     raw_cmd = req.get('cmd')
@@ -532,6 +591,15 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
     wait_mode = bool(req.get('wait'))
+    ov_cols: int | str | None = None
+    ov_lines: int | str | None = None
+    if op == 'overlay':
+        ov_cols, err_c = _extract_overlay_dim_spec(req, 'columns', 'width')
+        if err_c:
+            return (None, err_c)
+        ov_lines, err_l = _extract_overlay_dim_spec(req, 'lines', 'height')
+        if err_l:
+            return (None, err_l)
     # Non-wait launches stay zmx-backed (including overlays) so sibling discovery,
     # pane reuse, and restart persistence work automatically once popped to a pane/tab.
     ephemeral = bool(req.get('ephemeral')) or (wait_mode and bool(cmd_args))
@@ -552,6 +620,8 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'dont_take_focus': dont_take_focus,
         'in_pane': in_pane,
         'ephemeral': ephemeral,
+        'columns': ov_cols,
+        'lines': ov_lines,
     }, '')
 
 
@@ -1584,12 +1654,39 @@ def _can_use_os_panel() -> bool:
         return False
 
 
+def _resolve_overlay_dim(
+    spec: int | str | None,
+    *,
+    default: int,
+    win_size: int,
+    measured_win: bool,
+    min_val: int,
+    max_val: int,
+    win_cap_margin: int = 0,
+) -> int:
+    if spec is None:
+        return default
+    if isinstance(spec, str) and spec.endswith('%'):
+        pct = float(spec[:-1])
+        raw = int(round(win_size * (pct / 100.0)))
+    elif isinstance(spec, int) and not isinstance(spec, bool):
+        raw = spec
+    else:
+        return default
+    hi = max_val
+    if measured_win:
+        hi = min(max_val, max(min_val, win_size - win_cap_margin))
+    return max(min_val, min(hi, raw))
+
+
 def _compute_overlay_panel_size(os_wid: int | None, req: dict[str, Any]) -> tuple[int, int]:
-    """Return ``(columns, lines)`` sized proportionally to the originating Kitty OS window."""
-    req_cols = req.get('columns')
-    req_lines = req.get('lines')
+    """Return ``(columns, lines)`` sized from explicit specs or proportionally to the originating OS window."""
+    req_cols, _ = _extract_overlay_dim_spec(req or {}, 'columns', 'width')
+    req_lines, _ = _extract_overlay_dim_spec(req or {}, 'lines', 'height')
     win_cols = 150
     win_rows = 46
+    measured_cols = False
+    measured_rows = False
     if os_wid is not None:
         with suppress(Exception):
             from kitty.fast_data_types import get_os_window_size
@@ -1604,15 +1701,30 @@ def _compute_overlay_panel_size(os_wid: int | None, req: dict[str, Any]) -> tupl
                 w_raw *= float(sz.get('xscale') or 1.0)
                 h_raw *= float(sz.get('yscale') or 1.0)
             if w_raw > 0 and cw > 0:
-                win_cols = max(60, int(w_raw / cw))
+                win_cols = max(_OVERLAY_MIN_COLS, int(w_raw / cw))
+                measured_cols = True
             if h_raw > 0 and ch > 0:
-                win_rows = max(20, int(h_raw / ch))
-    cols = max(96, min(220, int(round(win_cols * 0.90))))
-    lines = max(28, min(88, int(round(win_rows * 0.88))))
-    if isinstance(req_cols, int) and not isinstance(req_cols, bool):
-        cols = max(40, min(240, req_cols))
-    if isinstance(req_lines, int) and not isinstance(req_lines, bool):
-        lines = max(10, min(92, req_lines))
+                win_rows = max(_OVERLAY_MIN_LINES, int(h_raw / ch))
+                measured_rows = True
+    default_cols = max(96, min(220, int(round(max(60, win_cols) * 0.90))))
+    default_lines = max(28, min(88, int(round(max(20, win_rows) * 0.88))))
+    cols = _resolve_overlay_dim(
+        req_cols,
+        default=default_cols,
+        win_size=win_cols,
+        measured_win=measured_cols,
+        min_val=_OVERLAY_MIN_COLS,
+        max_val=_OVERLAY_MAX_COLS,
+    )
+    lines = _resolve_overlay_dim(
+        req_lines,
+        default=default_lines,
+        win_size=win_rows,
+        measured_win=measured_rows,
+        min_val=_OVERLAY_MIN_LINES,
+        max_val=_OVERLAY_MAX_LINES,
+        win_cap_margin=1,
+    )
     return (cols, lines)
 
 
@@ -2261,14 +2373,25 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     use_os_panel = False
     tab_bias_var_key = ''
     if op == 'overlay':
+        ov_cols = validated.get('columns')
+        ov_lines = validated.get('lines')
+        ov_size_req: dict[str, Any] = {}
+        if ov_cols is not None:
+            ov_size_req['columns'] = ov_cols
+        if ov_lines is not None:
+            ov_size_req['lines'] = ov_lines
         if not in_pane and not dont_take_focus and _can_use_os_panel():
             use_os_panel = True
-            launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, req))
+            launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, ov_size_req))
         else:
             launch_args.append('--type=overlay')
             launch_args.append('--var=kmux_aux_pane=1')
             if getattr(orig_win, 'id', None) is not None:
                 launch_args.append(f'--next-to=id:{orig_win.id}')
+        if ov_cols is not None:
+            launch_args.append(f'--var=kmux_overlay_cols={ov_cols}')
+        if ov_lines is not None:
+            launch_args.append(f'--var=kmux_overlay_lines={ov_lines}')
     elif op == 'new_tab':
         launch_args.append('--type=tab')
         if getattr(orig_win, 'id', None) is not None:
