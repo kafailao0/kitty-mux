@@ -34,8 +34,8 @@ from . import paths
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 
-HOTKEYS_PANEL_LINES = 34
-HOTKEYS_PANEL_COLUMNS = 118
+HOTKEYS_PANEL_LINES = 44
+HOTKEYS_PANEL_COLUMNS = 126
 SP_PANEL_LINES = 40
 SP_PANEL_COLUMNS = 82
 TAB_FINDER_LINES = 28
@@ -595,7 +595,7 @@ def reap_orphaned_panels(
             else:
                 prefix = kind if kind.endswith('-panel') else f'{kind}-panel'
             pat = re.compile(
-                r'^' + re.escape(prefix) + r'(?:-(?:rc|visible|host|tabs))?-(\d+)(?:\.(?:pid|sock|json))?\Z'
+                r'^' + re.escape(prefix) + r'(?:-(?:rc|visible|host|tabs|ctx))?-(\d+)(?:\.(?:pid|sock|json))?\Z'
             )
             by_owner: dict[int, list[str]] = {}
             for name in entries:
@@ -1309,7 +1309,142 @@ def open_sp_panel(
     boss.launch(*launch_args)
 
 
-def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
+_HOTKEYS_INTERACTIVE_SHELLS = frozenset((
+    'sh', 'bash', 'dash', 'zsh', 'fish', 'ksh', 'csh', 'tcsh', 'login', 'zmx',
+))
+
+
+def _resolve_target_os_window_id(boss: Any, window: Any = None) -> int | None:
+    os_wid: int | None = None
+    with suppress(Exception):
+        from kitty.fast_data_types import current_focused_os_window_id
+        os_wid = current_focused_os_window_id() or None
+    if not os_wid and window is not None and boss is not None:
+        with suppress(Exception):
+            w_id = getattr(window, 'id', None)
+            if w_id is not None:
+                for cand_tm in getattr(boss, 'all_tab_managers', ()):
+                    for cand_tab in getattr(cand_tm, 'tabs', ()):
+                        if any(getattr(w, 'id', None) == w_id for w in getattr(cand_tab, 'windows', ())):
+                            os_wid = getattr(cand_tm, 'os_window_id', None)
+                            break
+                    if os_wid:
+                        break
+    if not os_wid and boss is not None:
+        tm = getattr(boss, 'active_tab_manager', None)
+        os_wid = getattr(tm, 'os_window_id', None) if tm is not None else None
+    return os_wid
+
+
+def compute_adaptive_hotkeys_size(
+    boss: Any,
+    window: Any = None,
+    *,
+    max_cols: int = HOTKEYS_PANEL_COLUMNS,
+    max_lines: int = HOTKEYS_PANEL_LINES,
+) -> tuple[int, int]:
+    """Compute adaptive ``(columns, lines)`` for the hotkeys panel clamped to the focused OS window."""
+    os_wid = _resolve_target_os_window_id(boss, window=window)
+    if os_wid is None:
+        return (max_cols, max_lines)
+    try:
+        from kitty.fast_data_types import get_os_window_size
+        sz = get_os_window_size(os_wid) or {}
+        w_raw = float(sz.get('width') or 0)
+        h_raw = float(sz.get('height') or 0)
+        cw = float(sz.get('cell_width') or 0)
+        ch = float(sz.get('cell_height') or 0)
+        if sys.platform == 'darwin':
+            w_raw *= float(sz.get('xscale') or 1.0)
+            h_raw *= float(sz.get('yscale') or 1.0)
+        if w_raw > 0 and cw > 0 and h_raw > 0 and ch > 0:
+            parent_cols = int(w_raw // cw)
+            parent_rows = int(h_raw // ch)
+            cols = min(max_cols, max(54, parent_cols - 4))
+            lines = min(max_lines, max(20, parent_rows - 4))
+            return (cols, lines)
+    except Exception:
+        pass
+    return (max_cols, max_lines)
+
+
+def detect_hotkeys_pane_context(window: Any) -> dict[str, Any]:
+    """Synchronously collect active-pane foreground command/app/title hints for auto-tab selection."""
+    if window is None or getattr(window, 'destroyed', False):
+        return {}
+    commands: list[str] = []
+    shell_idle = False
+    app = ''
+    title = ''
+
+    def _add_cmd(val: str) -> None:
+        s = (val or '').strip()
+        if s and s not in commands:
+            commands.append(s)
+
+    with suppress(Exception):
+        title = str(getattr(window, 'title', '') or '').strip()
+
+    with suppress(Exception):
+        from . import tab_model
+        rec = tab_model.extract_program_status_record(window)
+        if rec:
+            app = str(rec.get('app') or '').strip()
+
+    with suppress(Exception):
+        from . import telemetry
+        ctx = telemetry.detect_remote_context(window)
+        host = (ctx.get('host') or '').strip()
+        sess = (ctx.get('session') or '').strip()
+        if sess:
+            metrics = telemetry.get_host_telemetry(host)
+            if isinstance(metrics, dict):
+                scmds = metrics.get('session_cmds')
+                if isinstance(scmds, dict) and sess in scmds:
+                    rcmd = scmds[sess]
+                    if isinstance(rcmd, (tuple, list)) and len(rcmd) >= 2:
+                        c0, c1 = str(rcmd[0] or '').strip(), str(rcmd[1] or '').strip()
+                        if not c0 and not c1:
+                            shell_idle = True
+                        else:
+                            _add_cmd(c0)
+                            _add_cmd(c1)
+                schains = metrics.get('session_cmd_chains')
+                if not shell_idle and isinstance(schains, dict) and sess in schains:
+                    for item in schains.get(sess) or ():
+                        if isinstance(item, (tuple, list)) and len(item) >= 2:
+                            _add_cmd(str(item[0] or ''))
+                            _add_cmd(str(item[1] or ''))
+        elif not host or telemetry.is_local_host(host):
+            child = getattr(window, 'child', None)
+            fg_procs = getattr(child, 'foreground_processes', None) or ()
+            saw_proc = False
+            saw_non_shell = False
+            for proc in fg_procs:
+                cmdline = proc.get('cmdline') if isinstance(proc, dict) else getattr(proc, 'cmdline', None)
+                if not cmdline:
+                    continue
+                saw_proc = True
+                toks = [str(t) for t in cmdline if str(t)]
+                if not toks:
+                    continue
+                base = os.path.basename(toks[0].lstrip('-'))
+                if base.lower() not in _HOTKEYS_INTERACTIVE_SHELLS:
+                    saw_non_shell = True
+                    _add_cmd(base)
+                    _add_cmd(' '.join(toks))
+            if saw_proc and not saw_non_shell:
+                shell_idle = True
+
+    return {
+        'commands': commands,
+        'app': app,
+        'title': title,
+        'shell_idle': shell_idle,
+    }
+
+
+def open_hotkeys_panel(boss: Any, window: Any = None, config_dir: str = '') -> None:
     """Open or toggle the persistent hotkeys cheatsheet floating panel."""
     paths.ensure_state_dir()
     kpid = os.getpid()
@@ -1318,18 +1453,25 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
     pid_file = hk_paths['pid']
     rc_sock = hk_paths['rc_sock']
     visible_flag = hk_paths['visible']
+    context_file = hk_paths['context']
     popup_conf = resolve_popup_conf(config_dir)
     hotkeys_script = os.path.join(_PKG_DIR, 'hotkeys_panel.py')
     python_bin = find_python()
     use_persistent = sys.platform == 'darwin'
+    win = window or getattr(boss, 'active_window', None)
 
     panel_pid = _read_verified_panel_pid(pid_file, rc_sock, use_persistent=use_persistent)
     if panel_pid is not None and is_panel_stale(pid_file, files=_HOTKEYS_PANEL_FILES):
         _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=use_persistent)
         panel_pid = None
 
-    os_wid, placement = compute_centered_panel_placement(boss, HOTKEYS_PANEL_COLUMNS, HOTKEYS_PANEL_LINES)
+    panel_cols, panel_lines = compute_adaptive_hotkeys_size(boss, window=win)
+    os_wid, placement = compute_centered_panel_placement(boss, panel_cols, panel_lines, window=win)
     os_wid_str = str(os_wid or '')
+
+    def _write_context() -> None:
+        with suppress(Exception):
+            json_store.atomic_write_json(context_file, detect_hotkeys_pane_context(win))
 
     if not use_persistent and panel_pid is not None:
         stop_focus_watcher(boss, '_hotkeys_focus_timer_id')
@@ -1346,16 +1488,18 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
             visible_flag=visible_flag,
             vis_token=os_wid_str,
             placement=placement,
-            panel_lines=HOTKEYS_PANEL_LINES,
-            panel_cols=HOTKEYS_PANEL_COLUMNS,
+            panel_lines=panel_lines,
+            panel_cols=panel_cols,
             os_wid=os_wid,
             watcher_attr='_hotkeys_focus_timer_id',
             handle_opened_token=False,
+            on_before_show=_write_context,
         ):
             return
         _close_verified_panel(panel_pid, pid_file, rc_sock, use_persistent=True)
 
     cleanup_panel_files([rc_sock])
+    _write_context()
     with suppress(OSError):
         with open(visible_flag, 'w', encoding='utf-8') as f:
             f.write(os_wid_str)
@@ -1364,8 +1508,8 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
     cmd = _build_panel_base_cmd(
         panel_group=panel_group,
         placement=placement,
-        panel_lines=HOTKEYS_PANEL_LINES,
-        panel_cols=HOTKEYS_PANEL_COLUMNS,
+        panel_lines=panel_lines,
+        panel_cols=panel_cols,
         rc_sock=rc_sock,
         popup_conf=popup_conf,
         use_persistent=use_persistent,
@@ -1378,6 +1522,7 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
         rc_sock if use_persistent else '',
         visible_flag,
         str(kpid),
+        context_file,
     ])
     try:
         subprocess.Popen(
@@ -1392,4 +1537,15 @@ def open_hotkeys_panel(boss: Any, config_dir: str = '') -> None:
         with suppress(Exception):
             from kitty.utils import log_error
             log_error(f'kitty_mux hotkeys popup failed: {err}')
-    boss.launch('--type=overlay', '--title=Kitty Hotkeys', python_bin, hotkeys_script)
+    boss.launch(
+        '--type=overlay',
+        '--title=Kitty Hotkeys',
+        python_bin,
+        hotkeys_script,
+        os.path.join(config_dir, 'kitty.conf'),
+        '',
+        '',
+        '',
+        str(kpid),
+        context_file,
+    )

@@ -71,6 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'hotkeys': {
         'descriptions': {},
+        'sources': [],
     },
     'link_picker': {
         'fallback': 'hints',
@@ -969,3 +970,64 @@ def get_goto_entry(key: str) -> dict[str, Any] | None:
     if len(k) == 1 and k.isupper():
         return entries.get(k.lower())
     return None
+
+
+def _normalize_hotkeys_source(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        p = raw.strip()
+        if not p:
+            return None
+        return {
+            'path': os.path.expanduser(p),
+            'exclude_sections': [],
+            'auto_tabs': {},
+            'tab_aliases': {},
+        }
+    if not isinstance(raw, dict):
+        return None
+    p = str(raw.get('path') or '').strip()
+    if not p:
+        return None
+    raw_excl = raw.get('exclude_sections')
+    excl: list[str] = []
+    if isinstance(raw_excl, (list, tuple)):
+        excl = [str(x).strip() for x in raw_excl if str(x).strip()]
+    elif isinstance(raw_excl, str) and raw_excl.strip():
+        excl = [raw_excl.strip()]
+    raw_auto = raw.get('auto_tabs')
+    auto_tabs: dict[str, str] = {}
+    if isinstance(raw_auto, dict):
+        for k, v in raw_auto.items():
+            ks = str(k or '').strip()
+            vs = str(v or '').strip()
+            if ks and vs:
+                auto_tabs[ks] = vs
+    raw_aliases = raw.get('tab_aliases')
+    tab_aliases: dict[str, str] = {}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            ks = str(k or '').strip()
+            vs = str(v or '').strip()
+            if ks and vs:
+                tab_aliases[ks] = vs
+    return {
+        'path': os.path.expanduser(p),
+        'exclude_sections': excl,
+        'auto_tabs': auto_tabs,
+        'tab_aliases': tab_aliases,
+    }
+
+
+def get_hotkeys_sources() -> list[dict[str, Any]]:
+    """Return normalized external Markdown cheatsheet sources from `[[hotkeys.sources]]`."""
+    cfg = load_config()
+    hcfg = cfg.get('hotkeys') or {}
+    raw_sources = hcfg.get('sources')
+    if not isinstance(raw_sources, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_sources:
+        norm = _normalize_hotkeys_source(item)
+        if norm is not None:
+            out.append(norm)
+    return out

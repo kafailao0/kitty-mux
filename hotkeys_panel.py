@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Catppuccin Mocha interactive Kitty hotkeys cheatsheet floating panel.
+"""Catppuccin Mocha interactive hotkeys & cheatsheet floating panel.
 
-Dynamically parses ~/.config/kitty/kitty.conf so newly added `map` bindings
-appear automatically, renders a responsive 1- or 2-column rounded-card TUI,
-and supports instant `/` live filtering, scrolling, and Esc dismissal.
+Dynamically parses ~/.config/kitty/kitty.conf (including custom keyboard modes)
+and optional external Markdown cheatsheets configured via ``[[hotkeys.sources]]``
+in ``kitty_mux.toml``. Renders a responsive 1- or 2-column tabbed rounded-card
+TUI with cross-tab ``/`` live filtering, wrapped descriptions, scrolling, and
+Esc dismissal.
 """
 
 from __future__ import annotations
 
 from contextlib import suppress
 import ctypes
+from dataclasses import dataclass, field
+import json
 import os
 import re
 import sys
@@ -18,12 +22,14 @@ from typing import Any
 
 try:
     from . import panel_proto
+    from . import paths as mux_paths
     from . import tui_term
 except ImportError:
     _pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     if _pkg_parent not in sys.path:
         sys.path.insert(0, _pkg_parent)
     from kitty_mux import panel_proto
+    from kitty_mux import paths as mux_paths
     from kitty_mux import tui_term
 
 # Truecolor Catppuccin Mocha palette (shared via tui_term)
@@ -45,6 +51,8 @@ FG_GREEN = tui_term.FG_GREEN
 FG_TEAL = tui_term.FG_TEAL
 FG_PEACH = tui_term.FG_PEACH
 FG_YELLOW = tui_term.FG_YELLOW
+FG_SKY = tui_term.FG_SKY
+FG_PINK = tui_term.FG_PINK
 
 BG_NONE = tui_term.BG_NONE
 BG_SURFACE0 = tui_term.BG_SURFACE0
@@ -56,6 +64,8 @@ BG_PEACH = tui_term.BG_PEACH
 BG_GREEN = tui_term.BG_GREEN
 BG_LAVENDER = tui_term.BG_LAVENDER
 BG_YELLOW = tui_term.BG_YELLOW
+BG_SKY = tui_term.bg(0x89, 0xDC, 0xEB)
+BG_PINK = tui_term.bg(0xF5, 0xC2, 0xE7)
 
 CAP_L = '\ue0b6'           # 
 CAP_R = '\ue0b4'           # 
@@ -157,28 +167,6 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py hotkeys': ('ui', 'Show this Kitty hotkeys popup', 50),
 }
 
-
-def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
-    actions = dict(KNOWN_ACTIONS)
-    with suppress(Exception):
-        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        if pkg_parent not in sys.path:
-            sys.path.insert(0, pkg_parent)
-        from kitty_mux import plugins as mux_plugins
-        actions.update(mux_plugins.collect_hotkey_descriptions())
-    return actions
-
-
-def _load_goto_table() -> dict[str, dict[str, Any]]:
-    with suppress(Exception):
-        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        if pkg_parent not in sys.path:
-            sys.path.insert(0, pkg_parent)
-        from kitty_mux import config as mux_config
-        return mux_config.get_goto_entries()
-    return {}
-
-
 CATEGORIES: list[tuple[str, str, str, str]] = [
     ('tools', 'Workspaces & Remote', FG_PEACH, BG_PEACH),
     ('splits', 'Splits & Panes', FG_BLUE, BG_BLUE),
@@ -187,6 +175,26 @@ CATEGORIES: list[tuple[str, str, str, str]] = [
     ('ui', 'Scroll, View & Config', FG_GREEN, BG_GREEN),
     ('other', 'Other Configured Maps', FG_YELLOW, BG_YELLOW),
 ]
+
+_SECTION_ACCENTS: tuple[tuple[str, str], ...] = (
+    (FG_BLUE, BG_BLUE),
+    (FG_MAUVE, BG_MAUVE),
+    (FG_TEAL, BG_TEAL),
+    (FG_PEACH, BG_PEACH),
+    (FG_GREEN, BG_GREEN),
+    (FG_LAVENDER, BG_LAVENDER),
+    (FG_YELLOW, BG_YELLOW),
+    (FG_SKY, BG_SKY),
+    (FG_PINK, BG_PINK),
+)
+
+_CUSTOM_MODE_ACCENTS: tuple[tuple[str, str], ...] = (
+    (FG_LAVENDER, BG_LAVENDER),
+    (FG_SKY, BG_SKY),
+    (FG_PINK, BG_PINK),
+    (FG_PEACH, BG_PEACH),
+    (FG_TEAL, BG_TEAL),
+)
 
 IS_MACOS = sys.platform == 'darwin'
 
@@ -216,6 +224,66 @@ _KEY_PRETTY = {
 }
 
 _MOD_NAMES = frozenset(('ctrl', 'control', 'alt', 'opt', 'option', 'shift', 'cmd', 'super'))
+_SPECIAL_MODES = frozenset(('prefix', 'goto', 'resize', 'move_pane'))
+
+
+@dataclass
+class HotkeyEntry:
+    key: str
+    desc: str
+    context: str = ''
+
+
+@dataclass
+class HotkeySection:
+    cat_id: str
+    title: str
+    accent_fg: str
+    accent_bg: str
+    entries: list[HotkeyEntry]
+
+
+@dataclass
+class CheatsheetTab:
+    tab_id: str
+    title: str
+    raw_title: str
+    source_label: str
+    sections: list[HotkeySection]
+    auto_tab_patterns: list[str] = field(default_factory=list)
+    cached: bool = False
+    wrap_desc: bool = True
+
+
+def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
+    actions = dict(KNOWN_ACTIONS)
+    with suppress(Exception):
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kitty_mux import plugins as mux_plugins
+        actions.update(mux_plugins.collect_hotkey_descriptions())
+    return actions
+
+
+def _load_goto_table() -> dict[str, dict[str, Any]]:
+    with suppress(Exception):
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kitty_mux import config as mux_config
+        return mux_config.get_goto_entries()
+    return {}
+
+
+def _load_hotkeys_sources() -> list[dict[str, Any]]:
+    with suppress(Exception):
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from kitty_mux import config as mux_config
+        return mux_config.get_hotkeys_sources()
+    return []
 
 
 def _expand_kitty_mod(raw: str, kitty_mod: str) -> str:
@@ -336,6 +404,21 @@ def _strip_map_options(rest: str) -> tuple[str, str]:
     return (toks[i], ' '.join(toks[i + 1 :]))
 
 
+def _unwrap_combine_action(action: str) -> str:
+    """Extract primary action from ``combine : <act> : pop_keyboard_mode`` for description lookup."""
+    s = action.strip()
+    if not s.startswith('combine '):
+        return s
+    parts = [p.strip() for p in re.split(r'\s+:\s+', s[len('combine ') :].lstrip(': ')) if p.strip()]
+    non_pop = [p for p in parts if p != 'pop_keyboard_mode']
+    return non_pop[0] if len(non_pop) == 1 else s
+
+
+def _format_mode_title(mode_name: str) -> str:
+    cleaned = re.sub(r'[_-]+', ' ', mode_name.strip())
+    return ' '.join(w.capitalize() for w in cleaned.split()) or 'Mode'
+
+
 def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str, str]]]:
     """Parse ~/.config/kitty/kitty.conf (following `include` directives) into categorized bindings."""
     raw_maps: list[tuple[str, str]] = []
@@ -344,6 +427,8 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     explicit_goto_maps: list[tuple[str, str]] = []
     resize_mode_chord = ''
     move_pane_mode_chord = ''
+    custom_modes: dict[str, str] = {}
+    custom_mode_maps: dict[str, list[tuple[str, str]]] = {}
     kitty_mod = 'cmd+alt' if IS_MACOS else 'super+alt'
     visited: set[str] = set()
 
@@ -378,18 +463,29 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                             nm_idx = toks.index('--new-mode')
                             mname = toks[nm_idx + 1] if nm_idx + 1 < len(toks) else ''
                             key_raw = toks[-1] if toks else ''
-                            if mname == 'prefix' and key_raw:
-                                prefix_mode_raw = key_raw
-                            elif mname == 'goto' and key_raw:
-                                goto_mode_raw = key_raw
-                            elif mname == 'resize' and key_raw:
-                                full_raw = f'{prefix_mode_raw}>{key_raw}' if ('--mode' in toks and prefix_mode_raw) else key_raw
-                                resize_mode_chord = _format_chord(full_raw, kitty_mod)
-                            elif mname == 'move_pane' and key_raw:
-                                move_pane_mode_chord = _format_chord(key_raw, kitty_mod)
+                            if key_raw:
+                                full_trigger = (
+                                    f'{prefix_mode_raw}>{key_raw}'
+                                    if ('--mode' in toks and 'prefix' in toks and prefix_mode_raw)
+                                    else key_raw
+                                )
+                                norm_trig = _format_chord(full_trigger, kitty_mod)
+                                raw_maps[:] = [(c, a) for (c, a) in raw_maps if _format_chord(c, kitty_mod) != norm_trig]
+                                if mname == 'prefix':
+                                    prefix_mode_raw = key_raw
+                                elif mname == 'goto':
+                                    goto_mode_raw = key_raw
+                                elif mname == 'resize':
+                                    resize_mode_chord = norm_trig
+                                elif mname == 'move_pane':
+                                    move_pane_mode_chord = norm_trig
+                                elif mname:
+                                    custom_modes[mname] = full_trigger
+                                    custom_mode_maps.setdefault(mname, [])
                             continue
                         if rest.startswith('--mode '):
-                            if len(toks) >= 3 and toks[1] == 'prefix' and prefix_mode_raw:
+                            mname = toks[1] if len(toks) >= 2 else ''
+                            if mname == 'prefix' and len(toks) >= 3 and prefix_mode_raw:
                                 chord_raw, action = _strip_map_options(rest)
                                 if chord_raw:
                                     full_raw = f'{prefix_mode_raw}>{chord_raw}'
@@ -397,7 +493,7 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                     raw_maps[:] = [(c, a) for (c, a) in raw_maps if _format_chord(c, kitty_mod) != norm_c]
                                     if action and action not in ('no_op', 'pop_keyboard_mode'):
                                         raw_maps.append((full_raw, action))
-                            elif len(toks) >= 4 and toks[1] == 'goto' and goto_mode_raw:
+                            elif mname == 'goto' and len(toks) >= 4 and goto_mode_raw:
                                 chord_raw, action = _strip_map_options(rest)
                                 if (
                                     chord_raw
@@ -408,6 +504,15 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
                                     key_disp = _format_single_chord(chord_raw, is_prefix_suffix=True)
                                     if key_disp:
                                         explicit_goto_maps.append((key_disp, action))
+                            elif mname and mname not in _SPECIAL_MODES and mname in custom_modes:
+                                chord_raw, action = _strip_map_options(rest)
+                                if chord_raw:
+                                    full_raw = f'{custom_modes[mname]}>{chord_raw}'
+                                    norm_c = _format_chord(full_raw, kitty_mod)
+                                    mlist = custom_mode_maps.setdefault(mname, [])
+                                    mlist[:] = [(c, a) for (c, a) in mlist if _format_chord(c, kitty_mod) != norm_c]
+                                    if action and action not in ('no_op', 'pop_keyboard_mode'):
+                                        mlist.append((full_raw, action))
                             continue
                         chord_raw, action = _strip_map_options(rest)
                         if chord_raw:
@@ -424,9 +529,6 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     known_actions = _load_effective_known_actions()
     grouped: dict[tuple[str, int, str], list[str]] = {}
     goto_tabs: list[tuple[str, int]] = []
-    tmux_ctrl_alt_nums: list[str] = []
-    mod_enters: list[str] = []
-    word_nav: list[str] = []
     extra_other: list[tuple[str, str]] = []
 
     for chord_raw, action in raw_maps:
@@ -528,17 +630,475 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
     for idx, (ch, act) in enumerate(extra_other):
         by_cat['other'].append((idx, ch, act))
 
-    result: dict[str, list[tuple[str, str]]] = {}
+    # Build dedicated sections for user-defined custom keyboard modes (e.g. --new-mode agent)
+    custom_cat_ids: list[str] = []
+    for mname, mlist in custom_mode_maps.items():
+        if not mlist:
+            continue
+        cat_id = f'mode:{mname}'
+        custom_cat_ids.append(cat_id)
+        mode_grouped: dict[tuple[int, str], list[str]] = {}
+        for seq_idx, (chord_raw, action) in enumerate(mlist):
+            chord = _format_chord(chord_raw, kitty_mod)
+            meta = known_actions.get(action) or known_actions.get(_unwrap_combine_action(action))
+            if meta is not None:
+                desc = meta[1]
+                order = meta[2]
+            else:
+                desc = action
+                order = 500 + seq_idx
+            lst = mode_grouped.setdefault((order, desc), [])
+            if chord not in lst:
+                lst.append(chord)
+        by_cat[cat_id] = [
+            (order, _merge_chords(chords), desc)
+            for (order, desc), chords in mode_grouped.items()
+        ]
+
+    # Emit categories in canonical order (custom modes right after `goto`)
+    ordered_cat_ids: list[str] = []
     for cat_id, _, _, _ in CATEGORIES:
+        ordered_cat_ids.append(cat_id)
+        if cat_id == 'goto':
+            ordered_cat_ids.extend(custom_cat_ids)
+
+    result: dict[str, list[tuple[str, str]]] = {}
+    for cat_id in ordered_cat_ids:
         items = sorted(by_cat.get(cat_id, []), key=lambda t: (t[0], t[1]))
         if items:
             result[cat_id] = [(k, d) for _, k, d in items]
     return result
 
 
+def _kitty_data_to_tab(data: dict[str, list[tuple[str, str]]], conf_path: str) -> CheatsheetTab:
+    meta_map = {cid: (title, fg, bg) for cid, title, fg, bg in CATEGORIES}
+    sections: list[HotkeySection] = []
+    custom_idx = 0
+    for cat_id, pairs in data.items():
+        if not pairs:
+            continue
+        if cat_id in meta_map:
+            title, fg, bg = meta_map[cat_id]
+        elif cat_id.startswith('mode:'):
+            title = _format_mode_title(cat_id[5:])
+            fg, bg = _CUSTOM_MODE_ACCENTS[custom_idx % len(_CUSTOM_MODE_ACCENTS)]
+            custom_idx += 1
+        else:
+            title = _format_mode_title(cat_id)
+            fg, bg = _SECTION_ACCENTS[custom_idx % len(_SECTION_ACCENTS)]
+            custom_idx += 1
+        sections.append(
+            HotkeySection(
+                cat_id=cat_id,
+                title=title,
+                accent_fg=fg,
+                accent_bg=bg,
+                entries=[HotkeyEntry(key=k, desc=d) for k, d in pairs],
+            )
+        )
+    home = os.path.expanduser('~')
+    src_lbl = conf_path
+    if src_lbl.startswith(home + os.sep):
+        src_lbl = '~' + src_lbl[len(home) :]
+    return CheatsheetTab(
+        tab_id='kitty',
+        title='Kitty',
+        raw_title='Kitty',
+        source_label=src_lbl,
+        sections=sections,
+        wrap_desc=True,
+    )
+
+
+# --- External Markdown cheatsheet parsing & offline cache ---
+
+def _clean_md_heading(raw: str) -> str:
+    s = raw.strip().rstrip('#').strip()
+    s = s.replace('`', '')
+    s = re.sub(r'\*\*([^*]+)\*\*', r'\1', s)
+    s = re.sub(r'__([^_]+)__', r'\1', s)
+    return ' '.join(s.split())
+
+
+def _section_excluded(raw_title: str, exclude_patterns: list[str] | tuple[str, ...]) -> bool:
+    if not exclude_patterns:
+        return False
+    low = raw_title.strip().lower()
+    for pat in exclude_patterns:
+        p = str(pat or '').strip()
+        if not p:
+            continue
+        if p.startswith('re:') and len(p) > 3:
+            with suppress(re.error):
+                if re.search(p[3:], raw_title, re.IGNORECASE):
+                    return True
+            continue
+        pl = p.lower()
+        if low == pl or low.startswith(pl + ' ') or low.startswith(pl + '(') or low.startswith(pl + '/') or low.startswith(pl + ':'):
+            return True
+    return False
+
+
+def _resolve_tab_alias(raw_title: str, aliases: dict[str, str] | None) -> str:
+    if not aliases:
+        return raw_title
+    low = raw_title.strip().lower()
+    for k, v in aliases.items():
+        ks = str(k or '').strip().lower()
+        vs = str(v or '').strip()
+        if ks and vs and low == ks:
+            return vs
+    for k, v in aliases.items():
+        ks = str(k or '').strip().lower()
+        vs = str(v or '').strip()
+        if ks and vs and (low.startswith(ks + ' ') or low.startswith(ks + '(') or low.startswith(ks + '/')):
+            return vs
+    return raw_title
+
+
+def _find_colon_outside_backticks(text: str) -> int:
+    in_code = False
+    for idx, ch in enumerate(text):
+        if ch == '`':
+            in_code = not in_code
+        elif ch == ':' and not in_code:
+            return idx
+    return -1
+
+
+def _extract_key_and_context(lhs: str) -> tuple[str, str]:
+    """Split a Markdown bullet LHS like `` `Space f` (normal/visual) `` into ``('Space f', '(normal/visual)')``."""
+    contexts: list[str] = []
+    key_chars: list[str] = []
+    in_code = False
+    i = 0
+    n = len(lhs)
+    while i < n:
+        ch = lhs[i]
+        if ch == '`':
+            in_code = not in_code
+            i += 1
+            continue
+        if ch == '(' and not in_code:
+            depth = 1
+            j = i + 1
+            inner_code = False
+            while j < n and depth > 0:
+                cj = lhs[j]
+                if cj == '`':
+                    inner_code = not inner_code
+                elif not inner_code:
+                    if cj == '(':
+                        depth += 1
+                    elif cj == ')':
+                        depth -= 1
+                j += 1
+            if depth == 0:
+                ctx_txt = lhs[i:j].replace('`', '').strip()
+                if ctx_txt:
+                    contexts.append(ctx_txt)
+                i = j
+                continue
+        key_chars.append(ch)
+        i += 1
+
+    key_str = ' '.join(''.join(key_chars).split())
+    # Tidy slashes if context sat before `/`: e.g. `Space y  / :CopyPath` -> `Space y / :CopyPath`
+    key_str = re.sub(r'\s*/\s*', ' / ', key_str).strip()
+    ctx_str = ' '.join(contexts)
+    return (key_str, ctx_str)
+
+
+def _parse_markdown_bullet(text: str) -> HotkeyEntry | None:
+    s = ' '.join(text.strip().split())
+    if not s:
+        return None
+    colon_idx = _find_colon_outside_backticks(s)
+    if colon_idx > 0:
+        lhs = s[:colon_idx].strip()
+        rhs = s[colon_idx + 1 :].strip()
+        key, ctx = _extract_key_and_context(lhs)
+        if key:
+            return HotkeyEntry(key=key, desc=rhs, context=ctx)
+    # Fallback: first inline backtick span as key
+    m = re.match(r'^`([^`]+)`\s*(.*)$', s)
+    if m:
+        return HotkeyEntry(key=m.group(1).strip(), desc=m.group(2).lstrip(':-–— ').strip())
+    return HotkeyEntry(key='', desc=s)
+
+
+def _read_markdown_with_cache(path: str) -> tuple[str, bool]:
+    """Read Markdown from ``path`` with automatic local cache fallback for offline/network paths."""
+    expanded = os.path.expanduser(str(path or '').strip())
+    if not expanded:
+        return ('', False)
+    cache_path = mux_paths.hotkeys_cache_path(expanded)
+    try:
+        with open(expanded, encoding='utf-8') as f:
+            text = f.read()
+        with suppress(OSError):
+            existing = ''
+            if os.path.exists(cache_path):
+                with open(cache_path, encoding='utf-8') as cf:
+                    existing = cf.read()
+            if existing != text:
+                mux_paths.ensure_state_dir()
+                tmp = f'{cache_path}.{os.getpid()}.tmp'
+                with open(tmp, 'w', encoding='utf-8') as cf:
+                    cf.write(text)
+                os.replace(tmp, cache_path)
+        return (text, False)
+    except OSError:
+        try:
+            with open(cache_path, encoding='utf-8') as cf:
+                return (cf.read(), True)
+        except OSError:
+            return ('', False)
+
+
+def _match_auto_tab_patterns(
+    raw_title: str,
+    display_title: str,
+    auto_tabs: dict[str, str] | None,
+) -> list[str]:
+    if not auto_tabs:
+        return []
+    pats: list[str] = []
+    targets = {raw_title.strip().lower(), display_title.strip().lower()}
+    for k, pat in auto_tabs.items():
+        ks = str(k or '').strip().lower()
+        ps = str(pat or '').strip()
+        if not ks or not ps:
+            continue
+        if ks in targets or any(t.startswith(ks + ' ') or t.startswith(ks + '(') or t.startswith(ks + '/') for t in targets):
+            if ps not in pats:
+                pats.append(ps)
+    return pats
+
+
+def parse_markdown_cheatsheet(
+    text: str,
+    *,
+    source_label: str = '',
+    exclude_sections: list[str] | tuple[str, ...] = (),
+    auto_tabs: dict[str, str] | None = None,
+    tab_aliases: dict[str, str] | None = None,
+    cached: bool = False,
+) -> list[CheatsheetTab]:
+    """Parse a structured Markdown cheatsheet (``## Tab`` / ``### Category`` / ``- `key`: desc``) into tabs."""
+    tabs: list[CheatsheetTab] = []
+    cur_tab: CheatsheetTab | None = None
+    cur_sec: HotkeySection | None = None
+    skip_tab = False
+    in_fence = False
+    pending_bullet: list[str] = []
+
+    def _flush_bullet() -> None:
+        nonlocal cur_sec
+        if not pending_bullet or skip_tab or cur_tab is None:
+            pending_bullet.clear()
+            return
+        entry = _parse_markdown_bullet(' '.join(pending_bullet))
+        pending_bullet.clear()
+        if entry is None:
+            return
+        if cur_sec is None:
+            fg, bg = _SECTION_ACCENTS[len(cur_tab.sections) % len(_SECTION_ACCENTS)]
+            cur_sec = HotkeySection(
+                cat_id=f'{cur_tab.tab_id}:general',
+                title='General',
+                accent_fg=fg,
+                accent_bg=bg,
+                entries=[],
+            )
+            cur_tab.sections.append(cur_sec)
+        cur_sec.entries.append(entry)
+
+    def _finish_tab() -> None:
+        nonlocal cur_tab, cur_sec
+        _flush_bullet()
+        if cur_tab is not None:
+            cur_tab.sections = [sec for sec in cur_tab.sections if sec.entries]
+            if cur_tab.sections:
+                tabs.append(cur_tab)
+        cur_tab = None
+        cur_sec = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            _flush_bullet()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if not stripped:
+            _flush_bullet()
+            continue
+        if re.fullmatch(r'[-*_]{3,}', stripped):
+            _flush_bullet()
+            continue
+
+        m_h2 = re.match(r'^##(?!#)\s+(.*)$', stripped)
+        if m_h2:
+            _finish_tab()
+            raw_title = _clean_md_heading(m_h2.group(1))
+            if not raw_title or _section_excluded(raw_title, exclude_sections):
+                skip_tab = True
+                continue
+            skip_tab = False
+            disp_title = _resolve_tab_alias(raw_title, tab_aliases)
+            slug = re.sub(r'[^a-z0-9]+', '_', raw_title.lower()).strip('_') or f'tab_{len(tabs) + 1}'
+            cur_tab = CheatsheetTab(
+                tab_id=f'md:{slug}',
+                title=disp_title,
+                raw_title=raw_title,
+                source_label=source_label,
+                sections=[],
+                auto_tab_patterns=_match_auto_tab_patterns(raw_title, disp_title, auto_tabs),
+                cached=cached,
+                wrap_desc=True,
+            )
+            cur_sec = None
+            continue
+
+        if skip_tab:
+            continue
+
+        m_h3 = re.match(r'^###(?!#)\s+(.*)$', stripped)
+        if m_h3:
+            _flush_bullet()
+            sec_title = _clean_md_heading(m_h3.group(1))
+            if cur_tab is None:
+                fallback_title = os.path.splitext(os.path.basename(source_label))[0] or 'Cheatsheet'
+                cur_tab = CheatsheetTab(
+                    tab_id='md:default',
+                    title=fallback_title,
+                    raw_title=fallback_title,
+                    source_label=source_label,
+                    sections=[],
+                    auto_tab_patterns=_match_auto_tab_patterns(fallback_title, fallback_title, auto_tabs),
+                    cached=cached,
+                    wrap_desc=True,
+                )
+            if sec_title:
+                fg, bg = _SECTION_ACCENTS[len(cur_tab.sections) % len(_SECTION_ACCENTS)]
+                cur_sec = HotkeySection(
+                    cat_id=f'{cur_tab.tab_id}:{len(cur_tab.sections)}',
+                    title=sec_title,
+                    accent_fg=fg,
+                    accent_bg=bg,
+                    entries=[],
+                )
+                cur_tab.sections.append(cur_sec)
+            continue
+
+        # Ignore H1 / deeper headings after flushing pending bullets
+        if stripped.startswith('#'):
+            _flush_bullet()
+            continue
+
+        m_bullet = re.match(r'^[-*+]\s+(.*)$', stripped)
+        if m_bullet:
+            _flush_bullet()
+            if cur_tab is None:
+                fallback_title = os.path.splitext(os.path.basename(source_label))[0] or 'Cheatsheet'
+                cur_tab = CheatsheetTab(
+                    tab_id='md:default',
+                    title=fallback_title,
+                    raw_title=fallback_title,
+                    source_label=source_label,
+                    sections=[],
+                    auto_tab_patterns=_match_auto_tab_patterns(fallback_title, fallback_title, auto_tabs),
+                    cached=cached,
+                    wrap_desc=True,
+                )
+            pending_bullet.append(m_bullet.group(1).strip())
+            continue
+
+        # Continuation line of an active bullet
+        if pending_bullet:
+            pending_bullet.append(stripped)
+
+    _finish_tab()
+    return tabs
+
+
+def load_all_tabs(conf_path: str = KITTY_CONF) -> list[CheatsheetTab]:
+    """Load the dynamic Kitty tab followed by any configured external Markdown cheatsheet tabs."""
+    kitty_data = parse_kitty_hotkeys(conf_path)
+    tabs: list[CheatsheetTab] = [_kitty_data_to_tab(kitty_data, conf_path)]
+    for src in _load_hotkeys_sources():
+        src_path = src.get('path') or ''
+        if not src_path:
+            continue
+        md_text, is_cached = _read_markdown_with_cache(src_path)
+        if not md_text:
+            continue
+        label = os.path.basename(src_path) or src_path
+        md_tabs = parse_markdown_cheatsheet(
+            md_text,
+            source_label=label,
+            exclude_sections=src.get('exclude_sections') or (),
+            auto_tabs=src.get('auto_tabs') or {},
+            tab_aliases=src.get('tab_aliases') or {},
+            cached=is_cached,
+        )
+        tabs.extend(md_tabs)
+    return tabs
+
+
+def _read_context_file(context_file: str) -> dict[str, Any]:
+    if not context_file:
+        return {}
+    try:
+        with open(context_file, encoding='utf-8') as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def select_initial_tab(tabs: list[CheatsheetTab], context: dict[str, Any] | None) -> int:
+    """Choose the initial tab index based on active-pane program context and tab ``auto_tab_patterns``."""
+    if not tabs or len(tabs) <= 1 or not isinstance(context, dict):
+        return 0
+    if context.get('shell_idle'):
+        return 0
+
+    commands = [str(c) for c in (context.get('commands') or ()) if str(c).strip()]
+    app = str(context.get('app') or '').strip()
+    title = str(context.get('title') or '').strip()
+
+    # Check high-precision signals first: foreground commands -> OSC app -> window title
+    buckets: list[list[str]] = [
+        commands,
+        [app] if app else [],
+        [title] if title else [],
+    ]
+    for bucket in buckets:
+        if not bucket:
+            continue
+        for idx, tab in enumerate(tabs):
+            if idx == 0 or not tab.auto_tab_patterns:
+                continue
+            for pat in tab.auto_tab_patterns:
+                with suppress(re.error):
+                    rx = re.compile(pat)
+                    if any(rx.search(val) for val in bucket):
+                        return idx
+    return 0
+
+
+# --- Rendering helpers ---
+
+def _dwidth(text: str) -> int:
+    return tui_term.display_width(text)
+
+
 def _pill(text: str, fg: str, bg: str, bg_as_fg: str, bold: bool = False) -> tuple[str, int]:
     b = BOLD if bold else ''
-    return (f'{bg_as_fg}{BG_NONE}{CAP_L}{fg}{bg}{b}{text}{NOBOLD}{bg_as_fg}{BG_NONE}{CAP_R}{RST}', len(text) + 2)
+    return (f'{bg_as_fg}{BG_NONE}{CAP_L}{fg}{bg}{b}{text}{NOBOLD}{bg_as_fg}{BG_NONE}{CAP_R}{RST}', _dwidth(text) + 2)
 
 
 def _keycap(key: str, fg: str = FG_TEXT) -> tuple[str, int]:
@@ -546,76 +1106,221 @@ def _keycap(key: str, fg: str = FG_TEXT) -> tuple[str, int]:
 
 
 def _clip(text: str, max_w: int) -> str:
+    return tui_term.truncate_display(text, max_w)
+
+
+def _parse_inline_code(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Strip Markdown inline backticks and return ``(plain_text, code_char_spans)``."""
+    out: list[str] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == '`':
+            end = text.find('`', i + 1)
+            if end > i + 1:
+                start_pos = len(out)
+                seg = text[i + 1 : end]
+                out.extend(seg)
+                spans.append((start_pos, len(out)))
+                i = end + 1
+                continue
+        out.append(text[i])
+        i += 1
+    return (''.join(out), spans)
+
+
+def _style_char_slice(
+    plain: str,
+    start: int,
+    end: int,
+    ctx_end: int,
+    code_spans: list[tuple[int, int]],
+    *,
+    ctx_fg: str = FG_OVERLAY0,
+    base_fg: str = FG_TEXT,
+    code_fg: str = FG_LAVENDER,
+) -> tuple[str, int]:
+    """Render ``plain[start:end]`` with per-character fg colors and return ``(ansi_str, visible_width)``."""
+    out: list[str] = []
+    cur_fg = ''
+    vis_w = 0
+    for pos in range(start, end):
+        ch = plain[pos]
+        if pos < ctx_end:
+            want_fg = ctx_fg
+        elif any(s <= pos < e for s, e in code_spans):
+            want_fg = code_fg
+        else:
+            want_fg = base_fg
+        if want_fg != cur_fg:
+            out.append(want_fg)
+            cur_fg = want_fg
+        out.append(ch)
+        vis_w += tui_term.char_width(ch)
+    if cur_fg:
+        out.append(RST)
+    return (''.join(out), vis_w)
+
+
+def _wrap_styled_desc(
+    desc: str,
+    max_w: int,
+    *,
+    context: str = '',
+    wrap: bool = True,
+) -> list[tuple[str, int]]:
+    """Wrap description (with optional dim ``context`` prefix & inline-code highlighting) to ``max_w``."""
     if max_w <= 0:
-        return ''
-    if len(text) <= max_w:
-        return text
-    if max_w == 1:
-        return '…'
-    return text[: max_w - 1] + '…'
+        return [('', 0)]
+    plain_desc, raw_spans = _parse_inline_code(desc)
+    ctx_prefix = f'{context} ' if (context and plain_desc) else context
+    ctx_end = len(ctx_prefix)
+    full_plain = ctx_prefix + plain_desc
+    shifted_spans = [(s + ctx_end, e + ctx_end) for s, e in raw_spans]
+
+    if not full_plain:
+        return [('', 0)]
+
+    if not wrap:
+        clipped = _clip(full_plain, max_w)
+        # Recompute safe slice end
+        if clipped == full_plain:
+            return [_style_char_slice(full_plain, 0, len(full_plain), ctx_end, shifted_spans)]
+        keep_len = max(0, len(clipped) - 1)
+        s_ansi, w = _style_char_slice(full_plain, 0, keep_len, ctx_end, shifted_spans)
+        return [(f'{s_ansi}{FG_TEXT}…{RST}', w + 1)]
+
+    # Word-wrap over full_plain by display width
+    lines_idx: list[tuple[int, int]] = []
+    n = len(full_plain)
+    pos = 0
+    while pos < n:
+        while pos < n and full_plain[pos] == ' ':
+            pos += 1
+        if pos >= n:
+            break
+        cur_w = 0
+        end = pos
+        last_space = -1
+        while end < n:
+            ch = full_plain[end]
+            cw = tui_term.char_width(ch)
+            if cur_w + cw > max_w:
+                break
+            if ch == ' ':
+                last_space = end
+            cur_w += cw
+            end += 1
+        if end < n and last_space > pos:
+            line_end = last_space
+            next_pos = last_space + 1
+        elif end == pos:
+            # Single character wider than max_w: force advance by 1
+            line_end = pos + 1
+            next_pos = pos + 1
+        else:
+            line_end = end
+            next_pos = end
+        # Trim trailing spaces on line
+        while line_end > pos and full_plain[line_end - 1] == ' ':
+            line_end -= 1
+        lines_idx.append((pos, line_end))
+        pos = next_pos
+
+    if not lines_idx:
+        return [('', 0)]
+    return [_style_char_slice(full_plain, s, e, ctx_end, shifted_spans) for s, e in lines_idx]
 
 
 def _render_section_lines(
     title: str,
     accent_fg: str,
     accent_bg: str,
-    entries: list[tuple[str, str]],
+    entries: list[HotkeyEntry],
     col_w: int,
+    *,
+    wrap_desc: bool = True,
 ) -> list[tuple[str, int]]:
     """Render one category block as [(ansi_str, visible_width), ...] within col_w."""
     lines: list[tuple[str, int]] = []
-    hdr_pill, hdr_w = _pill(f' {title} ', FG_CRUST, accent_bg, accent_fg, bold=True)
+    title_disp = _clip(title, max(8, col_w - 6))
+    hdr_pill, hdr_w = _pill(f' {title_disp} ', FG_CRUST, accent_bg, accent_fg, bold=True)
     rule_w = max(0, col_w - hdr_w - 1)
-    lines.append((f'{hdr_pill} {FG_SURFACE1}{"─" * rule_w}{RST}', hdr_w + 1 + rule_w))
+    hdr_line = f'{hdr_pill} {FG_SURFACE1}{"─" * rule_w}{RST}' if rule_w > 0 else hdr_pill
+    hdr_vis = (hdr_w + 1 + rule_w) if rule_w > 0 else hdr_w
+    if hdr_vis < col_w:
+        hdr_line += ' ' * (col_w - hdr_vis)
+        hdr_vis = col_w
+    lines.append((hdr_line, hdr_vis))
 
-    key_col_w = min(15 if IS_MACOS else 23, max(11, max((len(k) + 2 for k, _ in entries), default=11)))
-    for chord, desc in entries:
-        kc, kw = _keycap(chord)
+    # Cap aligned key column so one outlier key never wastes horizontal space across
+    # an entire section; medium keys keep inline layout with a 1-space gap, while
+    # very long command keys break onto their own line instead of squishing descriptions.
+    if col_w >= 80:
+        inline_cap = min(34, max(16, col_w - 40))
+        align_cap = 20 if IS_MACOS else 24
+    else:
+        inline_cap = min(22 if IS_MACOS else 25, max(12, col_w - 22))
+        align_cap = 14 if IS_MACOS else 20
+    aligned_widths = [_dwidth(e.key) + 2 for e in entries if e.key and (_dwidth(e.key) + 2) <= align_cap]
+    key_col_w = min(align_cap, max(11, max(aligned_widths, default=11)))
+
+    for entry in entries:
+        chord = entry.key
+        if not chord:
+            wrapped = _wrap_styled_desc(entry.desc, col_w, context=entry.context, wrap=wrap_desc)
+            for d_ansi, d_w in wrapped:
+                pad_r = ' ' * max(0, col_w - d_w)
+                lines.append((f'{d_ansi}{pad_r}', col_w))
+            continue
+
+        raw_kw = _dwidth(chord) + 2
+        if raw_kw > inline_cap and wrap_desc:
+            # Long chord/command gets its own header line, description wraps cleanly beneath
+            chord_disp = _clip(chord, max(4, col_w - 2))
+            kc, kw = _keycap(chord_disp)
+            lines.append((f'{kc}{" " * max(0, col_w - kw)}', col_w))
+            indent = 4
+            desc_budget = max(10, col_w - indent)
+            wrapped = _wrap_styled_desc(entry.desc, desc_budget, context=entry.context, wrap=True)
+            for d_ansi, d_w in wrapped:
+                pad_r = ' ' * max(0, col_w - indent - d_w)
+                lines.append((f'{" " * indent}{d_ansi}{pad_r}', col_w))
+            continue
+
+        chord_disp = _clip(chord, max(4, inline_cap - 2)) if raw_kw > inline_cap else chord
+        kc, kw = _keycap(chord_disp)
         pad_k = max(1, key_col_w - kw + 1)
-        desc_budget = max(10, col_w - kw - pad_k)
-        d_txt = _clip(desc, desc_budget)
-        row_s = f'{kc}{" " * pad_k}{FG_TEXT}{d_txt}{RST}'
-        row_w = kw + pad_k + len(d_txt)
-        if row_w < col_w:
-            row_s += ' ' * (col_w - row_w)
-            row_w = col_w
-        lines.append((row_s, row_w))
+        desc_col = kw + pad_k
+        desc_budget = max(10, col_w - desc_col)
+        wrapped = _wrap_styled_desc(entry.desc, desc_budget, context=entry.context, wrap=wrap_desc)
+        first_ansi, first_w = wrapped[0]
+        row_w = desc_col + first_w
+        row_s = f'{kc}{" " * pad_k}{first_ansi}{" " * max(0, col_w - row_w)}'
+        lines.append((row_s, col_w))
+        if len(wrapped) > 1:
+            cont_indent = ' ' * desc_col
+            for cont_ansi, cont_w in wrapped[1:]:
+                pad_r = ' ' * max(0, col_w - desc_col - cont_w)
+                lines.append((f'{cont_indent}{cont_ansi}{pad_r}', col_w))
+
     lines.append((' ' * col_w, col_w))
     return lines
 
 
-def _build_body_rows(
-    data: dict[str, list[tuple[str, str]]],
+def _pack_sections_to_rows(
+    sections: list[tuple[str, str, str, list[HotkeyEntry], bool]],
     inner_w: int,
-    query: str,
 ) -> list[str]:
-    q = query.strip().lower()
-    filtered: list[tuple[str, str, str, list[tuple[str, str]]]] = []
-    for cat_id, title, fg, bg in CATEGORIES:
-        items = data.get(cat_id) or []
-        if q:
-            items = [
-                (k, d)
-                for k, d in items
-                if q in k.lower() or q in d.lower() or q in title.lower()
-            ]
-        if items:
-            filtered.append((title, fg, bg, items))
-
-    if not filtered:
-        msg = f'No hotkeys matching "{query}"'
-        pad = max(0, (inner_w - len(msg)) // 2)
-        return ['', f'{" " * pad}{FG_OVERLAY0}{msg}{RST}', '']
-
-    # Two-column layout on wide panes (>= 96 inner cols), single-column otherwise
-    if inner_w >= 94 and len(filtered) >= 2:
+    """Pack rendered section blocks into a balanced 2-column (or 1-column) row list."""
+    if inner_w >= 94 and len(sections) >= 2:
         gap = 4
         col_w = (inner_w - gap) // 2
         blocks = [
-            _render_section_lines(title, fg, bg, items, col_w)
-            for title, fg, bg, items in filtered
+            _render_section_lines(title, fg, bg, items, col_w, wrap_desc=wrap_desc)
+            for title, fg, bg, items, wrap_desc in sections
         ]
-        # Greedy balance left/right column heights while preserving readable order
         left_lines: list[tuple[str, int]] = []
         right_lines: list[tuple[str, int]] = []
         for blk in blocks:
@@ -623,7 +1328,6 @@ def _build_body_rows(
                 left_lines.extend(blk)
             else:
                 right_lines.extend(blk)
-        # Drop trailing blank lines
         while left_lines and not left_lines[-1][0].strip():
             left_lines.pop()
         while right_lines and not right_lines[-1][0].strip():
@@ -641,64 +1345,203 @@ def _build_body_rows(
             out.append(f'{ls}{spacer}{rs}{trail}')
         return out
 
-    # Single-column layout
     out = []
-    for title, fg, bg, items in filtered:
-        for s, _ in _render_section_lines(title, fg, bg, items, inner_w):
+    for title, fg, bg, items, wrap_desc in sections:
+        for s, _ in _render_section_lines(title, fg, bg, items, inner_w, wrap_desc=wrap_desc):
             out.append(s)
     while out and not out[-1].strip():
         out.pop()
     return out
 
 
-def _render_screen(
-    data: dict[str, list[tuple[str, str]]],
+def _entry_matches_tokens(
+    tab: CheatsheetTab,
+    sec: HotkeySection,
+    entry: HotkeyEntry,
+    tokens: list[str],
+) -> bool:
+    hay = f'{tab.title} {tab.raw_title} {sec.title} {entry.key} {entry.context} {entry.desc}'.lower()
+    return all(tok in hay for tok in tokens)
+
+
+def _build_tabs_body_rows(
+    tabs: list[CheatsheetTab],
+    active_tab: int,
+    inner_w: int,
+    query: str,
+) -> tuple[list[str], int]:
+    """Build body rows for either active tab (no query) or global cross-tab search (active tab first)."""
+    q = query.strip().lower()
+    if not tabs:
+        return ([''], 0)
+    active_idx = max(0, min(active_tab, len(tabs) - 1))
+
+    if not q:
+        cur = tabs[active_idx]
+        blocks = [
+            (sec.title, sec.accent_fg, sec.accent_bg, sec.entries, cur.wrap_desc)
+            for sec in cur.sections
+            if sec.entries
+        ]
+        if not blocks:
+            msg = f'No hotkeys in {cur.title}'
+            pad = max(0, (inner_w - _dwidth(msg)) // 2)
+            trail = max(0, inner_w - pad - _dwidth(msg))
+            return ([' ' * inner_w, f'{" " * pad}{FG_OVERLAY0}{msg}{RST}{" " * trail}', ' ' * inner_w], 0)
+        return (_pack_sections_to_rows(blocks, inner_w), sum(len(s[3]) for s in blocks))
+
+    # Cross-tab search: active tab's matches first, then remaining tabs in order
+    tokens = [t for t in q.split() if t]
+    ordered_indices = [active_idx] + [i for i in range(len(tabs)) if i != active_idx]
+    multi_tab = len(tabs) > 1
+    matched_blocks: list[tuple[str, str, str, list[HotkeyEntry], bool]] = []
+    hit_count = 0
+    for idx in ordered_indices:
+        tab = tabs[idx]
+        for sec in tab.sections:
+            hits = [e for e in sec.entries if _entry_matches_tokens(tab, sec, e, tokens)]
+            if hits:
+                hit_count += len(hits)
+                sec_title = f'{tab.title} · {sec.title}' if multi_tab else sec.title
+                matched_blocks.append((sec_title, sec.accent_fg, sec.accent_bg, hits, tab.wrap_desc))
+
+    if not matched_blocks:
+        msg = f'No hotkeys matching "{query}"'
+        msg_w = _dwidth(msg)
+        pad = max(0, (inner_w - msg_w) // 2)
+        trail = max(0, inner_w - pad - msg_w)
+        return ([' ' * inner_w, f'{" " * pad}{FG_OVERLAY0}{msg}{RST}{" " * trail}', ' ' * inner_w], 0)
+
+    return (_pack_sections_to_rows(matched_blocks, inner_w), hit_count)
+
+
+def _render_header_bar(
+    tabs: list[CheatsheetTab],
+    active_tab: int,
+    inner_w: int,
+    query: str,
+    searching: bool,
+    hit_count: int,
+) -> tuple[str, int, str, int]:
+    """Render left (title or numbered tabs) and right (search or source badge) header widgets."""
+    cur_tab = tabs[max(0, min(active_tab, len(tabs) - 1))] if tabs else None
+    if len(tabs) <= 1:
+        title_pill, title_w = _pill(f'{ICON_KEYS}  Kitty Hotkeys', FG_CRUST, BG_BLUE, FG_BLUE, bold=True)
+        if searching or query:
+            cursor_ch = '▌' if searching else ''
+            q_disp = _clip(query, max(8, inner_w - title_w - 12))
+            srch_pill, srch_w = _pill(f'{ICON_SEARCH} {q_disp}{cursor_ch}', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
+            return (title_pill, title_w, srch_pill, srch_w)
+        src_txt = cur_tab.source_label if cur_tab else '~/.config/kitty/kitty.conf'
+        hint_pill, hint_w = _pill(src_txt, FG_SUBTEXT0, BG_SURFACE0, FG_SURFACE0, bold=False)
+        return (title_pill, title_w, hint_pill, hint_w)
+
+    # Multi-tab header: build right widget first so we know remaining budget for tabs
+    if searching or query:
+        cursor_ch = '▌' if searching else ''
+        suffix = f'  {hit_count}' if query else ''
+        q_disp = _clip(query, max(6, min(28, inner_w // 3)))
+        hdr_right, hdr_rw = _pill(f'{ICON_SEARCH} {q_disp}{cursor_ch}{suffix}', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
+    else:
+        src_lbl = (cur_tab.source_label if cur_tab else '') or ''
+        if cur_tab and cur_tab.cached and src_lbl:
+            src_lbl = f'{src_lbl} (cached)'
+        src_lbl = _clip(src_lbl, max(10, inner_w // 3))
+        hdr_right, hdr_rw = _pill(src_lbl, FG_SUBTEXT0, BG_SURFACE0, FG_SURFACE0, bold=False)
+
+    tab_budget = max(20, inner_w - hdr_rw - 2)
+    tab_parts: list[str] = []
+    tab_w = 0
+    for idx, tab in enumerate(tabs):
+        num = f'{idx + 1} ' if idx < 9 else ''
+        is_active = idx == active_tab and not (searching or query)
+        if is_active:
+            lbl = f'{ICON_KEYS} {num}{tab.title}' if idx == 0 else f'{num}{tab.title}'
+            pill_s, pw = _pill(f' {lbl} ', FG_CRUST, BG_BLUE, FG_BLUE, bold=True)
+        elif idx == active_tab:
+            # Searching while anchored on this tab: keep subtle lavender highlight
+            lbl = f'{num}{tab.title}'
+            pill_s, pw = _pill(f' {lbl} ', FG_LAVENDER, BG_SURFACE1, FG_SURFACE1, bold=True)
+        else:
+            lbl = f'{num}{tab.title}'
+            pill_s, pw = _pill(f' {lbl} ', FG_SUBTEXT0, BG_SURFACE0, FG_SURFACE0, bold=False)
+        sep_w = 1 if tab_parts else 0
+        if tab_w + sep_w + pw > tab_budget and tab_parts:
+            # Elide remaining tabs cleanly on narrow windows
+            if tab_w + 2 <= tab_budget:
+                tab_parts.append(f'{FG_OVERLAY0}…{RST}')
+                tab_w += 2
+            break
+        tab_parts.append(pill_s)
+        tab_w += sep_w + pw
+
+    return (' '.join(tab_parts), tab_w, hdr_right, hdr_rw)
+
+
+def _render_screen_tabs(
+    tabs: list[CheatsheetTab],
+    active_tab: int,
     cols: int,
     lines: int,
     scroll: int,
     query: str,
     searching: bool,
 ) -> tuple[str, int]:
-    card_w = min(116, max(54, cols - 2))
+    card_w = min(126, max(54, cols - 2))
     inner_w = card_w - 4  # '│ ' + inner + ' │'
 
-    title_pill, title_w = _pill(f'{ICON_KEYS}  Kitty Hotkeys', FG_CRUST, BG_BLUE, FG_BLUE, bold=True)
-    if searching or query:
-        cursor_ch = '▌' if searching else ''
-        q_disp = _clip(query, max(8, inner_w - title_w - 12))
-        srch_pill, srch_w = _pill(f'{ICON_SEARCH} {q_disp}{cursor_ch}', FG_CRUST, BG_YELLOW, FG_YELLOW, bold=True)
-        hdr_right, hdr_rw = srch_pill, srch_w
-    else:
-        hint_pill, hint_w = _pill('~/.config/kitty/kitty.conf', FG_SUBTEXT0, BG_SURFACE0, FG_SURFACE0, bold=False)
-        hdr_right, hdr_rw = hint_pill, hint_w
+    body_rows, hit_count = _build_tabs_body_rows(tabs, active_tab, inner_w, query)
+    hdr_left, hdr_lw, hdr_right, hdr_rw = _render_header_bar(
+        tabs, active_tab, inner_w, query, searching, hit_count
+    )
 
-    body_rows = _build_body_rows(data, inner_w, query)
     # Chrome rows: top(1) + header(1) + sep(1) + pad(1) + [body] + pad(1) + sep(1) + footer(1) + bot(1) = 8
     max_body_h = max(3, lines - 10)
     max_scroll = max(0, len(body_rows) - max_body_h)
     scroll = max(0, min(scroll, max_scroll))
-    visible_body = body_rows[scroll : scroll + max_body_h]
-
-    # Footer
-    if searching:
-        k_ent, kw_ent = _keycap('⏎')
-        k_esc, kw_esc = _keycap('Esc')
-        f_left = f'{k_ent} {FG_SUBTEXT0}done{RST}  {k_esc} {FG_SUBTEXT0}clear{RST}'
-        f_lw = kw_ent + 5 + 2 + kw_esc + 6
-    else:
-        k_s, kw_s = _keycap('/')
-        k_mv, kw_mv = _keycap('j / k')
-        f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}  {k_mv} {FG_SUBTEXT0}scroll{RST}'
-        f_lw = kw_s + 7 + 2 + kw_mv + 7
+    visible_body = list(body_rows[scroll : scroll + max_body_h])
+    # Keep consistent full-card height when switching tabs so the border never jumps vertically
+    if len(tabs) > 1 and len(visible_body) < max_body_h:
+        blank_inner = ' ' * inner_w
+        visible_body.extend([blank_inner] * (max_body_h - len(visible_body)))
 
     k_q, kw_q = _keycap('Esc')
     if max_scroll > 0:
         pos_txt = f'{scroll + 1}-{min(len(body_rows), scroll + max_body_h)}/{len(body_rows)}'
         f_right = f'{FG_OVERLAY0}{pos_txt}{RST}  {k_q} {FG_SUBTEXT0}close{RST}'
-        f_rw = len(pos_txt) + 2 + kw_q + 6
+        f_rw = _dwidth(pos_txt) + 2 + kw_q + 6
     else:
         f_right = f'{k_q} {FG_SUBTEXT0}close{RST}'
         f_rw = kw_q + 6
+
+    # Footer (responsive so narrow terminals never overflow card_w)
+    if searching:
+        k_ent, kw_ent = _keycap('⏎')
+        k_esc, kw_esc = _keycap('Esc')
+        f_left = f'{k_ent} {FG_SUBTEXT0}done{RST}  {k_esc} {FG_SUBTEXT0}clear{RST}'
+        f_lw = kw_ent + 5 + 2 + kw_esc + 6
+    elif len(tabs) > 1:
+        k_s, kw_s = _keycap('/')
+        tab_range = f'1-{min(9, len(tabs))}'
+        k_tab, kw_tab = _keycap(f'{tab_range} · h/l')
+        k_mv, kw_mv = _keycap('j / k')
+        f_left = f'{k_s} {FG_SUBTEXT0}filter all{RST}  {k_tab} {FG_SUBTEXT0}tab{RST}  {k_mv} {FG_SUBTEXT0}scroll{RST}'
+        f_lw = kw_s + 11 + 2 + kw_tab + 4 + 2 + kw_mv + 7
+        if f_lw + 1 + f_rw > inner_w:
+            k_tab_s, kw_tab_s = _keycap(tab_range)
+            f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}  {k_tab_s} {FG_SUBTEXT0}tab{RST}'
+            f_lw = kw_s + 7 + 2 + kw_tab_s + 4
+        if f_lw + 1 + f_rw > inner_w:
+            f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}'
+            f_lw = kw_s + 7
+    else:
+        k_s, kw_s = _keycap('/')
+        k_mv, kw_mv = _keycap('j / k')
+        f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}  {k_mv} {FG_SUBTEXT0}scroll{RST}'
+        f_lw = kw_s + 7 + 2 + kw_mv + 7
+        if f_lw + 1 + f_rw > inner_w:
+            f_left = f'{k_s} {FG_SUBTEXT0}filter{RST}'
+            f_lw = kw_s + 7
 
     def pad_row(ls: str, lw: int, rs: str, rw: int) -> str:
         g = max(1, inner_w - lw - rw)
@@ -711,7 +1554,7 @@ def _render_screen(
 
     rows = [
         top_border,
-        pad_row(title_pill, title_w, hdr_right, hdr_rw),
+        pad_row(hdr_left, hdr_lw, hdr_right, hdr_rw),
         mid_border,
         blank_row,
     ]
@@ -732,6 +1575,19 @@ def _render_screen(
     buf.append('\n'.join(f'{left_pad}{r}' for r in rows))
     buf.append('\033[?2026l')
     return (''.join(buf), max_scroll)
+
+
+def _render_screen(
+    data: dict[str, list[tuple[str, str]]],
+    cols: int,
+    lines: int,
+    scroll: int,
+    query: str,
+    searching: bool,
+) -> tuple[str, int]:
+    """Backward-compatible single-tab renderer wrapper."""
+    tabs = [_kitty_data_to_tab(data, KITTY_CONF)]
+    return _render_screen_tabs(tabs, 0, cols, lines, scroll, query, searching)
 
 
 def _write_pid_file(pid_file: str) -> None:
@@ -832,12 +1688,14 @@ def run_panel(
     rc_sock: str = '',
     visible_flag: str = '',
     parent_pid: int = 0,
+    context_file: str = '',
 ) -> int:
     persistent = bool(rc_sock)
     parent_pid = _infer_parent_pid(parent_pid, pid_file, rc_sock)
     if sys.platform == 'darwin' and parent_pid > 1:
         threading.Thread(target=_init_macos_activator, name='hotkeys-appkit-init', daemon=True).start()
-    data = parse_kitty_hotkeys(conf_path)
+    tabs = load_all_tabs(conf_path)
+    active_tab = select_initial_tab(tabs, _read_context_file(context_file))
     fd = sys.stdin.fileno()
     wake = tui_term.WakePipe()
     decoder = tui_term.IncrementalKeyDecoder()
@@ -891,7 +1749,8 @@ def run_panel(
                     return 0
                 if needs_reload:
                     needs_reload = False
-                    data = parse_kitty_hotkeys(conf_path)
+                    tabs = load_all_tabs(conf_path)
+                    active_tab = select_initial_tab(tabs, _read_context_file(context_file))
                     scroll = 0
                     query = ''
                     searching = False
@@ -902,9 +1761,9 @@ def run_panel(
                         sz = os.get_terminal_size()
                         cols, lines = sz.columns, sz.lines
                     except OSError:
-                        cols, lines = 118, 36
+                        cols, lines = 126, 42
 
-                    frame, max_scroll = _render_screen(data, cols, lines, scroll, query, searching)
+                    frame, max_scroll = _render_screen_tabs(tabs, active_tab, cols, lines, scroll, query, searching)
                     scroll = max(0, min(scroll, max_scroll))
                     with suppress(OSError):
                         os.write(sys.stdout.fileno(), frame.encode('utf-8'))
@@ -979,11 +1838,34 @@ def run_panel(
                         searching = True
                         scroll = 0
                         need_render = True
+                    elif len(tabs) > 1 and ev in ('TAB', 'CHAR:l', 'RIGHT'):
+                        active_tab = (active_tab + 1) % len(tabs)
+                        query = ''
+                        scroll = 0
+                        need_render = True
+                    elif len(tabs) > 1 and ev in ('SHIFT_TAB', 'CHAR:h', 'LEFT'):
+                        active_tab = (active_tab - 1) % len(tabs)
+                        query = ''
+                        scroll = 0
+                        need_render = True
+                    elif len(tabs) > 1 and ev.startswith('CHAR:') and len(ev) == 6 and ev[5] in '123456789':
+                        target_idx = int(ev[5]) - 1
+                        if 0 <= target_idx < len(tabs):
+                            active_tab = target_idx
+                            query = ''
+                            scroll = 0
+                            need_render = True
                     elif ev in ('CHAR:j', 'DOWN'):
                         scroll = min(max_scroll, scroll + 1)
                         need_render = True
                     elif ev in ('CHAR:k', 'UP'):
                         scroll = max(0, scroll - 1)
+                        need_render = True
+                    elif ev == 'SCROLL_DN_5':
+                        scroll = min(max_scroll, scroll + 5)
+                        need_render = True
+                    elif ev == 'SCROLL_UP_5':
+                        scroll = max(0, scroll - 5)
                         need_render = True
                     elif ev in ('CHAR:d', 'CTRL_D', 'PGDN', 'CHAR: '):
                         scroll = min(max_scroll, scroll + 8)
@@ -1016,4 +1898,7 @@ if __name__ == '__main__':
     rc_s = sys.argv[3] if len(sys.argv) > 3 else ''
     vis_f = sys.argv[4] if len(sys.argv) > 4 else ''
     ppid = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else 0
-    raise SystemExit(run_panel(conf, pid_file=pid_f, rc_sock=rc_s, visible_flag=vis_f, parent_pid=ppid))
+    ctx_f = sys.argv[6] if len(sys.argv) > 6 else ''
+    raise SystemExit(
+        run_panel(conf, pid_file=pid_f, rc_sock=rc_s, visible_flag=vis_f, parent_pid=ppid, context_file=ctx_f)
+    )

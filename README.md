@@ -316,7 +316,7 @@ See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all
 - `[open_url]`: `default`, `[open_url.hosts]`, and `[open_url.url_patterns]` to route HTTP(S) URLs to different browser profiles/openers per host or domain.
 - `[ssh]`: optional `ssh_bin` path override (or `KITTY_MUX_SSH_BIN` env var); on macOS defaults to `/usr/local/bin/ssh` when present, else `PATH` lookup.
 - `[transport]`: opt-in single-tunnel multiplexed transport (`default = "ssh"`, `[transport.hosts]` exact/alias/glob map to `"mux"` or `"ssh"`, plus optional `[transport.mux]` / `[transport.mux."<host-or-glob>"]` tuning: `ping_kill`, `ping_interval`, `ping_timeout`, `ping_max_misses`, `server_alive_interval`, `server_alive_count_max`, `auto_reconnect_max_secs`, `auth_fail_pause_after`).
-- `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup.
+- `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup, and `[[hotkeys.sources]]`: external Markdown cheatsheet files (`path`, optional `exclude_sections`, `tab_aliases`, and `auto_tabs` regex rules) rendered as additional tabs with unified `/` search and offline cache fallback.
 
 ### 2. External Python Plugins: `~/.config/kitty/kitty_mux.d/*.py`
 

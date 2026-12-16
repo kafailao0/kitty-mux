@@ -66,6 +66,16 @@ mode = "background"
 # "kitten kitty_mux/kitten.py my_action" = ["tools", "My custom plugin action", 25]
 [hotkeys.descriptions]
 
+# Optional external Markdown cheatsheets rendered as extra tabs in the hotkeys panel
+# (`## Heading` -> tab, `### Subheading` -> category pill, ``- `chord` (ctx): desc`` -> row):
+# [[hotkeys.sources]]
+# path = "~/docs/keymap.md"
+# exclude_sections = ["tmux"]
+# [hotkeys.sources.tab_aliases]
+# "Zsh / Shell" = "Zsh"
+# [hotkeys.sources.auto_tabs]
+# Neovim = "(?i)(?:^|[\\s/])n?vim(?:\\s|$)"
+
 [ssh]
 # Optional explicit path to the ssh executable (or set KITTY_MUX_SSH_BIN).
 # On macOS, defaults to /usr/local/bin/ssh when present, else PATH lookup.

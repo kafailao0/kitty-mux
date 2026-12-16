@@ -120,6 +120,13 @@ def ssh_connect_paths(key: str) -> tuple[str, str]:
     )
 
 
+def hotkeys_cache_path(source_path: str) -> str:
+    """Return local offline-fallback cache path for an external Markdown cheatsheet."""
+    norm = os.path.abspath(os.path.expanduser(str(source_path or '').strip()))
+    digest = hashlib.sha256(norm.encode('utf-8')).hexdigest()[:12]
+    return state_path(f'hotkeys-md-cache-{digest}.md')
+
+
 def panel_paths(kind: str, kitty_pid: int) -> dict[str, str]:
     kpid = int(kitty_pid)
     if kind == 'hotkeys':
@@ -134,6 +141,7 @@ def panel_paths(kind: str, kitty_pid: int) -> dict[str, str]:
         'visible': state_path(f'{prefix}-visible-{kpid}'),
         'host': state_path(f'{prefix}-host-{kpid}'),
         'tabs': state_path(f'{prefix}-tabs-{kpid}.json'),
+        'context': state_path(f'{prefix}-ctx-{kpid}.json'),
     }
 
 

@@ -81,7 +81,11 @@ def _kitty_config_dir() -> str:
 
 
 def handle_hotkeys(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    panel_proto.open_hotkeys_panel(boss, config_dir=_kitty_config_dir())
+    panel_proto.open_hotkeys_panel(
+        boss,
+        window=window or getattr(boss, 'active_window', None),
+        config_dir=_kitty_config_dir(),
+    )
 
 
 def handle_pick(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
