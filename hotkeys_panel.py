@@ -1487,7 +1487,7 @@ def _render_screen_tabs(
     query: str,
     searching: bool,
 ) -> tuple[str, int]:
-    card_w = min(126, max(54, cols - 2))
+    card_w = min(134, max(54, cols - 2))
     inner_w = card_w - 4  # '│ ' + inner + ' │'
 
     body_rows, hit_count = _build_tabs_body_rows(tabs, active_tab, inner_w, query)
@@ -1761,7 +1761,7 @@ def run_panel(
                         sz = os.get_terminal_size()
                         cols, lines = sz.columns, sz.lines
                     except OSError:
-                        cols, lines = 126, 42
+                        cols, lines = 136, 52
 
                     frame, max_scroll = _render_screen_tabs(tabs, active_tab, cols, lines, scroll, query, searching)
                     scroll = max(0, min(scroll, max_scroll))

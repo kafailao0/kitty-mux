@@ -34,8 +34,8 @@ from . import paths
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 
-HOTKEYS_PANEL_LINES = 44
-HOTKEYS_PANEL_COLUMNS = 126
+HOTKEYS_PANEL_LINES = 86
+HOTKEYS_PANEL_COLUMNS = 136
 SP_PANEL_LINES = 40
 SP_PANEL_COLUMNS = 82
 TAB_FINDER_LINES = 28
@@ -1360,8 +1360,9 @@ def compute_adaptive_hotkeys_size(
         if w_raw > 0 and cw > 0 and h_raw > 0 and ch > 0:
             parent_cols = int(w_raw // cw)
             parent_rows = int(h_raw // ch)
+            target_rows = min(parent_rows - 4, int(round(parent_rows * 0.86)))
             cols = min(max_cols, max(54, parent_cols - 4))
-            lines = min(max_lines, max(20, parent_rows - 4))
+            lines = min(max_lines, max(20, target_rows))
             return (cols, lines)
     except Exception:
         pass

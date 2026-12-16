@@ -307,6 +307,10 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
         ctl_server.sync_servers_for_boss(boss)
     if sys.platform == 'darwin':
         with suppress(Exception):
+            hk_paths = paths.panel_paths('hotkeys', os.getpid())
+            if not os.path.exists(hk_paths['visible']):
+                panel_proto.close_panel_if_live('hotkeys', os.getpid())
+        with suppress(Exception):
             from kitty.fast_data_types import add_timer
             cfg_d = _kitty_config_dir()
             add_timer(lambda _tid: panel_proto.prewarm_sp_panel(boss, config_dir=cfg_d, replace_stale=True), 0.25, False)

@@ -268,14 +268,20 @@ CLI = "(?i)\\\\bmycli\\\\b"
             extra['kitty'] = fk
         with mock.patch.dict(sys.modules, extra):
             with mock.patch.object(panel_proto.sys, 'platform', 'darwin'):
-                # 1000*2/20 = 100 cols -> 96; 600*2/40 = 30 rows -> 26
+                # 1000*2/20 = 100 cols -> 96; 600*2/40 = 30 rows -> min(26, round(30*0.86)=26) = 26
                 self.assertEqual(panel_proto.compute_adaptive_hotkeys_size(object()), (96, 26))
             fake_fdt.get_os_window_size = lambda _wid: {
-                'width': 2000, 'height': 1400, 'cell_width': 10, 'cell_height': 20, 'xscale': 1.0, 'yscale': 1.0
+                'width': 2000, 'height': 1980, 'cell_width': 10, 'cell_height': 20, 'xscale': 1.0, 'yscale': 1.0
             }
             with mock.patch.object(panel_proto.sys, 'platform', 'linux'):
-                # Capped at max defaults (126, 44)
-                self.assertEqual(panel_proto.compute_adaptive_hotkeys_size(object()), (126, 44))
+                # 200 cols -> capped at 136; 99 rows -> round(99*0.86)=85
+                self.assertEqual(panel_proto.compute_adaptive_hotkeys_size(object()), (136, 85))
+            fake_fdt.get_os_window_size = lambda _wid: {
+                'width': 2000, 'height': 2400, 'cell_width': 10, 'cell_height': 20, 'xscale': 1.0, 'yscale': 1.0
+            }
+            with mock.patch.object(panel_proto.sys, 'platform', 'linux'):
+                # Capped at max defaults (136, 86)
+                self.assertEqual(panel_proto.compute_adaptive_hotkeys_size(object()), (136, 86))
 
     def test_run_panel_tab_switching_and_context_auto_tab(self) -> None:
         tabs = [

@@ -32,16 +32,30 @@ from kitty_mux import actions_workspace
 from kitty_mux import plugins as mux_plugins
 
 
+_ACTION_MODULES = (
+    actions_admin,
+    actions_nav,
+    actions_transfer,
+    actions_workspace,
+)
+
+
 def _build_action_handlers() -> dict[str, Any]:
     handlers: dict[str, Any] = {}
-    handlers.update(actions_admin.HANDLERS)
-    handlers.update(actions_nav.HANDLERS)
-    handlers.update(actions_transfer.HANDLERS)
-    handlers.update(actions_workspace.HANDLERS)
+    for mod in _ACTION_MODULES:
+        handlers.update(mod.HANDLERS)
     return handlers
 
 
 ACTION_HANDLERS: dict[str, Any] = _build_action_handlers()
+
+
+def _lookup_action_handler(action: str) -> Any:
+    for mod in _ACTION_MODULES:
+        fn = mod.HANDLERS.get(action)
+        if fn is not None:
+            return fn
+    return ACTION_HANDLERS.get(action)
 
 
 def dispatch_action(args: list[str], target_window_id: int, boss: Any) -> bool:
@@ -50,7 +64,7 @@ def dispatch_action(args: list[str], target_window_id: int, boss: Any) -> bool:
     window = boss.window_id_map.get(target_window_id) or boss.active_window
     tab = getattr(boss, 'active_tab', None)
 
-    handler = ACTION_HANDLERS.get(action)
+    handler = _lookup_action_handler(action)
     if handler is not None:
         handler(args, target_window_id, boss, window, tab)
         return True
