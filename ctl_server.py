@@ -45,6 +45,7 @@ from . import registry
 from . import remote_context
 from . import ssh_util
 from . import state as shpool_state
+from . import tab_model
 from . import telemetry
 from . import ws_sync
 from . import zmx
@@ -60,6 +61,7 @@ _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
 _MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_always', 'notify_priority'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
 _VALID_EDGES = frozenset(('top', 'bottom', 'left', 'right', ''))
+_VALID_TAB_LOCATIONS = frozenset(('', 'last', 'after', 'neighbor', 'before', 'first'))
 _TAB_BIAS_MIN = 0.05
 _TAB_BIAS_MAX = 0.95
 _TAB_BIAS_RESIZE_DEBOUNCE_SECS = 0.22
@@ -587,6 +589,18 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
 
     title = manifest.sanitize_display_str(req.get('title'), max_len=256, default='')
     target = manifest.sanitize_display_str(req.get('target'), max_len=128, default='')
+    raw_location = req.get('location')
+    location = ''
+    if op == 'new_tab':
+        if raw_location is not None and not isinstance(raw_location, str):
+            return (None, f'invalid location {raw_location!r} (expected after, before, first, or last)')
+        location = (raw_location or '').strip().lower()
+        if location not in _VALID_TAB_LOCATIONS:
+            return (None, f'invalid location {location!r} (expected after, before, first, or last)')
+        if location == 'neighbor':
+            location = 'after'
+        elif not location:
+            location = 'last'
     tab_bias = bool(req.get('tab_bias'))
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
@@ -615,6 +629,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'bias': bias_val,
         'tab_bias': tab_bias,
         'target': target,
+        'location': location,
         'cwd': cwd,
         'title': title,
         'dont_take_focus': dont_take_focus,
@@ -2317,6 +2332,193 @@ def on_window_closed(boss: Any, window: Any) -> None:
         _mark_all_tab_bars_dirty(boss)
 
 
+def _is_managed_window_for_pin(win: Any) -> bool:
+    uv = getattr(win, 'user_vars', None) or {}
+    if uv.get('shpool_session'):
+        return True
+    ident = registry.resolve_pane_identity(win, register=False)
+    return bool(ident and ident.get('session'))
+
+
+def _is_tab_pinned(tab_obj: Any) -> bool:
+    """Return True iff `tab_obj` renders as a pinned tab (matches `tab_model.summarize_tab`)."""
+    if tab_obj is None:
+        return False
+    live_ws = [
+        w for w in (getattr(tab_obj, 'windows', ()) or ())
+        if not getattr(w, 'destroyed', False)
+    ]
+    if not live_ws:
+        return False
+    primary_win = tab_model.select_primary_window(
+        live_ws,
+        getattr(tab_obj, 'active_window', None),
+        is_aux_fn=registry.is_aux_window,
+        is_managed_fn=_is_managed_window_for_pin,
+    )
+    if primary_win is not None:
+        if str((getattr(primary_win, 'user_vars', None) or {}).get('pin_icon') or '').strip():
+            return True
+    exp_name = str(getattr(tab_obj, 'name', '') or '').strip()
+    if exp_name:
+        return False
+    for w in live_ws:
+        if str((getattr(w, 'user_vars', None) or {}).get('pin_icon') or '').strip():
+            return True
+    return False
+
+
+def _tab_session_key_for_placement(tab_obj: Any, ws_set: set[str]) -> str:
+    raw = (
+        shpool_state.tab_session_name(tab_obj)
+        or str(getattr(tab_obj, 'created_in_session_name', '') or '')
+    ).strip()
+    if not raw or raw == registry.LOCAL_SESSION_KEY:
+        return registry.LOCAL_SESSION_KEY
+    if ws_set and raw not in ws_set:
+        return registry.LOCAL_SESSION_KEY
+    return raw
+
+
+def _compute_new_tab_insert_index(
+    tm: Any,
+    caller_tab: Any,
+    new_tab: Any,
+    location: str,
+    *,
+    os_wid: int | None = None,
+    tab_session: str = '',
+) -> int | None:
+    """Compute target index in `tm.tabs` for `new_tab` under `location` (`after`/`before`/`first`).
+
+    Operates strictly within the caller's session so interleaved tabs from other
+    sessions in the same OS window are unaffected. When `location` is `after` or
+    `before` and `caller_tab` is pinned, steps past the contiguous pinned tab
+    group in the same session so pinned tabs are never split.
+    """
+    loc = (location or '').strip().lower()
+    if loc == 'neighbor':
+        loc = 'after'
+    if loc not in ('after', 'before', 'first'):
+        return None
+    tabs = getattr(tm, 'tabs', None)
+    if not isinstance(tabs, list) or new_tab not in tabs:
+        return None
+    other_tabs = [t for t in tabs if t is not new_tab]
+    if not other_tabs:
+        return None
+
+    ws_set: set[str] = set()
+    if os_wid is not None:
+        for meta in registry.get_workspaces_in_os_window(int(os_wid)):
+            sn = (meta.get('session_name') or '').strip()
+            if sn:
+                ws_set.add(sn)
+    raw_caller_sn = (tab_session or '').strip()
+    if raw_caller_sn:
+        caller_key = (
+            registry.LOCAL_SESSION_KEY
+            if (raw_caller_sn == registry.LOCAL_SESSION_KEY or (ws_set and raw_caller_sn not in ws_set))
+            else raw_caller_sn
+        )
+    else:
+        caller_key = _tab_session_key_for_placement(caller_tab, ws_set)
+
+    same_sess_indices = [
+        i for i, t in enumerate(other_tabs)
+        if _tab_session_key_for_placement(t, ws_set) == caller_key
+    ]
+    if loc == 'first':
+        return same_sess_indices[0] if same_sess_indices else 0
+
+    try:
+        caller_other_idx = other_tabs.index(caller_tab)
+    except ValueError:
+        return None
+    if caller_other_idx not in same_sess_indices:
+        same_sess_indices = sorted(set(same_sess_indices) | {caller_other_idx})
+    s_pos = same_sess_indices.index(caller_other_idx)
+
+    caller_pinned = _is_tab_pinned(caller_tab)
+    if loc == 'after':
+        anchor_s_pos = s_pos
+        if caller_pinned:
+            while (
+                anchor_s_pos + 1 < len(same_sess_indices)
+                and _is_tab_pinned(other_tabs[same_sess_indices[anchor_s_pos + 1]])
+            ):
+                anchor_s_pos += 1
+        return same_sess_indices[anchor_s_pos] + 1
+
+    # loc == 'before'
+    anchor_s_pos = s_pos
+    if caller_pinned:
+        while (
+            anchor_s_pos - 1 >= 0
+            and _is_tab_pinned(other_tabs[same_sess_indices[anchor_s_pos - 1]])
+        ):
+            anchor_s_pos -= 1
+    return same_sess_indices[anchor_s_pos]
+
+
+def _move_tab_to_index(tm: Any, tab_obj: Any, desired_idx: int) -> bool:
+    """Move `tab_obj` to `desired_idx` in `tm.tabs`, keeping Kitty C state and active_tab synced."""
+    tabs = getattr(tm, 'tabs', None)
+    if not isinstance(tabs, list):
+        return False
+    try:
+        cur_idx = tabs.index(tab_obj)
+    except ValueError:
+        return False
+    desired_idx = max(0, min(int(desired_idx), len(tabs) - 1))
+    if cur_idx == desired_idx:
+        return False
+    active_before = getattr(tm, 'active_tab', None)
+    swap_fn = getattr(tm, 'swap_tabs', None)
+    if callable(swap_fn):
+        step = 1 if cur_idx < desired_idx else -1
+        for i in range(cur_idx, desired_idx, step):
+            swap_fn(i, i + step)
+    else:
+        tabs.pop(cur_idx)
+        tabs.insert(desired_idx, tab_obj)
+    if active_before is not None:
+        with suppress(ValueError):
+            new_active_idx = tabs.index(active_before)
+            set_idx_fn = getattr(tm, '_set_active_tab', None)
+            if callable(set_idx_fn):
+                with suppress(Exception):
+                    set_idx_fn(new_active_idx, store_in_history=False)
+            elif getattr(tm, 'active_tab', None) is not active_before:
+                set_tab_fn = getattr(tm, 'set_active_tab', None)
+                if callable(set_tab_fn):
+                    with suppress(Exception):
+                        set_tab_fn(active_before)
+    return True
+
+
+def _place_new_tab(
+    tm: Any,
+    caller_tab: Any,
+    new_tab: Any,
+    location: str,
+    *,
+    os_wid: int | None = None,
+    tab_session: str = '',
+) -> bool:
+    desired_idx = _compute_new_tab_insert_index(
+        tm,
+        caller_tab,
+        new_tab,
+        location,
+        os_wid=os_wid,
+        tab_session=tab_session,
+    )
+    if desired_idx is None:
+        return False
+    return _move_tab_to_index(tm, new_tab, desired_idx)
+
+
 def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
     validated, err = _validate_launch_request(op, req)
     if validated is None:
@@ -2328,7 +2530,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     caller_ws_id = str(req.get('caller_ws_id') or req.get('ws_id') or '').strip()
     target = validated['target']
     ctx = None
-    if op == 'split' and target:
+    if op in ('split', 'new_tab') and target:
         resolved = _resolve_target_window(boss, bound_host, target)
         if resolved is not None and (getattr(resolved[2], 'user_vars', None) or {}).get('kmux_ephemeral_panel') != '1':
             ctx = resolved
@@ -2362,6 +2564,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     dont_take_focus = validated['dont_take_focus']
     in_pane = validated['in_pane']
     ephemeral = validated['ephemeral']
+    location = validated['location']
 
     os_wid = getattr(tm, 'os_window_id', None)
     ws_meta = shpool_state.get_workspace_for_window(orig_win)
@@ -2554,6 +2757,19 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
                 new_tab = tref() if callable(tref) else getattr(tm, 'active_tab', None)
                 if new_tab is not None and new_tab is not tab:
                     new_tab.set_title(title)
+        if op == 'new_tab' and location and location != 'last':
+            with suppress(Exception):
+                tref = getattr(new_win, 'tabref', None)
+                new_tab_p = tref() if callable(tref) else None
+                if new_tab_p is not None and new_tab_p is not tab:
+                    _place_new_tab(
+                        tm,
+                        tab,
+                        new_tab_p,
+                        location,
+                        os_wid=os_wid,
+                        tab_session=tab_session,
+                    )
 
     if op == 'split' and new_win is not None:
         if tab_bias_var_key and bias is not None:

@@ -57,9 +57,10 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux split --dir down --bias 50 --tab-bias -- nvim file.py
   kmux split --dir down --wait -- bash -lc "make test"
   ```
-- **Open a new tab:**
+- **Open a new tab (optionally positioned via `--location after|before|first|last`, defaulting to `last`; `after`/`before` from a pinned tab skip past the contiguous pinned group rather than splitting it):**
   ```sh
   kmux new-tab --cwd "$PWD" --title "logs" -- tail -f app.log
+  kmux new-tab --location after --cwd "$PWD" --title "editor" -- nvim file.py
   ```
 - **Open a modal overlay popup (optionally sized in cells or `%` of the originating OS window, and optionally blocking until it closes):**
   ```sh

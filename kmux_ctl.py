@@ -10,7 +10,8 @@
 
 Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
   kmux ping [--json]
-  kmux new-tab [--cwd DIR] [--title TITLE] [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
+  kmux new-tab [--location after|before|first|last] [--target SESSION] [--cwd DIR] [--title TITLE]
+               [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
   kmux split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
              [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
              [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
@@ -50,7 +51,7 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '5'
+KMUX_CTL_VERSION = '6'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
@@ -2130,6 +2131,12 @@ def cmd_new_tab(args: argparse.Namespace) -> int:
         'dont_take_focus': bool(args.dont_take_focus),
         'wait': bool(args.wait),
     }
+    location = (getattr(args, 'location', '') or '').strip().lower()
+    if location:
+        req['location'] = location
+    target = (getattr(args, 'target', '') or '').strip()
+    if target:
+        req['target'] = target
     timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
@@ -2393,6 +2400,17 @@ def main(argv: list[str] | None = None) -> int:
     sp_ping.set_defaults(func=cmd_ping)
 
     sp_tab = sub.add_parser('new-tab', help='Open a new tab in Kitty (UI bridge)')
+    sp_tab.add_argument(
+        '--location',
+        choices=('after', 'before', 'first', 'last', 'neighbor'),
+        default='',
+        help='Where to place the new tab in the session: after (or neighbor), before, first, or last (default: last)',
+    )
+    sp_tab.add_argument(
+        '--target',
+        default='',
+        help='Optional target session/pane to anchor tab placement and workspace (defaults to caller pane)',
+    )
     sp_tab.add_argument('--cwd', default='')
     sp_tab.add_argument('--title', default='')
     sp_tab.add_argument('--env', action='append', default=[])
