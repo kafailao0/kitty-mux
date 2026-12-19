@@ -60,8 +60,11 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux send --host local <session_or_win_id> --no-enter "draft text"
   kmux wait --host local <session> --timeout 120
   kmux screenshot --host local <session_or_win_id> --max-width 1600
+  kmux new-tab --host local --dont-take-focus --cwd ~ --title "task" -- <cmd>
+  kmux split --host local --target <session_or_win_id> --dir right --dont-take-focus
+  kmux close --host local <session_or_win_id>
   ```
-  *(Non-`zmx` Kitty panes are listed as `win:<window_id>` and also support `capture`, `send`, and `screenshot`.)*
+  *(Non-`zmx` Kitty panes are listed as `win:<window_id>` and also support `capture`, `send`, `screenshot`, `split`, and `close`. Run `kmux hosts` to check which operations are enabled per target host.)*
 - **Check bridge connectivity:**
   ```sh
   kmux ping

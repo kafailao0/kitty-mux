@@ -3341,7 +3341,15 @@ def _resolve_window_for_pane_io(
             ) or ''
         except Exception as err:
             return {'ok': False, 'error': f'window text capture failed: {err}'}
-        return {'ok': True, 'session': '', 'window_id': int(w.id), 'output': str(text)}
+        text_s = str(text)
+        if not bool(capture_opts.get('screen')) and text_s:
+            # Match `zmx history`: trim trailing blank viewport padding rows so `--lines N`
+            # returns the last N lines of real output rather than empty screen rows.
+            raw_lines = text_s.splitlines()
+            while raw_lines and not re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', raw_lines[-1]).strip():
+                raw_lines.pop()
+            text_s = ('\n'.join(raw_lines) + '\n') if raw_lines else ''
+        return {'ok': True, 'session': '', 'window_id': int(w.id), 'output': text_s}
 
     if send_bytes is not None:
         write_fn = getattr(w, 'write_to_child', None)

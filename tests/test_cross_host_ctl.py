@@ -262,7 +262,7 @@ class CrossHostCtlServerTests(unittest.TestCase):
             title='plain-shell',
             cwd='/Users/dev/tmp',
             fg_cmd='zsh',
-            screen_text='alpha\nbeta\ngamma\n',
+            screen_text='alpha\nbeta\ngamma\n\n\n\x1b[0m\n',
         )
         self.w_devbox = _FakeWindow(
             20,
