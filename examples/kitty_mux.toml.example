@@ -17,6 +17,10 @@ home_dirs = []
 # Local process basenames recognized as AI agents for idle badge detection
 agent_commands = ["agy", "antigravity-cli", "claude", "codex"]
 
+# SSH tunnel latency indicator appended inside the sysstat pill on remote tabs:
+# "degraded" (default: only show when elevated/degraded), "always", or "off"
+# ssh_latency = "degraded"
+
 # Map raw SSH hostnames to shorter display labels
 [statusbar.host_aliases]
 # "workstation.internal.example" = "devbox"
@@ -87,6 +91,14 @@ mode = "background"
 default = "ssh"
 [transport.hosts]
 # "devbox*" = "mux"
+# Optional mux tunnel ping & latency degradation tuning (applies globally or per host/glob):
+# [transport.mux]
+# latency_warn_ms = 120          # yellow elevated p90 threshold (ms)
+# latency_degraded_ms = 250      # red degraded p90 threshold (ms)
+# latency_spike_ratio = 2.5      # relative spike multiplier over baseline triggering confirm burst
+# latency_burst_interval = 60.0  # periodic 5-probe (~1.1s) burst sweep interval (0 disables)
+# latency_notify = true          # desktop notification when tunnel degrades
+# latency_notify_cooldown = 900.0
 
 [ctl]
 # Opt-in cross-host access for `kmux --host <target>` via Kitty's control bridge.

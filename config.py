@@ -40,6 +40,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'use_osc_title': False,
         'ignore_title_patterns': [],
         'agent_commands': ['agy', 'antigravity-cli', 'claude', 'codex'],
+        'ssh_latency': 'degraded',
     },
     'session_prefill': {
         'resume_commands': {
@@ -773,7 +774,23 @@ _MUX_OPT_SPEC: dict[str, tuple[str, float]] = {
     'connect_timeout': ('int', 1),
     'auto_reconnect_max_secs': ('float', 0.0),
     'auth_fail_pause_after': ('int', 0),
+    'latency_warn_ms': ('int', 10),
+    'latency_degraded_ms': ('int', 20),
+    'latency_spike_ratio': ('float', 1.1),
+    'latency_burst_interval': ('float', 0.0),
+    'latency_notify': ('bool', 0),
+    'latency_notify_cooldown': ('float', 0.0),
 }
+
+
+def ssh_latency_mode(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve `[statusbar] ssh_latency` display mode (`'degraded'`, `'always'`, or `'off'`)."""
+    raw = cfg if cfg is not None else load_config()
+    sb = raw.get('statusbar') if isinstance(raw, dict) else None
+    val = str((sb or {}).get('ssh_latency', 'degraded') or 'degraded').strip().lower()
+    if val in ('degraded', 'always', 'off'):
+        return val
+    return 'degraded'
 
 
 def _coerce_mux_opts(raw: dict[str, Any]) -> dict[str, Any]:

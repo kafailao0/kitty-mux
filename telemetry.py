@@ -42,6 +42,8 @@ _LOCK = threading.Lock()
 # Volatile stats: key (host or LOCAL_HOST_KEY) -> {cpu_pct, ram_pct, disk_pct, load1, os_id, session_cwds, ws_owners, updated_at, ok}
 # Expires after TELEMETRY_STALE_AFTER (45s) so sysstat pills dim/clear on disconnect.
 _TELEMETRY: dict[str, dict[str, Any]] = {}
+# Per-host mux_bridge tunnel latency snapshots: host -> {last_rtt_ms, p50_ms, p90_ms, max_ms, baseline_ms, missed_pings, ping_timeout_ms, health, state, updated_at}
+_TUNNEL_LATENCY: dict[str, dict[str, Any]] = {}
 # Sticky metadata: key (host or LOCAL_HOST_KEY) -> {'os_id': str|None, 'session_cwds': dict[str, str], 'updated_at': float}
 # Updated on every successful poll and survives transient SSH disconnects (>45s) so distro icons
 # and tab CWD labels never flicker during Wi-Fi drops or sleep/wake.
@@ -211,6 +213,65 @@ def get_host_telemetry(host: str | None) -> dict[str, Any] | None:
         return dict(entry)
 
 
+def _latency_display_sig(info: dict[str, Any] | None, *, show_ok: bool) -> Any:
+    if not isinstance(info, dict):
+        return None
+    state = str(info.get('state') or 'connected')
+    health = str(info.get('health') or 'unknown')
+    if health in ('ok', 'unknown') and not show_ok:
+        return (state, health)
+    return (
+        state,
+        health,
+        info.get('p50_ms'),
+        info.get('p90_ms'),
+        info.get('last_rtt_ms'),
+        int(info.get('missed_pings') or 0),
+    )
+
+
+def get_host_tunnel_latency(host: str | None) -> dict[str, Any] | None:
+    """Return fresh cached `mux_bridge` tunnel latency snapshot for a remote `host` (or None)."""
+    clean = (host or '').strip()
+    if not clean or is_local_host(clean):
+        return None
+    now = time.monotonic()
+    with _LOCK:
+        entry = _TUNNEL_LATENCY.get(clean)
+        if not entry:
+            return None
+        if now - float(entry.get('updated_at') or 0.0) > TELEMETRY_STALE_AFTER:
+            return None
+        return dict(entry)
+
+
+def update_host_tunnel_latency(host: str, info: dict[str, Any] | None) -> bool:
+    """Commit one remote host's tunnel latency snapshot under lock; bump version on visible change."""
+    global _TELEMETRY_VERSION
+    clean = (host or '').strip()
+    if not clean or is_local_host(clean):
+        return False
+    show_ok = mux_config.ssh_latency_mode() == 'always'
+    changed = False
+    with _LOCK:
+        prev = _TUNNEL_LATENCY.get(clean)
+        if info is None:
+            if clean in _TUNNEL_LATENCY:
+                del _TUNNEL_LATENCY[clean]
+                if _latency_display_sig(prev, show_ok=show_ok) is not None:
+                    changed = True
+        else:
+            stored = dict(info)
+            stored.setdefault('state', 'connected')
+            stored['updated_at'] = float(stored.get('updated_at') or time.monotonic())
+            _TUNNEL_LATENCY[clean] = stored
+            if _latency_display_sig(prev, show_ok=show_ok) != _latency_display_sig(stored, show_ok=show_ok):
+                changed = True
+        if changed:
+            _TELEMETRY_VERSION += 1
+    return changed
+
+
 def get_sticky_host_meta(host: str | None) -> dict[str, Any] | None:
     """Return sticky per-host metadata (`os_id`, `session_cwds`) that survives volatile expiry."""
     key = _host_cache_key(host)
@@ -340,6 +401,7 @@ def export_reload_state() -> dict[str, Any]:
             'notifications': {k: dict(v) for k, v in _NOTIFICATIONS.items()},
             'tab_bar_overrides': dict(_TAB_BAR_OVERRIDES),
             'telemetry': {k: dict(v) for k, v in _TELEMETRY.items()},
+            'tunnel_latency': {k: dict(v) for k, v in _TUNNEL_LATENCY.items()},
             'sticky_host_meta': {
                 k: {
                     'os_id': v.get('os_id'),
@@ -372,6 +434,9 @@ def import_reload_state(state: dict[str, Any] | None) -> set[str]:
         metrics = state.get('telemetry')
         if isinstance(metrics, dict):
             _TELEMETRY.update({k: dict(v) for k, v in metrics.items() if isinstance(v, dict)})
+        tlat = state.get('tunnel_latency')
+        if isinstance(tlat, dict):
+            _TUNNEL_LATENCY.update({k: dict(v) for k, v in tlat.items() if isinstance(v, dict)})
         sticky = state.get('sticky_host_meta')
         if isinstance(sticky, dict):
             for k, v in sticky.items():
@@ -1458,6 +1523,56 @@ def _apply_remote_host_result(host: str, metrics: dict[str, Any] | None) -> bool
     return host_changed
 
 
+def _poll_bridge_tunnel_latencies(hosts: list[str]) -> bool:
+    """Refresh per-host SSH tunnel latency from local `mux_bridge` in one Unix-socket call."""
+    if not hosts:
+        return False
+    try:
+        from . import mux_bridge
+        data = mux_bridge.query_bridge_status(timeout=0.5)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        changed = False
+        for h in hosts:
+            if update_host_tunnel_latency(h, None):
+                changed = True
+        return changed
+    by_host: dict[str, dict[str, Any]] = {}
+    for item in data.get('tunnels') or ():
+        if isinstance(item, dict) and item.get('host'):
+            by_host[str(item['host'])] = item
+    now = time.monotonic()
+    changed = False
+    for h in hosts:
+        t = by_host.get(h)
+        if not t or str(t.get('state') or '') != 'connected':
+            if update_host_tunnel_latency(h, None):
+                changed = True
+            continue
+        raw_lat = t.get('latency')
+        if isinstance(raw_lat, dict):
+            snap = dict(raw_lat)
+        else:
+            rtt = t.get('last_rtt_ms')
+            snap = {
+                'last_rtt_ms': rtt,
+                'p50_ms': rtt,
+                'p90_ms': rtt,
+                'max_ms': rtt,
+                'baseline_ms': rtt,
+                'sample_count': 1 if rtt is not None else 0,
+                'missed_pings': 0,
+                'ping_timeout_ms': 0,
+                'health': 'ok' if rtt is not None else 'unknown',
+            }
+        snap['state'] = 'connected'
+        snap['updated_at'] = now
+        if update_host_tunnel_latency(h, snap):
+            changed = True
+    return changed
+
+
 def _telemetry_poll_once(
     ev_stop: threading.Event | None = None,
     *,
@@ -1496,6 +1611,10 @@ def _telemetry_poll_once(
         hosts_to_poll = [h for h in hosts if h not in _REMOTE_INFLIGHT]
         for h in hosts_to_poll:
             _REMOTE_INFLIGHT.add(h)
+
+    latency_changed = False
+    if hosts and not stop.is_set():
+        latency_changed = _poll_bridge_tunnel_latencies(hosts)
 
     remote_changed = False
     if hosts_to_poll and not stop.is_set():
@@ -1544,7 +1663,7 @@ def _telemetry_poll_once(
             for h in hosts_to_poll:
                 _REMOTE_INFLIGHT.discard(h)
 
-    return local_changed or remote_changed
+    return local_changed or latency_changed or remote_changed
 
 
 def _telemetry_loop(stop_ev: threading.Event | None = None) -> None:

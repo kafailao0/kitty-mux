@@ -26,6 +26,7 @@ import fcntl
 import glob
 import json
 import os
+import random
 import re
 import secrets
 import signal
@@ -57,6 +58,19 @@ DEFAULT_HOST_IDLE_SECS = 30.0
 DEFAULT_BRIDGE_IDLE_SECS = 120.0
 HELLO_TIMEOUT_SECS = 15.0
 HOOK_WAIT_TIMEOUT_SECS = 180.0
+
+DEFAULT_LATENCY_WARN_MS = 120
+DEFAULT_LATENCY_DEGRADED_MS = 250
+DEFAULT_LATENCY_SPIKE_RATIO = 2.5
+DEFAULT_LATENCY_BURST_INTERVAL = 60.0
+DEFAULT_LATENCY_BURST_PROBES = 5
+DEFAULT_LATENCY_BURST_SPACING_SECS = 0.22
+DEFAULT_LATENCY_RECHECK_SECS = 6.0
+DEFAULT_LATENCY_WINDOW_SECS = 120.0
+DEFAULT_LATENCY_MAX_SAMPLES = 30
+DEFAULT_LATENCY_EVAL_WINDOW = 10
+DEFAULT_LATENCY_NOTIFY = True
+DEFAULT_LATENCY_NOTIFY_COOLDOWN = 900.0
 
 is_auth_failure = ssh_util.is_auth_failure
 
@@ -154,7 +168,7 @@ def _resolve_kitty_local_ctl_sock(hint: str = '') -> str:
 
 def _send_kitty_local_signal_bg(sock_path: str, window_id: int, kind: str, payload: str) -> None:
     """Fire-and-forget local Kitty ctl signal on a daemon thread so the bridge loop never blocks."""
-    if not sock_path or window_id <= 0:
+    if not sock_path or window_id < 0:
         return
 
     def _worker() -> None:
@@ -190,6 +204,143 @@ async def _read_frame_async(reader: asyncio.StreamReader) -> tuple[int, int, int
         raise ValueError(f'frame payload too large: {plen}')
     payload = await reader.readexactly(plen) if plen else b''
     return (stream_id, msg_type, flags, payload)
+
+
+class LatencyMonitor:
+    """Rolling SSH tunnel RTT & periodic-stall detector.
+
+    Tracks recent PING/PONG RTTs in a bounded time window and classifies tunnel health
+    using a spike-resistant tail percentile (`p90_ms` = 2nd-highest of up to the last 10
+    samples, i.e. two 1.1s confirm bursts). This filters isolated single-probe blips while
+    reliably catching periodic stalls (e.g. once-per-second relay/proxy pauses) and steady
+    high latency.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_samples: int = DEFAULT_LATENCY_MAX_SAMPLES,
+        window_secs: float = DEFAULT_LATENCY_WINDOW_SECS,
+        eval_window: int = DEFAULT_LATENCY_EVAL_WINDOW,
+    ) -> None:
+        self._samples: deque[tuple[float, int]] = deque(maxlen=max(10, int(max_samples)))
+        self.window_secs = max(10.0, float(window_secs))
+        self.eval_window = max(2, int(eval_window))
+        self.last_rtt_ms: int | None = None
+        self.missed_pings: int = 0
+        self.ping_timeout_ms: int = 0
+
+    def reset(self) -> None:
+        self._samples.clear()
+        self.last_rtt_ms = None
+        self.missed_pings = 0
+        self.ping_timeout_ms = 0
+
+    def _fresh_values(self, now: float) -> list[int]:
+        cutoff = now - self.window_secs
+        vals = [rtt for ts, rtt in self._samples if ts >= cutoff]
+        if len(vals) < 2 and self._samples:
+            fallback_cutoff = now - max(self.window_secs, 300.0)
+            recent = [rtt for ts, rtt in self._samples if ts >= fallback_cutoff]
+            if recent:
+                vals = recent[-2:]
+        return vals
+
+    def baseline_ms(self, *, now: float | None = None) -> int | None:
+        ts = time.monotonic() if now is None else float(now)
+        vals = self._fresh_values(ts)
+        if not vals:
+            return None
+        s = sorted(vals)
+        return s[int((len(s) - 1) * 0.25)]
+
+    def is_spike(
+        self,
+        rtt_ms: int,
+        *,
+        warn_ms: int = DEFAULT_LATENCY_WARN_MS,
+        spike_ratio: float = DEFAULT_LATENCY_SPIKE_RATIO,
+        now: float | None = None,
+    ) -> bool:
+        val = max(0, int(rtt_ms))
+        warn_t = max(10, int(warn_ms))
+        if val >= warn_t:
+            return True
+        base = self.baseline_ms(now=now)
+        if base is not None and base >= 15:
+            rel_t = max(80, int(round(base * max(1.1, float(spike_ratio)))))
+            if val >= rel_t:
+                return True
+        return False
+
+    def record_rtt(self, rtt_ms: int, *, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        val = max(0, int(rtt_ms))
+        self.last_rtt_ms = val
+        self.missed_pings = 0
+        self.ping_timeout_ms = 0
+        self._samples.append((ts, val))
+
+    def record_timeout(self, timeout_ms: int, *, now: float | None = None) -> None:
+        _ = now
+        self.missed_pings += 1
+        self.ping_timeout_ms = max(0, int(timeout_ms))
+        self.last_rtt_ms = None
+
+    def snapshot(
+        self,
+        *,
+        warn_ms: int = DEFAULT_LATENCY_WARN_MS,
+        degraded_ms: int = DEFAULT_LATENCY_DEGRADED_MS,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else float(now)
+        warn_t = max(10, int(warn_ms))
+        deg_t = max(warn_t + 1, int(degraded_ms))
+        all_vals = self._fresh_values(ts)
+        eval_vals = all_vals[-self.eval_window :] if all_vals else []
+        p50_ms: int | None = None
+        p90_ms: int | None = None
+        max_ms: int | None = None
+        base_ms: int | None = None
+
+        if eval_vals:
+            s_eval = sorted(eval_vals)
+            n = len(s_eval)
+            p50_ms = s_eval[(n - 1) // 2]
+            max_ms = s_eval[-1]
+            s_all = sorted(all_vals)
+            base_ms = s_all[int((len(s_all) - 1) * 0.25)]
+            if n == 1:
+                p90_ms = s_eval[0]
+            else:
+                p90_idx = min(n - 2, int((n - 1) * 0.9))
+                p90_ms = s_eval[p90_idx]
+
+        if self.missed_pings > 0:
+            health = 'degraded'
+        elif not eval_vals:
+            health = 'unknown'
+        elif len(eval_vals) < 2:
+            health = 'ok'
+        elif p90_ms is not None and p90_ms >= deg_t:
+            health = 'degraded'
+        elif p90_ms is not None and p90_ms >= warn_t:
+            health = 'elevated'
+        else:
+            health = 'ok'
+
+        return {
+            'last_rtt_ms': self.last_rtt_ms,
+            'p50_ms': p50_ms,
+            'p90_ms': p90_ms,
+            'max_ms': max_ms,
+            'baseline_ms': base_ms,
+            'sample_count': len(eval_vals),
+            'missed_pings': self.missed_pings,
+            'ping_timeout_ms': self.ping_timeout_ms,
+            'health': health,
+        }
 
 
 class TunnelPriorityQueue:
@@ -378,6 +529,9 @@ class HostTunnel:
         self.last_error: str = ''
         self.reconnect_count: int = 0
         self.last_rtt_ms: int | None = None
+        self._latency = LatencyMonitor()
+        self._prev_latency_health: str = 'ok'
+        self._latency_notify_sent_at: float | None = None
         self.bytes_tx: int = 0
         self.bytes_rx: int = 0
         self.ssh_pid: int | None = None
@@ -526,6 +680,12 @@ class HostTunnel:
         if self.state == 'connected' and delta > 0:
             self._tx_q.put_control(mux_proto.encode_window_update(stream_id, delta))
 
+    def _latency_snapshot(self, mux_opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts = mux_opts if mux_opts is not None else self._effective_mux_opts()
+        warn_ms = int(opts.get('latency_warn_ms', DEFAULT_LATENCY_WARN_MS))
+        deg_ms = int(opts.get('latency_degraded_ms', DEFAULT_LATENCY_DEGRADED_MS))
+        return self._latency.snapshot(warn_ms=warn_ms, degraded_ms=deg_ms)
+
     def status_dict(self) -> dict[str, Any]:
         return {
             'host': self.host,
@@ -538,6 +698,7 @@ class HostTunnel:
             'attached_streams': len(self.clients),
             'reconnect_count': self.reconnect_count,
             'last_rtt_ms': self.last_rtt_ms,
+            'latency': self._latency_snapshot(),
             'bytes_tx': self.bytes_tx,
             'bytes_rx': self.bytes_rx,
             'last_error': self.last_error,
@@ -1039,6 +1200,10 @@ class HostTunnel:
         self.ssh_pid = proc.pid
         self.remote_pid = None
         self.remote_caps.clear()
+        self.last_rtt_ms = None
+        self._latency.reset()
+        self._prev_latency_health = 'ok'
+        self._latency_notify_sent_at = None
         self._hello_ack_ev.clear()
         self._tx_q.clear_and_reopen()
 
@@ -1099,7 +1264,57 @@ class HostTunnel:
             ping_to = float(mux_opts.get('ping_timeout', self.bridge.ping_timeout))
             ping_max_misses = max(1, int(mux_opts.get('ping_max_misses', self.bridge.ping_max_misses)))
             ping_kill = bool(mux_opts.get('ping_kill', self.bridge.ping_kill))
+            warn_ms = int(mux_opts.get('latency_warn_ms', DEFAULT_LATENCY_WARN_MS))
+            deg_ms = int(mux_opts.get('latency_degraded_ms', DEFAULT_LATENCY_DEGRADED_MS))
+            spike_ratio = float(mux_opts.get('latency_spike_ratio', DEFAULT_LATENCY_SPIKE_RATIO))
+            burst_iv = float(mux_opts.get('latency_burst_interval', DEFAULT_LATENCY_BURST_INTERVAL))
+            notify_enabled = bool(mux_opts.get('latency_notify', DEFAULT_LATENCY_NOTIFY))
+            notify_cooldown = float(mux_opts.get('latency_notify_cooldown', DEFAULT_LATENCY_NOTIFY_COOLDOWN))
+            burst_spacing = min(DEFAULT_LATENCY_BURST_SPACING_SECS, max(0.05, ping_iv))
             missed_pings = 0
+            next_burst_at: float | None = (time.monotonic() + burst_iv) if burst_iv > 0.0 else None
+
+            async def _send_one_ping() -> tuple[int | None, bool]:
+                """Send one PING/PONG probe. Returns `(rtt_ms_or_None, should_abort_tunnel)`."""
+                nonlocal missed_pings
+                token = struct.pack('>Q', int(time.monotonic() * 1_000_000) & 0xFFFFFFFFFFFFFFFF)
+                self._pending_ping_id = token
+                self._pending_ping_sent = time.monotonic()
+                self._pong_ev.clear()
+                self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_PING, token))
+                try:
+                    await asyncio.wait_for(self._pong_ev.wait(), timeout=ping_to)
+                    missed_pings = 0
+                    rtt = self.last_rtt_ms if self.last_rtt_ms is not None else 0
+                    self._latency.record_rtt(rtt)
+                    return (rtt, False)
+                except asyncio.TimeoutError:
+                    missed_pings += 1
+                    self._latency.record_timeout(int(round(ping_to * 1000)))
+                    if ping_kill and missed_pings >= ping_max_misses:
+                        self.last_error = 'ping timeout'
+                        with suppress(ProcessLookupError, OSError):
+                            proc.terminate()
+                        return (None, True)
+                    if not ping_kill:
+                        self.last_rtt_ms = None
+                    return (None, False)
+
+            def _evaluate_latency() -> dict[str, Any]:
+                snap = self._latency.snapshot(warn_ms=warn_ms, degraded_ms=deg_ms)
+                health = str(snap.get('health') or 'ok')
+                prev = self._prev_latency_health
+                self._prev_latency_health = health
+                if health == 'degraded' and prev != 'degraded' and notify_enabled:
+                    now_m = time.monotonic()
+                    if (
+                        self._latency_notify_sent_at is None
+                        or (now_m - self._latency_notify_sent_at) >= notify_cooldown
+                    ):
+                        self._latency_notify_sent_at = now_m
+                        self._notify_kitty_latency_degraded(snap)
+                return snap
+
             while not self._stop and proc.returncode is None:
                 if ping_iv <= 0.0:
                     await asyncio.sleep(1.0)
@@ -1111,8 +1326,17 @@ class HostTunnel:
                                 proc.terminate()
                             return
                     continue
-                sleep_iv = ping_iv if (missed_pings == 0 or not ping_kill) else min(1.0, ping_iv)
+                base_sleep = ping_iv if (missed_pings == 0 or not ping_kill) else min(1.0, ping_iv)
+                if next_burst_at is not None and missed_pings == 0:
+                    until_burst = max(0.25, next_burst_at - time.monotonic())
+                    base_sleep = min(base_sleep, until_burst)
+                if base_sleep >= 2.0:
+                    sleep_iv = max(0.25, base_sleep + random.uniform(-0.35, 0.35))
+                else:
+                    sleep_iv = base_sleep
                 await asyncio.sleep(sleep_iv)
+                if self._stop or proc.returncode is not None:
+                    return
                 if not self.clients and self._empty_since is not None:
                     if (time.monotonic() - self._empty_since) >= self.bridge.host_idle_secs:
                         self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_SHUTDOWN))
@@ -1120,23 +1344,52 @@ class HostTunnel:
                         with suppress(ProcessLookupError, OSError):
                             proc.terminate()
                         return
-                token = struct.pack('>Q', int(time.monotonic() * 1_000_000) & 0xFFFFFFFFFFFFFFFF)
-                self._pending_ping_id = token
-                self._pending_ping_sent = time.monotonic()
-                self._pong_ev.clear()
-                self._tx_q.put_control(mux_proto.encode_frame(0, mux_proto.MSG_PING, token))
-                try:
-                    await asyncio.wait_for(self._pong_ev.wait(), timeout=ping_to)
-                    missed_pings = 0
-                except asyncio.TimeoutError:
-                    missed_pings += 1
-                    if ping_kill and missed_pings >= ping_max_misses:
-                        self.last_error = 'ping timeout'
-                        with suppress(ProcessLookupError, OSError):
-                            proc.terminate()
-                        return
-                    if not ping_kill:
-                        self.last_rtt_ms = None
+
+                rtt, abort = await _send_one_ping()
+                if abort:
+                    return
+                if rtt is None:
+                    _evaluate_latency()
+                    continue
+
+                now_m = time.monotonic()
+                first_was_spike = self._latency.is_spike(rtt, warn_ms=warn_ms, spike_ratio=spike_ratio, now=now_m)
+                periodic_due = (
+                    next_burst_at is not None
+                    and (now_m + 0.4) >= next_burst_at
+                    and bool(self.clients)
+                )
+                burst_had_spike = first_was_spike
+                if (first_was_spike or periodic_due) and DEFAULT_LATENCY_BURST_PROBES > 1:
+                    for _ in range(DEFAULT_LATENCY_BURST_PROBES - 1):
+                        if self._stop or proc.returncode is not None:
+                            return
+                        await asyncio.sleep(burst_spacing)
+                        if self._stop or proc.returncode is not None:
+                            return
+                        b_rtt, b_abort = await _send_one_ping()
+                        if b_abort:
+                            return
+                        if b_rtt is None:
+                            burst_had_spike = True
+                            break
+                        if self._latency.is_spike(b_rtt, warn_ms=warn_ms, spike_ratio=spike_ratio):
+                            burst_had_spike = True
+
+                snap = _evaluate_latency()
+                health = str(snap.get('health') or 'ok')
+                now_after = time.monotonic()
+                if burst_had_spike and health == 'ok':
+                    # Single-burst spike: schedule a quick follow-up burst to confirm periodic stalls
+                    # or clear isolated transient blips.
+                    recheck_delay = min(DEFAULT_LATENCY_RECHECK_SECS, max(0.2, ping_iv))
+                    next_burst_at = now_after + recheck_delay
+                elif health in ('elevated', 'degraded'):
+                    # Check faster while degraded so recovery clears promptly.
+                    recheck_delay = min(15.0, max(0.2, min(ping_iv, DEFAULT_LATENCY_RECHECK_SECS))) if ping_iv < DEFAULT_LATENCY_RECHECK_SECS else max(DEFAULT_LATENCY_RECHECK_SECS, min(ping_iv, 15.0))
+                    next_burst_at = now_after + recheck_delay
+                elif periodic_due or (first_was_spike and burst_iv > 0.0):
+                    next_burst_at = (now_after + burst_iv) if burst_iv > 0.0 else None
 
         stderr_task = asyncio.create_task(_drain_stderr())
         writer_task = asyncio.create_task(_writer_loop())
@@ -1175,6 +1428,9 @@ class HostTunnel:
 
         self._proc = None
         self.ssh_pid = None
+        self.last_rtt_ms = None
+        self._latency.reset()
+        self._prev_latency_health = 'ok'
         rc = proc.returncode
         raw_stderr = '\n'.join(stderr_lines)
         if rc == 127 or 'kmux-relay not found' in raw_stderr:
@@ -1229,6 +1485,30 @@ class HostTunnel:
         if wid > 0:
             self._reboot_signal_sent_at = now
             _send_kitty_local_signal_bg(sock_path, wid, 'host_rebooted', self.host)
+
+    def _notify_kitty_latency_degraded(self, snap: dict[str, Any]) -> None:
+        sock_path = _resolve_kitty_local_ctl_sock(self.local_ctl_hint or self.active_local_ctl_sock)
+        if not sock_path:
+            return
+        wid = 0
+        for cl in list(self.clients.values()):
+            raw_wid = str(cl.req.get('kitty_window_id') or '').strip()
+            if raw_wid.isdigit():
+                wid = int(raw_wid)
+                break
+        payload = json.dumps({
+            'host': self.host,
+            'last_rtt_ms': snap.get('last_rtt_ms'),
+            'p50_ms': snap.get('p50_ms'),
+            'p90_ms': snap.get('p90_ms'),
+            'max_ms': snap.get('max_ms'),
+            'baseline_ms': snap.get('baseline_ms'),
+            'sample_count': snap.get('sample_count', 0),
+            'missed_pings': snap.get('missed_pings', 0),
+            'ping_timeout_ms': snap.get('ping_timeout_ms', 0),
+            'health': str(snap.get('health') or 'degraded'),
+        }, separators=(',', ':'))
+        _send_kitty_local_signal_bg(sock_path, wid, 'latency_degraded', payload)
 
     def _handle_relay_frame(self, sid: int, mtype: int, payload: bytes) -> None:
         if mtype == mux_proto.MSG_HELLO_ACK:
@@ -1807,11 +2087,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mux-bridge PID {data.get('bridge_pid')} (uptime {data.get('uptime_secs')}s, clients {data.get('total_clients')})")
         for t in data.get('tunnels') or []:
             rtt = f"{t['last_rtt_ms']}ms" if t.get('last_rtt_ms') is not None else '-'
+            lat = t.get('latency') if isinstance(t.get('latency'), dict) else None
+            lat_str = ''
+            if lat and lat.get('health') not in (None, '', 'unknown'):
+                p50 = lat.get('p50_ms')
+                p90 = lat.get('p90_ms')
+                hlth = lat.get('health')
+                if p50 is not None and p90 is not None:
+                    lat_str = f' (p50={p50}ms p90={p90}ms health={hlth})'
+                elif lat.get('missed_pings'):
+                    lat_str = f" (missed={lat['missed_pings']} health={hlth})"
+                else:
+                    lat_str = f' (health={hlth})'
             err = f" err={t['last_error']}" if t.get('last_error') else ''
             print(
                 f"  {t['host']}: {t['state']} streams={t['attached_streams']} "
                 f"ssh_pid={t.get('ssh_pid')} remote_pid={t.get('remote_pid')} "
-                f"rtt={rtt} rpcs={t.get('rpc_count', 0)} reconnects={t['reconnect_count']} "
+                f"rtt={rtt}{lat_str} rpcs={t.get('rpc_count', 0)} reconnects={t['reconnect_count']} "
                 f"tx={t['bytes_tx']}B rx={t['bytes_rx']}B{err}"
             )
         return 0

@@ -142,6 +142,7 @@ ICON_PREFIX = '\U000f030c'   # 󰌌
 ICON_CPU = '\uf4bc'          # 
 ICON_RAM = '\U000f061a'      # 󰘚
 ICON_DISK = '\U000f02ca'     # 󰋊
+ICON_LATENCY = '\U000f04c5'  # 󰓅
 
 AGENT_ICONS = tab_model.AGENT_ICONS
 
@@ -563,6 +564,7 @@ def _plugin_context(
     active_win: Any,
     remote_host: str | None,
     metrics: dict[str, Any] | None,
+    tunnel_latency: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         'os_window_id': os_window_id,
@@ -570,6 +572,7 @@ def _plugin_context(
         'remote_host': remote_host,
         'is_local': (not remote_host or telemetry.is_local_host(remote_host)),
         'telemetry': metrics,
+        'tunnel_latency': tunnel_latency,
         'palette': PALETTE,
         'config': mux_config.load_config(),
         'helpers': {
@@ -582,10 +585,69 @@ def _plugin_context(
     }
 
 
-def _build_sysstat_pill(metrics: dict[str, Any] | None) -> tuple[list[tuple[str, int, bool]], int]:
-    """Render CPU/RAM/Disk pill; dim last-good metrics when ``not metrics.get('ok')`` (F-5)."""
+def _format_latency_label(tunnel_latency: dict[str, Any]) -> str | None:
+    missed = int(tunnel_latency.get('missed_pings') or 0)
+    if missed > 0:
+        timeout_ms = int(tunnel_latency.get('ping_timeout_ms') or 5000)
+        secs = max(1, int(round(timeout_ms / 1000.0)))
+        return f'>{secs}s'
+    p50 = tunnel_latency.get('p50_ms')
+    p90 = tunnel_latency.get('p90_ms')
+    last_rtt = tunnel_latency.get('last_rtt_ms')
+    if (
+        isinstance(p50, int)
+        and isinstance(p90, int)
+        and p90 >= int(p50 * 1.8)
+        and (p90 - p50) >= 60
+    ):
+        return f'{p50}/{p90}ms'
+    val = p90 if isinstance(p90, int) else (p50 if isinstance(p50, int) else last_rtt)
+    if isinstance(val, int):
+        return f'{val}ms'
+    return None
+
+
+def _build_latency_segment(
+    tunnel_latency: dict[str, Any] | None,
+    *,
+    latency_mode: str | None = None,
+) -> tuple[tuple[str, int, bool], int] | None:
+    """Return `((text, fg, bold), evict_rank)` for an SSH tunnel latency chip, or None when hidden."""
+    mode = (latency_mode or mux_config.ssh_latency_mode()).strip().lower()
+    if mode == 'off' or not isinstance(tunnel_latency, dict):
+        return None
+    health = str(tunnel_latency.get('health') or 'unknown').strip().lower()
+    if health == 'degraded':
+        label = _format_latency_label(tunnel_latency) or 'lag'
+        return ((f'{ICON_LATENCY} {label}', C_RED, True), 85)
+    if health == 'elevated':
+        label = _format_latency_label(tunnel_latency) or 'lag'
+        return ((f'{ICON_LATENCY} {label}', C_YELLOW, True), 70)
+    if mode == 'always' and health == 'ok':
+        p50 = tunnel_latency.get('p50_ms')
+        val = p50 if isinstance(p50, int) else tunnel_latency.get('last_rtt_ms')
+        if isinstance(val, int):
+            return ((f'{ICON_LATENCY} {val}ms', C_TEXT, False), 10)
+    return None
+
+
+def _build_sysstat_pill(
+    metrics: dict[str, Any] | None,
+    tunnel_latency: dict[str, Any] | None = None,
+    *,
+    latency_mode: str | None = None,
+) -> tuple[list[tuple[str, int, bool]], int]:
+    """Render CPU/RAM/Disk pill (with optional appended SSH latency indicator); dim stale metrics (F-5)."""
+    lat_built = _build_latency_segment(tunnel_latency, latency_mode=latency_mode)
+    lat_seg = lat_built[0] if lat_built is not None else None
+
     if not metrics:
-        return ([(f'{ICON_CPU} …', C_SUBTEXT0, False)], C_SURFACE1)
+        segs: list[tuple[str, int, bool]] = [(f'{ICON_CPU} …', C_SUBTEXT0, False)]
+        if lat_seg is not None:
+            segs.append((' ', C_SUBTEXT0, False))
+            segs.append(lat_seg)
+        return (segs, C_SURFACE1)
+
     is_fresh = bool(metrics.get('ok'))
     cpu_pct = metrics.get('cpu_pct')
     ram_pct = metrics.get('ram_pct')
@@ -594,7 +656,7 @@ def _build_sysstat_pill(metrics: dict[str, Any] | None) -> tuple[list[tuple[str,
     r_fg, r_bold = _metric_style(ram_pct) if is_fresh else (C_SUBTEXT0, False)
     d_fg, d_bold = _metric_style(disk_pct) if is_fresh else (C_SUBTEXT0, False)
 
-    segs: list[tuple[str, int, bool]] = []
+    segs = []
     if cpu_pct is not None:
         segs.append((f'{ICON_CPU} {cpu_pct}%', c_fg, c_bold))
     if ram_pct is not None:
@@ -606,7 +668,10 @@ def _build_sysstat_pill(metrics: dict[str, Any] | None) -> tuple[list[tuple[str,
             segs.append((' ', C_SUBTEXT0 if not is_fresh else C_TEXT, False))
         segs.append((f'{ICON_DISK} {disk_pct}%', d_fg, d_bold))
     if not segs:
-        return ([(f'{ICON_CPU} …', C_SUBTEXT0, False)], C_SURFACE1)
+        segs.append((f'{ICON_CPU} …', C_SUBTEXT0, False))
+    if lat_seg is not None:
+        segs.append((' ', C_SUBTEXT0 if not is_fresh else C_TEXT, False))
+        segs.append(lat_seg)
     return (segs, C_SURFACE1)
 
 
@@ -820,17 +885,22 @@ def _build_right_pills_with_meta(
     win = active_win
     remote_host = snap['active_ctx']['host']
 
-    # 2. System Telemetry pill (order=20, evict_rank=10 — dropped first on narrow bars)
+    # 2. System Telemetry pill (order=20, evict_rank=10 when healthy; boosted on SSH latency alerts)
     metrics: dict[str, Any] | None = None
+    tunnel_latency: dict[str, Any] | None = None
     if mux_config.feature_enabled('telemetry', True):
         telemetry.ensure_poller_started()
         metrics = telemetry.get_host_telemetry(remote_host)
-        sys_segs, sys_bg = _build_sysstat_pill(metrics)
-        ordered_pills.append((20, seq, 10, sys_segs, sys_bg))
+        tunnel_latency = telemetry.get_host_tunnel_latency(remote_host)
+        lat_mode = mux_config.ssh_latency_mode()
+        lat_built = _build_latency_segment(tunnel_latency, latency_mode=lat_mode)
+        sys_evict = max(10, lat_built[1]) if lat_built is not None else 10
+        sys_segs, sys_bg = _build_sysstat_pill(metrics, tunnel_latency, latency_mode=lat_mode)
+        ordered_pills.append((20, seq, sys_evict, sys_segs, sys_bg))
         seq += 1
 
     # 3. External plugin right-tray pills (~/.config/kitty/kitty_mux.d/*.py)
-    pctx = _plugin_context(os_window_id, win, remote_host, metrics)
+    pctx = _plugin_context(os_window_id, win, remote_host, metrics, tunnel_latency=tunnel_latency)
     for order, segs, bg in mux_plugins.collect_pills('get_right_pills', pctx):
         ordered_pills.append((order, seq, _plugin_evict_rank(order), segs, bg))
         seq += 1

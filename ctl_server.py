@@ -786,6 +786,53 @@ def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any
         )
         return {'ok': True, 'host': target_host, 'handled': bool(handled)}
 
+    if kind == 'latency_degraded':
+        meta_obj = {}
+        if payload.startswith('{'):
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(payload)
+                if isinstance(parsed, dict):
+                    meta_obj = parsed
+        target_host = str(meta_obj.get('host') or ('' if payload.startswith('{') else payload)).strip()
+        if not target_host or ssh_util.is_local_host(target_host) or not ssh_util.is_valid_host(target_host):
+            return {'ok': False, 'error': 'missing or invalid remote host'}
+        lat_snap = {
+            'last_rtt_ms': meta_obj.get('last_rtt_ms'),
+            'p50_ms': meta_obj.get('p50_ms'),
+            'p90_ms': meta_obj.get('p90_ms'),
+            'max_ms': meta_obj.get('max_ms'),
+            'baseline_ms': meta_obj.get('baseline_ms'),
+            'sample_count': int(meta_obj.get('sample_count') or 0),
+            'missed_pings': int(meta_obj.get('missed_pings') or 0),
+            'ping_timeout_ms': int(meta_obj.get('ping_timeout_ms') or 0),
+            'health': str(meta_obj.get('health') or 'degraded'),
+            'state': 'connected',
+            'updated_at': time.monotonic(),
+        }
+        telemetry.update_host_tunnel_latency(target_host, lat_snap)
+        mux_plugins.mark_tab_bars_dirty(boss)
+        disp_host = mux_config.display_host_alias(target_host)
+        missed = int(lat_snap.get('missed_pings') or 0)
+        p50 = lat_snap.get('p50_ms')
+        p90 = lat_snap.get('p90_ms')
+        if missed > 0:
+            to_secs = max(1, int(round((int(lat_snap.get('ping_timeout_ms') or 5000)) / 1000.0)))
+            body = f'Tunnel ping timed out (>{to_secs}s) — reset SSH ControlMaster if unresponsive'
+        elif (
+            isinstance(p50, int)
+            and isinstance(p90, int)
+            and p90 >= int(p50 * 1.8)
+            and (p90 - p50) >= 60
+        ):
+            body = f'p50 {p50}ms · p90 {p90}ms — reset SSH ControlMaster if sluggish'
+        elif isinstance(p90, int):
+            p50_part = f' (p50 {p50}ms)' if isinstance(p50, int) else ''
+            body = f'p90 {p90}ms{p50_part} — reset SSH ControlMaster if sluggish'
+        else:
+            body = 'SSH tunnel latency degraded — reset SSH ControlMaster if sluggish'
+        mux_plugins.notify(boss, f'SSH latency degraded ({disp_host})', body)
+        return {'ok': True, 'host': target_host}
+
     if w is None:
         return {'ok': False, 'error': f'window {raw_wid} not found'}
     ident = registry.resolve_pane_identity(w) or {}
