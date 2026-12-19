@@ -391,7 +391,7 @@ def _classify_alert_tab(
     eff_high = high_w or aux_high_w
     eff_low = low_w
     if eff_low is None and aux_low_w is not None:
-        # When only an aux pane (e.g. vcs-pane with a review badge) triggers Low tier in
+        # When only an aux pane (e.g. vcs-dash with a review badge) triggers Low tier in
         # another tab, land focus on the tab's primary non-aux pane rather than the aux drawer.
         non_aux_cands = [
             w for w in live_ws
@@ -414,7 +414,7 @@ def _classify_alert_tab(
 def _classify_cur_tab_splits(cur_tab: Any, cur_active_win: Any) -> tuple[Any, Any, Any, Any]:
     """Classify non-active split panes in `cur_tab` in a single pass, split around `cur_active_win`.
 
-    Skips aux panes (e.g. `vcs-pane`) and bare tab-wide `notify_priority='low'` panes for
+    Skips aux panes (e.g. `vcs-dash`) and bare tab-wide `notify_priority='low'` panes for
     same-tab Low-tier jumps so alert cycling moves on to the next tab instead of bouncing
     between splits in the tab the user is already viewing.
     """

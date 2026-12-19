@@ -936,7 +936,7 @@ class TestAuxPaneAndLowPriorityCycling(_BaseNotifyTest):
         w_main = _FakeWindow(1, user_vars={'shpool_session': 'kmux_w1_p1'})
         w_aux = _FakeWindow(
             2,
-            title='vcs-pane',
+            title='vcs-dash',
             user_vars={'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'notify_priority': 'low'},
         )
         registry.register_pane(1, host='local', session='kmux_w1_p1', ws_id='w1', ws_name='main')
@@ -1018,7 +1018,7 @@ class TestAuxPaneAndLowPriorityCycling(_BaseNotifyTest):
         w_agent = _FakeWindow(10, user_vars={'shpool_session': 'kmux_w1_p1', 'notify_priority': 'low'})
         w_aux = _FakeWindow(
             11,
-            title='vcs-pane',
+            title='vcs-dash',
             user_vars={'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'notify_priority': 'low'},
         )
         w_sib = _FakeWindow(12, user_vars={'shpool_session': 'kmux_w1_p3', 'notify_priority': 'low'})
@@ -1057,7 +1057,7 @@ class TestAuxPaneAndLowPriorityCycling(_BaseNotifyTest):
         w_cur = _FakeWindow(1)
         w_other_aux = _FakeWindow(
             2,
-            title='vcs-pane',
+            title='vcs-dash',
             user_vars={'shpool_session': 'kmux_w2_p1', 'kmux_aux_pane': '1', 'tab_badge': '\uf0e55'},
         )
         w_other_main = _FakeWindow(3, user_vars={'shpool_session': 'kmux_w2_p2'})

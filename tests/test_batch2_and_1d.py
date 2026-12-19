@@ -331,7 +331,7 @@ class TestBatch1dDeltas(unittest.TestCase):
              mock.patch.object(ctl_server.telemetry, 'sync_all_tab_bars'), \
              mock.patch.object(ctl_server, '_invoke_kitty_launch', side_effect=fake_panel_launch):
             res2b = ctl_server._handle_request_on_main(
-                boss, 'devbox', {'op': 'overlay', 'caller_session': 'kmux_w1_p1', 'cmd': ['vcs_pane', '--popup']}
+                boss, 'devbox', {'op': 'overlay', 'caller_session': 'kmux_w1_p1', 'cmd': ['vcs_dash', '--popup']}
             )
         self.assertTrue(res2b['ok'])
         p_args = captured_args[-1]

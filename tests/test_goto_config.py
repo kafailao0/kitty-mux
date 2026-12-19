@@ -399,7 +399,7 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p1', 'remote_cwd': '/work/u/proj/src'},
                 ))
                 t_stale.add_window(_FakeWindow(
-                    102, title='vcs-pane', session_name=sn_work,
+                    102, title='vcs-dash', session_name=sn_work,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w1_p2', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/proj/src'},
                 ))
                 t_stale.add_window(_FakeWindow(
@@ -439,14 +439,14 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p3', 'pin_icon': '󰈙', 'remote_cwd': '/home/u'},
                 ))
 
-                # Tab 6 (later): real dev tab (primary pane in /work/u/dev/src + aux vcs-pane)
+                # Tab 6 (later): real dev tab (primary pane in /work/u/dev/src + aux vcs-dash)
                 t_dev = _FakeTab(6, title='Agent', session_name=sn_dash)
                 t_dev.add_window(_FakeWindow(
                     109, title='Agent', session_name=sn_dash,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p4', 'remote_cwd': '/work/u/dev/src'},
                 ))
                 t_dev.add_window(_FakeWindow(
-                    110, title='vcs-pane', session_name=sn_dash,
+                    110, title='vcs-dash', session_name=sn_dash,
                     user_vars={'shpool_host': 'devbox.example.com', 'shpool_session': 'kmux_w2_p5', 'kmux_aux_pane': '1', 'remote_cwd': '/work/u/dev/src'},
                 ))
 

@@ -502,7 +502,7 @@ class TestRightPillAndTabStyling(unittest.TestCase):
             )
             res_modal = ctl_server._op_launch(
                 boss, 'devbox', 'overlay',
-                {'caller_session': 'kmux_w1_p1', 'in_pane': False, 'cmd': ['vcs_pane', '--popup', '/tmp/m']},
+                {'caller_session': 'kmux_w1_p1', 'in_pane': False, 'cmd': ['vcs_dash', '--popup', '/tmp/m']},
             )
         self.assertTrue(res_pane['ok'])
         self.assertTrue(res_modal['ok'])

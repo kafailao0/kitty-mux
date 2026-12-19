@@ -81,7 +81,7 @@ class TestKmuxCtlAttach(unittest.TestCase):
             }
             proc_map = {
                 'kmux_w1_p1': {'pid': 201, 'cwd': '/work/api', 'cmd': 'nvim'},
-                'kmux_w1_p2': {'pid': 202, 'cwd': '/work/api', 'cmd': 'vcs_pane'},
+                'kmux_w1_p2': {'pid': 202, 'cwd': '/work/api', 'cmd': 'vcs_dash'},
                 'kmux_w1_p3': {'pid': 203, 'cwd': '/home/u', 'cmd': 'mail-dash'},
                 'scratch_shell': {'pid': 209, 'cwd': '/var/log', 'cmd': 'zsh'},
             }
