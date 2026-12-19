@@ -606,11 +606,34 @@ def handle_copy_mode(args: list[str], target_window_id: int, boss: Any, window: 
             os.unlink(tmp_path)
         _log_error(f'kitty_mux copy_mode write failed: {err}')
         return
-    launch_args = ['--type=overlay', '--title=Copy Mode', common.PYTHON_BIN, common.COPY_MODE_SCRIPT]
+    action_path = ''
+    try:
+        act_fd, action_path = tempfile.mkstemp(prefix='.copy-mode-act-', suffix='.json', dir=state_d)
+        os.close(act_fd)
+    except Exception as err:
+        _log_error(f'kitty_mux copy_mode action-file create failed: {err}')
+        action_path = ''
+    launch_args = ['--type=overlay', '--title=Copy Mode']
+    if action_path:
+        launch_args.extend([
+            f'--var=kmux_copy_source={window.id}',
+            f'--var=kmux_copy_action={action_path}',
+        ])
+    launch_args.extend([common.PYTHON_BIN, common.COPY_MODE_SCRIPT])
+    if action_path:
+        launch_args.append(f'--action-file={action_path}')
     if action == 'copy_mode_search':
         launch_args.append('--search')
     launch_args.append(tmp_path)
-    boss.launch(*launch_args)
+    try:
+        boss.launch(*launch_args)
+    except Exception as err:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        if action_path:
+            with suppress(OSError):
+                os.unlink(action_path)
+        _log_error(f'kitty_mux copy_mode launch failed: {err}')
 
 
 HANDLERS: dict[str, Any] = {

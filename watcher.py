@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import atexit
+import json
 import os
 import re
 import sys
@@ -35,6 +36,7 @@ _PKG_PARENT = (
 if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
+from kitty_mux import actions_workspace
 from kitty_mux import config as mux_config
 from kitty_mux import ctl_server
 from kitty_mux import mainthread
@@ -1314,10 +1316,51 @@ def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
             boss.refresh_active_tab_bar()
 
 
+def _consume_copy_mode_action(boss: Any, window: Any, *, quitting: bool) -> None:
+    """Clean up any copy-mode action file and dispatch deferred post-exit actions."""
+    uv = getattr(window, 'user_vars', None) or {}
+    action_path = (uv.get('kmux_copy_action') or '').strip()
+    if not action_path:
+        return
+    raw_payload = ''
+    try:
+        with open(action_path, encoding='utf-8') as f:
+            raw_payload = f.read().strip()
+    except OSError:
+        raw_payload = ''
+    finally:
+        with suppress(OSError):
+            os.unlink(action_path)
+    if quitting or not raw_payload:
+        return
+    try:
+        payload = json.loads(raw_payload)
+    except Exception:
+        return
+    if not isinstance(payload, dict) or payload.get('action') != 'run_in_split':
+        return
+    text = payload.get('text')
+    if not isinstance(text, str) or not text.strip():
+        return
+    src_raw = (uv.get('kmux_copy_source') or '').strip()
+    source_wid = int(src_raw) if src_raw.isdigit() else None
+
+    def _run_deferred(_timer_id: int | None = None) -> None:
+        with suppress(Exception):
+            actions_workspace.run_text_in_bottom_split(boss, source_wid, text)
+
+    try:
+        add_timer(_run_deferred, 0.02, False)
+    except Exception:
+        _run_deferred()
+
+
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     quitting = _is_quitting(boss, data)
     if quitting:
         registry.mark_quitting()
+    with suppress(Exception):
+        _consume_copy_mode_action(boss, window, quitting=quitting)
     # Capture workspace metadata and run close hooks BEFORE unregistering pane identity
     os_wid = _os_window_id_for_window(window)
     meta = shpool_state.get_workspace_for_window(window) if mux_config.feature_enabled('workspaces', True) else None

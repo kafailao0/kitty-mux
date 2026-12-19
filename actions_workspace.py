@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import os
+import re
 from typing import Any
 
 from . import actions_common as common
@@ -14,6 +15,18 @@ from . import plugins as mux_plugins
 from . import registry
 from . import state as shpool_state
 from . import telemetry
+
+_PREFILL_POLL_INTERVAL_SECONDS = 0.05
+_PREFILL_MAX_ATTEMPTS = 300  # 15s max wait for slow SSH / remote rc startup
+_PREFILL_FALLBACK_START_ATTEMPTS = 30  # 1.5s warm-up before screen-quiescence fallback
+_PREFILL_FALLBACK_STABLE_TICKS = 12  # 0.6s unchanged screen text
+_PREFILL_BANNER_MARKERS: tuple[str, ...] = (
+    'Reconnecting',
+    'Waiting for shared SSH ControlMaster',
+    'Connecting to',
+    'Disconnected',
+    'Session detached',
+)
 
 
 def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
@@ -435,12 +448,187 @@ def handle_close_pane(args: list[str], target_window_id: int, boss: Any, window:
     boss.confirm(msg, _on_confirm_pane, window=window, title=confirm_title)
 
 
-def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    action = args[1]
+def format_prefill_payload(text: str, *, bracketed_paste: bool) -> str:
+    """Format sanitized text for safe prompt prefill without pressing Enter.
+
+    Single-line text is returned verbatim. Multi-line text is wrapped in bracketed
+    paste sequences when the target shell supports it so all lines remain editable
+    at the prompt without executing any line; otherwise lines are collapsed into a
+    single space-separated line (stripping trailing ``\\`` continuations) so no
+    line can auto-execute.
+    """
+    if not isinstance(text, str) or not text:
+        return ''
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n')
+    cleaned = ''.join(
+        ch for ch in normalized
+        if ch in ('\n', '\t') or not (
+            ord(ch) < 0x20
+            or (0x7F <= ord(ch) <= 0x9F)
+            or (0xD800 <= ord(ch) <= 0xDFFF)
+            or ch in ('\u2028', '\u2029')
+        )
+    ).rstrip('\n')
+    if not cleaned.strip():
+        return ''
+    if '\n' not in cleaned:
+        return cleaned
+    if bracketed_paste:
+        return f'\x1b[200~{cleaned}\x1b[201~'
+    parts: list[str] = []
+    for raw_ln in cleaned.split('\n'):
+        ln = re.sub(r'[ \t]*\\$', '', raw_ln).strip()
+        if ln:
+            parts.append(ln)
+    return ' '.join(parts)
+
+
+def _is_managed_wrapper_window(window: Any) -> bool:
+    uv = getattr(window, 'user_vars', None) or {}
+    if (uv.get('shpool_host') or '').strip():
+        return True
+    wid = getattr(window, 'id', None)
+    if wid is not None and registry.get_pane(wid) is not None:
+        return True
+    cmdline = list(getattr(getattr(window, 'child', None), 'cmdline', ()) or ())
+    return any(os.path.basename(str(tok)) in ('ssh.py', 'mux_attach.py') for tok in cmdline)
+
+
+def _is_local_shell_at_prompt(window: Any) -> bool:
+    try:
+        from . import session_prefill as mux_session_prefill
+        return bool(mux_session_prefill._is_shell_at_prompt(window))
+    except Exception:
+        return False
+
+
+def schedule_prompt_prefill(boss: Any, window_id: int, text: str) -> None:
+    """Wait until ``window_id`` reaches an interactive shell prompt, then prefill ``text``."""
+    if not text or not text.strip():
+        return
+    try:
+        from kitty.fast_data_types import add_timer, remove_timer
+    except ImportError:
+        win = (getattr(boss, 'window_id_map', None) or {}).get(window_id)
+        if win is not None:
+            bp = bool(getattr(getattr(win, 'screen', None), 'in_bracketed_paste_mode', False))
+            payload = format_prefill_payload(text, bracketed_paste=bp)
+            if payload:
+                with suppress(Exception):
+                    win.write_to_child(payload)
+        return
+
+    is_multiline = '\n' in text
+    st: dict[str, Any] = {
+        'attempts': 0,
+        'bp_ticks': 0,
+        'prompt_ticks': 0,
+        'stable_ticks': 0,
+        'last_visible': '',
+    }
+
+    def _finish(timer_id: int | None, win: Any | None, *, bracketed: bool) -> None:
+        if timer_id is not None:
+            with suppress(Exception):
+                remove_timer(timer_id)
+        if win is None or getattr(win, 'destroyed', False) or getattr(win, 'child_died', False):
+            return
+        payload = format_prefill_payload(text, bracketed_paste=bracketed)
+        if payload:
+            with suppress(Exception):
+                win.write_to_child(payload)
+
+    def _poll(timer_id: int | None) -> None:
+        st['attempts'] += 1
+        win = (getattr(boss, 'window_id_map', None) or {}).get(window_id)
+        if (
+            win is None
+            or getattr(win, 'destroyed', False)
+            or getattr(win, 'child_died', False)
+            or st['attempts'] > _PREFILL_MAX_ATTEMPTS
+        ):
+            if timer_id is not None:
+                with suppress(Exception):
+                    remove_timer(timer_id)
+            return
+
+        screen = getattr(win, 'screen', None)
+        if screen is None or getattr(screen, 'in_alternate_screen', False):
+            st['bp_ticks'] = 0
+            st['prompt_ticks'] = 0
+            st['stable_ticks'] = 0
+            st['last_visible'] = ''
+            return
+
+        bp = bool(getattr(screen, 'in_bracketed_paste_mode', False))
+        if bp:
+            st['bp_ticks'] += 1
+            if st['bp_ticks'] >= 2:
+                _finish(timer_id, win, bracketed=True)
+            return
+        st['bp_ticks'] = 0
+
+        is_wrapper = _is_managed_wrapper_window(win)
+        at_prompt = bool(getattr(win, 'at_prompt', False))
+        local_ready = (not is_wrapper) and _is_local_shell_at_prompt(win)
+        if at_prompt or local_ready:
+            st['prompt_ticks'] += 1
+            # For multi-line text, give shells a brief grace window to enable
+            # bracketed paste right after OSC 133 / raw-mode initialization.
+            needed = 6 if is_multiline else 3
+            if st['prompt_ticks'] >= needed:
+                _finish(timer_id, win, bracketed=False)
+            return
+        st['prompt_ticks'] = 0
+
+        # Fallback for remote/wrapper shells lacking both bracketed paste and OSC 133.
+        if is_wrapper and st['attempts'] >= _PREFILL_FALLBACK_START_ATTEMPTS:
+            visible = ''
+            with suppress(Exception):
+                visible = (win.as_text(as_ansi=False, add_history=False) or '').strip()
+            if visible and not any(m in visible for m in _PREFILL_BANNER_MARKERS):
+                if visible == st['last_visible']:
+                    st['stable_ticks'] += 1
+                else:
+                    st['last_visible'] = visible
+                    st['stable_ticks'] = 1
+                if st['stable_ticks'] >= _PREFILL_FALLBACK_STABLE_TICKS:
+                    _finish(timer_id, win, bracketed=False)
+            else:
+                st['last_visible'] = ''
+                st['stable_ticks'] = 0
+
+    add_timer(_poll, _PREFILL_POLL_INTERVAL_SECONDS, True)
+
+
+def _launch_local_split(boss: Any, axis: str, window: Any, tab: Any) -> Any:
+    launch_args = [f'--location={axis}', '--cwd=current', '--add-to-session=.']
+    try:
+        from kitty.launch import launch as kitty_launch, parse_launch_args
+    except ImportError:
+        new_win = boss.launch(*launch_args)
+    else:
+        spec = parse_launch_args(launch_args)
+        new_win = kitty_launch(boss, spec.opts, spec.args, target_tab=tab, rc_from_window=window)
+    if new_win is None and tab is not None:
+        cand = getattr(tab, 'active_window', None)
+        if cand is not None and cand is not window:
+            new_win = cand
+    return new_win
+
+
+def _launch_split_pane(
+    boss: Any,
+    window: Any,
+    tab: Any,
+    *,
+    action: str = 'split',
+    direction: str = 'down',
+) -> Any:
     os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
     ws_meta = shpool_state.get_workspace_for_window(window)
     if ws_meta and ws_meta.get('detached'):
-        return
+        return None
     ws_sname = (
         ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
         if ws_meta
@@ -450,7 +638,77 @@ def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any
     host = (ws_meta['host'] if ws_meta else None) or ctx['host']
     cwd = telemetry.resolve_window_cwd(window, ctx=ctx, host=host)
 
+    direction = (direction or '').lower()
+    axis = ('vsplit' if direction in ('left', 'right') else 'hsplit') if action in ('split', 'split_full') else action
+    if tab is not None:
+        with suppress(Exception):
+            tab.goto_layout('splits')
+
+    if not host:
+        new_win = _launch_local_split(boss, axis, window, tab)
+    elif ws_meta and os_wid_cur is not None:
+        seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
+        sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        new_win = common.launch_remote_shpool(
+            boss, ws_meta['host'], sess, cwd, 'window', location=axis,
+            ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
+        )
+    else:
+        sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
+        new_win = common.launch_remote_shpool(boss, host, sess, cwd, 'window', location=axis)
+
+    if tab is not None:
+        if action == 'split' and direction in ('left', 'up'):
+            with suppress(Exception):
+                tab.layout_action('rotate', ('180',))
+        elif action == 'split_full' and direction in ('left', 'right', 'up', 'down'):
+            edge = {'up': 'top', 'down': 'bottom'}.get(direction, direction)
+            with suppress(Exception):
+                tab.layout_action('move_to_screen_edge', (edge,))
+    return new_win
+
+
+def run_text_in_bottom_split(boss: Any, source_window_id: int | None, text: str) -> Any:
+    """Open a pane-local bottom split below ``source_window_id`` and prefill ``text`` without Enter."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    wmap = getattr(boss, 'window_id_map', None) or {}
+    source_win = wmap.get(source_window_id) if source_window_id is not None else None
+    if source_win is None or getattr(source_win, 'destroyed', False):
+        source_win = getattr(boss, 'active_window', None)
+    if source_win is None or getattr(source_win, 'destroyed', False):
+        return None
+    tref = getattr(source_win, 'tabref', None)
+    tab = (tref() if callable(tref) else None) or getattr(boss, 'active_tab', None)
+    if tab is not None and getattr(tab, 'active_window', None) is not source_win:
+        with suppress(Exception):
+            tab.set_active_window(source_win)
+    new_win = _launch_split_pane(boss, source_win, tab, action='split', direction='down')
+    if new_win is not None:
+        if tab is not None:
+            with suppress(Exception):
+                tab.set_active_window(new_win)
+        new_wid = getattr(new_win, 'id', None)
+        if new_wid is not None:
+            schedule_prompt_prefill(boss, int(new_wid), text)
+    return new_win
+
+
+def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    action = args[1]
     if action == 'new_tab':
+        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+        ws_meta = shpool_state.get_workspace_for_window(window)
+        if ws_meta and ws_meta.get('detached'):
+            return
+        ws_sname = (
+            ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+            if ws_meta
+            else None
+        )
+        ctx = shpool_state.detect_remote_context(window)
+        host = (ws_meta['host'] if ws_meta else None) or ctx['host']
+        cwd = telemetry.resolve_window_cwd(window, ctx=ctx, host=host)
         if ws_meta and os_wid_cur is not None:
             seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
             sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
@@ -466,32 +724,7 @@ def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any
         return
 
     direction = (args[2] if len(args) > 2 else '').lower()
-    axis = ('vsplit' if direction in ('left', 'right') else 'hsplit') if action in ('split', 'split_full') else action
-    if tab is not None:
-        with suppress(Exception):
-            tab.goto_layout('splits')
-
-    if not host:
-        boss.launch(f'--location={axis}', '--cwd=current', '--add-to-session=.')
-    elif ws_meta and os_wid_cur is not None:
-        seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
-        sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-        common.launch_remote_shpool(
-            boss, ws_meta['host'], sess, cwd, 'window', location=axis,
-            ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
-        )
-    else:
-        sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
-        common.launch_remote_shpool(boss, host, sess, cwd, 'window', location=axis)
-
-    if tab is not None:
-        if action == 'split' and direction in ('left', 'up'):
-            with suppress(Exception):
-                tab.layout_action('rotate', ('180',))
-        elif action == 'split_full' and direction in ('left', 'right', 'up', 'down'):
-            edge = {'up': 'top', 'down': 'bottom'}.get(direction, direction)
-            with suppress(Exception):
-                tab.layout_action('move_to_screen_edge', (edge,))
+    _launch_split_pane(boss, window, tab, action=action, direction=direction)
 
 
 HANDLERS: dict[str, Any] = {

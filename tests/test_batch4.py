@@ -695,6 +695,41 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
             ['ESC', 'TOGGLE_HIDE', 'SCROLL_UP_5', 'SCROLL_DN_5', 'SCROLL_UP_5', 'SCROLL_DN_5'],
         )
 
+    def test_copy_mode_prepare_run_text_and_prefill_payload(self) -> None:
+        from kitty_mux import actions_workspace, copy_mode
+
+        self.assertEqual(copy_mode.prepare_run_text(''), '')
+        self.assertEqual(copy_mode.prepare_run_text('   \n\t \n'), '')
+        self.assertEqual(copy_mode.prepare_run_text('    git status   \n'), 'git status')
+        # Content characters like `$ ` and `# ` are preserved verbatim
+        self.assertEqual(copy_mode.prepare_run_text('  $ echo hi  '), '$ echo hi')
+        self.assertEqual(copy_mode.prepare_run_text('  # note\n  echo hi'), '# note\necho hi')
+        # Common indentation is dedented while relative indentation is kept
+        self.assertEqual(
+            copy_mode.prepare_run_text('\n\n    for x in a b; do\n      echo "$x"  \n    done\n\n'),
+            'for x in a b; do\n  echo "$x"\ndone',
+        )
+        # Unsafe control chars (ESC, NUL, CR) are stripped/normalized
+        self.assertEqual(
+            copy_mode.prepare_run_text('foo\x1b[201~bar\x00baz\r\nqux'),
+            'foo[201~barbaz\nqux',
+        )
+        # Single-line vs multi-line bracketed-paste & fallback formatting
+        self.assertEqual(actions_workspace.format_prefill_payload('echo hi', bracketed_paste=True), 'echo hi')
+        self.assertEqual(actions_workspace.format_prefill_payload('echo hi', bracketed_paste=False), 'echo hi')
+        self.assertEqual(
+            actions_workspace.format_prefill_payload('echo 1\necho 2', bracketed_paste=True),
+            '\x1b[200~echo 1\necho 2\x1b[201~',
+        )
+        self.assertEqual(
+            actions_workspace.format_prefill_payload('echo 1\necho 2', bracketed_paste=False),
+            'echo 1 echo 2',
+        )
+        self.assertEqual(
+            actions_workspace.format_prefill_payload('echo foo \\\n  bar \\\n  baz', bracketed_paste=False),
+            'echo foo bar baz',
+        )
+
     def test_panel_proto_package_mtime_and_probe_rc_sock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             f1 = os.path.join(td, 'a.py')

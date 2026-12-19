@@ -7,6 +7,8 @@ Mirrors tmux `copy-mode-vi` with Catppuccin Mocha styling:
              Ctrl-u/d, Ctrl-b/f, Ctrl+Alt+k/j (5-line scroll), numeric counts (e.g. 10j)
   - Selection: v (char), V (line), Ctrl-v (block), o (swap ends)
   - Yank: y / Enter (yank selection & exit), Y (yank current line & exit)
+  - Run in split: r (send visual selection to new bottom split without Enter),
+                  R (send current line to new bottom split without Enter)
   - Search: / (incremental forward), ? (incremental backward), n / N (next / prev match)
   - Exit: Esc (clears selection/search first, then exits), q / Ctrl-c
 """
@@ -16,11 +18,13 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import suppress
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from typing import Any
 
 try:
@@ -119,6 +123,58 @@ def _parse_ansi_lines(raw_text: str) -> list[_ParsedLine]:
                 styles.append(cur_sgr)
         parsed.append(_ParsedLine(''.join(chars), styles))
     return parsed or [_ParsedLine('', [])]
+
+
+def prepare_run_text(raw: str) -> str:
+    """Clean selected scrollback text for safe shell prompt prefill (never auto-executes).
+
+    Strips unsafe control characters (preserving ``\\n`` and ``\\t``), trims leading/trailing
+    blank lines and per-line trailing spaces, and dedents common leading indentation without
+    altering content characters.
+    """
+    if not isinstance(raw, str) or not raw:
+        return ''
+    normalized = raw.replace('\r\n', '\n').replace('\r', '\n')
+    cleaned = ''.join(
+        ch for ch in normalized
+        if ch in ('\n', '\t') or not (
+            ord(ch) < 0x20
+            or (0x7F <= ord(ch) <= 0x9F)
+            or (0xD800 <= ord(ch) <= 0xDFFF)
+            or ch in ('\u2028', '\u2029')
+        )
+    )
+    lines = [ln.rstrip(' \t') for ln in cleaned.split('\n')]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ''
+    dedented = textwrap.dedent('\n'.join(lines)).rstrip('\n')
+    return dedented if dedented.strip() else ''
+
+
+def _write_action_file(action_file: str, text: str) -> bool:
+    if not action_file or not text:
+        return False
+    payload = json.dumps({'action': 'run_in_split', 'text': text}, ensure_ascii=False)
+    tmp_path = f'{action_file}.{os.getpid()}.tmp'
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(payload)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        os.replace(tmp_path, action_file)
+        return True
+    except Exception:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        return False
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -528,14 +584,14 @@ def _render_copy_mode(st: _CopyModeState, cols: int, rows: int) -> str:
                 match_str = f' {FG_RED}/{st.search_query} [0/0]{RST}'
         msg_str = f' {FG_PEACH}{st.status_msg}{RST}' if st.status_msg else ''
         cnt_str = f' {FG_MAUVE}{st.count_buf}{RST}' if st.count_buf else ''
-        hint_str = f'  {FG_OVERLAY0}v/V/^V sel · y/Y yank · /? search · u/d scroll · q quit{RST}'
+        hint_str = f'  {FG_OVERLAY0}v/V/^V sel · y/Y yank · r/R run · /? search · u/d scroll · q quit{RST}'
         bar = f'{BG_SURFACE0}{mode_pill}{BG_SURFACE0}{pos_str}{BG_SURFACE0}{match_str}{BG_SURFACE0}{msg_str}{BG_SURFACE0}{cnt_str}{BG_SURFACE0}{hint_str}'
         out.append(f'{bar}{BG_SURFACE0}\033[K{RST}')
 
     return ''.join(out)
 
 
-def run_copy_mode(text_file: str, start_search: bool = False) -> None:
+def run_copy_mode(text_file: str, start_search: bool = False, action_file: str = '') -> None:
     try:
         with open(text_file, encoding='utf-8', errors='replace') as f:
             raw_text = f.read()
@@ -772,6 +828,29 @@ def run_copy_mode(text_file: str, start_search: bool = False) -> None:
                         _copy_to_clipboard(st.lines[st.row].plain)
                         running = False
                         break
+                    elif ev == 'CHAR:r':
+                        st.count_buf = ''
+                        if not st.visual:
+                            st.status_msg = 'Select text first (v/V/^V), or R for line'
+                        else:
+                            cmd = prepare_run_text(st.extract_selection())
+                            if not cmd:
+                                st.status_msg = 'Nothing to run'
+                            elif _write_action_file(action_file, cmd):
+                                running = False
+                                break
+                            else:
+                                st.status_msg = 'Run in split unavailable'
+                    elif ev == 'CHAR:R':
+                        st.count_buf = ''
+                        cmd = prepare_run_text(st.lines[st.row].plain)
+                        if not cmd:
+                            st.status_msg = 'Nothing to run'
+                        elif _write_action_file(action_file, cmd):
+                            running = False
+                            break
+                        else:
+                            st.status_msg = 'Run in split unavailable'
                     elif ev == 'CHAR:/':
                         st.count_buf = ''
                         st.search_mode = '/'
@@ -800,8 +879,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Vi-style scrollback & copy mode overlay for kitty-mux')
     parser.add_argument('text_file', help='Path to temporary file containing ANSI scrollback text')
     parser.add_argument('--search', action='store_true', help='Start directly in incremental forward search')
+    parser.add_argument('--action-file', default='', help='Optional JSON file path for post-exit actions')
     ns = parser.parse_args()
-    run_copy_mode(ns.text_file, start_search=ns.search)
+    run_copy_mode(ns.text_file, start_search=ns.search, action_file=ns.action_file)
 
 
 if __name__ == '__main__':
