@@ -83,7 +83,17 @@ mode = "background"
 
 [transport]
 # Pane transport mode: "ssh" (default per-pane ssh.py) or "mux" (single multiplexed SSH tunnel
-# via mux_bridge.py -> remote kmux-relay; deploy first with `kmux <host> install-mux`).
+# via mux_bridge.py -> remote kmux-relay; deploy first with `kmux-ui <host> install-mux`).
 default = "ssh"
 [transport.hosts]
 # "devbox*" = "mux"
+
+[ctl]
+# Opt-in cross-host access for `kmux --host <target>` via Kitty's control bridge.
+# Local callers may target any host by default; remote hosts are strictly self-scoped unless listed.
+# Default cross-host ops: hosts, ping, ls, capture, send, wait, screenshot
+# Optional extra UI ops (or ["*"]): focus, new_tab, split, overlay, close, set_var (`signal` is always local-only)
+# allow_ops = ["ls", "capture", "send", "wait", "screenshot"]
+[ctl.allow_hosts]
+# "devbox" = ["local"]
+# "*.example.com" = { targets = ["local"], ops = ["ls", "capture", "send", "wait", "screenshot"] }

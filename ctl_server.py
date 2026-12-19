@@ -36,6 +36,7 @@ import uuid
 from typing import Any
 
 from . import config as mux_config
+from . import kmux_ctl
 from . import mainthread
 from . import manifest
 from . import mux as shpool_mux
@@ -50,13 +51,17 @@ from . import telemetry
 from . import ws_sync
 from . import zmx
 
-MAX_REQUEST_BYTES = 65536
+MAX_REQUEST_BYTES = 262144
+MAX_SEND_PAYLOAD_BYTES = 196608
+MAX_CAPTURE_OUTPUT_BYTES = 4 * 1024 * 1024
 MAIN_THREAD_TIMEOUT_SECS = 8.0
+DEFAULT_WAIT_CMD_TIMEOUT_SECS = 300.0
 MAX_WAIT_TIMEOUT_SECS = 3600.0
 MAX_CONCURRENT_CONNS = 32
 DEFAULT_SCREENSHOT_TIMEOUT_SECS = 8.0
 MAX_SCREENSHOT_TIMEOUT_SECS = 30.0
 SCREENSHOT_SEND_TIMEOUT_SECS = 30.0
+LARGE_SEND_TIMEOUT_SECS = 30.0
 _PID_MONITOR_FALLBACK_GRACE_SECS = 0.5
 _MANIFEST_PERSISTED_VARS = frozenset(('remote_cwd', 'tab_name', 'pin_icon', 'notify_suppress', 'notify_always', 'notify_priority'))
 _VALID_DIRECTIONS = frozenset(('left', 'right', 'up', 'down', 'vsplit', 'hsplit', ''))
@@ -265,6 +270,66 @@ def _find_host_windows(
     return out
 
 
+def _parse_window_id_target(target: str) -> int | None:
+    """Parse an explicit Kitty window ID target (`'42'` or `'win:42'`)."""
+    s = (target or '').strip()
+    if not s:
+        return None
+    if s.startswith('win:'):
+        s = s[4:].strip()
+    if s.isdigit():
+        val = int(s)
+        return val if val > 0 else None
+    return None
+
+
+def _resolve_request_host(
+    bound_host: str,
+    req: dict[str, Any],
+    op: str,
+) -> tuple[str, bool, str]:
+    """Resolve effective target host for `req` and enforce `[ctl]` cross-host policy.
+
+    Returns `(target_host, is_cross_host, error_msg)`.
+    """
+    norm_op = (op or '').strip().lower().replace('-', '_')
+    raw_target = str(req.get('target_host') or req.get('host') or '').strip()
+    if norm_op == 'signal':
+        if bound_host != 'local':
+            return ('', False, 'signal op is only accepted on the local ctl socket')
+        if raw_target and not ssh_util.is_local_host(raw_target):
+            return ('', False, "op 'signal' is strictly local-only")
+        return ('local', False, '')
+
+    if not raw_target:
+        return (bound_host, False, '')
+
+    if ssh_util.is_local_host(raw_target):
+        resolved = 'local'
+    else:
+        resolved = mux_config.resolve_host_alias(raw_target)
+        if ssh_util.is_local_host(resolved):
+            resolved = 'local'
+        elif not ssh_util.is_valid_host(resolved):
+            return ('', False, f'invalid target host {raw_target!r}')
+
+    if _host_matches(resolved, bound_host):
+        return (bound_host, False, '')
+
+    ok, err = mux_config.check_ctl_cross_host_policy(bound_host, resolved, norm_op)
+    if not ok:
+        return ('', True, err)
+    return (resolved, True, '')
+
+
+def _sanitize_cross_host_req(req: dict[str, Any]) -> dict[str, Any]:
+    """Strip caller-host identity fields before dispatching a cross-host RPC."""
+    out = dict(req)
+    for k in ('caller_token', 'caller_wid', 'caller_session', 'caller_ws_id'):
+        out.pop(k, None)
+    return out
+
+
 def _resolve_target_window(
     boss: Any,
     bound_host: str,
@@ -279,7 +344,7 @@ def _resolve_target_window(
         is_ephem = (getattr(w, 'user_vars', None) or {}).get('kmux_ephemeral_panel') == '1'
         ident = registry.resolve_pane_identity(w) or {}
         sess = (ident.get('session') or '').strip()
-        keys = [str(w.id)]
+        keys = [str(w.id), f'win:{w.id}']
         if sess:
             keys.append(sess)
         if include_workspace_names and not is_ephem:
@@ -651,20 +716,25 @@ def _parse_caller_wid(req: dict[str, Any]) -> int | None:
 
 # --- Per-op main-thread handlers ---
 
-def _op_ping(boss: Any, bound_host: str) -> dict[str, Any]:
+def _op_ping(boss: Any, bound_host: str, *, caller_host: str = '') -> dict[str, Any]:
     wins = _find_host_windows(boss, bound_host)
     sessions: list[str] = []
     for _tm, _t, w in wins:
         sn = shpool_state.window_session_name(w)
         if sn and sn not in sessions:
             sessions.append(sn)
-    return {
+    alias = 'local' if bound_host == 'local' else (mux_config.display_host_alias(bound_host) or bound_host)
+    res: dict[str, Any] = {
         'ok': True,
         'host': bound_host,
+        'host_alias': alias,
         'kitty_pid': os.getpid(),
         'windows': len(wins),
         'sessions': sessions,
     }
+    if caller_host and caller_host != bound_host:
+        res['caller_host'] = caller_host
+    return res
 
 
 def _op_signal(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
@@ -1423,12 +1493,15 @@ def _op_screenshot_start(
     req: dict[str, Any],
     capture_box: dict[str, Any],
     done_event: threading.Event,
+    *,
+    caller_host: str = '',
 ) -> dict[str, Any]:
     """Resolve target, switch tab/pane if inactive, and enqueue Kitty GPU thumbnail readback."""
     req_thumb = getattr(boss, 'request_thumbnail', None)
     if not callable(req_thumb):
         return {'ok': False, 'error': 'this Kitty version does not support in-process screenshots'}
 
+    eff_caller = caller_host or bound_host
     target = parsed['target']
     if target:
         found = _resolve_target_window(boss, bound_host, target, include_workspace_names=True)
@@ -1465,15 +1538,19 @@ def _op_screenshot_start(
 
     scope = parsed['scope']
     include_tab_bar = bool(parsed['include_tab_bar'])
-    if scope == 'tab' and bound_host != 'local':
+    if scope == 'tab' and eff_caller != 'local':
         for pw in getattr(t, 'windows', ()) or ():
             if getattr(pw, 'destroyed', False):
                 continue
-            if not _host_matches(_window_host(pw), bound_host):
-                return {
-                    'ok': False,
-                    'error': 'cannot capture mixed-host tab from remote host; capture a pane without --tab',
-                }
+            pw_host = _window_host(pw) or 'local'
+            if _host_matches(pw_host, bound_host) or _host_matches(pw_host, eff_caller):
+                continue
+            if mux_config.is_ctl_cross_host_allowed(eff_caller, pw_host, 'screenshot'):
+                continue
+            return {
+                'ok': False,
+                'error': 'cannot capture mixed-host tab from remote host; capture a pane without --tab',
+            }
 
     keep_focus = bool(parsed['focus'])
     prev_tab = getattr(tm, 'active_tab', None)
@@ -1576,7 +1653,13 @@ def _op_screenshot_start(
     }
 
 
-def _handle_screenshot_conn(boss: Any, bound_host: str, req: dict[str, Any]) -> dict[str, Any]:
+def _handle_screenshot_conn(
+    boss: Any,
+    bound_host: str,
+    req: dict[str, Any],
+    *,
+    caller_host: str = '',
+) -> dict[str, Any]:
     """Run an asynchronous GPU screenshot capture from a ctl_server worker thread."""
     parsed, err = _validate_screenshot_request(req)
     if parsed is None:
@@ -1594,7 +1677,15 @@ def _handle_screenshot_conn(boss: Any, bound_host: str, req: dict[str, Any]) -> 
         done_event = threading.Event()
         ok, start_res = _run_on_main_thread(
             boss,
-            lambda b: _op_screenshot_start(b, bound_host, parsed, req, capture_box, done_event),
+            lambda b: _op_screenshot_start(
+                b,
+                bound_host,
+                parsed,
+                req,
+                capture_box,
+                done_event,
+                caller_host=caller_host,
+            ),
             timeout=MAIN_THREAD_TIMEOUT_SECS,
         )
         if not ok:
@@ -2864,20 +2955,823 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     }
 
 
-def _handle_request_on_main(boss: Any, bound_host: str, req: dict[str, Any], wait_token: str = '') -> dict[str, Any]:
-    op = str(req.get('op') or '').strip().lower()
-    if op == 'ping':
-        return _op_ping(boss, bound_host)
+def _window_cwd_hint(w: Any) -> str:
+    uv = getattr(w, 'user_vars', None) or {}
+    rcwd = str(uv.get('remote_cwd') or '').strip()
+    if rcwd:
+        return rcwd
+    with suppress(Exception):
+        c = getattr(w, 'cwd_of_child', None)
+        val = c() if callable(c) else c
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    ident = registry.resolve_pane_identity(w) or {}
+    return str(ident.get('cwd') or '').strip()
+
+
+def _window_fg_cmd_hint(w: Any) -> str:
+    with suppress(Exception):
+        child = getattr(w, 'child', None)
+        if child is not None:
+            fg = getattr(child, 'foreground_cmdline', None)
+            val = fg() if callable(fg) else fg
+            if isinstance(val, (list, tuple)) and val:
+                cmd0 = str(val[0] or '').strip()
+                if cmd0:
+                    return os.path.basename(cmd0.lstrip('-'))
+    return ''
+
+
+def _snapshot_host_windows(boss: Any, target_host: str) -> list[dict[str, Any]]:
+    """Snapshot live non-ephemeral Kitty windows belonging to `target_host` (main thread)."""
+    out: list[dict[str, Any]] = []
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        os_wid = getattr(tm, 'os_window_id', None)
+        active_tab = getattr(tm, 'active_tab', None)
+        for tidx, t in enumerate(getattr(tm, 'tabs', ()) or ()):
+            active_win = getattr(t, 'active_window', None)
+            for w in getattr(t, 'windows', ()) or ():
+                if getattr(w, 'destroyed', False):
+                    continue
+                uv = getattr(w, 'user_vars', None) or {}
+                if uv.get('kmux_ephemeral_panel') == '1':
+                    continue
+                if registry.is_placeholder_window(w):
+                    continue
+                if not _host_matches(_window_host(w), target_host):
+                    continue
+                ident = registry.resolve_pane_identity(w) or {}
+                ws_meta = registry.get_workspace_for_window(w) or {}
+                sess = str(ident.get('session') or '').strip()
+                tab_title = str(
+                    uv.get('tab_name')
+                    or getattr(t, 'title', '')
+                    or getattr(w, 'title', '')
+                    or ''
+                ).strip()
+                out.append({
+                    'window_id': int(getattr(w, 'id', 0) or 0),
+                    'tab_id': int(getattr(t, 'id', 0) or 0),
+                    'tab_idx': tidx,
+                    'os_window_id': int(os_wid) if isinstance(os_wid, int) else None,
+                    'session': sess,
+                    'ws_id': str(ident.get('ws_id') or ws_meta.get('ws_id') or '').strip(),
+                    'ws_name': str(ws_meta.get('ws_name') or ident.get('ws_name') or '').strip(),
+                    'tab_title': tab_title,
+                    'cwd': _window_cwd_hint(w),
+                    'fg_cmd': _window_fg_cmd_hint(w),
+                    'is_active_tab': (t is active_tab),
+                    'is_active_pane': (w is active_win),
+                })
+    return out
+
+
+def _snapshot_all_host_window_counts(boss: Any) -> dict[str, int]:
+    """Count open non-ephemeral Kitty windows per normalized host (main thread)."""
+    counts: dict[str, int] = {}
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        for t in getattr(tm, 'tabs', ()) or ():
+            for w in getattr(t, 'windows', ()) or ():
+                if getattr(w, 'destroyed', False):
+                    continue
+                if (getattr(w, 'user_vars', None) or {}).get('kmux_ephemeral_panel') == '1':
+                    continue
+                raw_h = _window_host(w)
+                h = 'local' if (not raw_h or ssh_util.is_local_host(raw_h)) else raw_h
+                counts[h] = counts.get(h, 0) + 1
+    return counts
+
+
+def _handle_hosts_conn(boss: Any, bound_host: str) -> dict[str, Any]:
+    """List hosts reachable from `bound_host` according to `[ctl]` policy (worker thread)."""
+    ok, counts_res = _run_on_main_thread(
+        boss,
+        _snapshot_all_host_window_counts,
+        timeout=MAIN_THREAD_TIMEOUT_SECS,
+    )
+    if not ok:
+        return {'ok': False, 'error': str(counts_res)}
+    open_counts: dict[str, int] = counts_res if isinstance(counts_res, dict) else {}
+
+    with _LOCK:
+        srv_hosts = list(_STORE.servers.keys())
+
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add_cand(raw_h: str) -> None:
+        h = (raw_h or '').strip()
+        if not h:
+            return
+        norm = 'local' if ssh_util.is_local_host(h) else h
+        if norm != 'local' and not ssh_util.is_valid_host(norm):
+            return
+        if norm not in seen:
+            seen.add(norm)
+            cands.append(norm)
+
+    _add_cand(bound_host)
+    _add_cand('local')
+    for h in open_counts:
+        _add_cand(h)
+    for h in srv_hosts:
+        _add_cand(h)
+    for h in mux_config.ctl_configured_target_hosts(bound_host):
+        _add_cand(h)
+
+    # For local callers (or remote callers explicitly granted wildcard targets), also discover
+    # concrete hosts configured in statusbar.host_aliases / transport.hosts.
+    allow_wildcard_discover = (
+        bound_host == 'local'
+        or mux_config.is_ctl_cross_host_allowed(bound_host, '__kmux_wildcard_probe__', 'ls')
+    )
+    if allow_wildcard_discover:
+        cfg = mux_config.load_config()
+        aliases = (cfg.get('statusbar') or {}).get('host_aliases') or {}
+        if isinstance(aliases, dict):
+            for h in aliases:
+                hs = str(h or '').strip()
+                if hs and '*' not in hs and '?' not in hs and '[' not in hs:
+                    _add_cand(hs)
+        thosts = (cfg.get('transport') or {}).get('hosts') or {}
+        if isinstance(thosts, dict):
+            for h in thosts:
+                hs = str(h or '').strip()
+                if hs and '*' not in hs and '?' not in hs and '[' not in hs:
+                    _add_cand(mux_config.resolve_host_alias(hs))
+
+    rows: list[dict[str, Any]] = []
+    for h in cands:
+        is_cur = _host_matches(h, bound_host)
+        if not is_cur and not mux_config.is_ctl_cross_host_allowed(bound_host, h, 'ls'):
+            continue
+        win_count = int(open_counts.get(h, 0))
+        if h == 'local' or is_cur or win_count > 0:
+            connected = True
+        else:
+            connected = bool(ssh_util.is_host_connected(h, timeout=0.6))
+        alias = 'local' if h == 'local' else (mux_config.display_host_alias(h) or h)
+        rows.append({
+            'host': h,
+            'alias': alias,
+            'is_current': is_cur,
+            'windows': win_count,
+            'connected': connected,
+            'allowed_ops': mux_config.ctl_allowed_ops_for_target(bound_host, h),
+        })
+
+    rows.sort(
+        key=lambda r: (
+            0 if r['is_current'] else 1,
+            0 if r['host'] == 'local' else 1,
+            0 if r['connected'] else 1,
+            str(r['alias']).lower(),
+            str(r['host']).lower(),
+        )
+    )
+    return {
+        'ok': True,
+        'caller_host': bound_host,
+        'hosts': rows,
+    }
+
+
+def _collect_remote_host_panes(target_host: str) -> tuple[list[dict[str, Any]] | None, str]:
+    """Query pane inventory on remote `target_host` via `kmux ls --all --json` (or `zmx list` fallback)."""
+    remote_cmd = (
+        'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+        'KMUX=""; '
+        'for b in "$(command -v kmux 2>/dev/null)" "$HOME/.local/bin/kmux"; do '
+        '[ -n "$b" ] && [ -x "$b" ] && { KMUX="$b"; break; }; done; '
+        'if [ -n "$KMUX" ]; then exec "$KMUX" ls --all --json; fi; '
+        f'{zmx.REMOTE_ZMX_FIND_SH}; '
+        '[ -n "$ZMX" ] || { echo "kmux and zmx not found on remote host" >&2; exit 127; }; '
+        'printf "__KMUX_ZMX_LIST__\\n"; '
+        'exec "$ZMX" list'
+    )
+    res = ssh_util.run_remote_cmd(
+        target_host,
+        remote_cmd,
+        mux_only=False,
+        batch_mode=True,
+        connect_timeout=4,
+        timeout=10.0,
+    )
+    if not res.ok:
+        err = (res.stderr or res.stdout or '').strip()
+        return (None, err or f'failed to list panes on {target_host} (exit {res.returncode})')
+    out = res.stdout or ''
+    if out.startswith('__KMUX_ZMX_LIST__\n'):
+        detailed = zmx.parse_zmx_list_detailed(out.split('\n', 1)[1])
+        rows: list[dict[str, Any]] = []
+        for sess, info in sorted(detailed.items()):
+            kv = info.get('kv') or {}
+            parsed_pty = zmx.parse_pty_name(sess)
+            ws_id = str(kv.get('ws_id') or (parsed_pty[0] if parsed_pty else '')).strip()
+            rows.append({
+                'ws_id': ws_id,
+                'ws_name': ws_id or 'zmx',
+                'tab_idx': 0,
+                'tab_title': '',
+                'pane_id': None,
+                'session': sess,
+                'cwd': kmux_ctl._parse_zmx_cwd_value(kv.get('cwd')),
+                'shell_pid': int(info.get('pid') or 0),
+                'fg_cmd': str(kv.get('cmd') or ''),
+                'fg_pid': 0,
+                'live': True,
+                'attached': bool(info.get('status') == 'attached'),
+                'is_current': False,
+                'is_active_tab': False,
+                'is_active_pane': False,
+            })
+        return (rows, '')
+    try:
+        parsed = json.loads(out)
+    except Exception as exc:
+        return (None, f'invalid JSON from remote kmux ls on {target_host}: {exc}')
+    if not isinstance(parsed, dict) or not parsed.get('ok'):
+        err = str(parsed.get('error') or 'remote kmux ls failed') if isinstance(parsed, dict) else 'invalid reply'
+        return (None, err)
+    panes = parsed.get('panes')
+    if not isinstance(panes, list):
+        return ([], '')
+    return ([p for p in panes if isinstance(p, dict)], '')
+
+
+def _handle_ls_conn(
+    boss: Any,
+    bound_host: str,
+    target_host: str,
+    is_cross_host: bool,
+    req: dict[str, Any],
+) -> dict[str, Any]:
+    """List panes on `target_host` (local or remote), merging live Kitty window metadata."""
+    ok, wins_res = _run_on_main_thread(
+        boss,
+        lambda b: _snapshot_host_windows(b, target_host),
+        timeout=MAIN_THREAD_TIMEOUT_SECS,
+    )
+    if not ok:
+        return {'ok': False, 'error': str(wins_res)}
+    live_wins: list[dict[str, Any]] = wins_res if isinstance(wins_res, list) else []
+
+    include_all = True if is_cross_host else bool(req.get('all'))
+    if target_host == 'local':
+        rows = kmux_ctl.collect_local_panes(
+            include_all=include_all,
+            cur_sess='' if is_cross_host else str(req.get('caller_session') or '').strip(),
+            cur_ws='' if is_cross_host else str(req.get('caller_ws_id') or '').strip(),
+            zmx_bin=zmx.find_local_zmx(),
+            zmx_env=zmx.local_zmx_env(),
+        )
+    else:
+        remote_rows, err = _collect_remote_host_panes(target_host)
+        if remote_rows is None:
+            return {'ok': False, 'error': err}
+        rows = remote_rows
+        if not include_all:
+            caller_ws = str(req.get('caller_ws_id') or '').strip()
+            if caller_ws:
+                rows = [r for r in rows if str(r.get('ws_id') or '') == caller_ws]
+
+    live_by_sess: dict[str, dict[str, Any]] = {}
+    for lw in live_wins:
+        s = str(lw.get('session') or '').strip()
+        if s and s not in live_by_sess:
+            live_by_sess[s] = lw
+
+    host_alias = 'local' if target_host == 'local' else (mux_config.display_host_alias(target_host) or target_host)
+    seen_sessions: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        sess = str(item.get('session') or '').strip()
+        if sess:
+            seen_sessions.add(sess)
+        item['host'] = target_host
+        item['host_alias'] = host_alias
+        item['managed'] = True
+        item['target'] = sess
+        if is_cross_host:
+            item['is_current'] = False
+        lw = live_by_sess.get(sess) if sess else None
+        if lw is not None:
+            item['window_id'] = lw['window_id']
+            item['tab_id'] = lw['tab_id']
+            item['os_window_id'] = lw['os_window_id']
+            if not item.get('tab_title') and lw.get('tab_title'):
+                item['tab_title'] = lw['tab_title']
+            if not item.get('cwd') and lw.get('cwd'):
+                item['cwd'] = lw['cwd']
+            if not item.get('fg_cmd') and lw.get('fg_cmd'):
+                item['fg_cmd'] = lw['fg_cmd']
+        merged.append(item)
+
+    # Append live Kitty windows on target_host not represented in workspace/zmx panes
+    # (e.g. ad-hoc non-zmx local Kitty panes), addressable via `win:<window_id>`.
+    for lw in live_wins:
+        sess = str(lw.get('session') or '').strip()
+        if sess and sess in seen_sessions:
+            continue
+        wid = int(lw.get('window_id') or 0)
+        if wid <= 0:
+            continue
+        merged.append({
+            'host': target_host,
+            'host_alias': host_alias,
+            'ws_id': lw.get('ws_id') or '',
+            'ws_name': lw.get('ws_name') or 'kitty',
+            'tab_idx': int(lw.get('tab_idx') or 0),
+            'tab_title': lw.get('tab_title') or '',
+            'pane_id': None,
+            'session': sess,
+            'target': sess or f'win:{wid}',
+            'window_id': wid,
+            'tab_id': lw.get('tab_id'),
+            'os_window_id': lw.get('os_window_id'),
+            'cwd': lw.get('cwd') or '',
+            'shell_pid': 0,
+            'fg_cmd': lw.get('fg_cmd') or '',
+            'fg_pid': 0,
+            'live': True,
+            'attached': True,
+            'managed': bool(sess),
+            'is_current': False,
+            'is_active_tab': bool(lw.get('is_active_tab')),
+            'is_active_pane': bool(lw.get('is_active_pane')),
+        })
+
+    return {
+        'ok': True,
+        'host': target_host,
+        'host_alias': host_alias,
+        'panes': merged,
+    }
+
+
+def _resolve_window_for_pane_io(
+    boss: Any,
+    target_host: str,
+    wid_target: int,
+    *,
+    capture_opts: dict[str, Any] | None = None,
+    send_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Resolve a Kitty window on `target_host` for capture/send/wait (main thread)."""
+    found = _resolve_target_window(boss, target_host, str(wid_target), include_workspace_names=False)
+    if found is None:
+        return {'ok': False, 'error': f'target win:{wid_target} not found on host {target_host}'}
+    _tm, _t, w = found
+    if getattr(w, 'destroyed', False):
+        return {'ok': False, 'error': f'target win:{wid_target} is closed'}
+    ident = registry.resolve_pane_identity(w) or {}
+    sess = str(ident.get('session') or '').strip()
+    if sess and zmx.is_valid_session_name(sess):
+        return {'ok': True, 'session': sess, 'window_id': int(w.id)}
+
+    if capture_opts is not None:
+        as_text_fn = getattr(w, 'as_text', None)
+        if not callable(as_text_fn):
+            return {'ok': False, 'error': 'window does not support text capture'}
+        try:
+            text = as_text_fn(
+                as_ansi=bool(capture_opts.get('ansi')),
+                add_history=(not bool(capture_opts.get('screen'))),
+            ) or ''
+        except Exception as err:
+            return {'ok': False, 'error': f'window text capture failed: {err}'}
+        return {'ok': True, 'session': '', 'window_id': int(w.id), 'output': str(text)}
+
+    if send_bytes is not None:
+        write_fn = getattr(w, 'write_to_child', None)
+        if not callable(write_fn):
+            return {'ok': False, 'error': 'window does not support write_to_child'}
+        try:
+            write_fn(send_bytes)
+        except Exception as err:
+            return {'ok': False, 'error': f'window write_to_child failed: {err}'}
+        return {'ok': True, 'session': '', 'window_id': int(w.id), 'bytes': len(send_bytes)}
+
+    return {'ok': True, 'session': '', 'window_id': int(w.id)}
+
+
+def _slice_and_bound_capture(output: str, lines: int) -> tuple[str, bool]:
+    out = output or ''
+    if lines > 0 and out:
+        out = '\n'.join(out.splitlines()[-lines:]) + '\n'
+    encoded = out.encode('utf-8', errors='replace')
+    if len(encoded) <= MAX_CAPTURE_OUTPUT_BYTES:
+        return (out, False)
+    tail_bytes = encoded[-MAX_CAPTURE_OUTPUT_BYTES:]
+    return (tail_bytes.decode('utf-8', errors='ignore'), True)
+
+
+def _handle_capture_conn(
+    boss: Any,
+    bound_host: str,
+    target_host: str,
+    req: dict[str, Any],
+) -> dict[str, Any]:
+    """Capture scrollback/screen text from a pane on `target_host` (worker thread)."""
+    raw_target = str(req.get('target') or req.get('session') or '').strip()
+    if not raw_target:
+        return {'ok': False, 'error': 'missing target session or window id'}
+    ansi = bool(req.get('ansi'))
+    screen = bool(req.get('screen'))
+
+    raw_scrollback = req.get('scrollback')
+    scrollback: int | None = None
+    if raw_scrollback is not None:
+        if isinstance(raw_scrollback, bool):
+            return {'ok': False, 'error': 'invalid scrollback'}
+        try:
+            sb_val = int(raw_scrollback)
+        except (TypeError, ValueError):
+            return {'ok': False, 'error': 'invalid scrollback'}
+        if sb_val < 0 or sb_val > 100000:
+            return {'ok': False, 'error': 'scrollback out of range (0..100000)'}
+        scrollback = sb_val
+
+    raw_lines = req.get('lines', 0)
+    if isinstance(raw_lines, bool):
+        return {'ok': False, 'error': 'invalid lines'}
+    try:
+        lines = int(raw_lines or 0)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'invalid lines'}
+    if lines < 0 or lines > 100000:
+        return {'ok': False, 'error': 'lines out of range (0..100000)'}
+
+    session = ''
+    wid_target = _parse_window_id_target(raw_target)
+    if wid_target is not None:
+        ok, win_res = _run_on_main_thread(
+            boss,
+            lambda b: _resolve_window_for_pane_io(
+                b,
+                target_host,
+                wid_target,
+                capture_opts={'ansi': ansi, 'screen': screen},
+            ),
+            timeout=MAIN_THREAD_TIMEOUT_SECS,
+        )
+        if not ok:
+            return {'ok': False, 'error': str(win_res)}
+        if not isinstance(win_res, dict) or not win_res.get('ok'):
+            return win_res if isinstance(win_res, dict) else {'ok': False, 'error': 'capture failed'}
+        if 'output' in win_res:
+            bounded, trunc = _slice_and_bound_capture(str(win_res['output']), lines)
+            return {
+                'ok': True,
+                'host': target_host,
+                'target': raw_target,
+                'session': '',
+                'window_id': win_res.get('window_id'),
+                'output': bounded,
+                'truncated': trunc,
+            }
+        session = str(win_res.get('session') or '').strip()
+    else:
+        if not zmx.is_valid_session_name(raw_target):
+            return {'ok': False, 'error': f'invalid session or window target: {raw_target!r}'}
+        session = raw_target
+
+    if target_host == 'local':
+        zmx_bin = zmx.find_local_zmx()
+        if not zmx_bin:
+            return {'ok': False, 'error': 'local zmx not found'}
+        cmd = [zmx_bin, 'history', session]
+        if ansi:
+            cmd.append('--vt')
+        if screen:
+            cmd.append('--screen')
+        if scrollback is not None:
+            cmd.extend(['--scrollback', str(scrollback)])
+        try:
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                env=zmx.local_zmx_env(),
+                check=False,
+            )
+        except Exception as err:
+            return {'ok': False, 'error': str(err)}
+        if res.returncode != 0:
+            err_msg = (res.stderr or f'zmx history failed ({res.returncode})').strip()
+            return {'ok': False, 'error': err_msg}
+        raw_out = res.stdout or ''
+    else:
+        flags: list[str] = []
+        if ansi:
+            flags.append('--vt')
+        if screen:
+            flags.append('--screen')
+        if scrollback is not None:
+            flags.extend(['--scrollback', str(scrollback)])
+        flag_str = (' ' + ' '.join(flags)) if flags else ''
+        remote_cmd = (
+            f'{zmx.REMOTE_ZMX_FIND_SH}; '
+            '[ -n "$ZMX" ] || { echo "zmx not found" >&2; exit 127; }; '
+            f'exec "$ZMX" history {shlex.quote(session)}{flag_str}'
+        )
+        rres = ssh_util.run_remote_cmd(
+            target_host,
+            remote_cmd,
+            mux_only=False,
+            batch_mode=True,
+            connect_timeout=4,
+            timeout=12.0,
+        )
+        if not rres.ok:
+            err_msg = (rres.stderr or f'remote zmx history failed ({rres.returncode})').strip()
+            return {'ok': False, 'error': err_msg}
+        raw_out = rres.stdout or ''
+
+    bounded, trunc = _slice_and_bound_capture(raw_out, lines)
+    return {
+        'ok': True,
+        'host': target_host,
+        'target': raw_target,
+        'session': session,
+        'output': bounded,
+        'truncated': trunc,
+    }
+
+
+def _handle_send_conn(
+    boss: Any,
+    bound_host: str,
+    target_host: str,
+    req: dict[str, Any],
+) -> dict[str, Any]:
+    """Send raw bytes or text to a pane PTY on `target_host` (worker thread)."""
+    raw_target = str(req.get('target') or req.get('session') or '').strip()
+    if not raw_target:
+        return {'ok': False, 'error': 'missing target session or window id'}
+
+    if 'data_b64' in req and req['data_b64'] is not None:
+        raw_b64 = req['data_b64']
+        if not isinstance(raw_b64, str):
+            return {'ok': False, 'error': 'data_b64 must be a base64 string'}
+        try:
+            payload_bytes = base64.b64decode(raw_b64.encode('ascii'), validate=True)
+        except Exception:
+            return {'ok': False, 'error': 'invalid data_b64 payload'}
+    elif 'text' in req and req['text'] is not None:
+        raw_text = req['text']
+        if not isinstance(raw_text, str):
+            return {'ok': False, 'error': 'text must be a string'}
+        payload_bytes = raw_text.encode('utf-8')
+        if not bool(req.get('no_enter')):
+            payload_bytes += b'\r'
+    else:
+        return {'ok': False, 'error': 'missing data_b64 or text payload'}
+
+    if len(payload_bytes) > MAX_SEND_PAYLOAD_BYTES:
+        return {'ok': False, 'error': f'send payload too large (max {MAX_SEND_PAYLOAD_BYTES} bytes)'}
+
+    session = ''
+    wid_target = _parse_window_id_target(raw_target)
+    if wid_target is not None:
+        ok, win_res = _run_on_main_thread(
+            boss,
+            lambda b: _resolve_window_for_pane_io(
+                b,
+                target_host,
+                wid_target,
+                send_bytes=payload_bytes,
+            ),
+            timeout=MAIN_THREAD_TIMEOUT_SECS,
+        )
+        if not ok:
+            return {'ok': False, 'error': str(win_res)}
+        if not isinstance(win_res, dict) or not win_res.get('ok'):
+            return win_res if isinstance(win_res, dict) else {'ok': False, 'error': 'send failed'}
+        if 'bytes' in win_res:
+            return {
+                'ok': True,
+                'host': target_host,
+                'target': raw_target,
+                'session': '',
+                'window_id': win_res.get('window_id'),
+                'bytes': int(win_res['bytes']),
+            }
+        session = str(win_res.get('session') or '').strip()
+    else:
+        if not zmx.is_valid_session_name(raw_target):
+            return {'ok': False, 'error': f'invalid session or window target: {raw_target!r}'}
+        session = raw_target
+
+    if target_host == 'local':
+        zmx_bin = zmx.find_local_zmx()
+        if not zmx_bin:
+            return {'ok': False, 'error': 'local zmx not found'}
+        try:
+            res = subprocess.run(
+                [zmx_bin, 'send', session],
+                input=payload_bytes,
+                capture_output=True,
+                timeout=10.0,
+                env=zmx.local_zmx_env(),
+                check=False,
+            )
+        except Exception as err:
+            return {'ok': False, 'error': str(err)}
+        if res.returncode != 0:
+            err_msg = (res.stderr.decode('utf-8', errors='replace') if res.stderr else '').strip()
+            return {'ok': False, 'error': err_msg or f'zmx send failed ({res.returncode})'}
+    else:
+        b64_str = base64.b64encode(payload_bytes).decode('ascii')
+        py_send = (
+            'import base64,subprocess,sys;'
+            'p=subprocess.run([sys.argv[1],"send",sys.argv[2]],'
+            'input=base64.b64decode(sys.stdin.buffer.read()));'
+            'sys.exit(p.returncode)'
+        )
+        remote_cmd = (
+            f'{zmx.REMOTE_ZMX_FIND_SH}; '
+            '[ -n "$ZMX" ] || { echo "zmx not found" >&2; exit 127; }; '
+            f'if command -v python3 >/dev/null 2>&1; then '
+            f'exec python3 -c {shlex.quote(py_send)} "$ZMX" {shlex.quote(session)}; '
+            f'else base64 -d | "$ZMX" send {shlex.quote(session)}; fi'
+        )
+        rres = ssh_util.run_remote_cmd(
+            target_host,
+            remote_cmd,
+            input_text=b64_str,
+            mux_only=False,
+            batch_mode=True,
+            connect_timeout=4,
+            timeout=12.0,
+        )
+        if not rres.ok:
+            err_msg = (rres.stderr or f'remote zmx send failed ({rres.returncode})').strip()
+            return {'ok': False, 'error': err_msg}
+
+    return {
+        'ok': True,
+        'host': target_host,
+        'target': raw_target,
+        'session': session,
+        'bytes': len(payload_bytes),
+    }
+
+
+def _handle_wait_conn(
+    boss: Any,
+    bound_host: str,
+    target_host: str,
+    req: dict[str, Any],
+    srv: '_HostCtlServer',
+    conn_slot: list[bool] | None,
+) -> dict[str, Any]:
+    """Wait for a zmx session task to complete on `target_host` (worker thread)."""
+    raw_target = str(req.get('target') or req.get('session') or '').strip()
+    if not raw_target:
+        return {'ok': False, 'error': 'missing target session'}
+
+    raw_timeout = req.get('timeout', DEFAULT_WAIT_CMD_TIMEOUT_SECS)
+    if isinstance(raw_timeout, bool):
+        return {'ok': False, 'error': 'invalid timeout'}
+    try:
+        wait_timeout = float(raw_timeout if raw_timeout is not None else DEFAULT_WAIT_CMD_TIMEOUT_SECS)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'invalid timeout'}
+    if not math.isfinite(wait_timeout) or wait_timeout <= 0:
+        return {'ok': False, 'error': 'invalid timeout'}
+    wait_timeout = min(MAX_WAIT_TIMEOUT_SECS, wait_timeout)
+
+    session = ''
+    wid_target = _parse_window_id_target(raw_target)
+    if wid_target is not None:
+        ok, win_res = _run_on_main_thread(
+            boss,
+            lambda b: _resolve_window_for_pane_io(b, target_host, wid_target),
+            timeout=MAIN_THREAD_TIMEOUT_SECS,
+        )
+        if not ok:
+            return {'ok': False, 'error': str(win_res)}
+        if not isinstance(win_res, dict) or not win_res.get('ok'):
+            return win_res if isinstance(win_res, dict) else {'ok': False, 'error': 'wait target not found'}
+        session = str(win_res.get('session') or '').strip()
+        if not session:
+            return {'ok': False, 'error': f'target {raw_target!r} is not a zmx-backed session'}
+    else:
+        if not zmx.is_valid_session_name(raw_target):
+            return {'ok': False, 'error': f'invalid session name: {raw_target!r}'}
+        session = raw_target
+
+    if not srv._waiter_sem.acquire(blocking=False):
+        return {'ok': False, 'error': 'too many concurrent waiting requests'}
+    try:
+        # Release normal RPC connection slot before parking in `zmx wait`.
+        if conn_slot is not None and conn_slot[0]:
+            conn_slot[0] = False
+            srv._conn_sem.release()
+
+        if target_host == 'local':
+            zmx_bin = zmx.find_local_zmx()
+            if not zmx_bin:
+                return {'ok': False, 'error': 'local zmx not found'}
+            try:
+                res = subprocess.run(
+                    [zmx_bin, 'wait', session],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=wait_timeout,
+                    env=zmx.local_zmx_env(),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {'ok': False, 'timed_out': True, 'error': 'wait timed out'}
+            except Exception as err:
+                return {'ok': False, 'error': str(err)}
+            if res.returncode != 0:
+                err_msg = (res.stderr or res.stdout or f'zmx wait failed ({res.returncode})').strip()
+                return {'ok': False, 'exit_code': res.returncode, 'error': err_msg}
+            return {
+                'ok': True,
+                'host': target_host,
+                'target': raw_target,
+                'session': session,
+                'exit_code': 0,
+            }
+
+        remote_cmd = (
+            f'{zmx.REMOTE_ZMX_FIND_SH}; '
+            '[ -n "$ZMX" ] || { echo "zmx not found" >&2; exit 127; }; '
+            f'exec "$ZMX" wait {shlex.quote(session)}'
+        )
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return {'ok': False, 'timed_out': True, 'error': 'wait timed out'}
+            slice_t = min(remaining, 55.0)
+            rres = ssh_util.run_remote_cmd(
+                target_host,
+                remote_cmd,
+                mux_only=False,
+                batch_mode=True,
+                connect_timeout=4,
+                timeout=slice_t,
+            )
+            if rres.timed_out:
+                if deadline - time.monotonic() > 0.2:
+                    continue
+                return {'ok': False, 'timed_out': True, 'error': 'wait timed out'}
+            if not rres.ok:
+                err_msg = (rres.stderr or rres.stdout or f'remote zmx wait failed ({rres.returncode})').strip()
+                return {'ok': False, 'exit_code': rres.returncode, 'error': err_msg}
+            return {
+                'ok': True,
+                'host': target_host,
+                'target': raw_target,
+                'session': session,
+                'exit_code': 0,
+            }
+    finally:
+        srv._waiter_sem.release()
+
+
+def _handle_request_on_main(
+    boss: Any,
+    bound_host: str,
+    req: dict[str, Any],
+    wait_token: str = '',
+    *,
+    caller_host: str = '',
+) -> dict[str, Any]:
+    op = str(req.get('op') or '').strip().lower().replace('-', '_')
+    eff_caller = caller_host or bound_host
+    eff_host = bound_host
+    eff_req = req
     if op == 'signal':
-        return _op_signal(boss, bound_host, req)
+        return _op_signal(boss, eff_caller, req)
+    if req.get('target_host') or req.get('host'):
+        resolved_host, is_cross, host_err = _resolve_request_host(eff_caller, req, op)
+        if host_err:
+            return {'ok': False, 'error': host_err}
+        eff_host = resolved_host
+        if is_cross:
+            eff_req = _sanitize_cross_host_req(req)
+            if op in ('close', 'set_var') and not str(eff_req.get('target') or '').strip():
+                return {'ok': False, 'error': f'cross-host {op} requires an explicit target'}
+    if op == 'ping':
+        return _op_ping(boss, eff_host, caller_host=eff_caller)
     if op == 'focus':
-        return _op_focus(boss, bound_host, req)
+        return _op_focus(boss, eff_host, eff_req)
     if op == 'close':
-        return _op_close(boss, bound_host, req)
+        return _op_close(boss, eff_host, eff_req)
     if op == 'set_var':
-        return _op_set_var(boss, bound_host, req)
+        return _op_set_var(boss, eff_host, eff_req)
     if op in ('new_tab', 'split', 'overlay'):
-        return _op_launch(boss, bound_host, op, req, wait_token=wait_token)
+        return _op_launch(boss, eff_host, op, eff_req, wait_token=wait_token)
     return {'ok': False, 'error': f'unknown op {op!r}'}
 
 
@@ -3017,11 +3911,58 @@ def _dispatch_server_conn(
             srv._send_json(conn, {'ok': False, 'error': 'request must be a JSON object'})
             return
 
-        op = str(req.get('op') or '').strip().lower()
-        want_wait = bool(req.get('wait')) and op in ('new_tab', 'split', 'overlay')
+        op = str(req.get('op') or '').strip().lower().replace('-', '_')
+        boss = _STORE.boss_ref[0]
+        if boss is None:
+            srv._send_json(conn, {'ok': False, 'error': 'Kitty boss not ready'})
+            return
+
+        if op == 'hosts':
+            hosts_res = _handle_hosts_conn(boss, srv.bound_host)
+            srv._send_json(conn, hosts_res)
+            return
+
+        target_host, is_cross_host, host_err = _resolve_request_host(srv.bound_host, req, op)
+        if host_err:
+            srv._send_json(conn, {'ok': False, 'error': host_err})
+            return
+
+        eff_req = _sanitize_cross_host_req(req) if is_cross_host else dict(req)
+        eff_req.pop('target_host', None)
+        eff_req.pop('host', None)
+
+        if is_cross_host and op in ('close', 'set_var') and not str(eff_req.get('target') or '').strip():
+            srv._send_json(conn, {'ok': False, 'error': f'cross-host {op} requires an explicit target'})
+            return
+
+        if op == 'ls':
+            ls_res = _handle_ls_conn(boss, srv.bound_host, target_host, is_cross_host, eff_req)
+            with suppress(OSError):
+                conn.settimeout(LARGE_SEND_TIMEOUT_SECS)
+            srv._send_json(conn, ls_res)
+            return
+
+        if op == 'capture':
+            cap_res = _handle_capture_conn(boss, srv.bound_host, target_host, eff_req)
+            with suppress(OSError):
+                conn.settimeout(LARGE_SEND_TIMEOUT_SECS)
+            srv._send_json(conn, cap_res)
+            return
+
+        if op == 'send':
+            send_res = _handle_send_conn(boss, srv.bound_host, target_host, eff_req)
+            srv._send_json(conn, send_res)
+            return
+
+        if op == 'wait':
+            wait_res = _handle_wait_conn(boss, srv.bound_host, target_host, eff_req, srv, conn_slot)
+            srv._send_json(conn, wait_res)
+            return
+
+        want_wait = bool(eff_req.get('wait')) and op in ('new_tab', 'split', 'overlay')
         wait_timeout = MAX_WAIT_TIMEOUT_SECS
         if want_wait:
-            raw_wt = req.get('wait_timeout', MAX_WAIT_TIMEOUT_SECS)
+            raw_wt = eff_req.get('wait_timeout', MAX_WAIT_TIMEOUT_SECS)
             if isinstance(raw_wt, bool):
                 srv._send_json(conn, {'ok': False, 'error': 'invalid wait_timeout'})
                 return
@@ -3043,13 +3984,8 @@ def _dispatch_server_conn(
             with _LOCK:
                 _STORE.waiters[wait_token] = waiter
 
-        boss = _STORE.boss_ref[0]
-        if boss is None:
-            srv._send_json(conn, {'ok': False, 'error': 'Kitty boss not ready'})
-            return
-
         if op == 'screenshot':
-            shot_res = _handle_screenshot_conn(boss, srv.bound_host, req)
+            shot_res = _handle_screenshot_conn(boss, target_host, eff_req, caller_host=srv.bound_host)
             with suppress(OSError):
                 conn.settimeout(SCREENSHOT_SEND_TIMEOUT_SECS)
             srv._send_json(conn, shot_res)
@@ -3058,7 +3994,7 @@ def _dispatch_server_conn(
         if op == 'close':
             ok, res = _run_on_main_thread(
                 boss,
-                lambda b: _op_close_prepare(b, srv.bound_host, req, defer_managed_close=True),
+                lambda b: _op_close_prepare(b, target_host, eff_req, defer_managed_close=True),
                 timeout=MAIN_THREAD_TIMEOUT_SECS,
             )
             if not ok:
@@ -3083,7 +4019,13 @@ def _dispatch_server_conn(
 
         ok, res = _run_on_main_thread(
             boss,
-            lambda b: _handle_request_on_main(b, srv.bound_host, req, wait_token=wait_token),
+            lambda b: _handle_request_on_main(
+                b,
+                target_host,
+                eff_req,
+                wait_token=wait_token,
+                caller_host=srv.bound_host,
+            ),
             timeout=MAIN_THREAD_TIMEOUT_SECS,
         )
         if not ok:

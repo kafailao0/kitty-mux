@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """kmux — Server-side CLI, raw-SSH attach picker & Kitty UI bridge for kitty-mux.
 
-0-RTT local server-side commands (work headless, even when detached):
+0-RTT local server-side commands (work headless, even when detached; pass --host HOST to target another host via Kitty):
   kmux [attach|a] [query] [--all] [--once] [--no-preview]
-  kmux ls [--all] [--json]
-  kmux capture <session> [--ansi] [--lines N]
-  kmux send <session> [--no-enter] <text...>
-  kmux wait <session>
+  kmux ls [--all] [--host HOST] [--json]
+  kmux capture <session> [--host HOST] [--ansi] [--screen] [--scrollback N] [--lines N]
+  kmux send <session> [--host HOST] [--no-enter] <text...>
+  kmux wait <session> [--host HOST] [--timeout SECS]
 
-Kitty UI bridge commands (over SSH-forwarded Unix socket, host-scoped):
-  kmux ping [--json]
-  kmux new-tab [--location after|before|first|last] [--target SESSION] [--cwd DIR] [--title TITLE]
+Kitty UI bridge commands (over SSH-forwarded Unix socket; cross-host opt-in via [ctl] in kitty_mux.toml):
+  kmux hosts [--json]
+  kmux ping [--host HOST] [--json]
+  kmux new-tab [--host HOST] [--location after|before|first|last] [--target SESSION] [--cwd DIR] [--title TITLE]
                [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
-  kmux split [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
+  kmux split [--host HOST] [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
              [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
              [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
-  kmux overlay [--columns N|P%] [--lines N|P%] [--cwd DIR] [--title TITLE]
+  kmux overlay [--host HOST] [--columns N|P%] [--lines N|P%] [--cwd DIR] [--title TITLE]
                [--in-pane] [--ephemeral] [--wait] [-- CMD...]
-  kmux focus <session_or_ws>
-  kmux close [session]
-  kmux set-var <key> <value> [--target SESSION]
-  kmux screenshot [target] [--tab] [--tab-bar] [-o PATH] [--max-width N | --scale F] [--focus]
+  kmux focus <session_or_ws> [--host HOST]
+  kmux close [session] [--host HOST]
+  kmux set-var <key> <value> [--target SESSION] [--host HOST]
+  kmux screenshot [target] [--host HOST] [--tab] [--tab-bar] [-o PATH] [--max-width N | --scale F] [--focus]
 """
 
 from __future__ import annotations
@@ -51,8 +52,9 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '6'
+KMUX_CTL_VERSION = '7'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
+_CAPTURE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 # Durable per-session pane vars persisted server-side so badges & notification
@@ -306,7 +308,8 @@ def _rpc_call(
                 req['caller_wid'] = int(cwid)
 
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
-    idempotent = req.get('op') in ('ping', 'set_var')
+    op_name = str(req.get('op') or '')
+    idempotent = op_name in ('ping', 'set_var', 'hosts', 'ls', 'capture')
     dedup_paths: list[str] = []
     seen_real: set[str] = set()
     for p in paths_list:
@@ -320,7 +323,8 @@ def _rpc_call(
     last_err = 'no reachable kmux-ctl socket'
     for idx, path in enumerate(dedup_paths):
         has_more = idx + 1 < len(dedup_paths)
-        eff_timeout = min(timeout, 2.0) if (idempotent and has_more) else timeout
+        fallback_cap = 5.0 if op_name in ('hosts', 'ls', 'capture') else 2.0
+        eff_timeout = min(timeout, fallback_cap) if (idempotent and has_more) else timeout
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.settimeout(eff_timeout)
@@ -437,14 +441,21 @@ def _comm_from_ps_args(raw_args: str) -> str:
     return os.path.basename(argv[0].lstrip('-'))
 
 
-def _zmx_list_map() -> dict[str, dict[str, Any]]:
+def _zmx_list_map(
+    *,
+    zmx_bin: str | None = None,
+    zmx_env: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    bin_path = zmx_bin or _find_zmx()
+    if not bin_path:
+        return {}
     try:
         res = subprocess.run(
-            [_find_zmx(), 'list'],
+            [bin_path, 'list'],
             capture_output=True,
             text=True,
             timeout=3,
-            env=_zmx_env(),
+            env=(zmx_env if zmx_env is not None else _zmx_env()),
             check=False,
         )
         if res.returncode != 0:
@@ -647,15 +658,37 @@ def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[st
     return by_sess
 
 
-def cmd_ls(args: argparse.Namespace) -> int:
-    live = _zmx_list_map()
+def _target_host_from_args(args: argparse.Namespace) -> str:
+    return (
+        str(getattr(args, 'host', '') or '').strip()
+        or str(getattr(args, 'global_host', '') or '').strip()
+    )
+
+
+def _with_target_host(req: dict[str, Any], target_host: str) -> dict[str, Any]:
+    if target_host:
+        req = dict(req)
+        req['target_host'] = target_host
+    return req
+
+
+def collect_local_panes(
+    *,
+    include_all: bool = False,
+    cur_sess: str = '',
+    cur_ws: str = '',
+    zmx_bin: str | None = None,
+    zmx_env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect local workspace/zmx pane rows (shared by `kmux ls` and `ctl_server`)."""
+    live = _zmx_list_map(zmx_bin=zmx_bin, zmx_env=zmx_env)
     proc_info = _proc_session_info(live)
-    cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
-    cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
-    if not cur_ws and cur_sess.startswith('kmux_'):
-        parts = cur_sess.split('_')
+    eff_sess = (cur_sess or '').strip()
+    eff_ws = (cur_ws or '').strip()
+    if not eff_ws and eff_sess.startswith('kmux_'):
+        parts = eff_sess.split('_')
         if len(parts) >= 3:
-            cur_ws = parts[1]
+            eff_ws = parts[1]
 
     rows: list[dict[str, Any]] = []
     ws_dir = _workspaces_dir()
@@ -667,7 +700,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
             except Exception:
                 continue
             ws_id = str(d.get('id') or os.path.splitext(os.path.basename(p))[0])
-            if not args.all and cur_ws and ws_id != cur_ws:
+            if not include_all and eff_ws and ws_id != eff_ws:
                 continue
             ws_name = str(d.get('name') or ws_id)
             active_tidx = int(d.get('active_tab_idx') or 0)
@@ -696,29 +729,73 @@ def cmd_ls(args: argparse.Namespace) -> int:
                         'fg_pid': pinfo.get('pid') or 0,
                         'live': sess in live,
                         'attached': bool(linfo.get('attached')),
-                        'is_current': bool(cur_sess and sess == cur_sess),
+                        'is_current': bool(eff_sess and sess == eff_sess),
                         'is_active_tab': (tidx == active_tidx),
                         'is_active_pane': (pn.get('id') == active_pid),
                     })
+    return rows
+
+
+def _print_pane_rows(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print('No panes found.')
+        return
+    for r in rows:
+        mark = '*' if r.get('is_current') else ' '
+        st = 'attached' if r.get('attached') else ('detached' if r.get('live') else 'stopped')
+        ident = str(r.get('target') or r.get('session') or (f"win:{r.get('window_id')}" if r.get('window_id') else '-'))
+        ws_name = str(r.get('ws_name') or r.get('ws_id') or '-')
+        tidx = int(r.get('tab_idx') or 0) + 1
+        fg_cmd = str(r.get('fg_cmd') or '-')
+        cwd = str(r.get('cwd') or '')
+        print(f"{mark} {ws_name}[{tidx}]  {ident:<16}  {fg_cmd:<14}  {st:<8}  {cwd}")
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
+    if target_host:
+        req = _with_target_host({'op': 'ls', 'all': bool(args.all)}, target_host)
+        res = _rpc_call(req, timeout=20.0, max_response_bytes=_CAPTURE_MAX_RESPONSE_BYTES)
+        if not res.get('ok'):
+            return _print_rpc_result(res, args.json)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        panes = res.get('panes')
+        _print_pane_rows(panes if isinstance(panes, list) else [])
+        return 0
+
+    cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
+    cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
+    rows = collect_local_panes(include_all=bool(args.all), cur_sess=cur_sess, cur_ws=cur_ws)
 
     if args.json:
         print(json.dumps({'ok': True, 'panes': rows}, indent=2))
         return 0
 
-    if not rows:
-        print('No panes found.')
-        return 0
-    for r in rows:
-        mark = '*' if r['is_current'] else ' '
-        st = 'attached' if r['attached'] else ('detached' if r['live'] else 'stopped')
-        print(
-            f"{mark} {r['ws_name']}[{r['tab_idx']+1}]  {r['session']:<16}  "
-            f"{r['fg_cmd'] or '-':<14}  {st:<8}  {r['cwd']}"
-        )
+    _print_pane_rows(rows)
     return 0
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
+    if target_host:
+        req: dict[str, Any] = _with_target_host({
+            'op': 'capture',
+            'target': args.session,
+            'ansi': bool(args.ansi),
+            'screen': bool(args.screen),
+            'lines': int(args.lines or 0),
+        }, target_host)
+        if args.scrollback is not None:
+            req['scrollback'] = int(args.scrollback)
+        res = _rpc_call(req, timeout=25.0, max_response_bytes=_CAPTURE_MAX_RESPONSE_BYTES)
+        if not res.get('ok'):
+            sys.stderr.write(f"kmux: {res.get('error', 'capture failed')}\n")
+            return 1
+        sys.stdout.write(str(res.get('output') or ''))
+        return 0
+
     zmx_cmd = [_find_zmx(), 'history', args.session]
     if args.ansi:
         zmx_cmd.append('--vt')
@@ -744,6 +821,20 @@ def cmd_send(args: argparse.Namespace) -> int:
             payload += b'\r'
     else:
         payload = sys.stdin.buffer.read()
+
+    target_host = _target_host_from_args(args)
+    if target_host:
+        req = _with_target_host({
+            'op': 'send',
+            'target': args.session,
+            'data_b64': base64.b64encode(payload).decode('ascii'),
+        }, target_host)
+        res = _rpc_call(req, timeout=20.0)
+        if not res.get('ok'):
+            sys.stderr.write(f"kmux: {res.get('error', 'send failed')}\n")
+            return 1
+        return 0
+
     zmx_cmd = [_find_zmx(), 'send', args.session]
     res = subprocess.run(zmx_cmd, input=payload, capture_output=True, env=_zmx_env(), check=False)
     if res.returncode != 0:
@@ -754,8 +845,31 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
-    res = subprocess.run([_find_zmx(), 'wait', args.session], env=_zmx_env(), check=False)
-    return res.returncode
+    target_host = _target_host_from_args(args)
+    timeout_opt = getattr(args, 'timeout', None)
+    if target_host:
+        req: dict[str, Any] = _with_target_host({'op': 'wait', 'target': args.session}, target_host)
+        if timeout_opt is not None:
+            req['timeout'] = float(timeout_opt)
+        rpc_timeout = (float(timeout_opt) + 15.0) if timeout_opt is not None else 315.0
+        res = _rpc_call(req, timeout=rpc_timeout)
+        if not res.get('ok'):
+            sys.stderr.write(f"kmux: {res.get('error', 'wait failed')}\n")
+            code = res.get('exit_code')
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                return code
+            return 124 if res.get('timed_out') else 1
+        return 0
+
+    run_kwargs: dict[str, Any] = {'env': _zmx_env(), 'check': False}
+    if timeout_opt is not None:
+        run_kwargs['timeout'] = float(timeout_opt)
+    try:
+        res = subprocess.run([_find_zmx(), 'wait', args.session], **run_kwargs)
+        return res.returncode
+    except subprocess.TimeoutExpired:
+        sys.stderr.write('kmux: wait timed out\n')
+        return 124
 
 
 # --- Interactive raw-SSH workspace/tab/pane attach picker (`kmux attach`) ---
@@ -2103,8 +2217,32 @@ def _print_rpc_result(res: dict[str, Any], as_json: bool) -> int:
     return 0
 
 
+def cmd_hosts(args: argparse.Namespace) -> int:
+    res = _rpc_call({'op': 'hosts'}, timeout=10.0)
+    if not res.get('ok'):
+        return _print_rpc_result(res, args.json)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    rows = res.get('hosts') or []
+    if not rows:
+        print('No reachable hosts.')
+        return 0
+    for r in rows:
+        mark = '*' if r.get('is_current') else ' '
+        alias = str(r.get('alias') or r.get('host') or '-')
+        host = str(r.get('host') or '-')
+        wins = int(r.get('windows') or 0)
+        st = 'online' if r.get('connected') else 'offline'
+        ops = r.get('allowed_ops') or []
+        ops_str = ','.join(str(x) for x in ops) if isinstance(ops, list) else ''
+        print(f"{mark} {alias:<14}  {host:<28}  {st:<7} ({wins}w)  {ops_str}")
+    return 0
+
+
 def cmd_ping(args: argparse.Namespace) -> int:
-    res = _rpc_call({'op': 'ping'}, timeout=5.0)
+    target_host = _target_host_from_args(args)
+    res = _rpc_call(_with_target_host({'op': 'ping'}, target_host), timeout=5.0)
     if args.json:
         print(json.dumps(res))
     elif res.get('ok'):
@@ -2121,16 +2259,17 @@ def _strip_leading_dashdash(cmd: list[str] | None) -> list[str]:
 
 
 def cmd_new_tab(args: argparse.Namespace) -> int:
-    req: dict[str, Any] = {
+    target_host = _target_host_from_args(args)
+    req: dict[str, Any] = _with_target_host({
         'op': 'new_tab',
-        'cwd': args.cwd or os.getcwd(),
+        'cwd': args.cwd or ('' if target_host else os.getcwd()),
         'title': args.title or '',
         'cmd': _strip_leading_dashdash(args.cmd),
         'env': _parse_env_pairs(args.env),
         'ephemeral': bool(args.ephemeral),
         'dont_take_focus': bool(args.dont_take_focus),
         'wait': bool(args.wait),
-    }
+    }, target_host)
     location = (getattr(args, 'location', '') or '').strip().lower()
     if location:
         req['location'] = location
@@ -2142,21 +2281,22 @@ def cmd_new_tab(args: argparse.Namespace) -> int:
 
 
 def cmd_split(args: argparse.Namespace) -> int:
-    req: dict[str, Any] = {
+    target_host = _target_host_from_args(args)
+    req: dict[str, Any] = _with_target_host({
         'op': 'split',
         'dir': args.dir or 'down',
         'edge': args.edge or '',
         'bias': args.bias,
         'tab_bias': bool(getattr(args, 'tab_bias', False)),
         'target': (getattr(args, 'target', '') or '').strip(),
-        'cwd': args.cwd or os.getcwd(),
+        'cwd': args.cwd or ('' if target_host else os.getcwd()),
         'title': args.title or '',
         'cmd': _strip_leading_dashdash(args.cmd),
         'env': _parse_env_pairs(args.env),
         'ephemeral': bool(args.ephemeral),
         'dont_take_focus': bool(args.dont_take_focus),
         'wait': bool(args.wait),
-    }
+    }, target_host)
     timeout = 3600.0 if args.wait else 18.0
     return _print_rpc_result(_rpc_call(req, timeout=timeout), args.json)
 
@@ -2190,16 +2330,17 @@ def _parse_overlay_dim(raw: str) -> int | str:
 
 
 def cmd_overlay(args: argparse.Namespace) -> int:
-    req: dict[str, Any] = {
+    target_host = _target_host_from_args(args)
+    req: dict[str, Any] = _with_target_host({
         'op': 'overlay',
-        'cwd': args.cwd or os.getcwd(),
+        'cwd': args.cwd or ('' if target_host else os.getcwd()),
         'title': args.title or '',
         'cmd': _strip_leading_dashdash(args.cmd),
         'env': _parse_env_pairs(args.env),
         'ephemeral': bool(getattr(args, 'ephemeral', False)),
         'wait': bool(args.wait),
         'in_pane': bool(getattr(args, 'in_pane', False)),
-    }
+    }, target_host)
     if getattr(args, 'columns', None) is not None:
         req['columns'] = args.columns
     if getattr(args, 'lines', None) is not None:
@@ -2209,11 +2350,19 @@ def cmd_overlay(args: argparse.Namespace) -> int:
 
 
 def cmd_focus(args: argparse.Namespace) -> int:
-    return _print_rpc_result(_rpc_call({'op': 'focus', 'target': args.target}), args.json)
+    target_host = _target_host_from_args(args)
+    return _print_rpc_result(
+        _rpc_call(_with_target_host({'op': 'focus', 'target': args.target}, target_host)),
+        args.json,
+    )
 
 
 def cmd_close(args: argparse.Namespace) -> int:
-    return _print_rpc_result(_rpc_call({'op': 'close', 'target': args.target or ''}), args.json)
+    target_host = _target_host_from_args(args)
+    return _print_rpc_result(
+        _rpc_call(_with_target_host({'op': 'close', 'target': args.target or ''}, target_host)),
+        args.json,
+    )
 
 
 def _is_live_zmx_session(session: str) -> bool:
@@ -2238,6 +2387,7 @@ def _is_live_zmx_session(session: str) -> bool:
 
 
 def cmd_set_var(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
     raw_target = (args.target or '').strip()
     eff_target = (
         raw_target
@@ -2246,26 +2396,30 @@ def cmd_set_var(args: argparse.Namespace) -> int:
         or os.environ.get('SHPOOL_SESSION')
         or ''
     ).strip()
-    req = {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': raw_target}
+    req = _with_target_host(
+        {'op': 'set_var', 'key': args.key, 'value': args.value, 'target': raw_target},
+        target_host,
+    )
     res = _rpc_call(req)
-    if res.get('ok'):
-        resolved_sess = str(res.get('session') or '').strip()
-        persist_sess = resolved_sess or (eff_target if not raw_target.isdigit() else '')
-        if persist_sess and not persist_sess.isdigit():
-            _persist_pane_var(persist_sess, args.key, args.value)
-    else:
-        err_msg = str(res.get('error') or '').lower()
-        rejected_key = (
-            'is not writable via set_var' in err_msg
-            or 'missing key' in err_msg
-            or 'missing target' in err_msg
-        )
-        target_not_found = 'not found on host' in err_msg
-        if not rejected_key and eff_target and not eff_target.isdigit():
-            # When Kitty is reachable and rejected an unknown target, only persist if it is
-            # genuinely a live detached zmx session (never write junk files for typos).
-            if not target_not_found or _is_live_zmx_session(eff_target):
-                _persist_pane_var(eff_target, args.key, args.value)
+    if not target_host:
+        if res.get('ok'):
+            resolved_sess = str(res.get('session') or '').strip()
+            persist_sess = resolved_sess or (eff_target if not raw_target.isdigit() else '')
+            if persist_sess and not persist_sess.isdigit():
+                _persist_pane_var(persist_sess, args.key, args.value)
+        else:
+            err_msg = str(res.get('error') or '').lower()
+            rejected_key = (
+                'is not writable via set_var' in err_msg
+                or 'missing key' in err_msg
+                or 'missing target' in err_msg
+            )
+            target_not_found = 'not found on host' in err_msg
+            if not rejected_key and eff_target and not eff_target.isdigit():
+                # When Kitty is reachable and rejected an unknown target, only persist if it is
+                # genuinely a live detached zmx session (never write junk files for typos).
+                if not target_not_found or _is_live_zmx_session(eff_target):
+                    _persist_pane_var(eff_target, args.key, args.value)
     return _print_rpc_result(res, args.json)
 
 
@@ -2294,19 +2448,20 @@ def _write_png_file(out_path: str, png_bytes: bytes, *, tag: str = 'pane') -> st
 
 
 def cmd_screenshot(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
     out_path = (getattr(args, 'out', '') or '').strip()
     if out_path == '-' and args.json:
         sys.stderr.write('kmux: --out - cannot be combined with --json\n')
         return 2
     include_tab_bar = bool(getattr(args, 'include_tab_bar', False))
     scope = 'tab' if (bool(getattr(args, 'tab', False)) or include_tab_bar) else 'pane'
-    req: dict[str, Any] = {
+    req: dict[str, Any] = _with_target_host({
         'op': 'screenshot',
         'target': (getattr(args, 'target', '') or '').strip(),
         'scope': scope,
         'include_tab_bar': include_tab_bar,
         'focus': bool(getattr(args, 'focus', False)),
-    }
+    }, target_host)
     if getattr(args, 'max_width', None) is not None:
         req['max_width'] = args.max_width
     if getattr(args, 'scale', None) is not None:
@@ -2353,16 +2508,37 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_host_arg(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument(
+        '-H',
+        '--host',
+        default='',
+        help='Target host or alias via Kitty bridge (e.g. "local" or a configured host alias)',
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog='kmux',
         description='kitty-mux server-side CLI, raw-SSH attach picker & UI bridge (bare `kmux` opens attach picker on a TTY)',
     )
     p.add_argument('--version', action='version', version=f'kmux {KMUX_CTL_VERSION}')
+    p.add_argument(
+        '-H',
+        '--host',
+        dest='global_host',
+        default='',
+        help='Target host or alias via Kitty bridge (may be passed before or after the subcommand)',
+    )
     sub = p.add_subparsers(dest='subcmd', required=False)
 
-    sp_ls = sub.add_parser('ls', help='List panes in current workspace (0-RTT local)')
-    sp_ls.add_argument('--all', action='store_true', help='List panes across all workspaces on this host')
+    sp_hosts = sub.add_parser('hosts', help='List reachable hosts and allowed cross-host ops (UI bridge)')
+    sp_hosts.add_argument('--json', action='store_true')
+    sp_hosts.set_defaults(func=cmd_hosts)
+
+    sp_ls = sub.add_parser('ls', help='List panes in current workspace (0-RTT local, or via Kitty with --host)')
+    sp_ls.add_argument('--all', action='store_true', help='List panes across all workspaces on the target host')
+    _add_host_arg(sp_ls)
     sp_ls.add_argument('--json', action='store_true')
     sp_ls.set_defaults(func=cmd_ls)
 
@@ -2377,29 +2553,35 @@ def main(argv: list[str] | None = None) -> int:
     sp_att.add_argument('--no-preview', action='store_true', help='Start with live screen preview hidden')
     sp_att.set_defaults(func=cmd_attach)
 
-    sp_cap = sub.add_parser('capture', help='Capture pane history via zmx (0-RTT local)')
-    sp_cap.add_argument('session')
+    sp_cap = sub.add_parser('capture', help='Capture pane history via zmx (0-RTT local, or via Kitty with --host)')
+    sp_cap.add_argument('session', help='zmx session name (or Kitty window ID / win:<id> with --host)')
+    _add_host_arg(sp_cap)
     sp_cap.add_argument('--ansi', action='store_true', help='Include ANSI/VT escape sequences (zmx --vt)')
     sp_cap.add_argument('--screen', action='store_true', help='Capture only the active screen grid (zmx --screen)')
     sp_cap.add_argument('--scrollback', type=int, default=None, help='Include up to N scrollback rows (zmx --scrollback N)')
     sp_cap.add_argument('--lines', type=int, default=0)
     sp_cap.set_defaults(func=cmd_capture)
 
-    sp_send = sub.add_parser('send', help='Send raw bytes/input to pane PTY via zmx send (0-RTT local)')
-    sp_send.add_argument('session')
+    sp_send = sub.add_parser('send', help='Send raw bytes/input to pane PTY via zmx send (0-RTT local, or via Kitty with --host)')
+    sp_send.add_argument('session', help='zmx session name (or Kitty window ID / win:<id> with --host)')
+    _add_host_arg(sp_send)
     sp_send.add_argument('--no-enter', action='store_true', help='Do not append \\r after positional text')
     sp_send.add_argument('text', nargs='*')
     sp_send.set_defaults(func=cmd_send)
 
-    sp_wait = sub.add_parser('wait', help='Wait for pane command via zmx wait (0-RTT local)')
-    sp_wait.add_argument('session')
+    sp_wait = sub.add_parser('wait', help='Wait for pane command via zmx wait (0-RTT local, or via Kitty with --host)')
+    sp_wait.add_argument('session', help='zmx session name')
+    _add_host_arg(sp_wait)
+    sp_wait.add_argument('--timeout', type=float, default=None, help='Optional timeout in seconds')
     sp_wait.set_defaults(func=cmd_wait)
 
     sp_ping = sub.add_parser('ping', help='Check live Kitty UI bridge connection')
+    _add_host_arg(sp_ping)
     sp_ping.add_argument('--json', action='store_true')
     sp_ping.set_defaults(func=cmd_ping)
 
     sp_tab = sub.add_parser('new-tab', help='Open a new tab in Kitty (UI bridge)')
+    _add_host_arg(sp_tab)
     sp_tab.add_argument(
         '--location',
         choices=('after', 'before', 'first', 'last', 'neighbor'),
@@ -2422,6 +2604,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_tab.set_defaults(func=cmd_new_tab)
 
     sp_split = sub.add_parser('split', help='Open a split pane in Kitty (UI bridge)')
+    _add_host_arg(sp_split)
     sp_split.add_argument('--dir', choices=('left', 'right', 'up', 'down'), default='down')
     sp_split.add_argument('--edge', choices=('top', 'bottom', 'left', 'right', ''), default='')
     sp_split.add_argument('--bias', type=int, default=None)
@@ -2446,6 +2629,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_split.set_defaults(func=cmd_split)
 
     sp_ov = sub.add_parser('overlay', help='Open a modal overlay popup in Kitty (UI bridge)')
+    _add_host_arg(sp_ov)
     sp_ov.add_argument(
         '--columns',
         '--width',
@@ -2472,13 +2656,15 @@ def main(argv: list[str] | None = None) -> int:
     sp_ov.add_argument('cmd', nargs=argparse.REMAINDER)
     sp_ov.set_defaults(func=cmd_overlay)
 
-    sp_foc = sub.add_parser('focus', help='Focus a session/pane on the same host (UI bridge)')
+    sp_foc = sub.add_parser('focus', help='Focus a session/pane on the target host (UI bridge)')
     sp_foc.add_argument('target')
+    _add_host_arg(sp_foc)
     sp_foc.add_argument('--json', action='store_true')
     sp_foc.set_defaults(func=cmd_focus)
 
-    sp_cls = sub.add_parser('close', help='Close a pane on the same host (UI bridge)')
+    sp_cls = sub.add_parser('close', help='Close a pane on the target host (UI bridge)')
     sp_cls.add_argument('target', nargs='?', default='')
+    _add_host_arg(sp_cls)
     sp_cls.add_argument('--json', action='store_true')
     sp_cls.set_defaults(func=cmd_close)
 
@@ -2486,6 +2672,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_var.add_argument('key')
     sp_var.add_argument('value')
     sp_var.add_argument('--target', default='')
+    _add_host_arg(sp_var)
     sp_var.add_argument('--json', action='store_true')
     sp_var.set_defaults(func=cmd_set_var)
 
@@ -2497,8 +2684,9 @@ def main(argv: list[str] | None = None) -> int:
         'target',
         nargs='?',
         default='',
-        help='Optional session, Kitty window ID, tab ID, or workspace name/ID on this host (defaults to caller pane)',
+        help='Optional session, Kitty window ID, tab ID, or workspace name/ID on the target host (defaults to caller pane)',
     )
+    _add_host_arg(sp_shot)
     sp_shot.add_argument('--tab', action='store_true', help='Capture the entire tab (all splits) instead of only the target pane')
     sp_shot.add_argument(
         '--tab-bar',

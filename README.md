@@ -38,8 +38,9 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - **Multiplexed data plane**: ~4–5× faster warm tab/split opens, ~50% lower per-pane local RAM, 1 shared `-R` `kmux-ctl` forward per host, 4-tier priority scheduling with 128 KiB per-stream credit flow control, an automatic slow-stream / RSS circuit breaker (recycles bloated or stalled `zmx attach` clients in-place to free `zmx` backpressure queues without disturbing the underlying session), configurable `PING`/`PONG` watchdog (roaming-proxy friendly via `ping_kill = false`), progressive backoff with auto-pause on prolonged disconnect or auth failures, and in-place disconnect banners that never flood scrollback.
   - **Multiplexed control plane**: Opportunistically routes status-bar `metrics` (native Rust `/proc` + `statvfs` + workspace owners), `session_cwds`, `zmx list`/`kill`, `pane-vars` persistence, workspace JSON sync, and external plugin `run_remote_cmd()` calls over the same single tunnel with zero background `ssh` spawns, falling back transparently to `ssh` when no tunnel is connected (never waking sleeping hosts).
   - Seamless coexistence with legacy `ssh.py` panes (even inside the same workspace/tab) and automatic fallback if `kmux-relay` isn't installed. Inspect live tunnels with `kmux-ui mux-status`.
-- **Host-scoped pane CLI & raw-SSH attach picker (`kmux`)**:
-  - Zero-dependency standalone CLI installed to `~/.local/bin/kmux` via `kmux-ui <host> install-cli`, over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling scripts, editors, and AI agents to inspect/drive sibling panes (`ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab [--location after|before|first|last] [--target SESSION]`, `split`, `overlay [--columns N|P%] [--lines N|P%] --wait`, `focus`, `close`, `set-var`).
+- **Host-scoped pane CLI, cross-host bridge & raw-SSH attach picker (`kmux`)**:
+  - Zero-dependency standalone CLI installed to `~/.local/bin/kmux` via `kmux-ui <host> install-cli`, over a host-scoped SSH reverse-forwarded Unix socket (`$XDG_RUNTIME_DIR/kmux-ctl.sock`), enabling scripts, editors, and AI agents to inspect/drive sibling panes (`hosts`, `ls --all --json`, `attach [query]`, `capture --ansi/--screen`, `send --no-enter`, `wait`, `new-tab [--location after|before|first|last] [--target SESSION]`, `split`, `overlay [--columns N|P%] [--lines N|P%] --wait`, `focus`, `close`, `set-var`, `screenshot`).
+  - **Bidirectional cross-host pane bridge (`--host <host>`)**: Pass `--host local` or `--host <host_or_alias>` to `ls`, `capture`, `send`, `wait`, `screenshot`, or `ping` (plus optional UI ops via `[ctl] allow_ops`) to coordinate across local and remote panes through Kitty. Remote callers are strictly host-scoped by default and opt into target hosts via `[ctl.allow_hosts]` in `kitty_mux.toml`.
   - **Bare `kmux` / `kmux attach`** (alias `kmux a`): built-in zero-dependency fuzzy TUI with live screen preview (`zmx history --screen`) and detach-back-to-picker loop (`Ctrl+\`) for raw-SSH clients (e.g., phone/tablet without Kitty) to browse and attach to workspaces/tabs/panes by friendly name.
 - **Vi-style scrollback & copy mode (`copy_mode.py`)**:
   - Zero-dependency Catppuccin Mocha overlay (`Cmd+Shift+C` / `Cmd+B [` at top-left, `Cmd+/` direct incremental `/` search) with ANSI color preservation, `v`/`V`/`Ctrl-V` selection, `y`/`Y` clipboard yank, `r`/`R` run-in-split (opens a new bottom split on the same host/workspace/CWD and prefills the selection or current line without pressing Enter, using bracketed paste for multi-line text), `u`/`d` half-page scroll, and `w`/`b`/`e`/`gg`/`G` motions.
@@ -271,11 +272,13 @@ Source the companion script for your shell (on both local and remote hosts) to r
 ```bash
 kmux                              # Interactive workspace/tab/pane attach picker on a TTY (Ctrl+\ loops back)
 kmux attach [query]               # Same (attaches directly on unique match; alias: `kmux a`)
-kmux ls [--all] [--json]          # List panes in current workspace (or all workspaces on this host)
-kmux capture <session> --lines 40 # Capture pane output via zmx history
-kmux screenshot [target] [--tab] [--tab-bar] [-o out.png] # Capture PNG screenshot from Kitty (works over SSH & for inactive tabs)
-kmux send <session> "pytest -q"   # Send input to pane PTY
-kmux split --dir right -- htop    # Open a split in Kitty via host-scoped UI bridge
+kmux hosts [--json]               # List reachable hosts & allowed cross-host ops via Kitty bridge
+kmux ls [--all] [--host HOST] [--json]  # List panes in current workspace (or on another host via Kitty)
+kmux capture <session> [--host HOST] --lines 40 # Capture pane output via zmx history (or Kitty window)
+kmux screenshot [target] [--host HOST] [--tab] [--tab-bar] [-o out.png] # Capture PNG screenshot from Kitty (works over SSH & for inactive tabs)
+kmux send <session> [--host HOST] "pytest -q"   # Send input to pane PTY
+kmux wait <session> [--host HOST] [--timeout 60] # Wait for a zmx task to complete
+kmux split --dir right -- htop    # Open a split in Kitty via UI bridge
 ```
 
 ### Kitty Client Workspace & Host Admin (`kmux-ui`, Kitty client only)
@@ -316,6 +319,7 @@ See [`examples/kitty_mux.toml.example`](examples/kitty_mux.toml.example) for all
 - `[open_url]`: `default`, `[open_url.hosts]`, and `[open_url.url_patterns]` to route HTTP(S) URLs to different browser profiles/openers per host or domain.
 - `[ssh]`: optional `ssh_bin` path override (or `KITTY_MUX_SSH_BIN` env var); on macOS defaults to `/usr/local/bin/ssh` when present, else `PATH` lookup.
 - `[transport]`: opt-in single-tunnel multiplexed transport (`default = "ssh"`, `[transport.hosts]` exact/alias/glob map to `"mux"` or `"ssh"`, plus optional `[transport.mux]` / `[transport.mux."<host-or-glob>"]` tuning: `ping_kill`, `ping_interval`, `ping_timeout`, `ping_max_misses`, `server_alive_interval`, `server_alive_count_max`, `auto_reconnect_max_secs`, `auth_fail_pause_after`).
+- `[ctl]`: opt-in cross-host `kmux --host <target>` access policy (`[ctl.allow_hosts]` maps trusted source hosts/aliases/globs to allowed target hosts, e.g. `"*.example.com" = ["local"]`; local callers may target any host by default while remote callers are strictly host-scoped unless listed; optional `allow_ops` extends the default `hosts`/`ping`/`ls`/`capture`/`send`/`wait`/`screenshot` set with UI ops like `focus`/`new_tab`/`split`/`overlay`/`close`/`set_var`, while `signal` always remains strictly local-only).
 - `[hotkeys.descriptions]`: custom hotkey descriptions for the hotkeys cheatsheet popup, and `[[hotkeys.sources]]`: external Markdown cheatsheet files (`path`, optional `exclude_sections`, `tab_aliases`, and `auto_tabs` regex rules) rendered as additional tabs with unified `/` search and offline cache fallback.
 
 ### 2. External Python Plugins: `~/.config/kitty/kitty_mux.d/*.py`

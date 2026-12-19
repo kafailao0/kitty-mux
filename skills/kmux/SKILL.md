@@ -44,11 +44,28 @@ These read workspace JSON + `zmx` + `/proc` locally on the server with zero netw
 
 ## 2. Kitty UI Bridge Commands (Over SSH-Forwarded Unix Socket)
 
-These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR/kmux-ctl.sock`). All mutations are strictly scoped to the current host (across any session on that host).
+These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR/kmux-ctl.sock`). By default, remote hosts are scoped to themselves and local callers can target any host; trusted remote hosts can be granted cross-host access (e.g. to `local` or another host) via `[ctl.allow_hosts]` in `kitty_mux.toml`.
 
+- **List reachable hosts & allowed cross-host operations:**
+  ```sh
+  kmux hosts
+  kmux hosts --json
+  ```
+- **Target panes on another host via `--host <host>` (or `-H <host>`, accepting `"local"`, raw SSH hostnames, or configured `[statusbar.host_aliases]`):**
+  ```sh
+  kmux ls --host local --all --json                # inspect local panes from a remote host
+  kmux ls --host devbox --all --json               # inspect remote panes from local
+  kmux capture --host local <session_or_win_id> --lines 40
+  kmux send --host local <session_or_win_id> "message for local agent"
+  kmux send --host local <session_or_win_id> --no-enter "draft text"
+  kmux wait --host local <session> --timeout 120
+  kmux screenshot --host local <session_or_win_id> --max-width 1600
+  ```
+  *(Non-`zmx` Kitty panes are listed as `win:<window_id>` and also support `capture`, `send`, and `screenshot`.)*
 - **Check bridge connectivity:**
   ```sh
   kmux ping
+  kmux ping --host local
   ```
 - **Open a split pane:**
   ```sh

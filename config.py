@@ -92,6 +92,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'hosts': {},
         'mux': {},
     },
+    'ctl': {
+        'allow_hosts': {},
+        'allow_ops': [],
+    },
     'goto': {},
 }
 
@@ -1030,4 +1034,233 @@ def get_hotkeys_sources() -> list[dict[str, Any]]:
         norm = _normalize_hotkeys_source(item)
         if norm is not None:
             out.append(norm)
+    return out
+
+
+DEFAULT_CTL_CROSS_HOST_OPS: frozenset[str] = frozenset((
+    'hosts',
+    'ping',
+    'ls',
+    'capture',
+    'send',
+    'wait',
+    'screenshot',
+))
+
+ALL_CTL_CROSS_HOST_OPS: frozenset[str] = DEFAULT_CTL_CROSS_HOST_OPS | frozenset((
+    'focus',
+    'new_tab',
+    'split',
+    'overlay',
+    'close',
+    'set_var',
+))
+
+
+def _normalize_ctl_op_name(raw: str) -> str:
+    return (raw or '').strip().lower().replace('-', '_')
+
+
+def _parse_ctl_ops_spec(raw: Any, default_ops: frozenset[str]) -> frozenset[str]:
+    if raw is None:
+        return default_ops
+    items: list[str] = []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            items = [s]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return default_ops
+    if not items:
+        return default_ops
+    out: set[str] = {'hosts', 'ping'}
+    for item in items:
+        norm = _normalize_ctl_op_name(item)
+        if norm in ('*', 'all'):
+            return ALL_CTL_CROSS_HOST_OPS
+        if norm in ALL_CTL_CROSS_HOST_OPS:
+            out.add(norm)
+    return frozenset(out)
+
+
+def _normalize_ctl_target_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def _ctl_rule_for_source(source_host: str, ctl_cfg: dict[str, Any]) -> tuple[list[str], frozenset[str]] | None:
+    """Return `(target_patterns, allowed_ops)` for `source_host`, or None if denied."""
+    src = 'local' if (not source_host or source_host.strip().lower() == 'local') else source_host.strip()
+    base_ops = _parse_ctl_ops_spec(ctl_cfg.get('allow_ops'), DEFAULT_CTL_CROSS_HOST_OPS)
+    allow_hosts = ctl_cfg.get('allow_hosts')
+    matched_entry: Any = None
+    has_match = False
+
+    if isinstance(allow_hosts, dict):
+        alias = '' if src == 'local' else display_host_alias(src)
+        cands = [src]
+        if alias and alias != src:
+            cands.append(alias)
+        # Exact match first (matching hostname or display alias)
+        for cand in cands:
+            if cand in allow_hosts:
+                matched_entry = allow_hosts[cand]
+                has_match = True
+                break
+        if not has_match:
+            for key, val in allow_hosts.items():
+                k = str(key or '').strip()
+                if not k:
+                    continue
+                if src == 'local' and k.lower() == 'local':
+                    matched_entry = val
+                    has_match = True
+                    break
+                resolved_k = resolve_host_alias(k)
+                if resolved_k and resolved_k == src:
+                    matched_entry = val
+                    has_match = True
+                    break
+        # Glob pattern match fallback (skip '*' for local unless no specific local rule)
+        if not has_match:
+            for key, val in allow_hosts.items():
+                k = str(key or '').strip()
+                if not k or ('*' not in k and '?' not in k and '[' not in k):
+                    continue
+                if src == 'local' and k == '*':
+                    continue
+                if any(fnmatch.fnmatch(cand, k) for cand in cands):
+                    matched_entry = val
+                    has_match = True
+                    break
+
+    if not has_match:
+        # Local callers may target any host by default; remote callers are denied by default.
+        if src == 'local':
+            return (['*'], base_ops)
+        return None
+
+    if isinstance(matched_entry, dict):
+        raw_targets = matched_entry.get('targets')
+        if raw_targets is None:
+            raw_targets = matched_entry.get('hosts')
+        targets = _normalize_ctl_target_list(raw_targets)
+        raw_ops = matched_entry.get('ops')
+        if raw_ops is None:
+            raw_ops = matched_entry.get('allow_ops')
+        ops = _parse_ctl_ops_spec(raw_ops, base_ops)
+        return (targets, ops)
+
+    targets = _normalize_ctl_target_list(matched_entry)
+    return (targets, base_ops)
+
+
+def _ctl_target_matches_patterns(target_host: str, patterns: list[str]) -> bool:
+    dst = 'local' if (not target_host or target_host.strip().lower() == 'local') else target_host.strip()
+    alias = '' if dst == 'local' else display_host_alias(dst)
+    cands = [dst]
+    if alias and alias != dst:
+        cands.append(alias)
+    for raw_pat in patterns:
+        pat = (raw_pat or '').strip()
+        if not pat:
+            continue
+        if pat == '*':
+            return True
+        if pat.lower() == 'local' and dst == 'local':
+            return True
+        if any(cand == pat or fnmatch.fnmatch(cand, pat) for cand in cands):
+            return True
+        resolved_pat = resolve_host_alias(pat)
+        if resolved_pat and resolved_pat == dst:
+            return True
+    return False
+
+
+def check_ctl_cross_host_policy(source_host: str, target_host: str, op: str) -> tuple[bool, str]:
+    """Check whether `source_host` is permitted to invoke `op` against `target_host`."""
+    src = 'local' if (not source_host or source_host.strip().lower() == 'local') else source_host.strip()
+    dst = 'local' if (not target_host or target_host.strip().lower() == 'local') else target_host.strip()
+    norm_op = _normalize_ctl_op_name(op)
+    if norm_op == 'signal':
+        return (False, "op 'signal' is strictly local-only")
+    if src == dst:
+        return (True, '')
+    cfg = load_config()
+    ctl_cfg = cfg.get('ctl')
+    if not isinstance(ctl_cfg, dict):
+        ctl_cfg = {}
+    rule = _ctl_rule_for_source(src, ctl_cfg)
+    if rule is None:
+        return (
+            False,
+            f'cross-host access from {src!r} to {dst!r} is not allowed '
+            f'(configure [ctl.allow_hosts] in kitty_mux.toml)',
+        )
+    targets, allowed_ops = rule
+    if not _ctl_target_matches_patterns(dst, targets):
+        return (
+            False,
+            f'cross-host access from {src!r} to {dst!r} is not allowed '
+            f'(configure [ctl.allow_hosts] in kitty_mux.toml)',
+        )
+    if norm_op not in allowed_ops:
+        return (
+            False,
+            f'cross-host op {norm_op!r} from {src!r} to {dst!r} is not allowed '
+            f'(add {norm_op!r} to [ctl] allow_ops in kitty_mux.toml)',
+        )
+    return (True, '')
+
+
+def is_ctl_cross_host_allowed(source_host: str, target_host: str, op: str) -> bool:
+    ok, _reason = check_ctl_cross_host_policy(source_host, target_host, op)
+    return ok
+
+
+def ctl_allowed_ops_for_target(source_host: str, target_host: str) -> list[str]:
+    """Return sorted allowed cross-host ops for `(source_host, target_host)`, or [] if denied."""
+    src = 'local' if (not source_host or source_host.strip().lower() == 'local') else source_host.strip()
+    dst = 'local' if (not target_host or target_host.strip().lower() == 'local') else target_host.strip()
+    if src == dst:
+        return sorted(ALL_CTL_CROSS_HOST_OPS)
+    cfg = load_config()
+    ctl_cfg = cfg.get('ctl')
+    if not isinstance(ctl_cfg, dict):
+        ctl_cfg = {}
+    rule = _ctl_rule_for_source(src, ctl_cfg)
+    if rule is None:
+        return []
+    targets, allowed_ops = rule
+    if not _ctl_target_matches_patterns(dst, targets):
+        return []
+    return sorted(allowed_ops)
+
+
+def ctl_configured_target_hosts(source_host: str) -> list[str]:
+    """Return concrete (non-glob) target hosts configured for `source_host` in `[ctl.allow_hosts]`."""
+    cfg = load_config()
+    ctl_cfg = cfg.get('ctl')
+    if not isinstance(ctl_cfg, dict):
+        ctl_cfg = {}
+    rule = _ctl_rule_for_source(source_host, ctl_cfg)
+    if rule is None:
+        return []
+    targets, _ops = rule
+    out: list[str] = []
+    seen: set[str] = set()
+    for pat in targets:
+        p = (pat or '').strip()
+        if not p or '*' in p or '?' in p or '[' in p:
+            continue
+        resolved = 'local' if p.lower() == 'local' else resolve_host_alias(p)
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
     return out
