@@ -334,21 +334,48 @@ def handle_reconnect_host(args: list[str], target_window_id: int, boss: Any, win
 
 
 def handle_reset_ssh(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    with suppress(Exception):
-        boss.close_shared_ssh_connections()
-    hosts = {
-        ctx['host']
-        for w in boss.all_windows
-        for ctx in (telemetry.detect_remote_context(w),)
-        if ctx['host'] and not telemetry.is_local_host(ctx['host'])
-    }
+    raw_arg = args[2].strip() if len(args) > 2 and args[2] else ''
+    reset_all = raw_arg.lower() in ('all', '--all')
+    target_host = ''
+
+    if not reset_all:
+        if raw_arg and not telemetry.is_local_host(raw_arg):
+            target_host = raw_arg
+        elif not raw_arg:
+            win = window or boss.active_window
+            if win is not None:
+                ws_meta = shpool_state.get_workspace_for_window(win)
+                ctx = telemetry.detect_remote_context(win)
+                cand = (ws_meta.get('host') if ws_meta else None) or ctx.get('host') or ''
+                if cand and not telemetry.is_local_host(cand):
+                    target_host = cand
+        if not target_host:
+            reset_all = True
+
+    if reset_all:
+        with suppress(Exception):
+            boss.close_shared_ssh_connections()
+        hosts = {
+            ctx['host']
+            for w in boss.all_windows
+            for ctx in (telemetry.detect_remote_context(w),)
+            if ctx['host'] and not telemetry.is_local_host(ctx['host'])
+        }
+        disp_scope = ''
+    else:
+        hosts = {target_host}
+        disp_scope = mux_config.display_host_alias(target_host)
 
     def _on_reset_done(closed: Any, err: BaseException | None) -> None:
+        title_suffix = f' ({disp_scope})' if disp_scope else ''
         if err is not None:
-            common.notify(boss, target_window_id, 'SSH ControlMaster reset failed', str(err))
+            common.notify(boss, target_window_id, f'SSH ControlMaster reset failed{title_suffix}', str(err))
         else:
-            summary = ', '.join(closed) if closed else 'no active sockets'
-            common.notify(boss, target_window_id, 'SSH ControlMaster reset', f'Cleared: {summary}')
+            if closed:
+                summary = ', '.join(mux_config.display_host_alias(h) for h in closed)
+            else:
+                summary = 'no active socket' if disp_scope else 'no active sockets'
+            common.notify(boss, target_window_id, f'SSH ControlMaster reset{title_suffix}', f'Cleared: {summary}')
         for tm in boss.all_tab_managers:
             with suppress(Exception):
                 tm.mark_tab_bar_dirty()
@@ -358,7 +385,7 @@ def handle_reset_ssh(args: list[str], target_window_id: int, boss: Any, window: 
             ctl_server.sync_servers_for_boss(boss)
 
     mainthread.run_async(
-        lambda: telemetry.reset_ssh_control_masters(hosts, include_all_config_hosts=True),
+        lambda: telemetry.reset_ssh_control_masters(hosts, include_all_config_hosts=reset_all),
         _on_reset_done,
         name='kitty-mux-reset-ssh',
     )

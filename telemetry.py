@@ -489,13 +489,25 @@ def request_telemetry_poll() -> None:
     _POLL_EVENT.set()
 
 
-def clear_telemetry_cache(*, clear_sticky: bool = True) -> None:
+def clear_telemetry_cache(*, clear_sticky: bool = True, hosts: set[str] | None = None) -> None:
     global _TELEMETRY_VERSION
     with _LOCK:
-        _TELEMETRY.clear()
-        _CPU_PREV.clear()
-        if clear_sticky:
-            _STICKY_HOST_META.clear()
+        if hosts is None:
+            _TELEMETRY.clear()
+            _TUNNEL_LATENCY.clear()
+            _CPU_PREV.clear()
+            if clear_sticky:
+                _STICKY_HOST_META.clear()
+        else:
+            for raw_h in hosts:
+                h = (raw_h or '').strip()
+                if not h:
+                    continue
+                _TELEMETRY.pop(h, None)
+                _TUNNEL_LATENCY.pop(h, None)
+                _CPU_PREV.pop(h, None)
+                if clear_sticky:
+                    _STICKY_HOST_META.pop(h, None)
         _TELEMETRY_VERSION += 1
 
 
@@ -2383,6 +2395,7 @@ def reset_ssh_control_masters(
         hosts,
         include_all_config_hosts=include_all_config_hosts,
     )
-    clear_telemetry_cache(clear_sticky=False)
+    scoped_hosts = None if (hosts is None or include_all_config_hosts) else set(hosts)
+    clear_telemetry_cache(clear_sticky=False, hosts=scoped_hosts)
     _ws_state.clear_ws_owners_cache()
     return closed

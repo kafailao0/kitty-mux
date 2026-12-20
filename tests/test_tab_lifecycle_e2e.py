@@ -785,6 +785,100 @@ class TestTabLifecycleE2E(unittest.TestCase):
         self.assertEqual(telemetry.get_cached_os_id(host), 'fedora')
         self.assertEqual(telemetry.get_cached_session_cwd(host, sess), '/srv/src/app')
 
+    def test_reset_ssh_control_masters_scoped_preserves_other_hosts_telemetry_and_latency(self) -> None:
+        host_a = 'devbox-a'
+        host_b = 'devbox-b'
+        now = time.monotonic()
+        for h in (host_a, host_b):
+            telemetry._apply_remote_host_result(
+                h,
+                {
+                    'cpu_pct': 20,
+                    'ram_pct': 40,
+                    'disk_pct': 50,
+                    'load1': '0.20',
+                    'os_id': 'debian',
+                    'session_cwds': {},
+                    'session_cmds': {},
+                    'session_cmd_argvs': {},
+                    'session_cmd_chains': {},
+                    'ws_owners': {},
+                    'updated_at': now,
+                    'ok': True,
+                },
+            )
+            telemetry.update_host_tunnel_latency(
+                h,
+                {'p50_ms': 30, 'p90_ms': 220, 'health': 'elevated', 'updated_at': now},
+            )
+        with mock.patch.object(telemetry.ssh_util, 'reset_ssh_control_masters', return_value=[host_a]):
+            closed = telemetry.reset_ssh_control_masters({host_a}, include_all_config_hosts=False)
+        self.assertEqual(closed, [host_a])
+        self.assertIsNone(telemetry.get_host_telemetry(host_a))
+        self.assertIsNone(telemetry.get_host_tunnel_latency(host_a))
+        self.assertIsNotNone(telemetry.get_host_telemetry(host_b))
+        self.assertIsNotNone(telemetry.get_host_tunnel_latency(host_b))
+
+    def test_handle_reset_ssh_scopes_to_active_remote_host_and_supports_all(self) -> None:
+        with _with_kitty_module('kitty_mux.actions_admin') as actions_admin_mod:
+            win_a = mock.Mock(id=1)
+            win_b = mock.Mock(id=2)
+            win_local = mock.Mock(id=3)
+            ctx_map = {
+                win_a: {'host': 'box-a'},
+                win_b: {'host': 'box-b'},
+                win_local: {'host': ''},
+            }
+
+            def _run_sync(work_fn: Any, done_fn: Any, **_kw: Any) -> None:
+                try:
+                    res = work_fn()
+                except BaseException as exc:
+                    done_fn(None, exc)
+                else:
+                    done_fn(res, None)
+
+            def _invoke(args: list[str], active_win: Any) -> tuple[mock.Mock, mock.Mock, mock.Mock]:
+                boss = mock.Mock()
+                boss.active_window = active_win
+                boss.all_windows = [win_a, win_b, win_local]
+                boss.all_tab_managers = []
+                reset_mock = mock.Mock(side_effect=lambda hosts, include_all_config_hosts=False: sorted(hosts))
+                notify_mock = mock.Mock()
+                with mock.patch.object(actions_admin_mod.shpool_state, 'get_workspace_for_window', return_value=None), \
+                        mock.patch.object(actions_admin_mod.telemetry, 'detect_remote_context', side_effect=lambda w: ctx_map[w]), \
+                        mock.patch.object(actions_admin_mod.telemetry, 'reset_ssh_control_masters', reset_mock), \
+                        mock.patch.object(actions_admin_mod.common, 'notify', notify_mock), \
+                        mock.patch.object(actions_admin_mod.mainthread, 'run_async', side_effect=_run_sync), \
+                        mock.patch.object(actions_admin_mod.shpool_state, 'sync_tab_bar_filter'), \
+                        mock.patch.object(actions_admin_mod.ctl_server, 'sync_servers_for_boss'):
+                    actions_admin_mod.handle_reset_ssh(args, active_win.id, boss, active_win, None)
+                return boss, reset_mock, notify_mock
+
+            # 1. Remote active pane: Cmd+B x resets ONLY active host and does not close all shared connections.
+            boss1, reset1, notify1 = _invoke(['kitten.py', 'reset_ssh'], win_a)
+            boss1.close_shared_ssh_connections.assert_not_called()
+            reset1.assert_called_once_with({'box-a'}, include_all_config_hosts=False)
+            self.assertIn('box-a', notify1.call_args[0][2])
+
+            # 2. Remote active pane with explicit "all" (Cmd+B Shift+X): resets all hosts + shared connections.
+            boss2, reset2, notify2 = _invoke(['kitten.py', 'reset_ssh', 'all'], win_a)
+            boss2.close_shared_ssh_connections.assert_called_once()
+            reset2.assert_called_once_with({'box-a', 'box-b'}, include_all_config_hosts=True)
+            self.assertEqual(notify2.call_args[0][2], 'SSH ControlMaster reset')
+
+            # 3. Local active pane: Cmd+B x falls back to resetting all hosts.
+            boss3, reset3, notify3 = _invoke(['kitten.py', 'reset_ssh'], win_local)
+            boss3.close_shared_ssh_connections.assert_called_once()
+            reset3.assert_called_once_with({'box-a', 'box-b'}, include_all_config_hosts=True)
+            self.assertEqual(notify3.call_args[0][2], 'SSH ControlMaster reset')
+
+            # 4. Explicit host argument resets only that host regardless of active pane.
+            boss4, reset4, notify4 = _invoke(['kitten.py', 'reset_ssh', 'box-b'], win_local)
+            boss4.close_shared_ssh_connections.assert_not_called()
+            reset4.assert_called_once_with({'box-b'}, include_all_config_hosts=False)
+            self.assertIn('box-b', notify4.call_args[0][2])
+
     def test_sticky_meta_updates_on_reconnect_and_survives_local_zmx_glitch(self) -> None:
         host = 'devbox'
         t0 = time.monotonic()

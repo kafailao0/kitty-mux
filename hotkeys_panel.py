@@ -154,7 +154,8 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py next_alert': ('tools', 'Jump to next alerted tab / agent', 30),
     'kitten kitty_mux/kitten.py toggle_notify_mode': ('tools', 'Toggle tab notify (regular/muted/always)', 31),
     'kitten broadcast --match-tab state:focused': ('splits', 'Broadcast input to panes in tab', 64),
-    'kitten kitty_mux/kitten.py reset_ssh': ('tools', 'Reset SSH ControlMaster sockets', 40),
+    'kitten kitty_mux/kitten.py reset_ssh': ('tools', 'Reset SSH ControlMaster (active host; all on local)', 40),
+    'kitten kitty_mux/kitten.py reset_ssh all': ('tools', 'Reset all SSH ControlMaster sockets', 41),
     'kitten kitty_mux/kitten.py save_session': ('tools', 'Save local tabs & open workspaces', 50),
     # Links, Bar & Config
     'kitten kitty_mux/kitten.py link_picker': ('ui', 'Link picker (per-host or URL hints)', 15),
