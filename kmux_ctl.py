@@ -2517,6 +2517,31 @@ def _add_host_arg(sp: argparse.ArgumentParser) -> None:
     )
 
 
+class _KmuxSubParser(argparse.ArgumentParser):
+    """Subparser that can opt into ``parse_known_intermixed_args``.
+
+    On Python < 3.12 (bpo-15112), ``parse_known_args`` greedily matches a
+    0-length ``nargs='*'`` positional before a subsequent optional flag,
+    breaking invocations like ``kmux send <session> --no-enter hello world``.
+    """
+
+    _intermixed_enabled: bool = False
+    _in_intermixed: bool = False
+
+    def parse_known_args(
+        self,
+        args: Any = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        if self._intermixed_enabled and not self._in_intermixed:
+            self._in_intermixed = True
+            try:
+                return self.parse_known_intermixed_args(args, namespace)
+            finally:
+                self._in_intermixed = False
+        return super().parse_known_args(args, namespace)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog='kmux',
@@ -2530,7 +2555,7 @@ def main(argv: list[str] | None = None) -> int:
         default='',
         help='Target host or alias via Kitty bridge (may be passed before or after the subcommand)',
     )
-    sub = p.add_subparsers(dest='subcmd', required=False)
+    sub = p.add_subparsers(dest='subcmd', required=False, parser_class=_KmuxSubParser)
 
     sp_hosts = sub.add_parser('hosts', help='List reachable hosts and allowed cross-host ops (UI bridge)')
     sp_hosts.add_argument('--json', action='store_true')
@@ -2563,6 +2588,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_cap.set_defaults(func=cmd_capture)
 
     sp_send = sub.add_parser('send', help='Send raw bytes/input to pane PTY via zmx send (0-RTT local, or via Kitty with --host)')
+    sp_send._intermixed_enabled = True
     sp_send.add_argument('session', help='zmx session name (or Kitty window ID / win:<id> with --host)')
     _add_host_arg(sp_send)
     sp_send.add_argument('--no-enter', action='store_true', help='Do not append \\r after positional text')

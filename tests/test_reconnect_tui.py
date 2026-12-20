@@ -338,6 +338,40 @@ class TestMuxBridgeConciseErrors(unittest.TestCase):
             self.assertIn('Proxy error: SSO session expired', err_msg)
             self.assertNotIn('UNKNOWN port 65535', err_msg)
 
+    def test_host_tunnel_and_client_conn_work_without_current_event_loop(self) -> None:
+        # On Python 3.9, asyncio.run() clears the thread's default event loop;
+        # constructing HostTunnel/ClientConn afterwards must not call get_event_loop().
+        async def _noop() -> None:
+            return None
+
+        asyncio.run(_noop())
+
+        bridge = mux_bridge.MuxBridge('/tmp/km-lazy-ev-test.sock')
+        tunnel = mux_bridge.HostTunnel(bridge, 'devbox')
+        client = mux_bridge.ClientConn(1, 'devbox', {'session': 'kmux_w1_p1'}, types.SimpleNamespace())  # type: ignore[arg-type]
+
+        # Pre-loop set/clear/enqueue must succeed and preserve state across loops.
+        tunnel.request_retry(reset=True)
+        self.assertTrue(tunnel._retry_ev.is_set())
+        client.enqueue(b'frame')
+        self.assertTrue(client._send_wake.is_set())
+
+        async def _verify_loop() -> None:
+            # Already-set event returns immediately
+            self.assertTrue(await asyncio.wait_for(tunnel._retry_ev.wait(), timeout=0.5))
+            tunnel._retry_ev.clear()
+            self.assertFalse(tunnel._retry_ev.is_set())
+            loop = asyncio.get_running_loop()
+            loop.call_soon(tunnel._retry_ev.set)
+            self.assertTrue(await asyncio.wait_for(tunnel._retry_ev.wait(), timeout=0.5))
+
+            self.assertTrue(await asyncio.wait_for(client._send_wake.wait(), timeout=0.5))
+
+        asyncio.run(_verify_loop())
+        # Reusing the same tunnel across a second event loop must rebind cleanly.
+        tunnel._retry_ev.set()
+        asyncio.run(_verify_loop())
+
 
 class TestBeforeReconnectHook(unittest.TestCase):
     def _start_fake_ctl_server(self, sock_path: str, handler: object) -> tuple[socket.socket, threading.Event, threading.Thread]:

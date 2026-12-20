@@ -752,6 +752,30 @@ class CrossHostKmuxCliTests(unittest.TestCase):
             self.assertEqual(captured_reqs[-1]['target_host'], 'local')
             self.assertEqual(base64.b64decode(str(captured_reqs[-1]['data_b64'])), b'hello world')
 
+            # kmux send <session> --host local --no-enter hello world (flags between session and text)
+            rc = kmux_ctl.main(['send', 'kmux_main_p1', '--host', 'local', '--no-enter', 'hello', 'world'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_reqs[-1]['target_host'], 'local')
+            self.assertEqual(captured_reqs[-1]['target'], 'kmux_main_p1')
+            self.assertEqual(base64.b64decode(str(captured_reqs[-1]['data_b64'])), b'hello world')
+
+            # kmux send <session> --host local "pytest -q" (appends \r)
+            rc = kmux_ctl.main(['send', 'kmux_main_p1', '--host', 'local', 'pytest -q'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_reqs[-1]['target_host'], 'local')
+            self.assertEqual(base64.b64decode(str(captured_reqs[-1]['data_b64'])), b'pytest -q\r')
+
+            # kmux send honors -- end-of-options so literal flags become text
+            rc = kmux_ctl.main(['send', '--host', 'local', 'kmux_main_p1', '--', '--no-enter', 'hello'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_reqs[-1]['target_host'], 'local')
+            self.assertEqual(base64.b64decode(str(captured_reqs[-1]['data_b64'])), b'--no-enter hello\r')
+
+            rc = kmux_ctl.main(['send', '--host', 'local', 'kmux_main_p1', '--no-enter', '--', '-H', 'literal'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_reqs[-1]['target_host'], 'local')
+            self.assertEqual(base64.b64decode(str(captured_reqs[-1]['data_b64'])), b'-H literal')
+
             # kmux wait --host local kmux_main_p1 --timeout 42
             rc = kmux_ctl.main(['wait', '--host', 'local', 'kmux_main_p1', '--timeout', '42'])
             self.assertEqual(rc, 0)

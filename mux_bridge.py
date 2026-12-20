@@ -343,6 +343,48 @@ class LatencyMonitor:
         }
 
 
+class _LazyEvent:
+    """Python 3.9-safe ``asyncio.Event`` wrapper that binds to the running loop lazily.
+
+    In Python 3.9, ``asyncio.Event()`` eagerly calls ``asyncio.get_event_loop()`` in
+    ``__init__``, raising ``RuntimeError`` when constructed outside a running loop
+    (e.g. after ``asyncio.run()`` clears the thread's default event loop).
+    """
+
+    def __init__(self) -> None:
+        self._flag: bool = False
+        self._ev: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _ensure_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._ev is None or self._loop is not loop:
+            self._ev = asyncio.Event()
+            self._loop = loop
+            if self._flag:
+                self._ev.set()
+        return self._ev
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def set(self) -> None:
+        self._flag = True
+        if self._ev is not None and self._loop is not None and not self._loop.is_closed():
+            self._ev.set()
+
+    def clear(self) -> None:
+        self._flag = False
+        if self._ev is not None and self._loop is not None and not self._loop.is_closed():
+            self._ev.clear()
+
+    async def wait(self) -> bool:
+        if self._flag:
+            return True
+        ev = self._ensure_event()
+        return await ev.wait()
+
+
 class TunnelPriorityQueue:
     """4-tier priority frame queue for the bridge -> relay SSH pipe.
 
@@ -358,13 +400,8 @@ class TunnelPriorityQueue:
         self._streams: dict[int, deque[bytes]] = {}
         self._rr: deque[int] = deque()
         self._focused: int = 0
-        self._wake: asyncio.Event | None = None
+        self._wake = _LazyEvent()
         self._closed = False
-
-    def _event(self) -> asyncio.Event:
-        if self._wake is None:
-            self._wake = asyncio.Event()
-        return self._wake
 
     def set_focus(self, stream_id: int) -> None:
         self._focused = stream_id
@@ -373,15 +410,13 @@ class TunnelPriorityQueue:
         if self._closed:
             return
         self._p0.append(raw_frame)
-        if self._wake is not None:
-            self._wake.set()
+        self._wake.set()
 
     def put_rpc(self, raw_frame: bytes) -> None:
         if self._closed:
             return
         self._rpc.append(raw_frame)
-        if self._wake is not None:
-            self._wake.set()
+        self._wake.set()
 
     def put_stream(self, stream_id: int, raw_frame: bytes) -> None:
         if self._closed:
@@ -392,8 +427,7 @@ class TunnelPriorityQueue:
             self._streams[stream_id] = q
             self._rr.append(stream_id)
         q.append(raw_frame)
-        if self._wake is not None:
-            self._wake.set()
+        self._wake.set()
 
     def drop_stream(self, stream_id: int) -> None:
         self._streams.pop(stream_id, None)
@@ -404,13 +438,11 @@ class TunnelPriorityQueue:
         self._streams.clear()
         self._rr.clear()
         self._closed = False
-        if self._wake is not None:
-            self._wake.clear()
+        self._wake.clear()
 
     def close(self) -> None:
         self._closed = True
-        if self._wake is not None:
-            self._wake.set()
+        self._wake.set()
 
     def has_pending(self) -> bool:
         return bool(self._p0 or self._rpc or self._streams)
@@ -441,15 +473,14 @@ class TunnelPriorityQueue:
         return None
 
     async def get(self) -> bytes | None:
-        ev = self._event()
         while True:
             item = self._pop_nowait()
             if item is not None:
                 return item
             if self._closed:
                 return None
-            ev.clear()
-            await ev.wait()
+            self._wake.clear()
+            await self._wake.wait()
 
 
 class ClientConn:
@@ -472,7 +503,7 @@ class ClientConn:
         self.writer = writer
         self.closed = False
         self._send_q: deque[bytes] = deque()
-        self._send_wake = asyncio.Event()
+        self._send_wake = _LazyEvent()
         self._sender_task: asyncio.Task[None] | None = None
 
     def start_sender(self) -> None:
@@ -547,7 +578,7 @@ class HostTunnel:
         self._tx_q = TunnelPriorityQueue()
         self._next_rpc_id: int = 1
         self._pending_rpcs: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self._retry_ev = asyncio.Event()
+        self._retry_ev = _LazyEvent()
         self._force_reset = False
         self._skip_next_hook = False
         self._hook_wake_proceed = False
@@ -555,8 +586,8 @@ class HostTunnel:
         self._hook_pause_req: tuple[str, bool] | None = None
         self._stop = False
         self._proc: asyncio.subprocess.Process | None = None
-        self._hello_ack_ev = asyncio.Event()
-        self._pong_ev = asyncio.Event()
+        self._hello_ack_ev = _LazyEvent()
+        self._pong_ev = _LazyEvent()
         self._pending_ping_id: bytes = b''
         self._pending_ping_sent: float = 0.0
         self._runner_task: asyncio.Task[None] | None = None
