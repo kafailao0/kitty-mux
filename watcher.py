@@ -1337,7 +1337,10 @@ def _consume_copy_mode_action(boss: Any, window: Any, *, quitting: bool) -> None
         payload = json.loads(raw_payload)
     except Exception:
         return
-    if not isinstance(payload, dict) or payload.get('action') != 'run_in_split':
+    if not isinstance(payload, dict):
+        return
+    action = payload.get('action')
+    if action not in ('run_in_split', 'run_in_tab'):
         return
     text = payload.get('text')
     if not isinstance(text, str) or not text.strip():
@@ -1347,7 +1350,10 @@ def _consume_copy_mode_action(boss: Any, window: Any, *, quitting: bool) -> None
 
     def _run_deferred(_timer_id: int | None = None) -> None:
         with suppress(Exception):
-            actions_workspace.run_text_in_bottom_split(boss, source_wid, text)
+            if action == 'run_in_tab':
+                actions_workspace.run_text_in_new_tab(boss, source_wid, text)
+            else:
+                actions_workspace.run_text_in_bottom_split(boss, source_wid, text)
 
     try:
         add_timer(_run_deferred, 0.02, False)

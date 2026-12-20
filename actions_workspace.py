@@ -668,15 +668,70 @@ def _launch_split_pane(
     return new_win
 
 
-def run_text_in_bottom_split(boss: Any, source_window_id: int | None, text: str) -> Any:
-    """Open a pane-local bottom split below ``source_window_id`` and prefill ``text`` without Enter."""
-    if not isinstance(text, str) or not text.strip():
-        return None
+def _resolve_source_window(boss: Any, source_window_id: int | None) -> Any:
     wmap = getattr(boss, 'window_id_map', None) or {}
     source_win = wmap.get(source_window_id) if source_window_id is not None else None
     if source_win is None or getattr(source_win, 'destroyed', False):
         source_win = getattr(boss, 'active_window', None)
     if source_win is None or getattr(source_win, 'destroyed', False):
+        return None
+    return source_win
+
+
+def _launch_local_tab(boss: Any, window: Any, tab: Any) -> Any:
+    launch_args = ['--type=tab', '--cwd=current', '--add-to-session=.']
+    try:
+        from kitty.launch import launch as kitty_launch, parse_launch_args
+    except ImportError:
+        new_win = boss.launch(*launch_args)
+    else:
+        spec = parse_launch_args(launch_args)
+        new_win = kitty_launch(boss, spec.opts, spec.args, target_tab=tab, rc_from_window=window)
+    if new_win is None:
+        cand = getattr(boss, 'active_window', None)
+        if cand is not None and cand is not window:
+            new_win = cand
+    return new_win
+
+
+def _launch_new_tab(boss: Any, window: Any, tab: Any) -> Any:
+    os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
+    ws_meta = shpool_state.get_workspace_for_window(window)
+    if ws_meta and ws_meta.get('detached'):
+        return None
+    ws_sname = (
+        ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
+        if ws_meta
+        else None
+    )
+    ctx = shpool_state.detect_remote_context(window)
+    host = (ws_meta['host'] if ws_meta else None) or ctx['host']
+    cwd = telemetry.resolve_window_cwd(window, ctx=ctx, host=host)
+    if ws_meta and os_wid_cur is not None:
+        seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
+        sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+        new_win = common.launch_remote_shpool(
+            boss, ws_meta['host'], sess, cwd, 'tab',
+            ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
+        )
+    elif host:
+        sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
+        new_win = common.launch_remote_shpool(boss, host, sess, cwd, 'tab')
+    else:
+        new_win = _launch_local_tab(boss, window, tab)
+    if new_win is None:
+        cand = getattr(boss, 'active_window', None)
+        if cand is not None and cand is not window:
+            new_win = cand
+    return new_win
+
+
+def run_text_in_bottom_split(boss: Any, source_window_id: int | None, text: str) -> Any:
+    """Open a pane-local bottom split below ``source_window_id`` and prefill ``text`` without Enter."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    source_win = _resolve_source_window(boss, source_window_id)
+    if source_win is None:
         return None
     tref = getattr(source_win, 'tabref', None)
     tab = (tref() if callable(tref) else None) or getattr(boss, 'active_tab', None)
@@ -694,33 +749,30 @@ def run_text_in_bottom_split(boss: Any, source_window_id: int | None, text: str)
     return new_win
 
 
+def run_text_in_new_tab(boss: Any, source_window_id: int | None, text: str) -> Any:
+    """Open a new tab on the same host/workspace/CWD as ``source_window_id`` and prefill ``text`` without Enter."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    source_win = _resolve_source_window(boss, source_window_id)
+    if source_win is None:
+        return None
+    tref = getattr(source_win, 'tabref', None)
+    tab = (tref() if callable(tref) else None) or getattr(boss, 'active_tab', None)
+    if tab is not None and getattr(tab, 'active_window', None) is not source_win:
+        with suppress(Exception):
+            tab.set_active_window(source_win)
+    new_win = _launch_new_tab(boss, source_win, tab)
+    if new_win is not None:
+        new_wid = getattr(new_win, 'id', None)
+        if new_wid is not None:
+            schedule_prompt_prefill(boss, int(new_wid), text)
+    return new_win
+
+
 def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     action = args[1]
     if action == 'new_tab':
-        os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
-        ws_meta = shpool_state.get_workspace_for_window(window)
-        if ws_meta and ws_meta.get('detached'):
-            return
-        ws_sname = (
-            ws_meta.get('session_name') or shpool_state.make_kitty_session_name(ws_meta['host'], ws_meta['ws_id'])
-            if ws_meta
-            else None
-        )
-        ctx = shpool_state.detect_remote_context(window)
-        host = (ws_meta['host'] if ws_meta else None) or ctx['host']
-        cwd = telemetry.resolve_window_cwd(window, ctx=ctx, host=host)
-        if ws_meta and os_wid_cur is not None:
-            seq = shpool_state.allocate_next_pane_seq(os_wid_cur, session_name=ws_sname)
-            sess = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-            common.launch_remote_shpool(
-                boss, ws_meta['host'], sess, cwd, 'tab',
-                ws_id=ws_meta['ws_id'], ws_name=ws_meta.get('ws_name'), client_id=ws_meta.get('client_id'),
-            )
-        elif host:
-            sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
-            common.launch_remote_shpool(boss, host, sess, cwd, 'tab')
-        else:
-            boss.launch('--type=tab', '--cwd=current', '--add-to-session=.')
+        _launch_new_tab(boss, window, tab)
         return
 
     direction = (args[2] if len(args) > 2 else '').lower()

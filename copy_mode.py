@@ -7,8 +7,8 @@ Mirrors tmux `copy-mode-vi` with Catppuccin Mocha styling:
              Ctrl-u/d, Ctrl-b/f, Ctrl+Alt+k/j (5-line scroll), numeric counts (e.g. 10j)
   - Selection: v (char), V (line), Ctrl-v (block), o (swap ends)
   - Yank: y / Enter (yank selection & exit), Y (yank current line & exit)
-  - Run in split: r (send visual selection to new bottom split without Enter),
-                  R (send current line to new bottom split without Enter)
+  - Run: r (send visual selection to new bottom split without Enter),
+         R (send visual selection to new tab without Enter)
   - Search: / (incremental forward), ? (incremental backward), n / N (next / prev match)
   - Exit: Esc (clears selection/search first, then exits), q / Ctrl-c
 """
@@ -155,10 +155,10 @@ def prepare_run_text(raw: str) -> str:
     return dedented if dedented.strip() else ''
 
 
-def _write_action_file(action_file: str, text: str) -> bool:
-    if not action_file or not text:
+def _write_action_file(action_file: str, text: str, action: str = 'run_in_split') -> bool:
+    if not action_file or not text or action not in ('run_in_split', 'run_in_tab'):
         return False
-    payload = json.dumps({'action': 'run_in_split', 'text': text}, ensure_ascii=False)
+    payload = json.dumps({'action': action, 'text': text}, ensure_ascii=False)
     tmp_path = f'{action_file}.{os.getpid()}.tmp'
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -584,11 +584,28 @@ def _render_copy_mode(st: _CopyModeState, cols: int, rows: int) -> str:
                 match_str = f' {FG_RED}/{st.search_query} [0/0]{RST}'
         msg_str = f' {FG_PEACH}{st.status_msg}{RST}' if st.status_msg else ''
         cnt_str = f' {FG_MAUVE}{st.count_buf}{RST}' if st.count_buf else ''
-        hint_str = f'  {FG_OVERLAY0}v/V/^V sel · y/Y yank · r/R run · /? search · u/d scroll · q quit{RST}'
+        hint_str = f'  {FG_OVERLAY0}v/V/^V sel · y/Y yank · r/R run split/tab · /? search · u/d scroll · q quit{RST}'
         bar = f'{BG_SURFACE0}{mode_pill}{BG_SURFACE0}{pos_str}{BG_SURFACE0}{match_str}{BG_SURFACE0}{msg_str}{BG_SURFACE0}{cnt_str}{BG_SURFACE0}{hint_str}'
         out.append(f'{bar}{BG_SURFACE0}\033[K{RST}')
 
     return ''.join(out)
+
+
+def _handle_run_key(st: _CopyModeState, action_file: str, *, in_tab: bool) -> bool:
+    """Handle ``r`` (new bottom split) and ``R`` (new tab) for the active visual selection."""
+    st.count_buf = ''
+    if not st.visual:
+        st.status_msg = 'Select text first (v/V/^V)'
+        return False
+    cmd = prepare_run_text(st.extract_selection())
+    if not cmd:
+        st.status_msg = 'Nothing to run'
+        return False
+    action = 'run_in_tab' if in_tab else 'run_in_split'
+    if _write_action_file(action_file, cmd, action=action):
+        return True
+    st.status_msg = 'Run in tab unavailable' if in_tab else 'Run in split unavailable'
+    return False
 
 
 def run_copy_mode(text_file: str, start_search: bool = False, action_file: str = '') -> None:
@@ -829,28 +846,13 @@ def run_copy_mode(text_file: str, start_search: bool = False, action_file: str =
                         running = False
                         break
                     elif ev == 'CHAR:r':
-                        st.count_buf = ''
-                        if not st.visual:
-                            st.status_msg = 'Select text first (v/V/^V), or R for line'
-                        else:
-                            cmd = prepare_run_text(st.extract_selection())
-                            if not cmd:
-                                st.status_msg = 'Nothing to run'
-                            elif _write_action_file(action_file, cmd):
-                                running = False
-                                break
-                            else:
-                                st.status_msg = 'Run in split unavailable'
-                    elif ev == 'CHAR:R':
-                        st.count_buf = ''
-                        cmd = prepare_run_text(st.lines[st.row].plain)
-                        if not cmd:
-                            st.status_msg = 'Nothing to run'
-                        elif _write_action_file(action_file, cmd):
+                        if _handle_run_key(st, action_file, in_tab=False):
                             running = False
                             break
-                        else:
-                            st.status_msg = 'Run in split unavailable'
+                    elif ev == 'CHAR:R':
+                        if _handle_run_key(st, action_file, in_tab=True):
+                            running = False
+                            break
                     elif ev == 'CHAR:/':
                         st.count_buf = ''
                         st.search_mode = '/'

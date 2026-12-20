@@ -730,6 +730,234 @@ class TestP16TuiTermAndPanelProto(unittest.TestCase):
             'echo foo bar baz',
         )
 
+    def test_copy_mode_r_and_R_run_selection_action_file(self) -> None:
+        import json
+        from kitty_mux import copy_mode
+
+        lines = copy_mode._parse_ansi_lines('$ git status\n  echo hello\n   \nend')
+        st = copy_mode._CopyModeState(lines, visible_rows=10)
+        st.row, st.col = 0, 2
+
+        with tempfile.TemporaryDirectory() as td:
+            act_path = os.path.join(td, 'action.json')
+
+            # Both r and R require an active visual selection
+            self.assertFalse(copy_mode._handle_run_key(st, act_path, in_tab=False))
+            self.assertEqual(st.status_msg, 'Select text first (v/V/^V)')
+            self.assertFalse(os.path.exists(act_path))
+
+            self.assertFalse(copy_mode._handle_run_key(st, act_path, in_tab=True))
+            self.assertEqual(st.status_msg, 'Select text first (v/V/^V)')
+            self.assertFalse(os.path.exists(act_path))
+
+            # Character-wise visual selection with r writes run_in_split
+            st.visual = 'char'
+            st.anchor_row, st.anchor_col = 0, 2
+            st.row, st.col = 0, len(lines[0].plain) - 1
+            self.assertTrue(copy_mode._handle_run_key(st, act_path, in_tab=False))
+            with open(act_path, encoding='utf-8') as f:
+                self.assertEqual(json.load(f), {'action': 'run_in_split', 'text': 'git status'})
+
+            # Character-wise visual selection with R writes run_in_tab for the selected text (not whole line)
+            self.assertTrue(copy_mode._handle_run_key(st, act_path, in_tab=True))
+            with open(act_path, encoding='utf-8') as f:
+                self.assertEqual(json.load(f), {'action': 'run_in_tab', 'text': 'git status'})
+
+            # Multi-line visual line selection with R writes cleaned dedented selection to run_in_tab
+            st.visual = 'line'
+            st.anchor_row, st.anchor_col = 0, 0
+            st.row, st.col = 1, 0
+            self.assertTrue(copy_mode._handle_run_key(st, act_path, in_tab=True))
+            with open(act_path, encoding='utf-8') as f:
+                self.assertEqual(json.load(f), {'action': 'run_in_tab', 'text': '$ git status\n  echo hello'})
+
+            # Whitespace-only selection refuses to run
+            st.visual = 'line'
+            st.anchor_row, st.row = 2, 2
+            self.assertFalse(copy_mode._handle_run_key(st, act_path, in_tab=True))
+            self.assertEqual(st.status_msg, 'Nothing to run')
+
+            # Missing action_file reports mode-specific unavailable message
+            st.anchor_row, st.row = 1, 1
+            self.assertFalse(copy_mode._handle_run_key(st, '', in_tab=False))
+            self.assertEqual(st.status_msg, 'Run in split unavailable')
+            self.assertFalse(copy_mode._handle_run_key(st, '', in_tab=True))
+            self.assertEqual(st.status_msg, 'Run in tab unavailable')
+
+            # Reject unknown actions in _write_action_file
+            self.assertFalse(copy_mode._write_action_file(act_path, 'echo hi', action='invalid'))
+
+        # Status bar hint documents split/tab run keys
+        frame = copy_mode._render_copy_mode(st, cols=120, rows=10)
+        self.assertIn('r/R run split/tab', frame)
+
+    def test_watcher_consume_copy_mode_action_dispatches_split_and_tab(self) -> None:
+        import json
+
+        fake_kitty = types.ModuleType('kitty')
+        fake_kitty.__path__ = []  # type: ignore[attr-defined]
+        fake_boss = types.ModuleType('kitty.boss')
+        fake_boss.Boss = object  # type: ignore[attr-defined]
+        fake_constants = types.ModuleType('kitty.constants')
+        fake_constants.config_dir = '/tmp'  # type: ignore[attr-defined]
+        fake_fdt = types.ModuleType('kitty.fast_data_types')
+        fake_fdt.add_timer = lambda _cb, _intv, _rep: 1  # type: ignore[attr-defined]
+        fake_fdt.remove_timer = lambda _tid: None  # type: ignore[attr-defined]
+        fake_fdt.get_options = lambda: types.SimpleNamespace()  # type: ignore[attr-defined]
+        fake_fdt.focus_os_window = lambda _ow: None  # type: ignore[attr-defined]
+        fake_notif = types.ModuleType('kitty.notifications')
+        fake_notif.OnlyWhen = types.SimpleNamespace(always='always')  # type: ignore[attr-defined]
+        fake_utils = types.ModuleType('kitty.utils')
+        fake_utils.log_error = lambda _m: None  # type: ignore[attr-defined]
+        fake_utils.resolved_shell = lambda _o: ['/bin/sh']  # type: ignore[attr-defined]
+        fake_win = types.ModuleType('kitty.window')
+        fake_win.Window = object  # type: ignore[attr-defined]
+        stubs = {
+            'kitty': fake_kitty,
+            'kitty.boss': fake_boss,
+            'kitty.constants': fake_constants,
+            'kitty.fast_data_types': fake_fdt,
+            'kitty.notifications': fake_notif,
+            'kitty.utils': fake_utils,
+            'kitty.window': fake_win,
+        }
+        extra = {k: v for k, v in stubs.items() if k not in sys.modules}
+        had_watcher = 'kitty_mux.watcher' in sys.modules
+        with mock.patch.dict(sys.modules, extra):
+            from kitty_mux import watcher
+        if not had_watcher:
+            self.addCleanup(lambda: sys.modules.pop('kitty_mux.watcher', None))
+
+        boss = _FakeBoss([])
+
+        with tempfile.TemporaryDirectory() as td:
+            # run_in_tab -> run_text_in_new_tab
+            p_tab = os.path.join(td, 'tab.json')
+            with open(p_tab, 'w', encoding='utf-8') as f:
+                json.dump({'action': 'run_in_tab', 'text': 'git status'}, f)
+            ov_tab = _FakeWindow(99, user_vars={'kmux_copy_action': p_tab, 'kmux_copy_source': '42'})
+            with mock.patch.object(watcher, 'add_timer', side_effect=lambda cb, _d, _r: cb(None)), \
+                 mock.patch.object(watcher.actions_workspace, 'run_text_in_new_tab') as m_tab, \
+                 mock.patch.object(watcher.actions_workspace, 'run_text_in_bottom_split') as m_split:
+                watcher._consume_copy_mode_action(boss, ov_tab, quitting=False)
+            self.assertFalse(os.path.exists(p_tab))
+            m_tab.assert_called_once_with(boss, 42, 'git status')
+            m_split.assert_not_called()
+
+            # run_in_split -> run_text_in_bottom_split
+            p_split = os.path.join(td, 'split.json')
+            with open(p_split, 'w', encoding='utf-8') as f:
+                json.dump({'action': 'run_in_split', 'text': 'echo hi'}, f)
+            ov_split = _FakeWindow(98, user_vars={'kmux_copy_action': p_split, 'kmux_copy_source': '43'})
+            with mock.patch.object(watcher, 'add_timer', side_effect=lambda cb, _d, _r: cb(None)), \
+                 mock.patch.object(watcher.actions_workspace, 'run_text_in_new_tab') as m_tab, \
+                 mock.patch.object(watcher.actions_workspace, 'run_text_in_bottom_split') as m_split:
+                watcher._consume_copy_mode_action(boss, ov_split, quitting=False)
+            self.assertFalse(os.path.exists(p_split))
+            m_split.assert_called_once_with(boss, 43, 'echo hi')
+            m_tab.assert_not_called()
+
+            # Unknown action and quitting=True both clean up without dispatching
+            p_bad = os.path.join(td, 'bad.json')
+            with open(p_bad, 'w', encoding='utf-8') as f:
+                json.dump({'action': 'unknown', 'text': 'echo hi'}, f)
+            ov_bad = _FakeWindow(97, user_vars={'kmux_copy_action': p_bad, 'kmux_copy_source': '44'})
+            with mock.patch.object(watcher.actions_workspace, 'run_text_in_new_tab') as m_tab, \
+                 mock.patch.object(watcher.actions_workspace, 'run_text_in_bottom_split') as m_split:
+                watcher._consume_copy_mode_action(boss, ov_bad, quitting=False)
+            self.assertFalse(os.path.exists(p_bad))
+            m_tab.assert_not_called()
+            m_split.assert_not_called()
+
+            p_quit = os.path.join(td, 'quit.json')
+            with open(p_quit, 'w', encoding='utf-8') as f:
+                json.dump({'action': 'run_in_tab', 'text': 'echo hi'}, f)
+            ov_quit = _FakeWindow(96, user_vars={'kmux_copy_action': p_quit, 'kmux_copy_source': '45'})
+            with mock.patch.object(watcher.actions_workspace, 'run_text_in_new_tab') as m_tab:
+                watcher._consume_copy_mode_action(boss, ov_quit, quitting=True)
+            self.assertFalse(os.path.exists(p_quit))
+            m_tab.assert_not_called()
+
+    def test_run_text_in_new_tab_local_workspace_remote_and_detached(self) -> None:
+        from kitty_mux import actions_workspace
+
+        # 1. Plain local pane -> local new tab + prompt prefill
+        src_local = _FakeWindow(10, cwd='/tmp/proj')
+        new_local = _FakeWindow(11, cwd='/tmp/proj')
+        tab_local = _FakeTab(1, [src_local])
+        src_local.tabref = lambda: tab_local
+        tm_local = _FakeTabManager(1, [tab_local])
+        boss_local = _FakeBoss([tm_local])
+        boss_local.window_id_map = {10: src_local}  # type: ignore[attr-defined]
+        launched_local: list[tuple[str, ...]] = []
+
+        def _fake_boss_launch(*args: str) -> Any:
+            launched_local.append(args)
+            return new_local
+
+        boss_local.launch = _fake_boss_launch  # type: ignore[attr-defined]
+        with mock.patch.object(actions_workspace.shpool_state, 'get_workspace_for_window', return_value=None), \
+             mock.patch.object(actions_workspace.shpool_state, 'detect_remote_context', return_value={'host': '', 'session': '', 'cwd': '/tmp/proj'}), \
+             mock.patch.object(actions_workspace.telemetry, 'resolve_window_cwd', return_value='/tmp/proj'), \
+             mock.patch.object(actions_workspace, 'schedule_prompt_prefill') as m_prefill:
+            res = actions_workspace.run_text_in_new_tab(boss_local, 10, 'git status')
+        self.assertIs(res, new_local)
+        self.assertEqual(launched_local, [('--type=tab', '--cwd=current', '--add-to-session=.')])
+        m_prefill.assert_called_once_with(boss_local, 11, 'git status')
+
+        # 2. Managed workspace pane -> launch_remote_shpool(..., 'tab', ...) + prompt prefill
+        src_ws = _FakeWindow(20, cwd='/home/dev/repo')
+        new_ws = _FakeWindow(21, cwd='/home/dev/repo')
+        tab_ws = _FakeTab(2, [src_ws], session_name='kmux_devbox_ws1')
+        src_ws.tabref = lambda: tab_ws
+        tm_ws = _FakeTabManager(2, [tab_ws])
+        boss_ws = _FakeBoss([tm_ws])
+        boss_ws.window_id_map = {20: src_ws}  # type: ignore[attr-defined]
+        ws_meta = {
+            'host': 'devbox',
+            'ws_id': 'ws1',
+            'ws_name': 'main',
+            'client_id': 'cid1',
+            'session_name': 'kmux_devbox_ws1',
+            'detached': False,
+        }
+        with mock.patch.object(actions_workspace.shpool_state, 'os_window_id_for_window', return_value=2), \
+             mock.patch.object(actions_workspace.shpool_state, 'get_workspace_for_window', return_value=ws_meta), \
+             mock.patch.object(actions_workspace.shpool_state, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'kmux_ws1_p1', 'cwd': '/home/dev/repo'}), \
+             mock.patch.object(actions_workspace.shpool_state, 'allocate_next_pane_seq', return_value=2), \
+             mock.patch.object(actions_workspace.telemetry, 'resolve_window_cwd', return_value='/home/dev/repo'), \
+             mock.patch.object(actions_workspace.common, 'launch_remote_shpool', return_value=new_ws) as m_shpool, \
+             mock.patch.object(actions_workspace, 'schedule_prompt_prefill') as m_prefill:
+            res = actions_workspace.run_text_in_new_tab(boss_ws, 20, 'cargo test')
+        self.assertIs(res, new_ws)
+        m_shpool.assert_called_once_with(
+            boss_ws, 'devbox', 'kmux_ws1_p2', '/home/dev/repo', 'tab',
+            ws_id='ws1', ws_name='main', client_id='cid1',
+        )
+        m_prefill.assert_called_once_with(boss_ws, 21, 'cargo test')
+
+        # 3. Unmanaged remote host pane -> launch_remote_shpool(boss, host, sess, cwd, 'tab') + prompt prefill
+        new_rem = _FakeWindow(22, cwd='/srv/app')
+        with mock.patch.object(actions_workspace.shpool_state, 'get_workspace_for_window', return_value=None), \
+             mock.patch.object(actions_workspace.shpool_state, 'detect_remote_context', return_value={'host': 'devbox', 'session': 'main', 'cwd': '/srv/app'}), \
+             mock.patch.object(actions_workspace.shpool_state, 'next_unique_session_name', return_value='devbox_2'), \
+             mock.patch.object(actions_workspace.common, 'collect_open_sessions_for_host', return_value={'main'}), \
+             mock.patch.object(actions_workspace.telemetry, 'resolve_window_cwd', return_value='/srv/app'), \
+             mock.patch.object(actions_workspace.common, 'launch_remote_shpool', return_value=new_rem) as m_shpool, \
+             mock.patch.object(actions_workspace, 'schedule_prompt_prefill') as m_prefill:
+            res = actions_workspace.run_text_in_new_tab(boss_ws, 20, 'ls -la')
+        self.assertIs(res, new_rem)
+        m_shpool.assert_called_once_with(boss_ws, 'devbox', 'devbox_2', '/srv/app', 'tab')
+        m_prefill.assert_called_once_with(boss_ws, 22, 'ls -la')
+
+        # 4. Detached workspace -> no-op
+        with mock.patch.object(actions_workspace.shpool_state, 'get_workspace_for_window', return_value={**ws_meta, 'detached': True}), \
+             mock.patch.object(actions_workspace.common, 'launch_remote_shpool') as m_shpool, \
+             mock.patch.object(actions_workspace, 'schedule_prompt_prefill') as m_prefill:
+            self.assertIsNone(actions_workspace.run_text_in_new_tab(boss_ws, 20, 'echo hi'))
+        m_shpool.assert_not_called()
+        m_prefill.assert_not_called()
+
     def test_panel_proto_package_mtime_and_probe_rc_sock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             f1 = os.path.join(td, 'a.py')
