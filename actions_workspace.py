@@ -694,7 +694,58 @@ def _launch_local_tab(boss: Any, window: Any, tab: Any) -> Any:
     return new_win
 
 
-def _launch_new_tab(boss: Any, window: Any, tab: Any) -> Any:
+def _place_launched_new_tab(
+    boss: Any,
+    caller_tab: Any,
+    new_win: Any,
+    location: str,
+    *,
+    os_wid: int | None = None,
+    tab_session: str = '',
+) -> bool:
+    tref = getattr(new_win, 'tabref', None)
+    new_tab = tref() if callable(tref) else None
+    tm = None
+    if caller_tab is not None:
+        tmref = getattr(caller_tab, 'tab_manager_ref', None)
+        tm = tmref() if callable(tmref) else None
+    if tm is None and os_wid is not None:
+        tm = (getattr(boss, 'os_window_map', None) or {}).get(os_wid)
+    if tm is None:
+        tm = getattr(boss, 'active_tab_manager', None)
+    if new_tab is None and tm is not None:
+        cand_tab = getattr(tm, 'active_tab', None)
+        if cand_tab is not None and cand_tab is not caller_tab:
+            new_tab = cand_tab
+    if tm is None or new_tab is None or new_tab is caller_tab:
+        return False
+    if tab_session and not getattr(new_tab, 'created_in_session_name', ''):
+        with suppress(Exception):
+            new_tab.created_in_session_name = tab_session
+    moved = False
+    with suppress(Exception):
+        from . import ctl_server
+        moved = ctl_server._place_new_tab(
+            tm,
+            caller_tab,
+            new_tab,
+            location,
+            os_wid=os_wid,
+            tab_session=tab_session,
+        )
+    if moved:
+        with suppress(Exception):
+            tm.mark_tab_bar_dirty()
+        if os_wid is not None and tab_session:
+            with suppress(Exception):
+                from . import ws_sync
+                ws_sync.schedule_save(boss, int(os_wid), session_name=tab_session)
+    return moved
+
+
+def _launch_new_tab(boss: Any, window: Any, tab: Any, *, location: str = 'after') -> Any:
+    tref_src = getattr(window, 'tabref', None)
+    caller_tab = (tref_src() if callable(tref_src) else None) or tab
     os_wid_cur = shpool_state.os_window_id_for_window(window) or getattr(boss.active_tab_manager, 'os_window_id', None)
     ws_meta = shpool_state.get_workspace_for_window(window)
     if ws_meta and ws_meta.get('detached'):
@@ -718,11 +769,14 @@ def _launch_new_tab(boss: Any, window: Any, tab: Any) -> Any:
         sess = shpool_state.next_unique_session_name(host, common.collect_open_sessions_for_host(boss, host))
         new_win = common.launch_remote_shpool(boss, host, sess, cwd, 'tab')
     else:
-        new_win = _launch_local_tab(boss, window, tab)
+        new_win = _launch_local_tab(boss, window, caller_tab)
     if new_win is None:
         cand = getattr(boss, 'active_window', None)
         if cand is not None and cand is not window:
             new_win = cand
+    loc = (location or 'last').strip().lower()
+    if new_win is not None and caller_tab is not None and loc != 'last':
+        _place_launched_new_tab(boss, caller_tab, new_win, loc, os_wid=os_wid_cur, tab_session=ws_sname or '')
     return new_win
 
 
@@ -772,7 +826,8 @@ def run_text_in_new_tab(boss: Any, source_window_id: int | None, text: str) -> A
 def handle_launch_tab_or_split(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     action = args[1]
     if action == 'new_tab':
-        _launch_new_tab(boss, window, tab)
+        location = (args[2] if len(args) > 2 else 'after').strip().lower() or 'after'
+        _launch_new_tab(boss, window, tab, location=location)
         return
 
     direction = (args[2] if len(args) > 2 else '').lower()
