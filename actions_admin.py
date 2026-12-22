@@ -303,6 +303,10 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
     except Exception as err:
         _log_error(f'kitty_mux reload open_url hook failed: {err}')
     try:
+        mux_theme.install_config_reload_hook(boss)
+    except Exception as err:
+        _log_error(f'kitty_mux reload theme config hook failed: {err}')
+    try:
         mux_plugins.reload_plugins(boss)
     except Exception as err:
         _log_error(f'kitty_mux reload plugins failed: {err}')

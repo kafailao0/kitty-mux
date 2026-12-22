@@ -856,6 +856,8 @@ def _detect_system_wake_and_heal_alt_screens(
         def _post_wake_redraw(_tid: int = 0) -> None:
             if _is_quitting(boss):
                 return
+            with suppress(Exception):
+                mux_theme.apply_shader_event(boss, mux_theme.read_theme_mode())
             for w in list(getattr(boss, 'all_windows', ()) or ()):
                 if getattr(w, 'destroyed', False):
                     continue
@@ -966,6 +968,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
         _seed_program_status_cache(boss)
     with suppress(Exception):
         mux_open_url.install_open_url_hook(boss)
+    with suppress(Exception):
+        mux_theme.install_config_reload_hook(boss)
     with suppress(Exception):
         mux_theme.sync_on_load(boss, hosts=_active_remote_hosts(boss))
     if already_loaded:

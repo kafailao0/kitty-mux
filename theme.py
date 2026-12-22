@@ -191,6 +191,9 @@ _KITTY_COLOR_KEYS: frozenset[str] = frozenset(KITTY_COLORS_RGB[DARK].keys()) | f
 _HEX_RE = re.compile(r'^#([0-9a-fA-F]{6})\Z')
 _PANEL_RC_RE_TMPL = r'^(.+)-panel-rc-{pid}\.sock\Z'
 _REMOTE_SYNC_RETRY_SECONDS = 30.0
+_SHADER_REASSERT_DELAY_SECONDS = 0.15
+_CONFIG_RELOAD_HOOK_REV = 1
+_THEME_PILL_DURATION_SECONDS = 1.5
 
 _LOCK = threading.Lock()
 _REMOTE_SYNCED: dict[str, str] = {}
@@ -200,6 +203,9 @@ _LAST_APPLIED_EFFECTIVE: str = ''
 _LAST_SYSTEM_THEME: str = ''
 _LAST_LOCK_REASSERT_MONO: float = 0.0
 _LAST_SHADER_OS_WINDOWS: set[int] = set()
+_SHADER_REASSERT_TIMER_ID: int | None = None
+_SHADER_REASSERT_TOKEN: object | None = None
+_IN_CONFIG_RELOAD_SYNC: bool = False
 
 
 def normalize_mode(val: str | None, default: str = DARK) -> str:
@@ -448,11 +454,20 @@ def kitty_colors_for_mode(mode: str, config_dir: str = '') -> dict[str, int]:
     return colors
 
 
-def apply_shader_event(boss: Any, effective: str) -> None:
-    """Notify Kitty custom shader pipelines of the active theme (idempotent)."""
-    if boss is None:
+def theme_pill_spec(pref: str, effective: str) -> tuple[str, str]:
+    """Return ``(label, palette_color)`` for the transient tab-bar theme indicator pill."""
+    p = normalize_pref(pref)
+    eff = normalize_mode(effective)
+    if p == AUTO:
+        return (f'\uf042 Auto ({eff.title()})', 'mauve')
+    if eff == LIGHT:
+        return ('\uf185 Light (manual)', 'blue')
+    return ('\uf186 Dark (manual)', 'lavender')
+
+
+def _fire_shader_event(boss: Any, clean: str) -> None:
+    if boss is None or getattr(boss, 'shutting_down', False):
         return
-    clean = normalize_mode(effective)
     fn = getattr(boss, 'shader_event', None)
     if callable(fn):
         with suppress(Exception):
@@ -460,6 +475,109 @@ def apply_shader_event(boss: Any, effective: str) -> None:
         return
     with suppress(Exception):
         boss.combine(f'shader_event theme_{clean} all')
+
+
+def apply_shader_event(boss: Any, effective: str, *, reassert: bool = True) -> None:
+    """Notify Kitty custom shader pipelines of the active theme.
+
+    When ``reassert`` is True, also schedules a single debounced re-fire after
+    ``_SHADER_REASSERT_DELAY_SECONDS`` so rapid same-frame theme toggles or config
+    reloads always settle on the final shader group (Kitty lets stop/last-change
+    interact within a single frame).
+    """
+    global _SHADER_REASSERT_TIMER_ID, _SHADER_REASSERT_TOKEN
+    if boss is None:
+        return
+    clean = normalize_mode(effective)
+    _fire_shader_event(boss, clean)
+    if not reassert:
+        return
+
+    token = object()
+    with _LOCK:
+        old_tid = _SHADER_REASSERT_TIMER_ID
+        _SHADER_REASSERT_TIMER_ID = None
+        _SHADER_REASSERT_TOKEN = token
+    if old_tid is not None:
+        with suppress(Exception):
+            from kitty.fast_data_types import remove_timer
+            remove_timer(old_tid)
+
+    mod_name = __name__
+
+    def _on_reassert(_tid: int = 0) -> None:
+        mod = sys.modules.get(mod_name)
+        if mod is None or getattr(mod, '_SHADER_REASSERT_TOKEN', None) is not token:
+            return
+        with mod._LOCK:
+            if mod._SHADER_REASSERT_TOKEN is not token:
+                return
+            mod._SHADER_REASSERT_TIMER_ID = None
+        mod._fire_shader_event(boss, clean)
+
+    with suppress(Exception):
+        from kitty.fast_data_types import add_timer
+        tid = add_timer(_on_reassert, _SHADER_REASSERT_DELAY_SECONDS, False)
+        with _LOCK:
+            if _SHADER_REASSERT_TOKEN is token:
+                _SHADER_REASSERT_TIMER_ID = tid
+
+
+def _on_config_reloaded(boss: Any) -> None:
+    """Re-assert active theme shader (and manual color lock) after any Kitty config reload."""
+    global _IN_CONFIG_RELOAD_SYNC
+    if boss is None or _IN_CONFIG_RELOAD_SYNC:
+        return
+    _IN_CONFIG_RELOAD_SYNC = True
+    try:
+        pref = read_theme_pref()
+        if pref in VALID_MODES:
+            # Raw SIGUSR1 / load_config_file reloads *.auto.conf, which can drop a manual lock.
+            apply_theme(
+                boss,
+                pref=None,
+                apply_kitty_colors=True,
+                notify=False,
+                hosts=None,
+                force_remote=False,
+            )
+            return
+        sys_fast = detect_system_theme_fast()
+        with _LOCK:
+            last_eff = _LAST_APPLIED_EFFECTIVE
+        effective = (
+            resolve_effective_theme(pref, system_theme=sys_fast)
+            if sys_fast is not None
+            else (last_eff or read_theme_mode())
+        )
+        apply_shader_event(boss, effective)
+    finally:
+        _IN_CONFIG_RELOAD_SYNC = False
+
+
+def install_config_reload_hook(boss: Any) -> None:
+    """Wrap ``boss.apply_new_options`` so SIGUSR1 / config reloads restore event-gated theme shaders."""
+    if boss is None or not callable(getattr(boss, 'apply_new_options', None)):
+        return
+    orig = getattr(boss, '_kitty_mux_orig_apply_new_options', None)
+    if orig is None:
+        orig = boss.apply_new_options
+        boss._kitty_mux_orig_apply_new_options = orig
+    if getattr(boss, '_kitty_mux_theme_reload_hook_rev', 0) == _CONFIG_RELOAD_HOOK_REV:
+        return
+    mod_name = __name__
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        res = orig(*args, **kwargs)
+        with suppress(Exception):
+            mod = sys.modules.get(mod_name)
+            fn = getattr(mod, '_on_config_reloaded', None) if mod is not None else _on_config_reloaded
+            if callable(fn):
+                fn(boss)
+        return res
+
+    boss.apply_new_options = _wrapped
+    boss._kitty_mux_theme_reload_hook_rev = _CONFIG_RELOAD_HOOK_REV
 
 
 def sync_shader_for_os_windows(boss: Any) -> None:
@@ -725,8 +843,20 @@ def apply_theme(
             mux_plugins.dispatch_lifecycle('on_theme_change', boss, effective, eff_pref)
 
         if notify:
-            label = f'Auto ({effective.title()})' if eff_pref == AUTO else f'{effective.title()} (manual)'
-            mux_plugins.notify(boss, 'Theme', label)
+            pill_text, pill_color = theme_pill_spec(eff_pref, effective)
+            shown = False
+            with suppress(Exception):
+                from . import tab_bar
+                tab_bar.show_transient_pill(
+                    pill_text,
+                    color=pill_color,
+                    duration=_THEME_PILL_DURATION_SECONDS,
+                    boss=boss,
+                )
+                shown = True
+            if not shown:
+                label = f'Auto ({effective.title()})' if eff_pref == AUTO else f'{effective.title()} (manual)'
+                mux_plugins.notify(boss, 'Theme', label)
 
     return (eff_pref, effective)
 

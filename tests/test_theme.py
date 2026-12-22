@@ -97,6 +97,12 @@ class TestThemeLogic(unittest.TestCase):
         self.assertEqual(mux_theme.next_theme_pref('dark', 'light'), 'light')
         self.assertEqual(mux_theme.next_theme_pref('light', 'light'), 'auto')
 
+    def test_theme_pill_spec(self) -> None:
+        self.assertEqual(mux_theme.theme_pill_spec('auto', 'dark'), ('\uf042 Auto (Dark)', 'mauve'))
+        self.assertEqual(mux_theme.theme_pill_spec('auto', 'light'), ('\uf042 Auto (Light)', 'mauve'))
+        self.assertEqual(mux_theme.theme_pill_spec('light', 'light'), ('\uf185 Light (manual)', 'blue'))
+        self.assertEqual(mux_theme.theme_pill_spec('dark', 'dark'), ('\uf186 Dark (manual)', 'lavender'))
+
     def test_mode_and_pref_roundtrip_and_cache(self) -> None:
         self.assertEqual(mux_theme.read_theme_mode(), 'dark')
         self.assertEqual(mux_theme.read_theme_pref(), 'auto')
