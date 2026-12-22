@@ -391,6 +391,145 @@ sys.exit(0)
                 handshakes = [ln.strip() for ln in f if ln.strip()]
             self.assertEqual(len(handshakes), 1, f'expected exactly 1 handshake, got {handshakes}')
 
+    def test_quote_remote_arg_and_non_posix_remote_commands(self) -> None:
+        import asyncio
+        import shlex
+        import shutil
+        from kitty_mux import mux_bridge, ssh
+
+        def _assert_no_backslash_in_single_quotes(token: str) -> None:
+            in_sq = False
+            in_dq = False
+            i = 0
+            while i < len(token):
+                ch = token[i]
+                if in_sq:
+                    self.assertNotEqual(ch, '\\', f'backslash inside single quotes breaks fish: {token!r}')
+                    if ch == "'":
+                        in_sq = False
+                elif in_dq:
+                    if ch == '\\':
+                        i += 1
+                    elif ch == '"':
+                        in_dq = False
+                else:
+                    if ch == "'":
+                        in_sq = True
+                    elif ch == '"':
+                        in_dq = True
+                    elif ch == '\\':
+                        i += 1
+                i += 1
+            self.assertFalse(in_sq, f'unclosed single quote: {token!r}')
+            self.assertFalse(in_dq, f'unclosed double quote: {token!r}')
+
+        samples = [
+            '',
+            'plain_token-1.2/3',
+            'a b',
+            "a'b",
+            'a\\b',
+            "a\\'b",
+            "a'\\b",
+            "a\\\\'b",
+            'a"b',
+            'a\nb',
+            'a\\nb',
+            '$(id)',
+            '$HOME',
+            '~',
+            '~/dir',
+            '=ls',
+            '%1',
+            '{a,b}',
+            '(echo x)',
+            '*;?|&><#!^',
+            r'''*=*\'*|*=*\"*|*=*\\*)''',
+            "APP_FLAG='a\\b'\\''c' app -c",
+            '\\',
+            "'",
+            "a'\\'b",
+        ]
+        shells = ['/bin/sh']
+        fish_bin = shutil.which('fish')
+        if fish_bin:
+            shells.append(fish_bin)
+        for sample in samples:
+            quoted = ssh_util.quote_remote_arg(sample)
+            _assert_no_backslash_in_single_quotes(quoted)
+            self.assertEqual(shlex.split(quoted), [sample], f'shlex mismatch for {sample!r} -> {quoted!r}')
+            for sh_bin in shells:
+                res = subprocess.run(
+                    [sh_bin],
+                    input=f'printf "%s" {quoted}',
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f'{sh_bin} failed on {sample!r}: {res.stderr}')
+                self.assertEqual(res.stdout, sample, f'{sh_bin} decoded mismatch for {sample!r}')
+
+        # ssh._build_ssh_cmd must never emit backslashes inside single quotes (regression for fish + posix wrapper).
+        cmd = ssh._build_ssh_cmd(
+            '/usr/bin/ssh',
+            'devbox',
+            'kmux_w1_p1',
+            False,
+            "/srv/it's\\app",
+            5,
+            ws_id='w1',
+            resurrect_cmd="APP_FLAG='a\\b'\\''c' app -c",
+        )
+        remote_cmdline = cmd[-1]
+        _assert_no_backslash_in_single_quotes(remote_cmdline)
+        parts = shlex.split(remote_cmdline)
+        self.assertEqual(parts[0], 'env')
+        self.assertIn("KMUX_TARGET_DIR=/srv/it's\\app", parts)
+        self.assertIn("KMUX_RESURRECT_CMD=APP_FLAG='a\\b'\\''c' app -c", parts)
+        sh_idx = parts.index('-c')
+        self.assertEqual(parts[sh_idx - 1], 'sh')
+        # The decoded inner script must itself be valid POSIX sh syntax.
+        chk = subprocess.run(['/bin/sh', '-n', '-c', parts[sh_idx + 1]], capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        if fish_bin:
+            fchk = subprocess.run([fish_bin, '-n'], input=remote_cmdline, capture_output=True, text=True, check=False)
+            self.assertEqual(fchk.returncode, 0, fchk.stderr)
+
+        # mux_bridge.HostTunnel._build_tunnel_argv must wrap REMOTE_RELAY_SH inside `sh -c ...`.
+        with tempfile.TemporaryDirectory() as td:
+            bridge = mux_bridge.MuxBridge(os.path.join(td, 'b.sock'))
+
+            async def _build() -> list[str]:
+                argv, _, _ = mux_bridge.HostTunnel(bridge, 'devbox')._build_tunnel_argv(force_no_cm=False)
+                return argv
+
+            tunnel_argv = asyncio.run(_build())
+        relay_cmdline = tunnel_argv[-1]
+        self.assertTrue(relay_cmdline.startswith('sh -c '), relay_cmdline)
+        _assert_no_backslash_in_single_quotes(relay_cmdline)
+        self.assertEqual(shlex.split(relay_cmdline), ['sh', '-c', mux_bridge.REMOTE_RELAY_SH])
+        if fish_bin:
+            fchk2 = subprocess.run([fish_bin, '-n'], input=relay_cmdline, capture_output=True, text=True, check=False)
+            self.assertEqual(fchk2.returncode, 0, fchk2.stderr)
+
+        # run_remote_cmd SSH fallback wraps string commands in `sh -c` and uses portable quoting for argv.
+        seen: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: object) -> object:
+            seen.append(list(argv))
+            return types.SimpleNamespace(returncode=0, stdout='ok', stderr='')
+
+        with mock.patch.object(mux_bridge, 'rpc_call', return_value=(False, None, 'tunnel_not_connected')), \
+             mock.patch.object(ssh_util, 'is_control_master_alive', return_value=True), \
+             mock.patch.object(ssh_util.subprocess, 'run', side_effect=_fake_run):
+            ssh_util.run_remote_cmd('devbox', 'export X="${X:-1}"; echo "$X"')
+            ssh_util.run_remote_cmd('devbox', ['printf', '%s', "a\\'b"])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(shlex.split(seen[0][-1]), ['sh', '-c', 'export X="${X:-1}"; echo "$X"'])
+        _assert_no_backslash_in_single_quotes(seen[0][-1])
+        self.assertEqual(shlex.split(seen[1][-1]), ['printf', '%s', "a\\'b"])
+        _assert_no_backslash_in_single_quotes(seen[1][-1])
+
 
 if __name__ == '__main__':
     unittest.main()

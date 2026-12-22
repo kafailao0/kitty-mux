@@ -641,7 +641,7 @@ def _ensure_remote_ctl_dir(ssh_bin: str, host: str, *, mux_only: bool = False) -
     try:
         argv = ssh_util.ssh_argv(
             host,
-            f'sh -c {shlex.quote(remote_probe)}',
+            f'sh -c {ssh_util.quote_remote_arg(remote_probe)}',
             ssh_bin=ssh_bin,
             stdin_null=True,
             disable_tty=True,
@@ -751,29 +751,29 @@ def _build_ssh_cmd(
     eff_auto_key = (auto_key or f'{os.getpid()}_{secrets.token_hex(4)}') if use_auto_alloc else ''
     labels = f'managed_by=kmux ws_id={ws_id}' if ws_id else 'managed_by=kmux'
     env_parts = [
-        f'KITTY_SSH_HOST={shlex.quote(host)}',
+        f'KITTY_SSH_HOST={ssh_util.quote_remote_arg(host)}',
         'TERM=xterm-kitty',
         'COLORTERM=truecolor',
         'ZMX_NO_DETACH_KEY=1',
         'KMUX_MANAGED=1',
-        f'KMUX_SESSION={shlex.quote(eff_sess)}',
-        f'KMUX_LABELS={shlex.quote(labels)}',
+        f'KMUX_SESSION={ssh_util.quote_remote_arg(eff_sess)}',
+        f'KMUX_LABELS={ssh_util.quote_remote_arg(labels)}',
     ]
     if use_auto_alloc:
         env_parts.append('KMUX_AUTO_ALLOC=1')
-        env_parts.append(f'KMUX_AUTO_KEY={shlex.quote(eff_auto_key)}')
+        env_parts.append(f'KMUX_AUTO_KEY={ssh_util.quote_remote_arg(eff_auto_key)}')
     if is_reconnect:
         env_parts.append('KMUX_IS_RECONNECT=1')
     if ws_id:
-        env_parts.append(f'KMUX_WS_ID={shlex.quote(ws_id)}')
+        env_parts.append(f'KMUX_WS_ID={ssh_util.quote_remote_arg(ws_id)}')
     if remote_dir:
-        env_parts.append(f'KMUX_TARGET_DIR={shlex.quote(remote_dir)}')
+        env_parts.append(f'KMUX_TARGET_DIR={ssh_util.quote_remote_arg(remote_dir)}')
     if exec_cmd:
-        env_parts.append(f'KMUX_EXEC_CMD={shlex.quote(exec_cmd)}')
+        env_parts.append(f'KMUX_EXEC_CMD={ssh_util.quote_remote_arg(exec_cmd)}')
     elif resurrect_cmd:
-        env_parts.append(f'KMUX_RESURRECT_CMD={shlex.quote(resurrect_cmd)}')
+        env_parts.append(f'KMUX_RESURRECT_CMD={ssh_util.quote_remote_arg(resurrect_cmd)}')
     elif prefill_cmd:
-        env_parts.append(f'KMUX_PREFILL_CMD={shlex.quote(prefill_cmd)}')
+        env_parts.append(f'KMUX_PREFILL_CMD={ssh_util.quote_remote_arg(prefill_cmd)}')
 
     ctl_dir_expr = shlex.quote(ctl_remote_dir) if ctl_remote_dir else '"$HOME/.local/state/kitty-mux/ctl"'
     ctl_setup = (
@@ -937,7 +937,7 @@ def _build_ssh_cmd(
         'fi; '
         'done; echo "zmx not found" >&2; exit 127'
     )
-    cmd.append('env ' + ' '.join(env_parts) + ' sh -c ' + shlex.quote(remote_script))
+    cmd.append('env ' + ' '.join(env_parts) + ' sh -c ' + ssh_util.quote_remote_arg(remote_script))
     return cmd
 
 

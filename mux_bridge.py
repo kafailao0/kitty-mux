@@ -883,7 +883,7 @@ class HostTunnel:
                 '-R', f'{ctl_remote_abs}:{local_ctl_sock}',
             ])
 
-        argv = [ssh_bin, '-T', *extra_opts, '--', self.host, REMOTE_RELAY_SH]
+        argv = [ssh_bin, '-T', *extra_opts, '--', self.host, f'sh -c {ssh_util.quote_remote_arg(REMOTE_RELAY_SH)}']
         return (argv, ctl_remote_abs, ctl_remote_dir)
 
     async def _request_kitty_before_reconnect(

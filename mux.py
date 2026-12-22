@@ -16,7 +16,6 @@ from contextlib import suppress
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -212,8 +211,8 @@ def _run_remote_mux(
                 detail = ssh_util.get_last_bootstrap_error(host)
                 return (False, {}, detail or 'control master bootstrap failed')
             use_mux_only = True
-    quoted_args = ' '.join(shlex.quote(a) for a in op_args)
-    remote_cmd = f'python3 -c {shlex.quote(helper_src)} {quoted_args}'
+    quoted_args = ' '.join(ssh_util.quote_remote_arg(a) for a in op_args)
+    remote_cmd = f'python3 -c {ssh_util.quote_remote_arg(helper_src)} {quoted_args}'
     try:
         ssh_cmd = ssh_util.ssh_argv(
             host,

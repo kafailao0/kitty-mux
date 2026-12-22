@@ -16,7 +16,6 @@ import fcntl
 import glob
 import os
 import re
-import shlex
 import shutil
 import socket
 import stat
@@ -33,6 +32,12 @@ LOCAL_HOST_ALIAS = 'local'
 # leading '-', whitespace, slashes, or control characters.
 HOST_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@:%+-]{0,254}')
 
+# Characters that are strictly literal across POSIX shells (sh/dash/bash/zsh)
+# and `fish` when unquoted (excluding leading '=' for zsh EQUALS expansion and
+# '%' for legacy fish job expansion).
+_PORTABLE_ARG_SAFE_RE = re.compile(r'[A-Za-z0-9_@+:.,/-][A-Za-z0-9_@+=:,./-]*')
+_PORTABLE_ARG_SPLIT_RE = re.compile(r"(['\\])")
+
 _SSH_BIN_LOCK = threading.Lock()
 _SSH_BIN_CACHE_KEY: tuple[str, str, float] | None = None
 _SSH_BIN_CACHE_VAL: str = ''
@@ -41,6 +46,32 @@ _SSH_BIN_CACHE_VAL: str = ''
 def is_local_host(host: str | None) -> bool:
     """Return True if `host` refers to the local machine alias."""
     return bool(host and host.strip().lower() == LOCAL_HOST_ALIAS)
+
+
+def quote_remote_arg(value: str) -> str:
+    """Quote a single remote shell argument identically for POSIX shells and `fish`.
+
+    Unlike POSIX `sh` (where `shlex.quote` is exact), `fish` interprets `\\'`
+    and `\\\\` as escapes inside single quotes, breaking quote parity on `\\'`
+    and collapsing `\\\\`. Emitting `'` as `"'"` and `\\` as `"\\\\"` outside
+    single quotes keeps the decoded word identical across `sh`, `dash`, `bash`,
+    `zsh`, `fish`, and Python's `shlex.split`.
+    """
+    if not value:
+        return "''"
+    if _PORTABLE_ARG_SAFE_RE.fullmatch(value):
+        return value
+    parts: list[str] = []
+    for chunk in _PORTABLE_ARG_SPLIT_RE.split(value):
+        if not chunk:
+            continue
+        if chunk == "'":
+            parts.append('"\'"')
+        elif chunk == '\\':
+            parts.append('"\\\\"')
+        else:
+            parts.append(f"'{chunk}'")
+    return ''.join(parts)
 
 
 def _has_control_or_line_break(text: str) -> bool:
@@ -329,13 +360,15 @@ def run_remote_cmd(
         if not cmd:
             return RemoteCmdResult(returncode=2, stderr='empty command', transport='offline')
         params['cmd'] = cmd
-        ssh_remote_cmd = cmd
+        # Match kmux-relay's `/bin/sh -c` execution semantics when falling back to SSH
+        # so POSIX snippets still run on hosts whose login shell is non-POSIX (e.g. fish).
+        ssh_remote_cmd = f'sh -c {quote_remote_arg(cmd)}'
     else:
         argv_list = [str(a) for a in cmd]
         if not argv_list or not argv_list[0]:
             return RemoteCmdResult(returncode=2, stderr='empty argv', transport='offline')
         params['argv'] = argv_list
-        ssh_remote_cmd = ' '.join(shlex.quote(a) for a in argv_list)
+        ssh_remote_cmd = ' '.join(quote_remote_arg(a) for a in argv_list)
     if input_text is not None:
         params['stdin'] = input_text
 
