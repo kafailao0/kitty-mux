@@ -28,6 +28,7 @@ from . import tab_bar_helper as ws_tab_helper
 from . import tab_model
 from . import telemetry
 from . import theme as mux_theme
+from . import tui_term
 
 # Catppuccin palette (updated dynamically between Mocha and Latte via sync_theme)
 C_CRUST = as_rgb(0x11111B)
@@ -1077,6 +1078,27 @@ def _draw_left_chips(screen: Screen, bar_bg: int, os_window_id: int, snap: dict[
         _draw_seg(screen, ' ', C_TEXT, bar_bg)
 
 
+def _truncate_tab_label(label: str, max_cols: int) -> str:
+    """Truncate a tab label to at most `max_cols` display columns with `…`."""
+    if max_cols <= 0:
+        return ''
+    if tui_term.display_width(label) <= max_cols:
+        return label
+    if max_cols == 1:
+        return '…'
+    out: list[str] = []
+    width = 0
+    limit = max_cols - 1
+    for ch in label:
+        cw = tui_term.char_width(ch)
+        if width + cw > limit:
+            break
+        out.append(ch)
+        width += cw
+    stem = ''.join(out).rstrip()
+    return f'{stem}…' if stem else '…'
+
+
 def _draw_single_tab_pill(
     screen: Screen,
     bar_bg: int,
@@ -1087,6 +1109,7 @@ def _draw_single_tab_pill(
     *,
     kb_mode: str,
     chip_accent: int,
+    max_title_length: int = 0,
 ) -> None:
     label = info['label']
     pin_icon = info.get('pin_icon') or ''
@@ -1157,8 +1180,9 @@ def _draw_single_tab_pill(
         return
 
     budget = max(5, max_tab_length - len(str(index)) - len(suffix) - 5)
-    if len(label) > budget:
-        label = label[: max(1, budget - 1)] + '…'
+    if max_title_length > 0:
+        budget = min(budget, max_title_length)
+    label = _truncate_tab_label(label, budget)
 
     if tab.is_active:
         act_fg = C_OVERLAY0 if notify_suppress else (C_YELLOW if is_always_tint else C_TEXT)
@@ -1296,6 +1320,7 @@ def draw_tab(
         _draw_left_chips(screen, bar_bg, os_wid, snap)
 
     info = _tab_summary(tab, snapshot=snap)
+    max_title_length = max(0, int(getattr(draw_data, 'max_tab_title_length', 0) or 0))
     _draw_single_tab_pill(
         screen,
         bar_bg,
@@ -1305,6 +1330,7 @@ def draw_tab(
         info,
         kb_mode=snap['kb_mode'],
         chip_accent=snap['chip_accent'],
+        max_title_length=max_title_length,
     )
     _draw_seg(screen, ' ', C_TEXT, bar_bg)
     tab_end = screen.cursor.x
