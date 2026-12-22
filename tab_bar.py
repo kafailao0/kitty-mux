@@ -13,6 +13,7 @@ from contextlib import suppress
 import os
 import re
 import sys
+import time
 from typing import Any
 
 from kitty.fast_data_types import Screen, get_boss
@@ -72,6 +73,59 @@ PALETTE: dict[str, int] = {
 HOST_ACCENT_PALETTE = (C_BLUE, C_PINK, C_GREEN, C_MAROON, C_TEAL, C_PEACH, C_MAUVE, C_LAVENDER)
 _THEME_CACHE: list[Any] = []
 _ACTIVE_THEME: str = mux_theme.DARK
+# Transient status pill: (text, palette_color_key, expires_mono, generation)
+_TRANSIENT_PILL: tuple[str, str, float, int] | None = None
+_TRANSIENT_PILL_TIMER_ID: int | None = None
+_TRANSIENT_PILL_GEN: int = 0
+
+
+def _clear_transient_pill(gen: int | None = None) -> bool:
+    global _TRANSIENT_PILL, _TRANSIENT_PILL_TIMER_ID
+    cur = _TRANSIENT_PILL
+    if cur is None or (gen is not None and cur[3] != gen):
+        return False
+    _TRANSIENT_PILL = None
+    _TRANSIENT_PILL_TIMER_ID = None
+    return True
+
+
+def show_transient_pill(
+    text: str,
+    *,
+    color: str = 'blue',
+    duration: float = 1.0,
+    boss: Any = None,
+) -> None:
+    """Display a temporary rounded pill on the right side of the tab bar for ``duration`` seconds."""
+    global _TRANSIENT_PILL, _TRANSIENT_PILL_TIMER_ID, _TRANSIENT_PILL_GEN
+    label = str(text or '').strip()
+    if not label:
+        return
+    ttl = max(0.1, float(duration))
+    _TRANSIENT_PILL_GEN += 1
+    gen = _TRANSIENT_PILL_GEN
+    _TRANSIENT_PILL = (label, color, time.monotonic() + ttl, gen)
+
+    old_tid = _TRANSIENT_PILL_TIMER_ID
+    _TRANSIENT_PILL_TIMER_ID = None
+    if old_tid is not None:
+        with suppress(Exception):
+            from kitty.fast_data_types import remove_timer
+            remove_timer(old_tid)
+
+    b = boss if boss is not None else get_boss()
+    mux_plugins.mark_tab_bars_dirty(b)
+
+    def _on_expire(_tid: int = 0) -> None:
+        mod = sys.modules.get('kitty_mux.tab_bar')
+        clear_fn = getattr(mod, '_clear_transient_pill', None) if mod is not None else _clear_transient_pill
+        if callable(clear_fn) and clear_fn(gen):
+            cur_boss = b if b is not None else get_boss()
+            mux_plugins.mark_tab_bars_dirty(cur_boss)
+
+    with suppress(Exception):
+        from kitty.fast_data_types import add_timer
+        _TRANSIENT_PILL_TIMER_ID = add_timer(_on_expire, ttl, False)
 
 
 def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
@@ -734,7 +788,16 @@ def _build_right_pills_with_meta(
     seq = 0
     snap = snapshot or _DRAW_SNAPSHOTS.get(os_window_id) or _build_os_window_snapshot(os_window_id)
 
-    # 0. Active overlay & keyboard mode indicators (high evict_rank so they survive narrow bars)
+    # 0. Transient status pill, active overlay & keyboard mode indicators (high evict_rank)
+    tp = _TRANSIENT_PILL
+    if tp is not None:
+        if time.monotonic() < tp[2]:
+            tp_bg = PALETTE.get(tp[1], C_BLUE)
+            ordered_pills.append((2, seq, 250, [(tp[0], C_CRUST, True)], tp_bg))
+            seq += 1
+        else:
+            _clear_transient_pill(tp[3])
+
     kb_mode = snap['kb_mode']
     active_is_in_pane_overlay = bool(snap.get('active_is_in_pane_overlay'))
     active_tab_has_panel_overlay = bool(snap.get('active_tab_has_panel_overlay'))

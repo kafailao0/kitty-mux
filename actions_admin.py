@@ -702,6 +702,69 @@ def handle_copy_mode(args: list[str], target_window_id: int, boss: Any, window: 
         _log_error(f'kitty_mux copy_mode launch failed: {err}')
 
 
+def _parse_font_size_spec(raw: str) -> tuple[str | None, float] | None:
+    """Parse ``+2.0``, ``-2.0``, ``*1.1``, ``/1.1``, ``0``, or ``16`` for ``Boss.change_font_size``."""
+    s = str(raw or '').strip()
+    if not s:
+        return None
+    op: str | None = None
+    if s[0] in ('+', '-', '*', '/'):
+        op = s[0]
+        s = s[1:].strip()
+    try:
+        amt = float(s)
+    except ValueError:
+        return None
+    if amt < 0 or amt != amt or amt == float('inf'):
+        return None
+    if op == '/' and amt == 0.0:
+        return None
+    return (op, amt)
+
+
+def handle_font_size(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    """Adjust Kitty font size and flash the new size in a 1-second tab-bar pill."""
+    tokens = [str(a).strip() for a in args[2:] if str(a).strip()]
+    if not tokens:
+        return
+    all_windows = True
+    if tokens[0].lower() in ('all', 'current'):
+        all_windows = tokens[0].lower() == 'all'
+        tokens = tokens[1:]
+    if not tokens:
+        return
+    parsed = _parse_font_size_spec(tokens[0])
+    if parsed is None:
+        return
+    op, amt = parsed
+    with suppress(Exception):
+        boss.change_font_size(all_windows, op, amt)
+
+    cur_size: float | None = None
+    with suppress(Exception):
+        from kitty import fast_data_types as fdt
+        win = window or getattr(boss, 'active_window', None)
+        ow_id = getattr(win, 'os_window_id', None) if win is not None else None
+        if ow_id is None:
+            tm = getattr(boss, 'active_tab_manager', None)
+            ow_id = getattr(tm, 'os_window_id', None) if tm is not None else None
+        if ow_id is not None:
+            val = float(fdt.os_window_font_size(ow_id) or 0.0)
+            if val > 0.0:
+                cur_size = val
+        if cur_size is None:
+            val = float(fdt.global_font_size() or 0.0)
+            if val > 0.0:
+                cur_size = val
+        if cur_size is None:
+            cur_size = float(getattr(fdt.get_options(), 'font_size', 0.0) or 0.0)
+
+    if cur_size is not None and cur_size > 0.0:
+        with suppress(Exception):
+            from . import tab_bar
+            tab_bar.show_transient_pill(f'\uf031 {round(cur_size, 2):g}pt', color='blue', duration=1.0, boss=boss)
+
+
 def handle_cycle_theme(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
     from . import watcher as mux_watcher
     mux_theme.cycle_theme(boss, hosts=mux_watcher._active_remote_hosts(boss))
@@ -726,6 +789,7 @@ HANDLERS: dict[str, Any] = {
     'hotkeys': handle_hotkeys,
     'pick': handle_pick,
     'reload_config': handle_reload_config,
+    'font_size': handle_font_size,
     'cycle_theme': handle_cycle_theme,
     'set_theme': handle_set_theme,
     'save_session': handle_save_session,

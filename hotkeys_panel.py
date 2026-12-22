@@ -163,6 +163,9 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'open_url_with_hints': ('ui', 'Open plain-text URL hints', 18),
     'kitten kitty_mux/kitten.py toggle_bar': ('ui', 'Toggle bottom status/tab bar', 30),
     'kitten kitty_mux/kitten.py cycle_theme': ('ui', 'Cycle theme (Auto / Light / Dark)', 32),
+    'kitten kitty_mux/kitten.py font_size +2.0': ('ui', 'Increase font size', 33),
+    'kitten kitty_mux/kitten.py font_size -2.0': ('ui', 'Decrease font size', 33),
+    'kitten kitty_mux/kitten.py font_size 0': ('ui', 'Reset font size to default', 34),
     'kitten kitty_mux/kitten.py reload_config': ('ui', 'Reload kitty.conf, tab_bar & plugins', 35),
     'load_config_file': ('ui', 'Reload kitty.conf', 35),
     'kitten unicode_input': ('ui', 'Unicode / Nerd Font character picker', 40),
@@ -272,6 +275,9 @@ _KEY_PRETTY = {
     'esc': 'Esc',
     'backspace': '⌫',
     'delete': '⌦',
+    'equal': '=',
+    'plus': '+',
+    'minus': '-',
 }
 
 _MOD_NAMES = frozenset(('ctrl', 'control', 'alt', 'opt', 'option', 'shift', 'cmd', 'super'))
