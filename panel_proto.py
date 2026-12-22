@@ -908,6 +908,9 @@ def _build_panel_base_cmd(
         cmd.append(f'--listen-on=unix:{rc_sock}')
     if popup_conf and os.path.exists(popup_conf):
         cmd.extend(['-c', popup_conf])
+    with suppress(Exception):
+        from . import theme as mux_theme
+        cmd.extend(mux_theme.panel_launch_overrides())
     if placement.get('edge') == 'none':
         cmd.extend([
             f"--margin-left={int(placement.get('margin_left', 0))}",
@@ -950,6 +953,22 @@ def _toggle_or_show_existing_panel(
 
     if callable(on_before_show):
         on_before_show()
+
+    # Keep persistent floating panel colors aligned with any manual theme override.
+    with suppress(Exception):
+        from . import theme as mux_theme
+        if mux_theme.read_theme_pref() != mux_theme.AUTO:
+            send_panel_rc(
+                rc_sock,
+                'set-colors',
+                {
+                    'colors': mux_theme.kitty_colors_for_mode(mux_theme.read_theme_mode()),
+                    'all': True,
+                    'configured': True,
+                },
+                no_response=True,
+                timeout=0.15,
+            )
 
     # Write visible_flag atomically BEFORE waking the panel via SIGUSR1 so `kmux.py`'s
     # `reload_for_wake()` always reads the calling `os_wid` on the very first refresh.
@@ -1116,6 +1135,9 @@ def prewarm_sp_panel(
             start_new_session=True,
         )
         _LAST_PANEL_GEOMETRY[rc_sock] = tuple(os_panel_opts)
+        with suppress(Exception):
+            from . import theme as mux_theme
+            mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
         return True
     except Exception:
         return False
@@ -1279,6 +1301,9 @@ def open_sp_panel(
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            with suppress(Exception):
+                from . import theme as mux_theme
+                mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
             return
         except Exception as err:
             with suppress(Exception):
@@ -1533,6 +1558,10 @@ def open_hotkeys_panel(boss: Any, window: Any = None, config_dir: str = '') -> N
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if use_persistent:
+            with suppress(Exception):
+                from . import theme as mux_theme
+                mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
         return
     except Exception as err:
         with suppress(Exception):

@@ -26,6 +26,7 @@ from . import session_prefill as mux_session_prefill
 from . import ssh_util
 from . import state as shpool_state
 from . import telemetry
+from . import theme as mux_theme
 
 # Reload order for reload_config (S-1): dependency order (telemetry reloads safely via _reload_telemetry_module).
 RELOAD_MODULES: tuple[str, ...] = (
@@ -48,6 +49,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.session_prefill',
     'kitty_mux.open_url',
     'kitty_mux.plugins',
+    'kitty_mux.theme',
     'kitty_mux.ws_sync',
     'kitty_mux.mux',
     'kitty_mux.panel_proto',
@@ -227,11 +229,45 @@ def _reload_watcher_module(boss: Any) -> None:
                         seed_fn = g.get('_seed_program_status_cache')
                         if callable(seed_fn):
                             seed_fn(boss)
-    if old_ans is not None and new_ans is not None and new_ans is not old_ans and boss is not None:
+    def _is_this_watcher_fn(fn: Any) -> bool:
+        code = getattr(fn, '__code__', None)
+        fname = getattr(code, 'co_filename', None)
+        if not isinstance(fname, str) or not fname:
+            return False
+        with suppress(OSError):
+            return os.path.realpath(fname) == w_path
+        return False
+
+    if new_ans is not None and boss is not None:
+        new_dict = getattr(new_ans, '__dict__', None)
         for w in list(getattr(boss, 'all_windows', ()) or ()):
-            if getattr(w, 'watchers', None) is old_ans:
+            ww = getattr(w, 'watchers', None)
+            if old_ans is not None and new_ans is not old_ans and ww is old_ans:
                 with suppress(Exception):
                     w.watchers = new_ans
+                continue
+            # Kitty's Window.__init__ stores global_watchers().copy() per window, so also
+            # refresh callbacks from watcher.py in place (preserving other per-window watchers).
+            ww_dict = getattr(ww, '__dict__', None)
+            if not (isinstance(ww_dict, dict) and isinstance(new_dict, dict)):
+                continue
+            has_ours = any(
+                isinstance(vals, list) and any(_is_this_watcher_fn(fn) for fn in vals)
+                for vals in ww_dict.values()
+            )
+            if not has_ours:
+                continue
+            for attr, new_vals in new_dict.items():
+                if not attr.startswith('on_') or not isinstance(new_vals, list):
+                    continue
+                cur_vals = ww_dict.get(attr)
+                if not isinstance(cur_vals, list):
+                    continue
+                kept = [fn for fn in cur_vals if not _is_this_watcher_fn(fn)]
+                for fn in new_vals:
+                    if _is_this_watcher_fn(fn) and fn not in kept:
+                        kept.append(fn)
+                cur_vals[:] = kept
 
     if wmod is None:
         with suppress(ImportError):
@@ -274,6 +310,9 @@ def handle_reload_config(args: list[str], target_window_id: int, boss: Any, wind
         from kitty.tab_bar import clear_caches as clear_tab_bar_caches
         clear_tab_bar_caches()
     boss.load_config_file()
+    with suppress(Exception):
+        from . import watcher as mux_watcher
+        mux_theme.sync_on_load(boss, hosts=mux_watcher._active_remote_hosts(boss))
     for tm in boss.all_tab_managers:
         local_session_name = ''
         for t in getattr(tm, 'tabs', ()):
@@ -663,10 +702,32 @@ def handle_copy_mode(args: list[str], target_window_id: int, boss: Any, window: 
         _log_error(f'kitty_mux copy_mode launch failed: {err}')
 
 
+def handle_cycle_theme(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    from . import watcher as mux_watcher
+    mux_theme.cycle_theme(boss, hosts=mux_watcher._active_remote_hosts(boss))
+
+
+def handle_set_theme(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
+    raw = str(args[2]).strip().lower() if len(args) > 2 else mux_theme.AUTO
+    pref = mux_theme.normalize_pref(raw, default=mux_theme.AUTO)
+    quiet = '--quiet' in args[3:]
+    from . import watcher as mux_watcher
+    mux_theme.apply_theme(
+        boss,
+        pref=pref,
+        apply_kitty_colors=True,
+        notify=not quiet,
+        hosts=mux_watcher._active_remote_hosts(boss),
+        force_remote=True,
+    )
+
+
 HANDLERS: dict[str, Any] = {
     'hotkeys': handle_hotkeys,
     'pick': handle_pick,
     'reload_config': handle_reload_config,
+    'cycle_theme': handle_cycle_theme,
+    'set_theme': handle_set_theme,
     'save_session': handle_save_session,
     'reconnect_host': handle_reconnect_host,
     'reset_ssh': handle_reset_ssh,

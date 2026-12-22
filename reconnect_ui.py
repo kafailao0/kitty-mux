@@ -77,6 +77,40 @@ _STATE_STYLE: dict[str, tuple[str, str, str]] = {
     'session_gone': ('⏸', 'session-gone', FG_YELLOW),
     'ok': ('✓', 'ready', FG_GREEN),
 }
+_THEME_CACHE: list[Any] = []
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
+    """Refresh ANSI palette globals when the active theme file changes."""
+    try:
+        from . import theme as mux_theme
+    except Exception:
+        return False
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        prev = str(_THEME_CACHE[3]) if len(_THEME_CACHE) == 4 else ''
+        if not force and target == prev:
+            return False
+        _THEME_CACHE[:] = ['', -1, -1, target]
+    else:
+        target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+        if not changed and not force:
+            return False
+    mux_theme.sync_ansi_globals(globals(), target)
+    _STATE_STYLE.update({
+        'disconnected': ('✖', 'disconnected', FG_RED),
+        'error': ('✖', 'error', FG_RED),
+        'bridge-down': ('✖', 'bridge-down', FG_RED),
+        'reconnecting': ('↻', 'reconnecting', FG_YELLOW),
+        'connecting': ('↻', 'connecting', FG_BLUE),
+        'waiting': ('↻', 'waiting', FG_TEAL),
+        'waking': ('↻', 'waking', FG_YELLOW),
+        'paused': ('⏸', 'paused', FG_PEACH),
+        'host_rebooted': ('⏸', 'rebooted', FG_YELLOW),
+        'session_gone': ('⏸', 'session-gone', FG_YELLOW),
+        'ok': ('✓', 'ready', FG_GREEN),
+    })
+    return True
 
 
 def sanitize_text(text: str) -> str:
@@ -301,6 +335,7 @@ def render_reconnect_screen(
     footer_cursor_below: bool = False,
 ) -> str:
     """Render a full synchronized alt-screen frame that never wraps or scrolls."""
+    sync_theme()
     eff_cols = max(16, int(cols))
     eff_rows = max(2, int(rows))
     clean_host = sanitize_text(host) or 'remote'

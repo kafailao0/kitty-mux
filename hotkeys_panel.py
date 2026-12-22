@@ -162,6 +162,7 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten hints --type hyperlink': ('ui', 'Open OSC 8 hyperlink hints', 16),
     'open_url_with_hints': ('ui', 'Open plain-text URL hints', 18),
     'kitten kitty_mux/kitten.py toggle_bar': ('ui', 'Toggle bottom status/tab bar', 30),
+    'kitten kitty_mux/kitten.py cycle_theme': ('ui', 'Cycle theme (Auto / Light / Dark)', 32),
     'kitten kitty_mux/kitten.py reload_config': ('ui', 'Reload kitty.conf, tab_bar & plugins', 35),
     'load_config_file': ('ui', 'Reload kitty.conf', 35),
     'kitten unicode_input': ('ui', 'Unicode / Nerd Font character picker', 40),
@@ -196,6 +197,55 @@ _CUSTOM_MODE_ACCENTS: tuple[tuple[str, str], ...] = (
     (FG_PEACH, BG_PEACH),
     (FG_TEAL, BG_TEAL),
 )
+_THEME_CACHE: list[Any] = []
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
+    """Refresh ANSI palette globals and category/section accent tables."""
+    global _SECTION_ACCENTS, _CUSTOM_MODE_ACCENTS
+    try:
+        from . import theme as mux_theme
+    except ImportError:
+        from kitty_mux import theme as mux_theme
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        prev = str(_THEME_CACHE[3]) if len(_THEME_CACHE) == 4 else ''
+        if not force and target == prev:
+            return False
+        _THEME_CACHE[:] = ['', -1, -1, target]
+    else:
+        target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+        if not changed and not force:
+            return False
+    tui_term.sync_theme(target)
+    mux_theme.sync_ansi_globals(globals(), target)
+    CATEGORIES[:] = [
+        ('tools', 'Workspaces & Remote', FG_PEACH, BG_PEACH),
+        ('splits', 'Splits & Panes', FG_BLUE, BG_BLUE),
+        ('tabs', 'Tabs', FG_MAUVE, BG_MAUVE),
+        ('goto', 'Goto Shortcuts', FG_TEAL, BG_TEAL),
+        ('ui', 'Scroll, View & Config', FG_GREEN, BG_GREEN),
+        ('other', 'Other Configured Maps', FG_YELLOW, BG_YELLOW),
+    ]
+    _SECTION_ACCENTS = (
+        (FG_BLUE, BG_BLUE),
+        (FG_MAUVE, BG_MAUVE),
+        (FG_TEAL, BG_TEAL),
+        (FG_PEACH, BG_PEACH),
+        (FG_GREEN, BG_GREEN),
+        (FG_LAVENDER, BG_LAVENDER),
+        (FG_YELLOW, BG_YELLOW),
+        (FG_SKY, BG_SKY),
+        (FG_PINK, BG_PINK),
+    )
+    _CUSTOM_MODE_ACCENTS = (
+        (FG_LAVENDER, BG_LAVENDER),
+        (FG_SKY, BG_SKY),
+        (FG_PINK, BG_PINK),
+        (FG_PEACH, BG_PEACH),
+        (FG_TEAL, BG_TEAL),
+    )
+    return True
 
 IS_MACOS = sys.platform == 'darwin'
 
@@ -1102,8 +1152,8 @@ def _pill(text: str, fg: str, bg: str, bg_as_fg: str, bold: bool = False) -> tup
     return (f'{bg_as_fg}{BG_NONE}{CAP_L}{fg}{bg}{b}{text}{NOBOLD}{bg_as_fg}{BG_NONE}{CAP_R}{RST}', _dwidth(text) + 2)
 
 
-def _keycap(key: str, fg: str = FG_TEXT) -> tuple[str, int]:
-    return _pill(key, fg, BG_SURFACE1, FG_SURFACE1, bold=True)
+def _keycap(key: str, fg: str | None = None) -> tuple[str, int]:
+    return _pill(key, FG_TEXT if fg is None else fg, BG_SURFACE1, FG_SURFACE1, bold=True)
 
 
 def _clip(text: str, max_w: int) -> str:
@@ -1138,22 +1188,25 @@ def _style_char_slice(
     ctx_end: int,
     code_spans: list[tuple[int, int]],
     *,
-    ctx_fg: str = FG_OVERLAY0,
-    base_fg: str = FG_TEXT,
-    code_fg: str = FG_LAVENDER,
+    ctx_fg: str | None = None,
+    base_fg: str | None = None,
+    code_fg: str | None = None,
 ) -> tuple[str, int]:
     """Render ``plain[start:end]`` with per-character fg colors and return ``(ansi_str, visible_width)``."""
+    eff_ctx_fg = FG_OVERLAY0 if ctx_fg is None else ctx_fg
+    eff_base_fg = FG_TEXT if base_fg is None else base_fg
+    eff_code_fg = FG_LAVENDER if code_fg is None else code_fg
     out: list[str] = []
     cur_fg = ''
     vis_w = 0
     for pos in range(start, end):
         ch = plain[pos]
         if pos < ctx_end:
-            want_fg = ctx_fg
+            want_fg = eff_ctx_fg
         elif any(s <= pos < e for s, e in code_spans):
-            want_fg = code_fg
+            want_fg = eff_code_fg
         else:
-            want_fg = base_fg
+            want_fg = eff_base_fg
         if want_fg != cur_fg:
             out.append(want_fg)
             cur_fg = want_fg
@@ -1488,6 +1541,7 @@ def _render_screen_tabs(
     query: str,
     searching: bool,
 ) -> tuple[str, int]:
+    sync_theme()
     card_w = min(134, max(54, cols - 2))
     inner_w = card_w - 4  # '│ ' + inner + ' │'
 
@@ -1695,6 +1749,7 @@ def run_panel(
     parent_pid = _infer_parent_pid(parent_pid, pid_file, rc_sock)
     if sys.platform == 'darwin' and parent_pid > 1:
         threading.Thread(target=_init_macos_activator, name='hotkeys-appkit-init', daemon=True).start()
+    sync_theme()
     tabs = load_all_tabs(conf_path)
     active_tab = select_initial_tab(tabs, _read_context_file(context_file))
     fd = sys.stdin.fileno()
@@ -1748,7 +1803,8 @@ def run_panel(
                 if persistent and not _parent_alive(parent_pid):
                     parent_dead = True
                     return 0
-                if needs_reload:
+                if needs_reload or sync_theme():
+                    sync_theme()
                     needs_reload = False
                     tabs = load_all_tabs(conf_path)
                     active_tab = select_initial_tab(tabs, _read_context_file(context_file))

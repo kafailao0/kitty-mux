@@ -78,6 +78,9 @@ BG_GREEN = bg(0xA6, 0xE3, 0xA1)
 BG_YELLOW = bg(0xF9, 0xE2, 0xAF)
 BG_RED = bg(0xF3, 0x8B, 0xA8)
 BG_MAUVE = bg(0xCB, 0xA6, 0xF7)
+BG_PINK = bg(0xF5, 0xC2, 0xE7)
+BG_MAROON = bg(0xEB, 0xA0, 0xAC)
+BG_SKY = bg(0x89, 0xDC, 0xEB)
 BG_TEAL = bg(0x94, 0xE2, 0xD5)
 BG_PEACH = bg(0xFA, 0xB3, 0x87)
 BG_ROSEWATER = bg(0xF5, 0xE0, 0xDC)
@@ -116,6 +119,28 @@ NAMED_BG: dict[str, str] = {
     'base': BG_BASE,
     'crust': BG_CRUST,
 }
+
+_THEME_CACHE: list[Any] = []
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> tuple[str, bool]:
+    """Refresh ``FG_*``, ``BG_*``, ``NAMED_FG``, and ``NAMED_BG`` from the active theme."""
+    try:
+        from . import theme as mux_theme
+    except Exception:
+        return ('dark', False)
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        prev = str(_THEME_CACHE[3]) if len(_THEME_CACHE) == 4 else ''
+        changed = force or (target != prev)
+        if changed:
+            _THEME_CACHE[:] = ['', -1, -1, target]
+            mux_theme.sync_ansi_globals(globals(), target)
+        return (target, changed)
+    target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+    if changed or force:
+        mux_theme.sync_ansi_globals(globals(), target)
+    return (target, changed)
 
 
 # --- Unicode display width helpers ---

@@ -23,6 +23,7 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 from kitty_mux import ctl_server
+from kitty_mux import theme as mux_theme
 
 
 def _fg(r: int, g: int, b: int) -> str:
@@ -51,6 +52,13 @@ BG_NONE = '\033[49m'
 BG_SURFACE1 = _bg(0x45, 0x47, 0x5A)
 BG_MAUVE = _bg(0xCB, 0xA6, 0xF7)
 BG_YELLOW = _bg(0xF9, 0xE2, 0xAF)
+_THEME_CACHE: list[object] = []
+
+
+def sync_theme() -> None:
+    mode, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+    if changed:
+        mux_theme.sync_ansi_globals(globals(), mode)
 
 CAP_L = '\ue0b6'
 CAP_R = '\ue0b4'
@@ -71,6 +79,7 @@ def _render(
     status: str = '',
     reason: str = 'taken_over',
 ) -> str:
+    sync_theme()
     card_w = min(62, max(44, cols - 4))
     inner_w = card_w - 4
 

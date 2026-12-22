@@ -26,8 +26,9 @@ from . import state as mux_state
 from . import tab_bar_helper as ws_tab_helper
 from . import tab_model
 from . import telemetry
+from . import theme as mux_theme
 
-# Catppuccin Mocha palette
+# Catppuccin palette (updated dynamically between Mocha and Latte via sync_theme)
 C_CRUST = as_rgb(0x11111B)
 C_BASE = as_rgb(0x1E1E2E)
 C_SURFACE0 = as_rgb(0x313244)
@@ -36,6 +37,7 @@ C_OVERLAY0 = as_rgb(0x6C7086)
 C_SUBTEXT0 = as_rgb(0xA6ADC8)
 C_TEXT = as_rgb(0xCDD6F4)
 C_BLUE = as_rgb(0x89B4FA)
+C_SAPPHIRE = as_rgb(0x74C7EC)
 C_PINK = as_rgb(0xF5C2E7)
 C_GREEN = as_rgb(0xA6E3A1)
 C_MAROON = as_rgb(0xEBA0AC)
@@ -55,6 +57,7 @@ PALETTE: dict[str, int] = {
     'subtext0': C_SUBTEXT0,
     'text': C_TEXT,
     'blue': C_BLUE,
+    'sapphire': C_SAPPHIRE,
     'pink': C_PINK,
     'green': C_GREEN,
     'maroon': C_MAROON,
@@ -67,6 +70,44 @@ PALETTE: dict[str, int] = {
 }
 
 HOST_ACCENT_PALETTE = (C_BLUE, C_PINK, C_GREEN, C_MAROON, C_TEAL, C_PEACH, C_MAUVE, C_LAVENDER)
+_THEME_CACHE: list[Any] = []
+_ACTIVE_THEME: str = mux_theme.DARK
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
+    """Refresh tab-bar Catppuccin globals when the active theme changes."""
+    global _ACTIVE_THEME, HOST_ACCENT_PALETTE
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        changed = force or (target != _ACTIVE_THEME)
+        if not changed:
+            return False
+    else:
+        target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+        if not changed and not force:
+            return False
+    pal = mux_theme.get_palette(target)
+    g = globals()
+    for name in list(PALETTE.keys()):
+        if name in pal:
+            col = as_rgb(pal[name])
+            g[f'C_{name.upper()}'] = col
+            PALETTE[name] = col
+    HOST_ACCENT_PALETTE = (
+        PALETTE['blue'],
+        PALETTE['pink'],
+        PALETTE['green'],
+        PALETTE['maroon'],
+        PALETTE['teal'],
+        PALETTE['peach'],
+        PALETTE['mauve'],
+        PALETTE['lavender'],
+    )
+    _ACTIVE_THEME = target
+    return True
+
+
+sync_theme(force=True)
 
 # Rounded pill caps & Nerd Font icons
 LEFT_CAP = '\ue0b6'          # 
@@ -1172,6 +1213,8 @@ def draw_tab(
     extra_data: ExtraData,
 ) -> int:
     # P1-3 / S-3: Pure read-only render path with per-pass OS-window snapshot cache.
+    if index == 1:
+        sync_theme()
     bar_bg = _bar_bg(draw_data)
     os_wid = draw_data.os_window_id
     snap = _build_os_window_snapshot(os_wid) if index == 1 else (_DRAW_SNAPSHOTS.get(os_wid) or _build_os_window_snapshot(os_wid))

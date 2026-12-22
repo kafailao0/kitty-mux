@@ -48,6 +48,7 @@ from kitty_mux import plugins as mux_plugins
 from kitty_mux import registry
 from kitty_mux import remote_context
 from kitty_mux import session_prefill as mux_session_prefill
+from kitty_mux import theme as mux_theme
 from kitty_mux import state as shpool_state
 from kitty_mux import tab_model
 from kitty_mux import telemetry
@@ -911,6 +912,9 @@ def _periodic_tick(boss: Boss) -> None:
     _tick_step('tab_bars', lambda: telemetry.sync_all_tab_bars(boss))
     _tick_step('alt_screen_heal', lambda: _detect_system_wake_and_heal_alt_screens(boss))
     hosts = _tick_step('active_hosts', lambda: _active_remote_hosts(boss)) or set()
+    _tick_step('theme_system', lambda: mux_theme.sync_system_theme(boss, hosts=hosts))
+    _tick_step('theme_shader', lambda: mux_theme.sync_shader_for_os_windows(boss))
+    _tick_step('theme_remote_sync', lambda: mux_theme.sync_remote_hosts(hosts, mux_theme.read_theme_mode()))
     dirty = False
 
     if _tick_step(
@@ -962,6 +966,8 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
         _seed_program_status_cache(boss)
     with suppress(Exception):
         mux_open_url.install_open_url_hook(boss)
+    with suppress(Exception):
+        mux_theme.sync_on_load(boss, hosts=_active_remote_hosts(boss))
     if already_loaded:
         _TIMER_STARTED = True
         return
@@ -1264,6 +1270,14 @@ def handle_user_var_change(
 
 def on_set_user_var(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     handle_user_var_change(boss, window, data.get('key'), data.get('value'), from_ctl=False)
+
+
+def on_color_scheme_preference_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:
+    if data and data.get('via_escape_code'):
+        return
+    is_dark = bool((data or {}).get('is_dark', True))
+    with suppress(Exception):
+        mux_theme.handle_os_color_scheme_change(boss, is_dark, hosts=_active_remote_hosts(boss))
 
 
 def on_focus_change(boss: Boss, window: Window, data: dict[str, Any]) -> None:

@@ -65,6 +65,32 @@ STYLE_MATCH = f'{RST}{FG_YELLOW}{BG_SURFACE1}'
 STYLE_CUR_MATCH = f'{RST}{FG_CRUST}{BG_YELLOW}{BOLD}'
 STYLE_SELECT = f'{RST}{FG_CRUST}{BG_PEACH}'
 STYLE_CURSOR = f'{RST}{FG_CRUST}{BG_ROSEWATER}{BOLD}'
+_THEME_CACHE: list[Any] = []
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
+    global STYLE_MATCH, STYLE_CUR_MATCH, STYLE_SELECT, STYLE_CURSOR
+    try:
+        from . import theme as mux_theme
+    except ImportError:
+        from kitty_mux import theme as mux_theme
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        prev = str(_THEME_CACHE[3]) if len(_THEME_CACHE) == 4 else ''
+        if not force and target == prev:
+            return False
+        _THEME_CACHE[:] = ['', -1, -1, target]
+    else:
+        target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+        if not changed and not force:
+            return False
+    tui_term.sync_theme(target)
+    mux_theme.sync_ansi_globals(globals(), target)
+    STYLE_MATCH = f'{RST}{FG_YELLOW}{BG_SURFACE1}'
+    STYLE_CUR_MATCH = f'{RST}{FG_CRUST}{BG_YELLOW}{BOLD}'
+    STYLE_SELECT = f'{RST}{FG_CRUST}{BG_PEACH}'
+    STYLE_CURSOR = f'{RST}{FG_CRUST}{BG_ROSEWATER}{BOLD}'
+    return True
 
 _OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 _CSI_RE = re.compile(r'\x1b\[([0-9;:?]*)([ -/]*[@-~])')
@@ -466,6 +492,7 @@ class _CopyModeState:
 
 
 def _render_copy_mode(st: _CopyModeState, cols: int, rows: int) -> str:
+    sync_theme()
     cols = max(16, cols)
     rows = max(4, rows)
     body_rows = rows - 1

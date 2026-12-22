@@ -137,6 +137,36 @@ _AGENT_GLYPH_STYLE: dict[str, tuple[str, str]] = {
     'error': ('\u2716', f'{FG_RED}{BOLD}'),         # ✖
 }
 _ICON_TO_STATUS: dict[str, str] = {glyph: st for st, (glyph, _) in _AGENT_GLYPH_STYLE.items()}
+_THEME_CACHE: list[Any] = []
+
+
+def sync_theme(mode: str | None = None, *, force: bool = False) -> bool:
+    """Refresh ANSI palette globals and derived lookup maps when the theme changes."""
+    from . import theme as mux_theme
+    if mode is not None:
+        target = mux_theme.normalize_mode(mode)
+        prev = str(_THEME_CACHE[3]) if len(_THEME_CACHE) == 4 else ''
+        if not force and target == prev:
+            return False
+        _THEME_CACHE[:] = ['', -1, -1, target]
+    else:
+        target, changed = mux_theme.read_theme_mode_cached(_THEME_CACHE)
+        if not changed and not force:
+            return False
+    tui_term.sync_theme(target)
+    mux_theme.sync_ansi_globals(globals(), target)
+    pal = mux_theme.get_palette(target)
+    for k in ('blue', 'mauve', 'green', 'peach', 'pink', 'lavender', 'maroon', 'teal'):
+        _COLOR_FG[k] = mux_theme.ansi_fg(pal[k])
+        _COLOR_BG[k] = mux_theme.ansi_bg(pal[k])
+    _AGENT_GLYPH_STYLE.update({
+        'running': ('\u2726', FG_LAVENDER),
+        'idle': ('\u2727', FG_OVERLAY0),
+        'done': ('\u2714', f'{FG_GREEN}{BOLD}'),
+        'needs_input': ('?', f'{FG_YELLOW}{BOLD}'),
+        'error': ('\u2716', f'{FG_RED}{BOLD}'),
+    })
+    return True
 
 
 def _parse_agent_statuses(item: dict[str, Any]) -> list[str]:
@@ -309,6 +339,7 @@ def _format_session_indicators(
 
 
 def render_tabs_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
+    sync_theme()
     st.ui_buttons = {}
     st.ui_row_buttons = {}
     st.ui_row_map = {}
@@ -1154,6 +1185,7 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
 
 
 def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
+    sync_theme()
     if st.view == 'tabs':
         return render_tabs_tui(st, cols, lines)
     cols = max(24, cols)
