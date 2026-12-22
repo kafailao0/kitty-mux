@@ -41,6 +41,9 @@ agy = "agy -c"
 enabled = true
 # Prefill non-allowlisted foreground commands at the new prompt (without executing)
 prefill_unlisted = true
+# Glob patterns for per-command/pane env vars (added or overridden vs the pane's base shell)
+# to restore as `KEY=VAL` prefixes on resurrected commands (default: empty)
+# preserve_env = ["MY_APP_*"]
 commands = ["nvim", "vim", "htop", "btop", "lazygit", "yazi", "claude", "codex"]
 [resurrect.overrides]
 claude = "claude --continue"

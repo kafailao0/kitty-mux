@@ -716,9 +716,18 @@ impl Relay {
             r#"for _d in /usr/local/sbin /usr/local/bin /opt/homebrew/sbin /opt/homebrew/bin "$HOME/.cargo/bin" "$HOME/bin" "$HOME/.local/bin"; do "#,
             r#"[ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac; "#,
             r#"done; export PATH; "#,
-            r#"_cmd="${1%% *}"; "#,
-            r#"case "$_cmd" in ""|exec|env|*=*) _cmd="" ;; esac; "#,
-            r#"if [ -n "$_cmd" ] && ! command -v "$_cmd" >/dev/null 2>&1; then "#,
+            r#"_cmd=""; _rest="$1"; _need_path=0; "#,
+            r#"while [ -n "$_rest" ]; do "#,
+            r#"_tok="${_rest%% *}"; "#,
+            r#"if [ "$_tok" = "$_rest" ]; then _rest=""; else _rest="${_rest#* }"; fi; "#,
+            r#"case "$_tok" in "#,
+            r#""") ;; "#,
+            r#"*=*\'*|*=*\"*|*=*\\*) _need_path=1; _cmd=""; break ;; "#,
+            r#"*=*) ;; "#,
+            r#"exec|env) _cmd=""; break ;; "#,
+            r#"*) _cmd="$_tok"; break ;; "#,
+            r#"esac; done; "#,
+            r#"if [ "$_need_path" -eq 1 ] || { [ -n "$_cmd" ] && ! command -v "$_cmd" >/dev/null 2>&1; }; then "#,
             r#"_sh="${SHELL:-/bin/sh}"; _shb="${_sh##*/}"; _lp=""; "#,
             r#"if [ "$_shb" = "fish" ]; then "#,
             r#"_lp="$("$_sh" -lc 'printf "\n__KMUX_PATH__%s\n" (string join : $PATH)' </dev/null 2>/dev/null | sed -n 's/^__KMUX_PATH__//p' | tail -n 1)"; "#,
@@ -727,7 +736,7 @@ impl Relay {
             r#"[ -n "$_lp" ] || _lp="$("$_sh" -lc 'printf "\n__KMUX_PATH__%s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^__KMUX_PATH__//p' | tail -n 1)"; "#,
             r#"fi; "#,
             r#"[ -n "$_lp" ] && PATH="$_lp:$PATH" && export PATH; "#,
-            r#"fi; unset _d _cmd _sh _shb _lp"#
+            r#"fi; unset _d _cmd _rest _tok _need_path _sh _shb _lp"#
         );
         if !exists {
             if !req.exec_cmd.is_empty() {
@@ -1478,6 +1487,7 @@ impl Relay {
                                 "rpc".to_string(),
                                 "exec".to_string(),
                                 "metrics".to_string(),
+                                "metrics_env".to_string(),
                                 "session_cwds".to_string(),
                                 "zmx".to_string(),
                                 "pane_vars".to_string(),

@@ -607,6 +607,7 @@ def _resolve_fg_cmds_from_procs(
     procs: dict[int, tuple[int, int, int, str]],
     *,
     out_chains: dict[str, list[tuple[str, str]]] | None = None,
+    out_pids: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
     """Resolve foreground `(comm, args)` and `(comm, argv)` for each `(shell_pid, session)` pair."""
     session_cmds: dict[str, tuple[str, str]] = {}
@@ -615,7 +616,7 @@ def _resolve_fg_cmds_from_procs(
         sst = procs.get(spid)
         if sst is None:
             continue
-        _ppid, spgrp, tpgid, sp_args = sst
+        sppid, spgrp, tpgid, sp_args = sst
         if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
             s_comm, s_argv, s_joined = _parse_ps_args_cmd(sp_args)
             if s_comm and s_comm.lower() not in _INTERACTIVE_SHELLS:
@@ -624,6 +625,8 @@ def _resolve_fg_cmds_from_procs(
                     session_cmd_argvs[sess] = (s_comm, s_argv)
                 if out_chains is not None:
                     out_chains[sess] = [(s_comm, s_joined)]
+                if out_pids is not None:
+                    out_pids[sess] = (spid, sppid if sppid > 1 else 0)
                 continue
             if tpgid <= 0:
                 session_cmds[sess] = ('', '')
@@ -652,9 +655,90 @@ def _resolve_fg_cmds_from_procs(
                         chain_cmds.append((cc, cj))
                 if chain_cmds:
                     out_chains[sess] = chain_cmds
+            if out_pids is not None:
+                out_pids[sess] = (fg_pid, spid)
         else:
             session_cmds[sess] = ('', '')
     return (session_cmds, session_cmd_argvs)
+
+
+_MACOS_LIBC: Any = None
+
+
+def _parse_nul_environ_bytes(raw: bytes, patterns: tuple[str, ...] | list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for entry in raw.split(b'\x00'):
+        if b'=' not in entry:
+            continue
+        kb, vb = entry.split(b'=', 1)
+        try:
+            k = kb.decode('ascii')
+        except UnicodeDecodeError:
+            continue
+        v = vb.decode('utf-8', errors='replace')
+        parsed[k] = v
+    return mux_config.sanitize_env_map(parsed, patterns=patterns)
+
+
+def _diff_proc_env(
+    fg_env: dict[str, str],
+    base_env: dict[str, str] | None,
+    *,
+    require_base: bool,
+) -> dict[str, str]:
+    if not fg_env:
+        return {}
+    if base_env is None:
+        return {} if require_base else dict(fg_env)
+    return {k: v for k, v in fg_env.items() if base_env.get(k) != v}
+
+
+def _read_linux_proc_env(pid: int, patterns: tuple[str, ...]) -> dict[str, str] | None:
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return _parse_nul_environ_bytes(raw, patterns)
+
+
+def _read_macos_proc_env(pid: int, patterns: tuple[str, ...]) -> dict[str, str] | None:
+    """Read own-UID process environment on macOS via `sysctl` `KERN_PROCARGS2` (lossless, no subprocess)."""
+    global _MACOS_LIBC
+    import ctypes
+    import ctypes.util
+    import struct
+
+    if _MACOS_LIBC is None:
+        lib_path = ctypes.util.find_library('c') or '/usr/lib/libSystem.B.dylib'
+        _MACOS_LIBC = ctypes.CDLL(lib_path)
+    libc = _MACOS_LIBC
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return None
+    data = buf.raw[: size.value]
+    argc = struct.unpack_from('i', data, 0)[0]
+    if argc < 0:
+        return None
+    pos = data.find(b'\x00', 4)
+    if pos < 0:
+        return {}
+    while pos < len(data) and data[pos] == 0:
+        pos += 1
+    for _ in range(argc):
+        nul = data.find(b'\x00', pos)
+        if nul < 0:
+            return {}
+        pos = nul + 1
+    if pos >= len(data) or data[pos] == 0:
+        return {}
+    end = data.find(b'\x00\x00', pos)
+    env_bytes = data[pos:end] if end >= 0 else data[pos:]
+    return _parse_nul_environ_bytes(env_bytes, patterns)
 
 
 def _read_linux_proc_cmd(pid: int) -> tuple[str, list[str], str]:
@@ -677,6 +761,8 @@ def _collect_local_zmx_cmds_linux(
     pairs: list[tuple[int, str]],
     *,
     out_chains: dict[str, list[tuple[str, str]]] | None = None,
+    out_envs: dict[str, dict[str, str]] | None = None,
+    env_patterns: tuple[str, ...] = (),
 ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, list[str]]]]:
     """Collect local foreground commands from Linux `/proc` without spawning subprocesses."""
     procs: dict[int, tuple[int, int, int]] = {}
@@ -702,11 +788,12 @@ def _collect_local_zmx_cmds_linux(
 
     session_cmds: dict[str, tuple[str, str]] = {}
     session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
+    want_env = out_envs is not None and bool(env_patterns)
     for spid, sess in pairs:
         sst = procs.get(spid)
         if sst is None:
             continue
-        _ppid, spgrp, tpgid = sst
+        sppid, spgrp, tpgid = sst
         if tpgid <= 0 or tpgid == spgrp or tpgid == spid:
             s_comm, s_argv, s_joined = _read_linux_proc_cmd(spid)
             s_base = os.path.basename((s_argv[0] if s_argv else s_comm).lstrip('-')).lower()
@@ -716,6 +803,13 @@ def _collect_local_zmx_cmds_linux(
                     session_cmd_argvs[sess] = (s_comm, s_argv)
                 if out_chains is not None:
                     out_chains[sess] = [(s_comm, s_joined)]
+                if want_env:
+                    fg_env = _read_linux_proc_env(spid, env_patterns)
+                    if fg_env:
+                        base_env = _read_linux_proc_env(sppid, env_patterns) if sppid > 1 else None
+                        diff = _diff_proc_env(fg_env, base_env, require_base=False)
+                        if diff and out_envs is not None:
+                            out_envs[sess] = diff
                 continue
             if tpgid <= 0:
                 session_cmds[sess] = ('', '')
@@ -744,6 +838,13 @@ def _collect_local_zmx_cmds_linux(
                         chain_cmds.append((cc, cj))
                 if chain_cmds:
                     out_chains[sess] = chain_cmds
+            if want_env:
+                fg_env = _read_linux_proc_env(fg_pid, env_patterns)
+                if fg_env:
+                    base_env = _read_linux_proc_env(spid, env_patterns)
+                    diff = _diff_proc_env(fg_env, base_env, require_base=True)
+                    if diff and out_envs is not None:
+                        out_envs[sess] = diff
         else:
             session_cmds[sess] = ('', '')
     return (session_cmds, session_cmd_argvs)
@@ -752,6 +853,8 @@ def _collect_local_zmx_cmds_linux(
 def _collect_local_zmx_sessions(
     *,
     out_chains: dict[str, list[tuple[str, str]]] | None = None,
+    out_envs: dict[str, dict[str, str]] | None = None,
+    env_patterns: tuple[str, ...] = (),
     probe_status: dict[str, bool] | None = None,
 ) -> tuple[
     dict[str, str],
@@ -810,7 +913,9 @@ def _collect_local_zmx_sessions(
                             fuse_mounts = remote_context.read_fuse_mountpoints()
                         d = remote_context.resolve_detached_fuse_cwd(d, fuse_mounts=fuse_mounts)
                     session_cwds[sess] = d
-        session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(pairs, out_chains=out_chains)
+        session_cmds, session_cmd_argvs = _collect_local_zmx_cmds_linux(
+            pairs, out_chains=out_chains, out_envs=out_envs, env_patterns=env_patterns
+        )
         return (session_cwds, session_cmds, session_cmd_argvs)
 
     lsof_bin = '/usr/sbin/lsof' if os.path.exists('/usr/sbin/lsof') else (shutil.which('lsof') or '')
@@ -847,9 +952,25 @@ def _collect_local_zmx_sessions(
             )
             if pres.returncode == 0 and pres.stdout:
                 procs = _parse_ps_procs_output(pres.stdout)
+                fg_pids: dict[str, tuple[int, int]] = {}
                 session_cmds, session_cmd_argvs = _resolve_fg_cmds_from_procs(
-                    pairs, procs, out_chains=out_chains
+                    pairs,
+                    procs,
+                    out_chains=out_chains,
+                    out_pids=fg_pids if (out_envs is not None and env_patterns and sys.platform == 'darwin') else None,
                 )
+                if out_envs is not None and env_patterns and sys.platform == 'darwin' and fg_pids:
+                    with suppress(Exception):
+                        for sess, (fg_pid, base_pid) in fg_pids.items():
+                            fg_env = _read_macos_proc_env(fg_pid, env_patterns)
+                            if not fg_env:
+                                continue
+                            # SIP strips envp from platform shells like /bin/zsh (returning {});
+                            # only diff when base_pid exposes matching env vars or non-empty env.
+                            base_env = _read_macos_proc_env(base_pid, env_patterns) if base_pid > 1 else None
+                            diff = _diff_proc_env(fg_env, base_env, require_base=False)
+                            if diff:
+                                out_envs[sess] = diff
             elif probe_status is not None:
                 probe_status['cmd_ok'] = False
         except Exception:
@@ -958,9 +1079,13 @@ def _fetch_local_metrics() -> dict[str, Any]:
         pass
 
     session_cmd_chains: dict[str, list[tuple[str, str]]] = {}
+    session_cmd_envs: dict[str, dict[str, str]] = {}
+    env_pats = mux_config.get_resurrect_preserve_env()
     probe_status: dict[str, bool] = {'cmd_ok': True}
     session_cwds, session_cmds, session_cmd_argvs = _collect_local_zmx_sessions(
         out_chains=session_cmd_chains,
+        out_envs=session_cmd_envs if env_pats else None,
+        env_patterns=env_pats,
         probe_status=probe_status,
     )
 
@@ -973,6 +1098,7 @@ def _fetch_local_metrics() -> dict[str, Any]:
         'session_cmds': session_cmds,
         'session_cmd_argvs': session_cmd_argvs,
         'session_cmd_chains': session_cmd_chains,
+        'session_cmd_envs': session_cmd_envs,
         '_zmx_cmd_ok': bool(probe_status.get('cmd_ok', True)),
         'updated_at': time.monotonic(),
         'ok': True,
@@ -981,8 +1107,45 @@ def _fetch_local_metrics() -> dict[str, Any]:
 
 _SESS_FG_PY_B64 = base64.b64encode(
     (
-        "import json, os, sys\n"
+        "import base64, fnmatch, json, os, re, sys\n"
         "SHELLS = {'sh','bash','zsh','fish','dash','ksh','csh','tcsh','ash','nu','elvish','xonsh','pwsh'}\n"
+        "ENV_RE = re.compile(r'\\A[A-Za-z_][A-Za-z0-9_]{0,127}\\Z')\n"
+        "def has_ctl(s):\n"
+        "    for ch in s:\n"
+        "        o = ord(ch)\n"
+        "        if o < 0x20 or (0x7F <= o <= 0x9F) or (0xD800 <= o <= 0xDFFF) or ch in ('\\u2028', '\\u2029'):\n"
+        "            return True\n"
+        "    return False\n"
+        "def read_env(pid, pats):\n"
+        "    try:\n"
+        "        b = open(f'/proc/{pid}/environ', 'rb').read()\n"
+        "    except Exception:\n"
+        "        return None\n"
+        "    out = {}\n"
+        "    for ent in b.split(b'\\x00'):\n"
+        "        if b'=' not in ent:\n"
+        "            continue\n"
+        "        kb, vb = ent.split(b'=', 1)\n"
+        "        try:\n"
+        "            k = kb.decode('ascii')\n"
+        "        except Exception:\n"
+        "            continue\n"
+        "        if not ENV_RE.match(k) or not any(fnmatch.fnmatchcase(k, p) for p in pats):\n"
+        "            continue\n"
+        "        v = vb.decode('utf-8', errors='replace')\n"
+        "        if len(v) <= 512 and not has_ctl(v):\n"
+        "            out[k] = v\n"
+        "    return out\n"
+        "def diff_env(fg_pid, base_pid, pats, require_base):\n"
+        "    if not pats:\n"
+        "        return {}\n"
+        "    fe = read_env(fg_pid, pats)\n"
+        "    if not fe:\n"
+        "        return {}\n"
+        "    be = read_env(base_pid, pats) if base_pid > 1 else None\n"
+        "    if be is None:\n"
+        "        return {} if require_base else dict(sorted(fe.items())[:16])\n"
+        "    return dict(sorted((k, v) for k, v in fe.items() if be.get(k) != v)[:16])\n"
         "def read_stat(pid):\n"
         "    try:\n"
         "        raw = open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace').read()\n"
@@ -1007,8 +1170,18 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "        return open(f'/proc/{pid}/comm', encoding='utf-8', errors='replace').read().strip()\n"
         "    except Exception:\n"
         "        return ''\n"
+        "args = sys.argv[2:]\n"
+        "env_pats = []\n"
+        "if len(args) >= 2 and args[0] == '--env-b64':\n"
+        "    try:\n"
+        "        rp = json.loads(base64.b64decode(args[1]).decode('utf-8'))\n"
+        "        if isinstance(rp, list):\n"
+        "            env_pats = [p for p in rp if isinstance(p, str) and p][:32]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    args = args[2:]\n"
         "pairs = []\n"
-        "for raw in sys.argv[2:]:\n"
+        "for raw in args:\n"
         "    for tok in raw.split():\n"
         "        if '=' in tok:\n"
         "            p, s = tok.split('=', 1)\n"
@@ -1026,13 +1199,17 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "    sst = procs.get(spid)\n"
         "    if sst is None:\n"
         "        continue\n"
-        "    _ppid, spgrp, tpgid = sst\n"
+        "    sppid, spgrp, tpgid = sst\n"
         "    if tpgid <= 0 or tpgid == spgrp or tpgid == spid:\n"
         "        s_comm = read_comm(spid)\n"
         "        s_argv = read_argv(spid)\n"
         "        s_base = os.path.basename((s_argv[0] if s_argv else s_comm).lstrip('-')).lower()\n"
         "        if (s_comm or s_argv) and s_base not in SHELLS:\n"
-        "            print('SESS_CMD_JSON ' + sess + ' ' + json.dumps({'comm': s_comm, 'argv': s_argv}, separators=(',', ':')))\n"
+        "            sobj = {'comm': s_comm, 'argv': s_argv}\n"
+        "            senv = diff_env(spid, sppid, env_pats, False)\n"
+        "            if senv:\n"
+        "                sobj['env'] = senv\n"
+        "            print('SESS_CMD_JSON ' + sess + ' ' + json.dumps(sobj, separators=(',', ':')))\n"
         "            continue\n"
         "        if tpgid <= 0:\n"
         "            print('SESS_IDLE ' + sess)\n"
@@ -1070,6 +1247,9 @@ _SESS_FG_PY_B64 = base64.b64encode(
         "        obj = {'comm': comm, 'argv': argv}\n"
         "        if chain:\n"
         "            obj['chain'] = chain\n"
+        "        fenv = diff_env(fg_pid, spid, env_pats, True)\n"
+        "        if fenv:\n"
+        "            obj['env'] = fenv\n"
         "        print('SESS_CMD_JSON ' + sess + ' ' + json.dumps(obj, separators=(',', ':')))\n"
         "    else:\n"
         "        print('SESS_IDLE ' + sess)\n"
@@ -1097,8 +1277,14 @@ _WS_OWNERS_PY_B64 = base64.b64encode(
 ).decode('ascii')
 
 
-def _build_metrics_probe_cmd() -> str:
+def _build_metrics_probe_cmd(env_patterns: tuple[str, ...] | list[str] = ()) -> str:
     """Build the single-shot remote shell probe for CPU/RAM/Disk/OS/CWD/FG-cmd/WS-owners."""
+    env_flag = ''
+    if env_patterns:
+        pats_b64 = base64.b64encode(
+            json.dumps(list(env_patterns), separators=(',', ':')).encode('utf-8')
+        ).decode('ascii')
+        env_flag = f'--env-b64 {pats_b64} '
     return (
         'sh -c \''
         'awk "NR==1 {t=0; for(i=2;i<=NF;i++) t+=\\$i; print \\"STAT \\" t \\" \\" (\\$5+\\$6)}" /proc/stat 2>/dev/null; '
@@ -1126,7 +1312,7 @@ def _build_metrics_probe_cmd() -> str:
         '    pairs="${pairs}${p}=${s} "; pids="${pids:+${pids},}${p}"; '
         '  done <<EOF\n$zout\nEOF\n'
         '  if [ -n "$pairs" ]; then '
-        f'    python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_SESS_FG_PY_B64} "$pairs" 2>/dev/null || true; '
+        f'    python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_SESS_FG_PY_B64} {env_flag}"$pairs" 2>/dev/null || true; '
         '  fi; '
         'else '
         '  for p in /proc/[0-9]*; do '
@@ -1164,6 +1350,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     session_cmds: dict[str, tuple[str, str]] = {}
     session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
     session_cmd_chains: dict[str, list[tuple[str, str]]] = {}
+    session_cmd_envs: dict[str, dict[str, str]] = {}
     ws_owners: dict[str, dict[str, Any]] = {}
 
     for raw_line in stdout.splitlines():
@@ -1234,6 +1421,11 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
                                             chain_list.append((ac, aj))
                                 if len(chain_list) > 1:
                                     session_cmd_chains[cm_sess] = chain_list
+                            raw_env = obj.get('env')
+                            if isinstance(raw_env, dict):
+                                clean_env = mux_config.sanitize_env_map(raw_env)
+                                if clean_env:
+                                    session_cmd_envs[cm_sess] = clean_env
         elif tag == 'SESS_IDLE':
             idle_sess = rest.strip()
             if idle_sess:
@@ -1290,6 +1482,7 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
         'session_cmds': session_cmds,
         'session_cmd_argvs': session_cmd_argvs,
         'session_cmd_chains': session_cmd_chains,
+        'session_cmd_envs': session_cmd_envs,
         'ws_owners': ws_owners,
         'updated_at': time.monotonic(),
         'ok': True,
@@ -1423,10 +1616,12 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
     """
     from . import mux_bridge
 
+    env_pats = mux_config.get_resurrect_preserve_env()
+    rpc_params: dict[str, Any] = {'env_patterns': list(env_pats)} if env_pats else {}
     ok_rpc, res_rpc, err_rpc = mux_bridge.rpc_call(
         host,
         'metrics',
-        {},
+        rpc_params,
         timeout=3.0,
         require_cached_tunnel=True,
     )
@@ -1440,7 +1635,7 @@ def _fetch_host_metrics(host: str) -> dict[str, Any] | None:
     try:
         argv = ssh_util.ssh_argv(
             host,
-            _build_metrics_probe_cmd(),
+            _build_metrics_probe_cmd(env_patterns=env_pats),
             stdin_null=True,
             disable_tty=True,
             mux_only=True,
@@ -1479,6 +1674,18 @@ def _metrics_sig(m: dict[str, Any] | None) -> tuple[Any, ...] | None:
         if isinstance(scmds, dict)
         else ()
     )
+    senvs = m.get('session_cmd_envs')
+    senvs_sig = (
+        tuple(
+            sorted(
+                (str(k), tuple(sorted((str(ek), str(ev)) for ek, ev in v.items())))
+                for k, v in senvs.items()
+                if isinstance(v, dict)
+            )
+        )
+        if isinstance(senvs, dict)
+        else ()
+    )
     wo = m.get('ws_owners')
     wo_sig = (
         tuple(
@@ -1499,6 +1706,7 @@ def _metrics_sig(m: dict[str, Any] | None) -> tuple[Any, ...] | None:
         m.get('os_id'),
         sc_sig,
         scmds_sig,
+        senvs_sig,
         wo_sig,
     )
 
@@ -1609,7 +1817,7 @@ def _telemetry_poll_once(
                     if local_metrics.get(k) is None and prev_local.get(k) is not None:
                         local_metrics[k] = prev_local[k]
                 if not local_metrics.get('_zmx_cmd_ok', True):
-                    for k in ('session_cwds', 'session_cmds', 'session_cmd_argvs', 'session_cmd_chains'):
+                    for k in ('session_cwds', 'session_cmds', 'session_cmd_argvs', 'session_cmd_chains', 'session_cmd_envs'):
                         if not local_metrics.get(k) and prev_local.get(k):
                             local_metrics[k] = prev_local[k]
             _TELEMETRY[LOCAL_HOST_KEY] = local_metrics

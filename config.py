@@ -50,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'resurrect': {
         'enabled': True,
         'prefill_unlisted': True,
+        'preserve_env': [],
         'commands': [
             'nvim',
             'vim',
@@ -509,6 +510,85 @@ def feature_enabled(name: str, default: bool = True) -> bool:
     return bool(val)
 
 
+_ENV_NAME_RE = re.compile(r'\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z')
+_ENV_PAT_MAX_COUNT = 32
+_ENV_PAT_MAX_LEN = 128
+_ENV_VAR_MAX_COUNT = 16
+_ENV_VAL_MAX_LEN = 512
+_RESURRECT_CMD_MAX_LEN = 1024
+
+
+def _has_env_control_chars(text: str) -> bool:
+    for ch in text:
+        o = ord(ch)
+        if o < 0x20 or (0x7F <= o <= 0x9F) or (0xD800 <= o <= 0xDFFF) or ch in ('\u2028', '\u2029'):
+            return True
+    return False
+
+
+def get_resurrect_preserve_env(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Return validated `[resurrect].preserve_env` glob patterns (empty when disabled)."""
+    rcfg = ((cfg if cfg is not None else load_config()).get('resurrect') or {})
+    if not isinstance(rcfg, dict) or not bool(rcfg.get('enabled', True)):
+        return ()
+    raw = rcfg.get('preserve_env')
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        pat = item.strip()
+        if not pat or len(pat) > _ENV_PAT_MAX_LEN or pat in seen:
+            continue
+        if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == '=' for ch in pat):
+            continue
+        seen.add(pat)
+        out.append(pat)
+        if len(out) >= _ENV_PAT_MAX_COUNT:
+            break
+    return tuple(out)
+
+
+def sanitize_env_map(
+    raw_env: Any,
+    *,
+    patterns: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, str]:
+    """Filter and validate a `{NAME: value}` mapping for safe POSIX shell propagation."""
+    if not isinstance(raw_env, dict):
+        return {}
+    if patterns is not None and not patterns:
+        return {}
+    out: dict[str, str] = {}
+    for k in sorted(k for k in raw_env if isinstance(k, str)):
+        v = raw_env[k]
+        if not isinstance(v, str) or not _ENV_NAME_RE.match(k):
+            continue
+        if patterns is not None and not any(fnmatch.fnmatchcase(k, p) for p in patterns):
+            continue
+        if len(v) > _ENV_VAL_MAX_LEN or _has_env_control_chars(v):
+            continue
+        out[k] = v
+        if len(out) >= _ENV_VAR_MAX_COUNT:
+            break
+    return out
+
+
+def _prepend_resurrect_env(cmd: str, env: Any, patterns: tuple[str, ...]) -> str:
+    """Prefix `cmd` with shell-quoted `KEY=VAL` assignments matching `patterns`."""
+    if not cmd or not patterns or not isinstance(env, dict):
+        return cmd
+    clean = sanitize_env_map(env, patterns=patterns)
+    if not clean:
+        return cmd
+    prefix = ' '.join(f'{k}={shlex.quote(v)}' for k, v in clean.items())
+    if len(prefix) + 1 + len(cmd) > _RESURRECT_CMD_MAX_LEN:
+        return cmd
+    return f'{prefix} {cmd}'
+
+
 def format_safe_resurrect_argv(argv: list[str] | tuple[str, ...]) -> str:
     """Safely shell-quote a lossless argv sequence from ``/proc/<pid>/cmdline`` (P0-9)."""
     if not argv:
@@ -597,6 +677,7 @@ def resolve_resurrect_command(
     cmdline: str = '',
     *,
     argv: list[str] | tuple[str, ...] | None = None,
+    env: dict[str, str] | None = None,
 ) -> str:
     """Match a pane's foreground ``(comm, cmdline, argv)`` against ``[resurrect]`` allowlist/overrides.
 
@@ -604,6 +685,8 @@ def resolve_resurrect_command(
     NUL-split ``argv`` (and quoted with ``shlex.quote`` per element). When only a
     lossy ``ps args`` string is available, falls back strictly to bare ``argv0`` /
     ``comm`` so ``aider --message "a; touch x"`` can NEVER execute two commands.
+    Matching entries from ``env`` (when ``[resurrect].preserve_env`` is configured)
+    are prepended as ``shlex.quote``-escaped ``KEY=VAL`` POSIX assignments.
     """
     cfg = load_config()
     rcfg = cfg.get('resurrect') or {}
@@ -611,6 +694,7 @@ def resolve_resurrect_command(
         return ''
     overrides = rcfg.get('overrides') or {}
     allowlist = {str(c).strip() for c in (rcfg.get('commands') or ()) if str(c).strip()}
+    env_patterns = get_resurrect_preserve_env(cfg)
 
     comm_base = os.path.basename((comm or '').strip().lstrip('-'))
     raw_cmd = (cmdline or '').strip()
@@ -625,6 +709,7 @@ def resolve_resurrect_command(
         argv0_base = os.path.basename(first_tok.lstrip('-'))
 
     match_text = ' '.join(argv) if (argv and all(isinstance(x, str) for x in argv)) else raw_cmd
+    resolved = ''
 
     if isinstance(overrides, dict):
         for cand in (comm_base, argv0_base):
@@ -636,8 +721,9 @@ def resolve_resurrect_command(
                     argv0_base=argv0_base,
                 )
                 if val:
-                    return val
-        if match_text:
+                    resolved = val
+                    break
+        if not resolved and match_text:
             for k, v in overrides.items():
                 ks = str(k or '')
                 if ks.startswith('re:') and len(ks) > 3:
@@ -652,19 +738,23 @@ def resolve_resurrect_command(
                                 matched_regex=pat,
                             )
                             if val:
-                                return val
+                                resolved = val
+                                break
 
-    if argv0_base and argv0_base in allowlist:
+    if not resolved and argv0_base and argv0_base in allowlist:
         if argv:
             safe_joined = format_safe_resurrect_argv(argv)
             if safe_joined:
-                return safe_joined
-        return argv0_base
+                resolved = safe_joined
+        if not resolved:
+            resolved = argv0_base
 
-    if comm_base and comm_base in allowlist:
-        return comm_base
+    if not resolved and comm_base and comm_base in allowlist:
+        resolved = comm_base
 
-    return ''
+    if not resolved:
+        return ''
+    return _prepend_resurrect_env(resolved, env, env_patterns)
 
 
 _PREFILL_IGNORE_SHELLS = frozenset((
@@ -672,7 +762,12 @@ _PREFILL_IGNORE_SHELLS = frozenset((
 ))
 
 
-def resolve_prefill_command(comm: str, cmdline: str = '') -> str:
+def resolve_prefill_command(
+    comm: str,
+    cmdline: str = '',
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
     """Return a safe shell-prompt prefill command for non-allowlisted foreground processes."""
     cfg = load_config()
     rcfg = cfg.get('resurrect') or {}
@@ -689,7 +784,7 @@ def resolve_prefill_command(comm: str, cmdline: str = '') -> str:
     # Ephemeral temp binaries won't exist after a reboot
     if first_tok.startswith(('/tmp/', '/var/tmp/')):
         return ''
-    return raw_cmd
+    return _prepend_resurrect_env(raw_cmd, env, get_resurrect_preserve_env(cfg))
 
 
 def display_host_alias(host: str) -> str:

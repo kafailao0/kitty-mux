@@ -9,7 +9,7 @@ use crate::pane_vars::persist_pane_vars_batch;
 use crate::proto::{is_valid_session_name, RpcReq, RpcResp};
 use crate::Relay;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::CString;
 use std::fs;
@@ -26,6 +26,11 @@ const MIN_EXEC_TIMEOUT_MS: u64 = 100;
 const MAX_EXEC_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_OUTPUT: usize = 512 * 1024;
 const HARD_MAX_OUTPUT: usize = 768 * 1024;
+const MAX_ENV_PATTERNS: usize = 32;
+const MAX_ENV_PATTERN_LEN: usize = 128;
+const MAX_ENV_NAME_LEN: usize = 128;
+const MAX_ENV_VARS: usize = 16;
+const MAX_ENV_VAL_LEN: usize = 512;
 
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "nu", "elvish", "xonsh",
@@ -37,7 +42,7 @@ pub async fn dispatch_rpc(relay: Arc<Relay>, req: RpcReq) -> RpcResp {
     let method = req.method.as_str();
     let res = match method {
         "exec" => handle_exec(&relay, &req.params, req.timeout_ms).await,
-        "metrics" => handle_metrics(&relay).await,
+        "metrics" => handle_metrics(&relay, &req.params).await,
         "session_cwds" => handle_session_cwds(&relay).await,
         "zmx_list" => handle_zmx_list(&relay, req.timeout_ms).await,
         "zmx_kill" => handle_zmx_kill(&relay, &req.params, req.timeout_ms).await,
@@ -508,12 +513,223 @@ fn select_fg_pid_for_pgrp(
     cands.into_iter().min()
 }
 
+fn is_valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ENV_NAME_LEN {
+        return false;
+    }
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn has_env_control_chars(val: &str) -> bool {
+    val.chars().any(|ch| {
+        let o = ch as u32;
+        o < 0x20 || (0x7F..=0x9F).contains(&o) || ch == '\u{2028}' || ch == '\u{2029}'
+    })
+}
+
+fn parse_env_patterns(params: &Value) -> Vec<String> {
+    let Some(arr) = params.get("env_patterns").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else { continue };
+        let pat = raw.trim();
+        if pat.is_empty() || pat.len() > MAX_ENV_PATTERN_LEN || !seen.insert(pat.to_string()) {
+            continue;
+        }
+        if pat
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7F || b == b'=')
+        {
+            continue;
+        }
+        out.push(pat.to_string());
+        if out.len() >= MAX_ENV_PATTERNS {
+            break;
+        }
+    }
+    out
+}
+
+/// Match an ASCII glob pattern (`*`, `?`, `[...]`, `[!...]`) against ASCII `text` in O(P*T) time,
+/// matching Python `fnmatch.fnmatchcase` semantics (unclosed `[` matches literal `[`).
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() {
+            match pattern[pi] {
+                b'*' => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                b'?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                b'[' => {
+                    let mut j = pi + 1;
+                    let neg = j < pattern.len() && pattern[j] == b'!';
+                    if neg {
+                        j += 1;
+                    }
+                    if j < pattern.len() && pattern[j] == b']' {
+                        j += 1;
+                    }
+                    while j < pattern.len() && pattern[j] != b']' {
+                        j += 1;
+                    }
+                    if j < pattern.len() {
+                        let start = pi + 1 + usize::from(neg);
+                        let class = &pattern[start..j];
+                        let ch = text[ti];
+                        let mut matched = false;
+                        let mut k = 0usize;
+                        while k < class.len() {
+                            if k + 2 < class.len() && class[k + 1] == b'-' {
+                                if class[k] <= ch && ch <= class[k + 2] {
+                                    matched = true;
+                                }
+                                k += 3;
+                            } else {
+                                if class[k] == ch {
+                                    matched = true;
+                                }
+                                k += 1;
+                            }
+                        }
+                        if matched ^ neg {
+                            pi = j + 1;
+                            ti += 1;
+                            continue;
+                        }
+                    } else if text[ti] == b'[' {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                pb if pb == text[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn parse_proc_environ_bytes(bytes: &[u8], patterns: &[String]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if patterns.is_empty() {
+        return out;
+    }
+    for entry in bytes.split(|&b| b == 0) {
+        let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let Ok(key) = std::str::from_utf8(&entry[..eq]) else {
+            continue;
+        };
+        if !is_valid_env_name(key) {
+            continue;
+        }
+        if !patterns
+            .iter()
+            .any(|p| glob_match(p.as_bytes(), key.as_bytes()))
+        {
+            continue;
+        }
+        let val = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+        if val.len() <= MAX_ENV_VAL_LEN && !has_env_control_chars(&val) {
+            out.insert(key.to_string(), val);
+        }
+    }
+    out
+}
+
+fn diff_env_maps(
+    fg_env: BTreeMap<String, String>,
+    base_env: Option<&BTreeMap<String, String>>,
+    require_base: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if fg_env.is_empty() {
+        return out;
+    }
+    if base_env.is_none() && require_base {
+        return out;
+    }
+    for (k, v) in fg_env {
+        let same = base_env
+            .and_then(|b| b.get(&k))
+            .map(|bv| bv == &v)
+            .unwrap_or(false);
+        if !same {
+            out.insert(k, Value::String(v));
+            if out.len() >= MAX_ENV_VARS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn collect_proc_diff_env(
+    fg_pid: u32,
+    base_pid: u32,
+    patterns: &[String],
+    require_base: bool,
+) -> Map<String, Value> {
+    if patterns.is_empty() {
+        return Map::new();
+    }
+    let Ok(fg_bytes) = fs::read(format!("/proc/{fg_pid}/environ")) else {
+        return Map::new();
+    };
+    let fg_env = parse_proc_environ_bytes(&fg_bytes, patterns);
+    if fg_env.is_empty() {
+        return Map::new();
+    }
+    let base_env = if base_pid > 1 {
+        fs::read(format!("/proc/{base_pid}/environ"))
+            .ok()
+            .map(|b| parse_proc_environ_bytes(&b, patterns))
+    } else {
+        None
+    };
+    diff_env_maps(fg_env, base_env.as_ref(), require_base)
+}
+
 fn collect_metrics_blocking(
     home_dir: &Path,
     xdg_runtime: &str,
     zmx_pairs: Vec<(u32, String)>,
     has_zmx: bool,
     ctl_ok: bool,
+    env_patterns: &[String],
 ) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(64);
 
@@ -636,7 +852,7 @@ fn collect_metrics_blocking(
         }
 
         for &(spid, ref sess) in &pairs {
-            let Some(&(_ppid, spgrp, tpgid)) = procs.get(&spid) else {
+            let Some(&(sppid, spgrp, tpgid)) = procs.get(&spid) else {
                 continue;
             };
             if tpgid <= 0 || tpgid == spgrp || tpgid == spid as i32 {
@@ -644,8 +860,14 @@ fn collect_metrics_blocking(
                 let s_argv = read_proc_argv(spid);
                 let base = basename_lower(s_argv.first().map(|s| s.as_str()).unwrap_or(&s_comm));
                 if (!s_comm.is_empty() || !s_argv.is_empty()) && !SHELLS.contains(&base.as_str()) {
-                    let obj = json!({"comm": s_comm, "argv": s_argv});
-                    lines.push(format!("SESS_CMD_JSON {sess} {obj}"));
+                    let mut obj = Map::new();
+                    obj.insert("comm".to_string(), Value::String(s_comm));
+                    obj.insert("argv".to_string(), json!(s_argv));
+                    let s_env = collect_proc_diff_env(spid, sppid, env_patterns, false);
+                    if !s_env.is_empty() {
+                        obj.insert("env".to_string(), Value::Object(s_env));
+                    }
+                    lines.push(format!("SESS_CMD_JSON {sess} {}", Value::Object(obj)));
                     continue;
                 }
                 if tpgid <= 0 {
@@ -685,6 +907,10 @@ fn collect_metrics_blocking(
                 obj.insert("argv".to_string(), json!(argv));
                 if !chain.is_empty() {
                     obj.insert("chain".to_string(), Value::Array(chain));
+                }
+                let f_env = collect_proc_diff_env(fg_pid, spid, env_patterns, true);
+                if !f_env.is_empty() {
+                    obj.insert("env".to_string(), Value::Object(f_env));
                 }
                 lines.push(format!("SESS_CMD_JSON {sess} {}", Value::Object(obj)));
             } else {
@@ -753,7 +979,8 @@ fn check_ctl_sock_health(relay: &Relay) -> bool {
     is_socket_path(&home_sock) && run_ok
 }
 
-async fn handle_metrics(relay: &Arc<Relay>) -> Result<Value, String> {
+async fn handle_metrics(relay: &Arc<Relay>, params: &Value) -> Result<Value, String> {
+    let env_patterns = parse_env_patterns(params);
     let zmx_bin = relay.get_zmx_bin();
     let (has_zmx, zmx_pairs) = if !zmx_bin.is_empty() {
         match run_zmx_list_raw(relay, 1_500).await {
@@ -779,7 +1006,7 @@ async fn handle_metrics(relay: &Arc<Relay>) -> Result<Value, String> {
         if has_zmx && !zmx_pairs.is_empty() {
             relay_c.update_daemon_pids_from_pairs(&zmx_pairs);
         }
-        collect_metrics_blocking(&home, &xdg, zmx_pairs, has_zmx, ctl_ok)
+        collect_metrics_blocking(&home, &xdg, zmx_pairs, has_zmx, ctl_ok, &env_patterns)
     })
     .await
     .map_err(|e| format!("metrics task failed: {e}"))?;
@@ -1017,5 +1244,42 @@ mod tests {
         // Idle interactive shell (pid=200, pgid=200, tpgid=200) with no child in pgrp 200
         procs.insert(200, (199, 200, 200));
         assert_eq!(select_fg_pid_for_pgrp(200, 200, &procs), None);
+    }
+
+    #[test]
+    fn glob_match_and_env_filtering() {
+        assert!(glob_match(b"MY_APP*", b"MY_APP"));
+        assert!(glob_match(b"MY_APP*", b"MY_APP_MODE"));
+        assert!(!glob_match(b"MY_APP*", b"OTHER_MY_APP"));
+        assert!(glob_match(b"FOO_?", b"FOO_1"));
+        assert!(!glob_match(b"FOO_?", b"FOO_12"));
+        assert!(glob_match(b"FOO_[AB]", b"FOO_B"));
+        assert!(!glob_match(b"FOO_[AB]", b"FOO_C"));
+        assert!(glob_match(b"FOO_[!0-9]", b"FOO_X"));
+        assert!(!glob_match(b"FOO_[!0-9]", b"FOO_7"));
+        assert!(glob_match(b"FOO_[a-z]", b"FOO_m"));
+        assert!(glob_match(b"a[", b"a["));
+        assert!(glob_match(b"*a*b*c*", b"xxayybzzcww"));
+
+        let pats = parse_env_patterns(&json!({
+            "env_patterns": ["MY_APP*", "MY_APP*", "BAD PAT", "BAD=1", "", "EXACT"]
+        }));
+        assert_eq!(pats, vec!["MY_APP*".to_string(), "EXACT".to_string()]);
+
+        let fg_bytes = b"MY_APP_A=1\0MY_APP_SHARED=on\0MY_APP_BAD=x\ny\0SECRET=tok\01BAD=2\0EXACT=v\0";
+        let base_bytes = b"MY_APP_SHARED=on\0EXACT=old\0";
+        let fg = parse_proc_environ_bytes(fg_bytes, &pats);
+        let base = parse_proc_environ_bytes(base_bytes, &pats);
+        let diff = diff_env_maps(fg.clone(), Some(&base), true);
+        assert_eq!(diff.get("MY_APP_A").and_then(|v| v.as_str()), Some("1"));
+        assert_eq!(diff.get("EXACT").and_then(|v| v.as_str()), Some("v"));
+        assert!(!diff.contains_key("MY_APP_SHARED"));
+        assert!(!diff.contains_key("MY_APP_BAD"));
+        assert!(!diff.contains_key("SECRET"));
+        assert!(!diff.contains_key("1BAD"));
+
+        // Missing base env skips diff when require_base=true, keeps fg when false
+        assert!(diff_env_maps(fg.clone(), None, true).is_empty());
+        assert_eq!(diff_env_maps(fg, None, false).len(), 3);
     }
 }

@@ -611,6 +611,7 @@ def serialize_tab_manager_to_workspace(
     cached_cwds: dict[str, str] = {}
     cached_cmds: dict[str, tuple[str, str]] = {}
     cached_argvs: dict[str, tuple[str, list[str]]] = {}
+    cached_envs: dict[str, dict[str, str]] = {}
     with suppress(Exception):
         tmod = sys.modules.get('kitty_mux.telemetry')
         if tmod is not None and hasattr(tmod, 'get_host_telemetry'):
@@ -622,6 +623,8 @@ def serialize_tab_manager_to_workspace(
                     cached_cmds.update(tm_metrics['session_cmds'])
                 if isinstance(tm_metrics.get('session_cmd_argvs'), dict):
                     cached_argvs.update(tm_metrics['session_cmd_argvs'])
+                if isinstance(tm_metrics.get('session_cmd_envs'), dict):
+                    cached_envs.update(tm_metrics['session_cmd_envs'])
 
     for tab in getattr(tm, 'tabs', ()):
         if not _tab_belongs_to_session(tab, sname, host, ws_id, state_mod):
@@ -683,13 +686,16 @@ def serialize_tab_manager_to_workspace(
             else:
                 cmd_info = cached_cmds.get(sess)
                 argv_info = cached_argvs.get(sess)
+                env_info = cached_envs.get(sess)
                 if cmd_info and (cmd_info[0] or cmd_info[1]):
                     lossless_argv = argv_info[1] if argv_info else None
-                    res_cmd = mux_config.resolve_resurrect_command(cmd_info[0], cmd_info[1], argv=lossless_argv)
+                    res_cmd = mux_config.resolve_resurrect_command(
+                        cmd_info[0], cmd_info[1], argv=lossless_argv, env=env_info
+                    )
                     if res_cmd:
                         pane_obj['cmd'] = res_cmd
                     else:
-                        pf_cmd = mux_config.resolve_prefill_command(cmd_info[0], cmd_info[1])
+                        pf_cmd = mux_config.resolve_prefill_command(cmd_info[0], cmd_info[1], env=env_info)
                         if pf_cmd:
                             pane_obj['prefill_cmd'] = pf_cmd
             panes.append(pane_obj)
