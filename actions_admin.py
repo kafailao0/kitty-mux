@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import importlib
+import json
 import os
 import re
 import shlex
@@ -15,6 +16,7 @@ from typing import Any
 from . import actions_common as common
 from . import config as mux_config
 from . import ctl_server
+from . import link_picker as mux_link_picker
 from . import mainthread
 from . import manifest
 from . import open_url as mux_open_url
@@ -50,6 +52,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.open_url',
     'kitty_mux.plugins',
     'kitty_mux.theme',
+    'kitty_mux.link_picker',
     'kitty_mux.ws_sync',
     'kitty_mux.mux',
     'kitty_mux.panel_proto',
@@ -497,8 +500,208 @@ def _build_link_picker_remote_script(
     return '; '.join(parts)
 
 
-def _fallback_link_picker_hints(boss: Any) -> None:
-    if mux_config.get_link_picker_fallback() == 'hints':
+def _capture_window_visual_screen(win: Any) -> tuple[str, bool, int, int]:
+    """Capture visible viewport ANSI+OSC 8 text and `(used_wrap_markers, cols, rows)`."""
+    if win is None:
+        return ('', False, 0, 0)
+    as_text_fn = getattr(win, 'as_text', None)
+    if not callable(as_text_fn):
+        return ('', False, 0, 0)
+    screen = getattr(win, 'screen', None)
+    cols = int(getattr(screen, 'columns', 0) or 0) if screen is not None else 0
+    rows = int(getattr(screen, 'lines', 0) or 0) if screen is not None else 0
+    try:
+        raw = as_text_fn(as_ansi=True, add_history=False, add_wrap_markers=True) or ''
+        return (str(raw), True, cols, rows)
+    except TypeError:
+        pass
+    except Exception:
+        return ('', False, cols, rows)
+    try:
+        raw = as_text_fn(as_ansi=True, add_history=False) or ''
+        return (str(raw), False, cols, rows)
+    except Exception:
+        return ('', False, cols, rows)
+
+
+def launch_builtin_link_picker(
+    boss: Any,
+    window: Any,
+    tab: Any,
+    *,
+    host: str = 'local',
+    cwd: str = '.',
+    centered: bool = False,
+    initial_mode: str = '',
+    state_file: str = '',
+) -> Any:
+    """Launch the built-in client-side Python Vimium link picker overlay for `window`."""
+    win = window or getattr(boss, 'active_window', None)
+    if win is None:
+        return None
+    win_id_raw = getattr(win, 'id', None)
+    win_id = int(win_id_raw) if isinstance(win_id_raw, int) and not isinstance(win_id_raw, bool) else None
+
+    target_tab = tab
+    if target_tab is None:
+        tref = getattr(win, 'tabref', None)
+        if callable(tref):
+            with suppress(Exception):
+                target_tab = tref()
+    if target_tab is None:
+        tm = getattr(boss, 'active_tab_manager', None)
+        target_tab = getattr(tm, 'active_tab', None) if tm is not None else None
+
+    state_d = paths.ensure_state_dir()
+    eff_state_path = (state_file or '').strip()
+    created_state_file = False
+    use_centered = bool(centered)
+
+    if not eff_state_path:
+        raw_text, used_wrap_markers, cols, rows = _capture_window_visual_screen(win)
+        plain_lines, links, occurrences = mux_link_picker.extract_positioned_links(
+            raw_text,
+            pane_width=(cols if cols > 0 else None),
+            wrap_markers=used_wrap_markers,
+            cwd=cwd or '.',
+        )
+        if not links:
+            with suppress(Exception):
+                from . import tab_bar
+                tab_bar.show_transient_pill('󰌹 No links on screen', color='overlay0', duration=1.5, boss=boss)
+            return None
+
+        eff_mode = initial_mode or (mux_link_picker.MODE_HINTS if occurrences else mux_link_picker.MODE_LIST)
+        if (not occurrences) and cols > 0 and rows > 0 and mux_link_picker.is_viewport_too_small_for_modal(cols, rows):
+            use_centered = True
+
+        state = mux_link_picker.LinkPickerState(
+            cwd=cwd or '.',
+            host=host or 'local',
+            plain_lines=plain_lines,
+            links=links,
+            occurrences=occurrences,
+            initial_mode=eff_mode,
+        )
+        try:
+            s_fd, eff_state_path = tempfile.mkstemp(prefix='.link-picker-state-', suffix='.json', dir=state_d)
+            with os.fdopen(s_fd, 'w', encoding='utf-8') as sf:
+                json.dump(state.to_dict(), sf)
+            with suppress(OSError):
+                os.chmod(eff_state_path, 0o600)
+            created_state_file = True
+        except Exception as err:
+            if eff_state_path:
+                with suppress(OSError):
+                    os.unlink(eff_state_path)
+            _log_error(f'kitty_mux builtin link_picker state write failed: {err}')
+            return None
+
+    action_path = ''
+    try:
+        a_fd, action_path = tempfile.mkstemp(prefix='.link-picker-act-', suffix='.json', dir=state_d)
+        os.close(a_fd)
+        with suppress(OSError):
+            os.chmod(action_path, 0o600)
+    except Exception as err:
+        _log_error(f'kitty_mux builtin link_picker action file failed: {err}')
+        action_path = ''
+
+    os_wid = shpool_state.os_window_id_for_window(win)
+    use_os_panel = False
+    launch_args: list[str] = []
+    if use_centered and hasattr(ctl_server, '_can_use_os_panel') and ctl_server._can_use_os_panel():
+        use_os_panel = True
+        launch_args.extend(ctl_server._build_overlay_panel_launch_args(boss, win, os_wid, {}))
+    else:
+        launch_args.extend([
+            '--type=overlay-main' if use_centered else '--type=overlay',
+            '--var=kmux_aux_pane=1',
+        ])
+        if win_id is not None and not use_centered:
+            launch_args.append(f'--next-to=id:{win_id}')
+
+    launch_args.extend([
+        '--title=Links',
+        '--var=kmux_aux_role=link_picker',
+        f'--var=kmux_ctl_host={host or "local"}',
+        f'--var=kmux_lp_host={host or "local"}',
+        f'--var=kmux_lp_cwd={cwd or "."}',
+        f'--var=kmux_lp_state={eff_state_path}',
+    ])
+    if win_id is not None:
+        launch_args.append(f'--var=kmux_lp_source={win_id}')
+    if action_path:
+        launch_args.append(f'--var=kmux_lp_action={action_path}')
+
+    launch_args.extend([
+        common.PYTHON_BIN,
+        common.LINK_PICKER_SCRIPT,
+        '--state-file', eff_state_path,
+    ])
+    if action_path:
+        launch_args.extend(['--action-file', action_path])
+    if initial_mode:
+        launch_args.extend(['--mode', initial_mode])
+    if not use_centered:
+        launch_args.append('--can-relaunch-centered')
+
+    try:
+        new_win = ctl_server._invoke_kitty_launch(
+            boss,
+            launch_args,
+            op='overlay',
+            target_tab=target_tab,
+            orig_win=win,
+            use_os_panel=use_os_panel,
+        )
+    except Exception as err:
+        if created_state_file and eff_state_path:
+            with suppress(OSError):
+                os.unlink(eff_state_path)
+        if action_path:
+            with suppress(OSError):
+                os.unlink(action_path)
+        _log_error(f'kitty_mux builtin link_picker launch failed: {err}')
+        return None
+
+    if new_win is not None:
+        n_wid = getattr(new_win, 'id', None)
+        if n_wid is not None:
+            registry.register_pane(
+                n_wid,
+                host=host or 'local',
+                session='',
+                ctl_host=host or 'local',
+                aux=True,
+            )
+        if not use_os_panel:
+            tab_session = shpool_state.tab_session_name(target_tab) if target_tab is not None else ''
+            if tab_session:
+                with suppress(Exception):
+                    new_win.created_in_session_name = tab_session
+    else:
+        if created_state_file and eff_state_path:
+            with suppress(OSError):
+                os.unlink(eff_state_path)
+        if action_path:
+            with suppress(OSError):
+                os.unlink(action_path)
+    return new_win
+
+
+def _fallback_link_picker(
+    boss: Any,
+    window: Any = None,
+    tab: Any = None,
+    *,
+    host: str = 'local',
+    cwd: str = '.',
+) -> None:
+    fb = mux_config.get_link_picker_fallback()
+    if fb == 'builtin':
+        launch_builtin_link_picker(boss, window, tab, host=host, cwd=cwd)
+    elif fb == 'hints':
         with suppress(Exception):
             boss.kitten('hints')
 
@@ -521,12 +724,15 @@ def handle_link_picker(args: list[str], target_window_id: int, boss: Any, window
 
     cmd_tmpl = mux_config.resolve_link_picker_command(host)
     if not cmd_tmpl:
-        _fallback_link_picker_hints(boss)
+        _fallback_link_picker(boss, win, tab, host=host, cwd=cwd)
+        return
+    if cmd_tmpl.strip().lower() == 'builtin':
+        launch_builtin_link_picker(boss, win, tab, host=host, cwd=cwd)
         return
 
     lp_mode = mux_config.resolve_link_picker_mode(host)
     if lp_mode == 'overlay' and not sess and '{session}' in cmd_tmpl:
-        _fallback_link_picker_hints(boss)
+        _fallback_link_picker(boss, win, tab, host=host, cwd=cwd)
         return
 
     eff_cmd = re.sub(r'(^|\s)~/', r'\1$HOME/', cmd_tmpl)

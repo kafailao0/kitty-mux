@@ -51,12 +51,13 @@ codex = "codex resume --last"
 # "re:--my-flag" = "my-tool --resume"
 
 [link_picker]
-# Fallback for hosts not matched in [link_picker.hosts]: "hints" or "none"
-fallback = "hints"
+# Fallback for hosts not matched in [link_picker.hosts]: "builtin" (client-side Vimium overlay), "hints", or "none"
+fallback = "builtin"
 # Default launch mode: "background" (headless command) or "overlay" (direct single-hop Kitty --type=overlay)
 mode = "background"
 [link_picker.hosts]
 # "devbox*" = "~/.local/bin/my-link-picker --direct --kmux-session {session} {cwd}"
+# "local" = "builtin"
 [link_picker.modes]
 # "devbox*" = "overlay"
 

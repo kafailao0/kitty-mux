@@ -16,6 +16,9 @@ import atexit
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -48,6 +51,7 @@ from kitty_mux import plugins as mux_plugins
 from kitty_mux import registry
 from kitty_mux import remote_context
 from kitty_mux import session_prefill as mux_session_prefill
+from kitty_mux import ssh_util
 from kitty_mux import theme as mux_theme
 from kitty_mux import state as shpool_state
 from kitty_mux import tab_model
@@ -1379,12 +1383,288 @@ def _consume_copy_mode_action(boss: Any, window: Any, *, quitting: bool) -> None
         _run_deferred()
 
 
+_OPEN_EXTERNALLY_EXTS = frozenset({
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.pdf',
+})
+
+
+def _resolve_local_file_path(path: str, cwd: str) -> str:
+    clean = os.path.expanduser((path or '').strip())
+    if not clean:
+        return ''
+    if os.path.isabs(clean):
+        return os.path.normpath(clean)
+    eff_cwd = os.path.expanduser((cwd or '').strip())
+    if eff_cwd and os.path.isdir(eff_cwd):
+        cand = os.path.normpath(os.path.join(eff_cwd, clean))
+        if os.path.exists(cand):
+            return cand
+        with suppress(Exception):
+            res = subprocess.run(
+                ['git', '-C', eff_cwd, 'rev-parse', '--show-toplevel'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                root = res.stdout.decode('utf-8', 'ignore').strip()
+                if root:
+                    git_cand = os.path.normpath(os.path.join(root, clean))
+                    if os.path.exists(git_cand):
+                        return git_cand
+        return cand
+    return os.path.normpath(clean)
+
+
+def _build_remote_open_file_script(path: str, line: int | None) -> str:
+    q_path = shlex.quote(path)
+    line_arg = f'+{int(line)} ' if isinstance(line, int) and line > 0 else ''
+    return (
+        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+        f'p={q_path}; '
+        'case "$p" in '
+        '\'~/\'*) p="$HOME/${p#\'~/\'}" ;; '
+        '/*) ;; '
+        '*) if [ -e "$p" ]; then :; '
+        'elif root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -e "$root/$p" ]; then '
+        'p="$root/$p"; fi ;; '
+        'esac; '
+        'ed=$(command -v nvim || echo "${EDITOR:-vi}"); '
+        f'exec "$ed" {line_arg}"$p"'
+    )
+
+
+def _open_file_from_link_picker(
+    boss: Any,
+    source_win: Any,
+    *,
+    host: str,
+    cwd: str,
+    path: str,
+    line: int | None,
+    new_window: bool,
+    fallback_url: str = '',
+) -> None:
+    clean_path = (path or '').strip()
+    if not clean_path:
+        return
+    basename = os.path.basename(clean_path.rstrip('/')) or 'nvim'
+    target_tab = None
+    if source_win is not None:
+        tref = getattr(source_win, 'tabref', None)
+        if callable(tref):
+            with suppress(Exception):
+                target_tab = tref()
+    if target_tab is None:
+        tm = getattr(boss, 'active_tab_manager', None)
+        target_tab = getattr(tm, 'active_tab', None) if tm is not None else None
+
+    if shpool_state.is_local_host(host):
+        resolved = _resolve_local_file_path(clean_path, cwd)
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext in _OPEN_EXTERNALLY_EXTS and os.path.exists(resolved):
+            with suppress(Exception):
+                boss.open_url(f'file://{resolved}')
+            return
+        ed_raw = shutil.which('nvim') or os.environ.get('EDITOR') or shutil.which('vim') or 'vi'
+        try:
+            ed_cmd = shlex.split(ed_raw) or ['vi']
+        except ValueError:
+            ed_cmd = [ed_raw]
+        if isinstance(line, int) and line > 0:
+            ed_cmd.append(f'+{line}')
+        ed_cmd.append(resolved)
+        eff_cwd = cwd if (cwd and os.path.isdir(os.path.expanduser(cwd))) else (
+            os.path.dirname(resolved) if os.path.isdir(os.path.dirname(resolved)) else ''
+        )
+        tab_session = shpool_state.tab_session_name(target_tab) if target_tab is not None else ''
+        launch_args: list[str] = []
+        if new_window:
+            launch_args.extend(['--type=tab', f'--title={basename}', f'--tab-title={basename}'])
+            if tab_session:
+                launch_args.append(f'--add-to-session={tab_session}')
+        else:
+            launch_args.extend(['--type=overlay', f'--title={basename}', '--var=kmux_aux_pane=1'])
+            src_wid = getattr(source_win, 'id', None) if source_win is not None else None
+            if src_wid is not None:
+                launch_args.append(f'--next-to=id:{src_wid}')
+        if eff_cwd:
+            launch_args.append(f'--cwd={os.path.expanduser(eff_cwd)}')
+        launch_args.extend(ed_cmd)
+        new_win = ctl_server._invoke_kitty_launch(
+            boss,
+            launch_args,
+            op=('new_tab' if new_window else 'overlay'),
+            target_tab=target_tab,
+            orig_win=source_win,
+            use_os_panel=False,
+        )
+        if new_win is not None and new_window and target_tab is not None:
+            os_wid = shpool_state.os_window_id_for_window(source_win) if source_win is not None else None
+            with suppress(Exception):
+                actions_workspace._place_launched_new_tab(
+                    boss, target_tab, new_win, 'after', os_wid=os_wid, tab_session=tab_session,
+                )
+        return
+
+    if not ssh_util.is_valid_host(host):
+        return
+    remote_script = _build_remote_open_file_script(clean_path, line)
+    ctx = shpool_state.detect_remote_context(source_win) if source_win is not None else {}
+    ws_meta = shpool_state.get_workspace_for_window(source_win) if source_win is not None else None
+    sess = (ctx.get('session') or '').strip()
+    ws_id = str((ws_meta.get('ws_id') if ws_meta else '') or '').strip()
+    src_wid = getattr(source_win, 'id', None) if source_win is not None else None
+    req: dict[str, Any] = {
+        'cmd': ['sh', '-c', remote_script],
+        'title': basename,
+        'ephemeral': (not new_window),
+    }
+    if cwd and cwd != '.':
+        req['cwd'] = cwd
+    if not new_window:
+        req['in_pane'] = True
+    else:
+        req['location'] = 'after'
+    if src_wid is not None:
+        req['caller_wid'] = int(src_wid)
+    if sess:
+        req['caller_session'] = sess
+    if ws_id:
+        req['caller_ws_id'] = ws_id
+
+    op = 'new_tab' if new_window else 'overlay'
+    res = None
+    with suppress(Exception):
+        res = ctl_server._op_launch(boss, host, op, req)
+    if isinstance(res, dict) and res.get('ok'):
+        return
+
+    # Fallback for plain unmanaged SSH panes: direct SSH launch in overlay or tab.
+    full_remote = f'cd {shlex.quote(cwd)} 2>/dev/null; {remote_script}' if (cwd and cwd != '.') else remote_script
+    tab_session = shpool_state.tab_session_name(target_tab) if target_tab is not None else ''
+    launch_args = [
+        '--type=tab' if new_window else '--type=overlay',
+        f'--title={basename}',
+        f'--var=kmux_ctl_host={host}',
+    ]
+    if new_window:
+        launch_args.append(f'--tab-title={basename}')
+        if tab_session:
+            launch_args.append(f'--add-to-session={tab_session}')
+    else:
+        launch_args.append('--var=kmux_aux_pane=1')
+        if src_wid is not None:
+            launch_args.append(f'--next-to=id:{src_wid}')
+    launch_args.extend(
+        ssh_util.ssh_argv(host, full_remote, force_tty=True, batch_mode=True, connect_timeout=4, options=('-q',))
+    )
+    with suppress(Exception):
+        ctl_server._invoke_kitty_launch(
+            boss,
+            launch_args,
+            op=op,
+            target_tab=target_tab,
+            orig_win=source_win,
+            use_os_panel=False,
+        )
+
+
+def _consume_link_picker_action(boss: Any, window: Any, *, quitting: bool) -> None:
+    """Clean up builtin link-picker temp files and dispatch deferred post-exit actions."""
+    uv = getattr(window, 'user_vars', None) or {}
+    action_path = (uv.get('kmux_lp_action') or '').strip()
+    state_path = (uv.get('kmux_lp_state') or '').strip()
+    if not action_path and not state_path:
+        return
+
+    raw_payload = ''
+    if action_path:
+        try:
+            with open(action_path, encoding='utf-8') as f:
+                raw_payload = f.read().strip()
+        except OSError:
+            raw_payload = ''
+        finally:
+            with suppress(OSError):
+                os.unlink(action_path)
+
+    payload: dict[str, Any] | None = None
+    if not quitting and raw_payload:
+        with suppress(Exception):
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, dict):
+                payload = parsed
+
+    action = str(payload.get('action') or '').strip() if payload else ''
+    keep_state_file = (action == 'relaunch_centered') and bool(state_path) and os.path.isfile(state_path)
+    if state_path and not keep_state_file:
+        with suppress(OSError):
+            os.unlink(state_path)
+
+    if quitting or not payload or not action:
+        return
+
+    src_raw = (uv.get('kmux_lp_source') or '').strip()
+    source_wid = int(src_raw) if src_raw.isdigit() else None
+    host = (uv.get('kmux_lp_host') or 'local').strip() or 'local'
+    cwd = str(payload.get('cwd') or uv.get('kmux_lp_cwd') or '.').strip() or '.'
+
+    def _run_deferred(_timer_id: int | None = None) -> None:
+        source_win = boss.window_id_map.get(source_wid) if source_wid is not None else None
+        if source_win is None or getattr(source_win, 'destroyed', False):
+            source_win = getattr(boss, 'active_window', None)
+        if action == 'open_url':
+            url = str(payload.get('url') or '').strip()
+            if not url:
+                return
+            if mux_open_url._is_valid_http_url(url):
+                mux_open_url.open_url_for_window(boss, source_win, url)
+            else:
+                with suppress(Exception):
+                    boss.open_url(url)
+        elif action == 'open_file':
+            _open_file_from_link_picker(
+                boss,
+                source_win,
+                host=host,
+                cwd=cwd,
+                path=str(payload.get('path') or ''),
+                line=payload.get('line') if isinstance(payload.get('line'), int) else None,
+                new_window=bool(payload.get('new_window', False)),
+                fallback_url=str(payload.get('url') or ''),
+            )
+        elif action == 'relaunch_centered' and state_path:
+            mode = str(payload.get('mode') or 'list').strip()
+            with suppress(Exception):
+                from kitty_mux import actions_admin
+                actions_admin.launch_builtin_link_picker(
+                    boss,
+                    source_win,
+                    None,
+                    host=host,
+                    cwd=cwd,
+                    centered=True,
+                    initial_mode=mode,
+                    state_file=state_path,
+                )
+
+    try:
+        add_timer(_run_deferred, 0.02, False)
+    except Exception:
+        _run_deferred()
+
+
 def on_close(boss: Boss, window: Window, data: dict[str, Any]) -> None:
     quitting = _is_quitting(boss, data)
     if quitting:
         registry.mark_quitting()
     with suppress(Exception):
         _consume_copy_mode_action(boss, window, quitting=quitting)
+    with suppress(Exception):
+        _consume_link_picker_action(boss, window, quitting=quitting)
     # Capture workspace metadata and run close hooks BEFORE unregistering pane identity
     os_wid = _os_window_id_for_window(window)
     meta = shpool_state.get_workspace_for_window(window) if mux_config.feature_enabled('workspaces', True) else None

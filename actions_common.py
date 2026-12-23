@@ -19,6 +19,7 @@ _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 PYTHON_BIN = panel_proto.find_python()
 SHPOOL_SSH_SCRIPT = os.path.join(_PKG_DIR, 'ssh.py')
 COPY_MODE_SCRIPT = os.path.join(_PKG_DIR, 'copy_mode.py')
+LINK_PICKER_SCRIPT = os.path.join(_PKG_DIR, 'link_picker.py')
 
 
 def notify(boss: Any, target_window_id: int, title: str, body: str) -> None:

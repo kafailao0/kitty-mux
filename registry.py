@@ -750,12 +750,15 @@ def is_transient_ui_overlay(window: Any, tab: Any = None) -> bool:
             tab = window.tabref()
     if tab is not None and wid is not None and getattr(tab, 'renaming_in_window', None) == wid:
         return True
+    uv = getattr(window, 'user_vars', None) or {}
+    if uv.get('kmux_aux_role') == 'link_picker':
+        return True
     child = getattr(window, 'child', None)
     for seq in (getattr(child, 'argv', None), getattr(child, 'cmdline', None)):
         if not isinstance(seq, (list, tuple)):
             continue
         for tok in seq:
-            if os.path.basename(str(tok)) == 'copy_mode.py':
+            if os.path.basename(str(tok)) in ('copy_mode.py', 'link_picker.py'):
                 return True
     return False
 

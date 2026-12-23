@@ -76,7 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'sources': [],
     },
     'link_picker': {
-        'fallback': 'hints',
+        'fallback': 'builtin',
         'mode': 'background',
         'hosts': {},
         'modes': {},
@@ -840,11 +840,11 @@ def resolve_link_picker_mode(host: str, alias: str = '') -> str:
 
 
 def get_link_picker_fallback() -> str:
-    """Return link picker fallback for unmatched hosts (`hints` or `none`)."""
+    """Return link picker fallback for unmatched hosts (`builtin`, `hints`, or `none`)."""
     cfg = load_config()
     lcfg = cfg.get('link_picker') or {}
-    val = str(lcfg.get('fallback', 'hints') or 'none').strip().lower()
-    return val if val in ('hints', 'none') else 'hints'
+    val = str(lcfg.get('fallback', 'builtin') or 'none').strip().lower()
+    return val if val in ('builtin', 'hints', 'none') else 'builtin'
 
 
 def resolve_transport(host: str, alias: str = '') -> str:

@@ -81,8 +81,10 @@ BG_MAUVE = bg(0xCB, 0xA6, 0xF7)
 BG_PINK = bg(0xF5, 0xC2, 0xE7)
 BG_MAROON = bg(0xEB, 0xA0, 0xAC)
 BG_SKY = bg(0x89, 0xDC, 0xEB)
+BG_SAPPHIRE = bg(0x74, 0xC7, 0xEC)
 BG_TEAL = bg(0x94, 0xE2, 0xD5)
 BG_PEACH = bg(0xFA, 0xB3, 0x87)
+BG_FLAMINGO = bg(0xF2, 0xCD, 0xCD)
 BG_ROSEWATER = bg(0xF5, 0xE0, 0xDC)
 
 NAMED_FG: dict[str, str] = {
@@ -108,14 +110,22 @@ NAMED_FG: dict[str, str] = {
 
 NAMED_BG: dict[str, str] = {
     'blue': BG_BLUE,
+    'lavender': BG_LAVENDER,
+    'sapphire': BG_SAPPHIRE,
+    'sky': BG_SKY,
     'green': BG_GREEN,
     'yellow': BG_YELLOW,
     'red': BG_RED,
+    'maroon': BG_MAROON,
     'mauve': BG_MAUVE,
+    'pink': BG_PINK,
+    'flamingo': BG_FLAMINGO,
+    'rosewater': BG_ROSEWATER,
     'teal': BG_TEAL,
     'peach': BG_PEACH,
     'surface0': BG_SURFACE0,
     'surface1': BG_SURFACE1,
+    'surface2': BG_SURFACE2,
     'base': BG_BASE,
     'crust': BG_CRUST,
 }
@@ -411,6 +421,10 @@ class IncrementalKeyDecoder:
                     del self._buf[:2]
                     events.append('SCROLL_DN_5')
                     continue
+                if b1 in (0x7F, 0x08):  # Alt+Backspace
+                    del self._buf[:2]
+                    events.append('ALT_BS')
+                    continue
                 # Alt+<key> or unknown 2-byte ESC sequence
                 del self._buf[:2]
                 if 0x20 <= b1 < 0x7F:
@@ -428,12 +442,18 @@ class IncrementalKeyDecoder:
             elif b0 in (0x7F, 0x08):
                 del self._buf[:1]
                 events.append('BS')
+            elif b0 == 0x01:
+                del self._buf[:1]
+                events.append('CTRL_A')
             elif b0 == 0x03:
                 del self._buf[:1]
                 events.append('CTRL_C')
             elif b0 == 0x04:
                 del self._buf[:1]
                 events.append('CTRL_D')
+            elif b0 == 0x05:
+                del self._buf[:1]
+                events.append('CTRL_E')
             elif b0 == 0x0B:
                 del self._buf[:1]
                 events.append('CTRL_K')
@@ -515,22 +535,47 @@ class IncrementalKeyDecoder:
                 return 'SCROLL_UP_5'
             if params == '106;7':
                 return 'SCROLL_DN_5'
-            # Kitty keyboard protocol CSI <codepoint>[;<mod>]u
-            head = params.split(';', 1)[0].split(':', 1)[0]
-            if head.isdigit():
-                cp = int(head)
-                if cp == 27:
-                    return 'ESC'
-                if cp == 13:
-                    return 'ENTER'
-                if cp == 9:
-                    return 'TAB'
-                if cp in (127, 8):
-                    return 'BS'
-                if cp == 29:
-                    return 'TOGGLE_HIDE'
-                if 32 <= cp < 0x110000:
-                    return f'CHAR:{chr(cp)}'
+            # Kitty keyboard protocol CSI <cp[:shifted]>[;<mod[:event_type]>]u
+            parts = params.split(';')
+            key_fields = parts[0].split(':')
+            head = key_fields[0]
+            if not head.isdigit():
+                return None
+            cp = int(head)
+            shifted_cp = int(key_fields[1]) if len(key_fields) > 1 and key_fields[1].isdigit() else None
+            mod_mask = 0
+            if len(parts) > 1 and parts[1]:
+                mod_fields = parts[1].split(':')
+                # Ignore key-release events (:3)
+                if len(mod_fields) > 1 and mod_fields[1] == '3':
+                    return None
+                if mod_fields[0].isdigit():
+                    mod_mask = max(0, int(mod_fields[0]) - 1)
+            shift = bool(mod_mask & 1)
+            alt = bool(mod_mask & 2)
+            ctrl = bool(mod_mask & 4)
+            if cp == 27:
+                return 'ESC'
+            if cp == 13:
+                return 'SHIFT_ENTER' if (shift and not ctrl and not alt) else 'ENTER'
+            if cp == 9:
+                return 'SHIFT_TAB' if (shift and not ctrl and not alt) else 'TAB'
+            if cp in (127, 8):
+                return 'ALT_BS' if (alt and not ctrl) else 'BS'
+            if cp == 29:
+                return 'TOGGLE_HIDE'
+            if ctrl and not alt and 32 <= cp < 127:
+                low = chr(cp).lower()
+                if 'a' <= low <= 'z':
+                    return f'CTRL_{low.upper()}'
+            if 32 <= cp < 0x110000:
+                eff_cp = shifted_cp if (shift and shifted_cp is not None) else cp
+                ch = chr(eff_cp)
+                if shift and not ctrl and not alt and 'a' <= ch <= 'z':
+                    ch = ch.upper()
+                if alt and not ctrl and 0x20 <= ord(ch) < 0x7F:
+                    return f'ALT:{ch}'
+                return f'CHAR:{ch}'
             return None
         if final == '~':
             head = params.split(';', 1)[0]
