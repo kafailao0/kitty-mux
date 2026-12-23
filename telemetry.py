@@ -162,7 +162,7 @@ def _host_cache_key(host: str | None) -> str:
 
 
 def _update_sticky_host_meta_locked(key: str, metrics: dict[str, Any]) -> None:
-    """Update sticky per-host metadata (`os_id`, `session_cwds`) from a successful poll.
+    """Update sticky per-host metadata (`os_id`, `session_cwds`, `host_cfg_toml`) from a successful poll.
 
     Caller MUST hold `_LOCK`. Sticky metadata survives volatile telemetry expiry (>45s).
     """
@@ -193,10 +193,21 @@ def _update_sticky_host_meta_locked(key: str, metrics: dict[str, Any]) -> None:
     else:
         session_cwds = prev_cwds
 
-    if os_id or session_cwds:
+    host_cfg_toml: str | None = prev.get('host_cfg_toml') if isinstance(prev, dict) else None
+    if isinstance(metrics.get('host_cfg_toml'), str):
+        host_cfg_toml = metrics['host_cfg_toml']
+        if key != LOCAL_HOST_KEY:
+            mux_config.update_remote_host_config(key, host_cfg_toml)
+    elif metrics.get('host_cfg_absent'):
+        host_cfg_toml = None
+        if key != LOCAL_HOST_KEY:
+            mux_config.update_remote_host_config(key, None)
+
+    if os_id or session_cwds or host_cfg_toml is not None:
         _STICKY_HOST_META[key] = {
             'os_id': os_id,
             'session_cwds': session_cwds,
+            'host_cfg_toml': host_cfg_toml,
             'updated_at': float(metrics.get('updated_at') or time.monotonic()),
         }
 
@@ -406,6 +417,7 @@ def export_reload_state() -> dict[str, Any]:
                 k: {
                     'os_id': v.get('os_id'),
                     'session_cwds': dict(v.get('session_cwds') or {}),
+                    'host_cfg_toml': v.get('host_cfg_toml'),
                     'updated_at': float(v.get('updated_at') or 0.0),
                 }
                 for k, v in _STICKY_HOST_META.items()
@@ -441,11 +453,15 @@ def import_reload_state(state: dict[str, Any] | None) -> set[str]:
         if isinstance(sticky, dict):
             for k, v in sticky.items():
                 if isinstance(v, dict):
+                    hcfg = v.get('host_cfg_toml') if isinstance(v.get('host_cfg_toml'), str) else None
                     _STICKY_HOST_META[k] = {
                         'os_id': v.get('os_id'),
                         'session_cwds': dict(v.get('session_cwds') or {}),
+                        'host_cfg_toml': hcfg,
                         'updated_at': float(v.get('updated_at') or 0.0),
                     }
+                    if hcfg is not None and k != LOCAL_HOST_KEY:
+                        mux_config.update_remote_host_config(k, hcfg)
         cpu_prev = state.get('cpu_prev')
         if isinstance(cpu_prev, dict):
             _CPU_PREV.update(cpu_prev)
@@ -1326,6 +1342,16 @@ def _build_metrics_probe_cmd(env_patterns: tuple[str, ...] | list[str] = ()) -> 
         'if [ -d "$HOME/.local/state/kitty-mux/workspaces" ]; then '
         f'  python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]))" {_WS_OWNERS_PY_B64} 2>/dev/null || true; '
         'fi; '
+        '_hcfg="${XDG_CONFIG_HOME:-$HOME/.config}/kitty-mux/host.toml"; '
+        'if [ -r "$_hcfg" ]; then '
+        '  _hsz=$(wc -c < "$_hcfg" 2>/dev/null | tr -dc "0-9"); '
+        '  if [ -n "$_hsz" ] && [ "$_hsz" -le 32768 ]; then '
+        '    _hb64=$(base64 < "$_hcfg" 2>/dev/null | tr -d "\\r\\n"); '
+        '    [ -n "$_hb64" ] && printf "HOST_CFG_B64 %s\\n" "$_hb64"; '
+        '  fi; '
+        'else '
+        '  printf "HOST_CFG_ABSENT 1\\n"; '
+        'fi; '
         '_rdir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
         'if [ -S "$HOME/.local/state/kitty-mux/ctl/kmux-ctl.sock" ] && { [ ! -d "$_rdir" ] || [ ! -w "$_rdir" ] || [ -S "$_rdir/kmux-ctl.sock" ]; }; then '
         '  printf "CTL_SOCK 1\\n"; '
@@ -1346,6 +1372,8 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     disk_pct: int | None = None
     os_id: str | None = None
     ctl_sock_ok: bool | None = None
+    host_cfg_toml: str | None = None
+    host_cfg_absent = False
     sess_cwd_by_pid: dict[str, tuple[int, str]] = {}
     session_cmds: dict[str, tuple[str, str]] = {}
     session_cmd_argvs: dict[str, tuple[str, list[str]]] = {}
@@ -1451,6 +1479,17 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
             raw_cs = rest.strip()
             if raw_cs in ('0', '1'):
                 ctl_sock_ok = (raw_cs == '1')
+        elif tag == 'HOST_CFG_B64':
+            raw_b64 = rest.strip()
+            if raw_b64:
+                with suppress(Exception):
+                    decoded_bytes = base64.b64decode(raw_b64, validate=True)
+                    if len(decoded_bytes) <= mux_config.MAX_REMOTE_HOST_CONFIG_BYTES:
+                        host_cfg_toml = decoded_bytes.decode('utf-8')
+                        host_cfg_absent = False
+        elif tag == 'HOST_CFG_ABSENT':
+            if host_cfg_toml is None:
+                host_cfg_absent = True
 
     cpu_pct: int | None = None
     if total_jiffies is not None and idle_jiffies is not None:
@@ -1489,6 +1528,10 @@ def _parse_host_metrics_output(host: str, stdout: str) -> dict[str, Any] | None:
     }
     if ctl_sock_ok is not None:
         out_metrics['ctl_sock_ok'] = ctl_sock_ok
+    if host_cfg_toml is not None:
+        out_metrics['host_cfg_toml'] = host_cfg_toml
+    elif host_cfg_absent:
+        out_metrics['host_cfg_absent'] = True
     return out_metrics
 
 

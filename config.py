@@ -9,9 +9,11 @@ from __future__ import annotations
 import ast
 from contextlib import suppress
 import fnmatch
+import hashlib
 import os
 import re
 import shlex
+import tempfile
 import threading
 from typing import Any
 
@@ -23,7 +25,13 @@ except ImportError:
 _LOCK = threading.Lock()
 _CACHE: dict[str, Any] | None = None
 _CACHE_MTIME: float = -1.0
+_CACHE_LOCAL_MTIME: float = -1.0
 _CACHE_PATH: str = ''
+
+MAX_REMOTE_HOST_CONFIG_BYTES = 32768
+_REMOTE_HOST_CFG_LOCK = threading.Lock()
+_REMOTE_HOST_CFG_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_REMOTE_HOST_CFG_DISK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     'features': {
@@ -120,6 +128,27 @@ def get_config_path() -> str:
     if env_path:
         return os.path.expanduser(env_path)
     return os.path.join(get_config_dir(), 'kitty_mux.toml')
+
+
+def get_local_config_path() -> str:
+    """Return optional untracked local overlay path (`kitty_mux.local.toml` next to `kitty_mux.toml`)."""
+    env_path = os.environ.get('KITTY_MUX_LOCAL_CONFIG', '').strip()
+    if env_path:
+        return os.path.expanduser(env_path)
+    base = get_config_path()
+    if base.lower().endswith('.toml'):
+        return f'{base[:-5]}.local.toml'
+    return f'{base}.local.toml'
+
+
+def get_remote_host_cache_dir() -> str:
+    """Return local cache directory for remote `~/.config/kitty-mux/host.toml` snapshots."""
+    env_dir = os.environ.get('KITTY_MUX_REMOTE_CONFIG_CACHE_DIR', '').strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    xdg = os.environ.get('XDG_CACHE_HOME', '').strip()
+    base = os.path.expanduser(xdg) if xdg else os.path.expanduser('~/.cache')
+    return os.path.join(base, 'kitty-mux', 'remote_hosts')
 
 
 def get_plugins_dir() -> str:
@@ -466,37 +495,196 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _parse_toml_bytes(raw_bytes: bytes) -> dict[str, Any] | None:
+    text = raw_bytes.decode('utf-8')
+    if tomllib is not None:
+        data = tomllib.loads(text)
+    else:
+        data = _parse_toml_fallback(text)
+    return data if isinstance(data, dict) else None
+
+
 def load_config(force: bool = False) -> dict[str, Any]:
-    """Load and cache `~/.config/kitty/kitty_mux.toml`, auto-reloading when mtime changes."""
-    global _CACHE, _CACHE_MTIME, _CACHE_PATH
+    """Load and cache `~/.config/kitty/kitty_mux.toml` (+ optional `kitty_mux.local.toml` overlay)."""
+    global _CACHE, _CACHE_MTIME, _CACHE_LOCAL_MTIME, _CACHE_PATH
     path = get_config_path()
+    local_path = get_local_config_path()
     try:
         mtime = os.path.getmtime(path)
     except OSError:
         mtime = -1.0
+    try:
+        local_mtime = os.path.getmtime(local_path)
+    except OSError:
+        local_mtime = -1.0
 
     with _LOCK:
-        if not force and _CACHE is not None and _CACHE_PATH == path and _CACHE_MTIME == mtime:
+        if (
+            not force
+            and _CACHE is not None
+            and _CACHE_PATH == path
+            and _CACHE_MTIME == mtime
+            and _CACHE_LOCAL_MTIME == local_mtime
+        ):
             return _CACHE
 
     parsed: dict[str, Any] = {}
     if mtime >= 0.0:
         with suppress(Exception):
             with open(path, 'rb') as f:
-                raw_bytes = f.read()
-            if tomllib is not None:
-                data = tomllib.loads(raw_bytes.decode('utf-8'))
-            else:
-                data = _parse_toml_fallback(raw_bytes.decode('utf-8'))
-            if isinstance(data, dict):
+                data = _parse_toml_bytes(f.read())
+            if data is not None:
                 parsed = data
 
+    local_parsed: dict[str, Any] = {}
+    if local_mtime >= 0.0:
+        with suppress(Exception):
+            with open(local_path, 'rb') as f:
+                ldata = _parse_toml_bytes(f.read())
+            if ldata is not None:
+                local_parsed = ldata
+
     merged = _deep_merge(DEFAULT_CONFIG, parsed)
+    if local_parsed:
+        merged = _deep_merge(merged, local_parsed)
     with _LOCK:
         _CACHE = merged
         _CACHE_MTIME = mtime
+        _CACHE_LOCAL_MTIME = local_mtime
         _CACHE_PATH = path
     return merged
+
+
+def _safe_remote_host_cache_filename(host: str) -> str:
+    clean = (host or '').strip().lower()
+    if not clean or _is_local_host_name(clean):
+        return ''
+    safe = re.sub(r'[^a-z0-9._-]+', '_', clean).strip('.')
+    if not safe or safe != clean or '..' in safe:
+        digest = hashlib.sha256(clean.encode('utf-8')).hexdigest()[:12]
+        prefix = (safe or 'host')[:48]
+        return f'{prefix}_{digest}.toml'
+    return f'{safe}.toml'
+
+
+def _remote_host_cache_path(host: str) -> str:
+    fname = _safe_remote_host_cache_filename(host)
+    if not fname:
+        return ''
+    return os.path.join(get_remote_host_cache_dir(), fname)
+
+
+def clear_remote_host_config_cache() -> None:
+    """Clear in-memory caches for remote host configs (primarily for unit tests)."""
+    with _REMOTE_HOST_CFG_LOCK:
+        _REMOTE_HOST_CFG_CACHE.clear()
+        _REMOTE_HOST_CFG_DISK_CACHE.clear()
+
+
+def update_remote_host_config(host: str, raw_toml: str | None) -> bool:
+    """Cache a remote host's `~/.config/kitty-mux/host.toml` in memory and on disk.
+
+    Pass `raw_toml=None` when the remote host reports the file does not exist to
+    evict any stale cached copy. Returns `True` iff the effective cache changed.
+    """
+    key = (host or '').strip().lower()
+    if not key or _is_local_host_name(key):
+        return False
+    disk_path = _remote_host_cache_path(key)
+    if raw_toml is None:
+        removed = False
+        with _REMOTE_HOST_CFG_LOCK:
+            if key in _REMOTE_HOST_CFG_CACHE:
+                _REMOTE_HOST_CFG_CACHE.pop(key, None)
+                removed = True
+            if disk_path:
+                _REMOTE_HOST_CFG_DISK_CACHE.pop(disk_path, None)
+        if disk_path:
+            with suppress(OSError):
+                os.unlink(disk_path)
+                removed = True
+        return removed
+
+    if not isinstance(raw_toml, str):
+        return False
+    raw_bytes = raw_toml.encode('utf-8', errors='replace')
+    if len(raw_bytes) > MAX_REMOTE_HOST_CONFIG_BYTES:
+        return False
+
+    with _REMOTE_HOST_CFG_LOCK:
+        prev = _REMOTE_HOST_CFG_CACHE.get(key)
+        if prev is not None and prev[0] == raw_toml:
+            return False
+
+    try:
+        parsed = _parse_toml_bytes(raw_bytes)
+    except Exception:
+        return False
+    if parsed is None:
+        return False
+
+    with _REMOTE_HOST_CFG_LOCK:
+        _REMOTE_HOST_CFG_CACHE[key] = (raw_toml, parsed)
+
+    if disk_path:
+        with suppress(OSError):
+            cache_dir = os.path.dirname(disk_path)
+            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix='.hostcfg.', suffix='.tmp', dir=cache_dir)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(raw_bytes)
+                os.replace(tmp_path, disk_path)
+                mtime = os.path.getmtime(disk_path)
+                with _REMOTE_HOST_CFG_LOCK:
+                    _REMOTE_HOST_CFG_DISK_CACHE[disk_path] = (mtime, parsed)
+            except Exception:
+                with suppress(OSError):
+                    os.unlink(tmp_path)
+    return True
+
+
+def get_remote_host_config(host: str) -> dict[str, Any]:
+    """Return cached parsed TOML dict for `host`'s remote `~/.config/kitty-mux/host.toml`."""
+    raw_h = (host or '').strip()
+    if not raw_h or _is_local_host_name(raw_h):
+        return {}
+    candidates = [raw_h.lower()]
+    resolved = resolve_host_alias(raw_h).strip().lower()
+    if resolved and resolved not in candidates:
+        candidates.append(resolved)
+
+    with _REMOTE_HOST_CFG_LOCK:
+        for cand in candidates:
+            hit = _REMOTE_HOST_CFG_CACHE.get(cand)
+            if hit is not None:
+                return hit[1]
+
+    for cand in candidates:
+        disk_path = _remote_host_cache_path(cand)
+        if not disk_path:
+            continue
+        try:
+            st = os.stat(disk_path)
+        except OSError:
+            continue
+        if st.st_size > MAX_REMOTE_HOST_CONFIG_BYTES:
+            continue
+        with _REMOTE_HOST_CFG_LOCK:
+            cached = _REMOTE_HOST_CFG_DISK_CACHE.get(disk_path)
+            if cached is not None and cached[0] == st.st_mtime:
+                return cached[1]
+        with suppress(Exception):
+            with open(disk_path, 'rb') as f:
+                raw_bytes = f.read(MAX_REMOTE_HOST_CONFIG_BYTES + 1)
+            if len(raw_bytes) <= MAX_REMOTE_HOST_CONFIG_BYTES:
+                parsed = _parse_toml_bytes(raw_bytes)
+                if parsed is not None:
+                    with _REMOTE_HOST_CFG_LOCK:
+                        _REMOTE_HOST_CFG_DISK_CACHE[disk_path] = (st.st_mtime, parsed)
+                    return parsed
+    return {}
 
 
 def reload_config() -> dict[str, Any]:
@@ -1008,7 +1196,7 @@ def resolve_host_alias(host_or_alias: str) -> str:
     return raw
 
 
-_GOTO_RESERVED_KEYS = frozenset(('hosts',))
+_GOTO_RESERVED_KEYS = frozenset(('hosts', 'workspaces'))
 
 
 def _is_local_host_name(host: str) -> bool:
@@ -1090,11 +1278,15 @@ def _normalize_goto_entry(
     *,
     default_host: str = '',
     default_workspace: str = '',
+    allow_action: bool = True,
+    pin_host: str = '',
 ) -> dict[str, Any] | None:
     k = str(key or '').strip()
     if not k or _is_goto_disabled(raw):
         return None
     if isinstance(raw, str):
+        if not allow_action:
+            return None
         act = raw.strip()
         if not act:
             return None
@@ -1116,9 +1308,11 @@ def _normalize_goto_entry(
     icon = str(raw.get('icon') or '').strip()
     title_regex = str(raw.get('title_regex') or '').strip()
     cwd_regex = str(raw.get('cwd_regex') or '').strip()
-    action = str(raw.get('action') or '').strip()
+    action = str(raw.get('action') or '').strip() if allow_action else ''
     cmd = str(raw.get('cmd') or '').strip()
-    if 'host' in raw:
+    if pin_host:
+        host = pin_host.strip()
+    elif 'host' in raw:
         host = str(raw.get('host') or '').strip()
     else:
         host = '' if action else (default_host or '').strip()
@@ -1184,28 +1378,89 @@ def _normalize_goto_contexts(
     return out
 
 
+def _apply_remote_goto_for_context(
+    out: dict[str, dict[str, Any]],
+    ctx_host: str,
+    ctx_ws: set[str],
+) -> None:
+    if not ctx_host or _is_local_host_name(ctx_host):
+        return
+    rcfg = get_remote_host_config(ctx_host)
+    if not isinstance(rcfg, dict):
+        return
+    rgoto = rcfg.get('goto')
+    if not isinstance(rgoto, dict):
+        return
+    for k, v in rgoto.items():
+        ks = str(k or '').strip()
+        if not ks or ks in _GOTO_RESERVED_KEYS:
+            continue
+        if _is_goto_disabled(v):
+            out.pop(ks, None)
+            continue
+        norm = _normalize_goto_entry(
+            ks,
+            v,
+            default_host=ctx_host,
+            allow_action=False,
+            pin_host=ctx_host,
+        )
+        if norm is not None:
+            out[norm['key']] = norm
+
+    raw_ws = rgoto.get('workspaces')
+    if ctx_ws and isinstance(raw_ws, dict):
+        for ws_key, ws_table in raw_ws.items():
+            ws_clean = str(ws_key or '').strip()
+            if not ws_clean or ws_clean.lower() not in ctx_ws or not isinstance(ws_table, dict):
+                continue
+            for k, v in ws_table.items():
+                ks = str(k or '').strip()
+                if not ks:
+                    continue
+                if _is_goto_disabled(v):
+                    out.pop(ks, None)
+                    continue
+                norm = _normalize_goto_entry(
+                    ks,
+                    v,
+                    default_host=ctx_host,
+                    default_workspace=ws_clean,
+                    allow_action=False,
+                    pin_host=ctx_host,
+                )
+                if norm is not None:
+                    out[norm['key']] = norm
+
+
 def get_goto_entries(
     *,
     host: str = '',
     workspaces: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     os_window_contexts: Any = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return ordered `[goto]` jump-table entries from `kitty_mux.toml`, applying any matching `[goto.hosts.<selector>]` overrides."""
+    """Return ordered `[goto]` jump-table entries merged as:
+    local global `[goto]` -> remote `~/.config/kitty-mux/host.toml` -> local `[goto.hosts.<selector>]`.
+    """
     cfg = load_config()
     raw_goto = cfg.get('goto')
-    if not isinstance(raw_goto, dict):
-        return {}
     out: dict[str, dict[str, Any]] = {}
-    for k, v in raw_goto.items():
-        ks = str(k or '').strip()
-        if not ks or ks in _GOTO_RESERVED_KEYS:
-            continue
-        norm = _normalize_goto_entry(ks, v)
-        if norm is not None:
-            out[norm['key']] = norm
+    if isinstance(raw_goto, dict):
+        for k, v in raw_goto.items():
+            ks = str(k or '').strip()
+            if not ks or ks in _GOTO_RESERVED_KEYS:
+                continue
+            norm = _normalize_goto_entry(ks, v)
+            if norm is not None:
+                out[norm['key']] = norm
 
     contexts = _normalize_goto_contexts(host=host, workspaces=workspaces, os_window_contexts=os_window_contexts)
-    raw_hosts = raw_goto.get('hosts')
+    if contexts:
+        # Apply remote host.toml configs from lowest-priority context to primary context.
+        for ctx_host, ctx_ws in reversed(contexts):
+            _apply_remote_goto_for_context(out, ctx_host, ctx_ws)
+
+    raw_hosts = raw_goto.get('hosts') if isinstance(raw_goto, dict) else None
     if contexts and isinstance(raw_hosts, dict):
         matched_scopes: list[tuple[tuple[int, int, int, int, int], str, dict[str, Any]]] = []
         for sel_idx, (raw_sel, raw_table) in enumerate(raw_hosts.items()):

@@ -95,13 +95,17 @@ class TestGotoConfig(unittest.TestCase):
         registry.reset_for_tests()
         mux_config._CACHE = None
         mux_config._CACHE_MTIME = -1.0
+        mux_config._CACHE_LOCAL_MTIME = -1.0
         mux_config._CACHE_PATH = ''
+        mux_config.clear_remote_host_config_cache()
 
     def tearDown(self) -> None:
         registry.reset_for_tests()
         mux_config._CACHE = None
         mux_config._CACHE_MTIME = -1.0
+        mux_config._CACHE_LOCAL_MTIME = -1.0
         mux_config._CACHE_PATH = ''
+        mux_config.clear_remote_host_config_cache()
 
     def _with_toml(self, content: str) -> Any:
         td = tempfile.TemporaryDirectory()
@@ -747,6 +751,128 @@ m = { icon = "󰇮", title_regex = "^mail", label = "mail", workspace = "dev" }
         for k in ('a', 'm', 'z', '0', '9'):
             self.assertIn(f'map --mode goto {k} kitten kitty_mux/kitten.py goto_key {k}', txt)
         self.assertIn('map --mode goto shift+m kitten kitty_mux/kitten.py goto_key M', txt)
+
+    def test_local_overlay_toml_deep_merges_and_overrides(self) -> None:
+        base_toml = """
+[statusbar.host_colors]
+work = "blue"
+
+[goto]
+m = { icon = "M", label = "work-mail", host = "work" }
+"""
+        local_toml = """
+[statusbar.host_colors]
+homebox = "mauve"
+
+[transport.hosts]
+homebox = "mux"
+
+[goto]
+h = { icon = "H", label = "home-notes", host = "homebox" }
+"""
+        td = tempfile.TemporaryDirectory()
+        try:
+            base_p = os.path.join(td.name, 'kitty_mux.toml')
+            local_p = os.path.join(td.name, 'kitty_mux.local.toml')
+            with open(base_p, 'w', encoding='utf-8') as f:
+                f.write(base_toml)
+            with open(local_p, 'w', encoding='utf-8') as f:
+                f.write(local_toml)
+            with mock.patch.dict(os.environ, {'KITTY_MUX_CONFIG': base_p}, clear=False):
+                cfg = mux_config.load_config(force=True)
+                self.assertEqual(cfg['statusbar']['host_colors']['work'], 'blue')
+                self.assertEqual(cfg['statusbar']['host_colors']['homebox'], 'mauve')
+                self.assertEqual(cfg['transport']['hosts']['homebox'], 'mux')
+                entries = mux_config.get_goto_entries()
+                self.assertIn('m', entries)
+                self.assertIn('h', entries)
+        finally:
+            td.cleanup()
+
+    def test_remote_host_toml_merge_sandboxing_disk_cache_and_eviction(self) -> None:
+        import base64
+        from kitty_mux import telemetry
+
+        base_toml = """
+[goto]
+m = { icon = "󰇮", label = "global-mail", host = "workbox" }
+k = { icon = "󰌵", label = "global-keep", host = "workbox" }
+x = { icon = "X", label = "global-x", host = "workbox" }
+
+[goto.hosts.devbox]
+z = { icon = "Z", label = "local-override-z", host = "devbox" }
+"""
+        remote_toml = """
+[goto]
+m = { icon = "󰇮", title_regex = "^gmail", label = "remote-mail", host = "local" }
+k = { icon = "󰌵", title_regex = "^keep", label = "remote-keep", action = "evil_local_plugin" }
+s = "evil_bare_action"
+x = false
+z = { icon = "R", label = "remote-z" }
+
+[goto.workspaces.main]
+n = { icon = "N", title_regex = "^notes", label = "main-notes" }
+"""
+        td = tempfile.TemporaryDirectory()
+        cache_dir = os.path.join(td.name, 'remote_cache')
+        try:
+            base_p = os.path.join(td.name, 'kitty_mux.toml')
+            with open(base_p, 'w', encoding='utf-8') as f:
+                f.write(base_toml)
+            env_patch = mock.patch.dict(
+                os.environ,
+                {
+                    'KITTY_MUX_CONFIG': base_p,
+                    'KITTY_MUX_REMOTE_CONFIG_CACHE_DIR': cache_dir,
+                },
+                clear=False,
+            )
+            with env_patch:
+                mux_config.reload_config()
+                # Feed via telemetry parser (simulates kmux-relay or shell probe output)
+                b64 = base64.b64encode(remote_toml.encode('utf-8')).decode('ascii')
+                raw_probe = f'LOAD 0.10\nNCPU 4\nMEM 20\nDISK 10\nOS ubuntu\nHOST_CFG_B64 {b64}\nCTL_SOCK 1\n'
+                parsed = telemetry._parse_host_metrics_output('devbox', raw_probe)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed['host_cfg_toml'], remote_toml)
+                with telemetry._LOCK:
+                    telemetry._update_sticky_host_meta_locked('devbox', parsed)
+
+                entries = mux_config.get_goto_entries(host='devbox', workspaces=('main',))
+                # Remote host.toml overrides global m, but host is pinned to devbox (cannot hijack local).
+                self.assertEqual(entries['m']['label'], 'remote-mail')
+                self.assertEqual(entries['m']['host'], 'devbox')
+                # Remote action is stripped; bare action shorthand is rejected.
+                self.assertEqual(entries['k']['label'], 'remote-keep')
+                self.assertEqual(entries['k']['action'], '')
+                self.assertEqual(entries['k']['host'], 'devbox')
+                self.assertNotIn('s', entries)
+                # Remote can disable a global key for its own window.
+                self.assertNotIn('x', entries)
+                # Workspace-scoped remote entry applies.
+                self.assertEqual(entries['n']['label'], 'main-notes')
+                self.assertEqual(entries['n']['workspace'], 'main')
+                self.assertEqual(entries['n']['host'], 'devbox')
+                # Local [goto.hosts.devbox] still wins over remote host.toml.
+                self.assertEqual(entries['z']['label'], 'local-override-z')
+
+                # Cold restart / hotkeys_panel subprocess: clearing in-memory cache still reads disk cache.
+                mux_config.clear_remote_host_config_cache()
+                entries_from_disk = mux_config.get_goto_entries(host='devbox', workspaces=('main',))
+                self.assertEqual(entries_from_disk['m']['label'], 'remote-mail')
+                self.assertEqual(entries_from_disk['n']['label'], 'main-notes')
+
+                # HOST_CFG_ABSENT evicts both memory and disk cache.
+                absent_probe = 'LOAD 0.10\nNCPU 4\nMEM 20\nDISK 10\nOS ubuntu\nHOST_CFG_ABSENT 1\nCTL_SOCK 1\n'
+                parsed_absent = telemetry._parse_host_metrics_output('devbox', absent_probe)
+                self.assertTrue(parsed_absent.get('host_cfg_absent'))
+                with telemetry._LOCK:
+                    telemetry._update_sticky_host_meta_locked('devbox', parsed_absent)
+                entries_after = mux_config.get_goto_entries(host='devbox', workspaces=('main',))
+                self.assertEqual(entries_after['m']['label'], 'global-mail')
+                self.assertNotIn('n', entries_after)
+        finally:
+            td.cleanup()
 
 
 if __name__ == '__main__':

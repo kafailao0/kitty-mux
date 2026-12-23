@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::CString;
 use std::fs;
+use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -951,11 +952,49 @@ fn collect_metrics_blocking(
         lines.push(format!("WS_OWNERS {}", Value::Object(owners)));
     }
 
-    // 9. kmux-ctl socket health
+    // 9. Remote per-host config (~/.config/kitty-mux/host.toml)
+    let host_cfg_path = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join(".config"))
+        .join("kitty-mux/host.toml");
+    match fs::metadata(&host_cfg_path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_HOST_CFG_BYTES => {
+            if let Ok(bytes) = fs::read(&host_cfg_path) {
+                if bytes.len() as u64 <= MAX_HOST_CFG_BYTES {
+                    lines.push(format!("HOST_CFG_B64 {}", encode_base64(&bytes)));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            lines.push("HOST_CFG_ABSENT 1".to_string());
+        }
+        _ => {}
+    }
+
+    // 10. kmux-ctl socket health
     let _ = xdg_runtime;
     lines.push(format!("CTL_SOCK {}", if ctl_ok { 1 } else { 0 }));
 
     lines.join("\n")
+}
+
+const MAX_HOST_CFG_BYTES: u64 = 32 * 1024;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
 }
 
 fn is_socket_path(p: &Path) -> bool {
@@ -1205,11 +1244,24 @@ mod tests {
         assert!(raw.contains("NCPU "), "raw={raw}");
         assert!(raw.contains("OS "), "raw={raw}");
         assert!(raw.contains("CTL_SOCK "), "raw={raw}");
+        assert!(
+            raw.contains("HOST_CFG_B64 ") || raw.contains("HOST_CFG_ABSENT 1"),
+            "raw={raw}"
+        );
         if cfg!(target_os = "linux") {
             assert!(raw.contains("STAT "), "raw={raw}");
             assert!(raw.contains("MEM "), "raw={raw}");
             assert!(raw.contains("DISK "), "raw={raw}");
         }
+    }
+
+    #[test]
+    fn encode_base64_matches_rfc4648() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"[goto]\nk = {}\n"), "W2dvdG9dCmsgPSB7fQo=");
     }
 
     #[tokio::test]
