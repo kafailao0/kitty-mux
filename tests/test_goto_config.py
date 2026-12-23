@@ -509,6 +509,237 @@ K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$
         finally:
             td.cleanup()
 
+    def test_os_window_dependent_goto_hosts_overrides_precedence_and_hotkeys(self) -> None:
+        toml_src = """
+[statusbar.host_aliases]
+"workbox.example.com" = "workbox"
+
+[goto]
+m = { icon = "󰇮", title_regex = "^mail(-tui)?(\\\\s*[·(].*)?$", label = "work-mail", host = "*.example.com", workspace = "dev" }
+c = { icon = "", title_regex = "^chat", label = "work-chat", host = "*.example.com", workspace = "dev" }
+e = { icon = "", label = "cafeteria", action = "plugin_food" }
+K = { icon = "󰄛", title_regex = "^kitty[_-]mux$", cwd_regex = "/kitty_mux(/|$)", label = "kitty_mux", host = "local" }
+
+[goto.hosts.personal]
+m = { icon = "󰇮", title_regex = "^mail(-tui)?(\\\\s*[·(].*)?$", label = "personal-mail" }
+e = false
+
+[goto.hosts."workbox:alt"]
+m = { icon = "󰇮", title_regex = "^mail", label = "alt-mail" }
+
+[goto.hosts."*.example.com"]
+x = { icon = "", title_regex = "^exp", label = "glob-exp" }
+"""
+        td, _p, env_patch = self._with_toml(toml_src)
+        try:
+            with env_patch:
+                mux_config.reload_config()
+
+                # 1. Global table ignores reserved `hosts` sub-table
+                base_entries = mux_config.get_goto_entries()
+                self.assertEqual(list(base_entries.keys()), ['m', 'c', 'e', 'K'])
+                self.assertNotIn('hosts', base_entries)
+
+                # 2. Personal host override replaces `m` (inheriting default host="personal"), unbinds `e`, keeps `c` and `K`
+                pers_entries = mux_config.get_goto_entries(host='personal', workspaces=('main',))
+                self.assertEqual(pers_entries['m']['label'], 'personal-mail')
+                self.assertEqual(pers_entries['m']['host'], 'personal')
+                self.assertNotIn('e', pers_entries)
+                self.assertEqual(pers_entries['c']['label'], 'work-chat')
+                self.assertEqual(pers_entries['K']['label'], 'kitty_mux')
+
+                # 3. Host:workspace selector beats host glob and inherits both host & workspace
+                alt_entries = mux_config.get_goto_entries(host='workbox.example.com', workspaces=('alt',))
+                self.assertEqual(alt_entries['m']['label'], 'alt-mail')
+                self.assertEqual(alt_entries['m']['host'], 'workbox')
+                self.assertEqual(alt_entries['m']['workspace'], 'alt')
+                self.assertEqual(alt_entries['x']['label'], 'glob-exp')
+                self.assertEqual(alt_entries['x']['host'], '*.example.com')
+
+                # 4. Fallback TOML parser handles [goto.hosts.*], quoted host:ws & glob headers, and `false`
+                fb = mux_config._parse_toml_fallback(toml_src)
+                self.assertEqual(fb['goto']['hosts']['personal']['m']['label'], 'personal-mail')
+                self.assertIs(fb['goto']['hosts']['personal']['e'], False)
+                self.assertEqual(fb['goto']['hosts']['workbox:alt']['m']['label'], 'alt-mail')
+                self.assertEqual(fb['goto']['hosts']['*.example.com']['x']['label'], 'glob-exp')
+
+                # 5. Live multi-OS-window dispatch:
+                # OSW 1: local kitty_mux + workbox (dev) with work mail-tui
+                # OSW 2: personal (main) with personal mail-tui
+                sn_local = 'local:wl'
+                sn_work = 'workbox.example.com:ww'
+                sn_pers = 'personal:wp'
+                registry.register_os_window_workspace(
+                    1, host='local', ws_id='wl', ws_name='main',
+                    client_id='c1', owner_host='mac', session_name=sn_local,
+                )
+                registry.register_os_window_workspace(
+                    1, host='workbox.example.com', ws_id='ww', ws_name='dev',
+                    client_id='c1', owner_host='mac', session_name=sn_work,
+                )
+                registry.register_os_window_workspace(
+                    2, host='personal', ws_id='wp', ws_name='main',
+                    client_id='c1', owner_host='mac', session_name=sn_pers,
+                )
+
+                t_local = _FakeTab(1, title='kitty_mux', session_name=sn_local)
+                w_local = t_local.add_window(_FakeWindow(
+                    101, title='kitty_mux', session_name=sn_local,
+                    user_vars={'shpool_host': 'local', 'remote_cwd': '/Users/u/.config/kitty/kitty_mux'},
+                ))
+                t_work_code = _FakeTab(2, title='code', session_name=sn_work)
+                w_work_code = t_work_code.add_window(_FakeWindow(
+                    102, title='code', session_name=sn_work,
+                    user_vars={'shpool_host': 'workbox.example.com'},
+                ))
+                t_work_mail = _FakeTab(3, title='mail-tui', session_name=sn_work)
+                t_work_mail.add_window(_FakeWindow(
+                    103, title='mail-tui', session_name=sn_work,
+                    user_vars={'shpool_host': 'workbox.example.com', 'pin_icon': '󰇮'},
+                ))
+
+                t_pers_code = _FakeTab(4, title='dash', session_name=sn_pers)
+                w_pers_code = t_pers_code.add_window(_FakeWindow(
+                    201, title='dash', session_name=sn_pers,
+                    user_vars={'shpool_host': 'personal'},
+                ))
+                t_pers_mail = _FakeTab(5, title='mail-tui', session_name=sn_pers)
+                t_pers_mail.add_window(_FakeWindow(
+                    202, title='mail-tui', session_name=sn_pers,
+                    user_vars={'shpool_host': 'personal', 'pin_icon': '󰇮'},
+                ))
+
+                tm_work = _FakeTabManager(1, [t_local, t_work_code, t_work_mail])
+                tm_pers = _FakeTabManager(2, [t_pers_code, t_pers_mail])
+                boss = _FakeBoss([tm_work, tm_pers])
+
+                with mock.patch.object(actions_nav, '_activate_matched_tab') as m_act, \
+                     mock.patch.object(actions_nav.common, 'notify') as m_notif, \
+                     mock.patch('kitty_mux.plugins.dispatch_action', return_value=True) as m_plug:
+                    # In OSW 2 (personal): Cmd+G m -> personal mail-tui
+                    boss.active_tab_manager = tm_pers
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 201, boss, w_pers_code, t_pers_code)
+                    m_act.assert_called_once_with(boss, tm_pers, t_pers_mail)
+
+                    # In OSW 2 (personal): Cmd+G K -> still falls back to global local kitty_mux in OSW 1
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'K'], 201, boss, w_pers_code, t_pers_code)
+                    m_act.assert_called_once_with(boss, tm_work, t_local)
+
+                    # In OSW 2 (personal): Cmd+G e -> disabled (silent no-op, does not dispatch plugin_food)
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'e'], 201, boss, w_pers_code, t_pers_code)
+                    m_plug.assert_not_called()
+                    m_notif.assert_not_called()
+
+                    # In OSW 1 (workbox tab): Cmd+G m -> work mail-tui
+                    boss.active_tab_manager = tm_work
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 102, boss, w_work_code, t_work_code)
+                    m_act.assert_called_once_with(boss, tm_work, t_work_mail)
+
+                    # In OSW 1 (local kitty_mux tab): Cmd+G m -> work mail-tui (NOT personal)
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 101, boss, w_local, t_local)
+                    m_act.assert_called_once_with(boss, tm_work, t_work_mail)
+
+                    # In OSW 1 (workbox tab): Cmd+G e -> dispatches global plugin_food
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'e'], 102, boss, w_work_code, t_work_code)
+                    m_plug.assert_called_once_with('plugin_food', ['kitten', 'plugin_food'], 102, boss)
+
+                    # Even a local tab opened inside OSW 2 inherits OSW 2's personal override!
+                    t_pers_local = _FakeTab(6, title='shell', session_name='')
+                    w_pers_local = t_pers_local.add_window(_FakeWindow(203, title='shell', user_vars={'shpool_host': 'local'}))
+                    t_pers_local._tm = tm_pers
+                    tm_pers.tabs.append(t_pers_local)
+                    boss.window_id_map[203] = w_pers_local
+                    boss.active_tab_manager = tm_pers
+                    m_act.reset_mock()
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 203, boss, w_pers_local, t_pers_local)
+                    m_act.assert_called_once_with(boss, tm_pers, t_pers_mail)
+
+                # 6. Hotkeys panel reflects the focused OS window's `[goto]` overrides
+                kitty_conf = os.path.join(td.name, 'kitty.conf')
+                mux_conf = os.path.join(os.path.dirname(_TESTS_DIR), 'kitty_mux.conf')
+                with open(kitty_conf, 'w', encoding='utf-8') as f:
+                    f.write(f'include {mux_conf}\n')
+
+                pers_parsed = hotkeys_panel.parse_kitty_hotkeys(
+                    kitty_conf,
+                    context={'os_window_contexts': [['personal', ['main']]]},
+                )
+                pers_joined = '\n'.join(f'{k}: {d}' for k, d in pers_parsed.get('goto', []))
+                self.assertIn('personal-mail', pers_joined)
+                self.assertNotIn('cafeteria', pers_joined)
+                self.assertIn('kitty_mux', pers_joined)
+
+                work_parsed = hotkeys_panel.parse_kitty_hotkeys(
+                    kitty_conf,
+                    context={'os_window_contexts': [['local', ['main']], ['workbox.example.com', ['dev']]]},
+                )
+                work_joined = '\n'.join(f'{k}: {d}' for k, d in work_parsed.get('goto', []))
+                self.assertIn('work-mail', work_joined)
+                self.assertIn('cafeteria', work_joined)
+                self.assertIn('glob-exp', work_joined)
+
+                # 7. detect_hotkeys_pane_context captures focused OS window contexts end-to-end
+                from kitty_mux import panel_proto
+                detected = panel_proto.detect_hotkeys_pane_context(w_pers_local)
+                self.assertEqual(detected['host'], 'local')
+                self.assertEqual(detected['os_window_contexts'][0][0], 'local')
+                self.assertIn('personal', [c[0] for c in detected['os_window_contexts']])
+                e2e_parsed = hotkeys_panel.parse_kitty_hotkeys(kitty_conf, context=detected)
+                e2e_joined = '\n'.join(f'{k}: {d}' for k, d in e2e_parsed.get('goto', []))
+                self.assertIn('personal-mail', e2e_joined)
+                self.assertNotIn('cafeteria', e2e_joined)
+        finally:
+            td.cleanup()
+
+    def test_find_pinned_tab_prefers_focused_os_window_over_soft_workspace(self) -> None:
+        toml_src = """
+[goto]
+m = { icon = "󰇮", title_regex = "^mail", label = "mail", workspace = "dev" }
+"""
+        td, _p, env_patch = self._with_toml(toml_src)
+        try:
+            with env_patch:
+                mux_config.reload_config()
+                sn_a = 'box-a:wa'
+                sn_b = 'box-b:wb'
+                registry.register_os_window_workspace(
+                    1, host='box-a', ws_id='wa', ws_name='dev',
+                    client_id='c1', owner_host='mac', session_name=sn_a,
+                )
+                registry.register_os_window_workspace(
+                    2, host='box-b', ws_id='wb', ws_name='main',
+                    client_id='c1', owner_host='mac', session_name=sn_b,
+                )
+                t_a_code = _FakeTab(1, title='code', session_name=sn_a)
+                w_a_code = t_a_code.add_window(_FakeWindow(101, session_name=sn_a, user_vars={'shpool_host': 'box-a'}))
+                t_a_mail = _FakeTab(2, title='mail', session_name=sn_a)
+                t_a_mail.add_window(_FakeWindow(102, title='mail', session_name=sn_a, user_vars={'shpool_host': 'box-a', 'pin_icon': '󰇮'}))
+
+                t_b_code = _FakeTab(3, title='code', session_name=sn_b)
+                w_b_code = t_b_code.add_window(_FakeWindow(201, session_name=sn_b, user_vars={'shpool_host': 'box-b'}))
+                t_b_mail = _FakeTab(4, title='mail', session_name=sn_b)
+                t_b_mail.add_window(_FakeWindow(202, title='mail', session_name=sn_b, user_vars={'shpool_host': 'box-b', 'pin_icon': '󰇮'}))
+
+                tm_a = _FakeTabManager(1, [t_a_code, t_a_mail])
+                tm_b = _FakeTabManager(2, [t_b_code, t_b_mail])
+                boss = _FakeBoss([tm_a, tm_b])
+
+                with mock.patch.object(actions_nav, '_activate_matched_tab') as m_act:
+                    boss.active_tab_manager = tm_b
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 201, boss, w_b_code, t_b_code)
+                    m_act.assert_called_once_with(boss, tm_b, t_b_mail)
+
+                    m_act.reset_mock()
+                    boss.active_tab_manager = tm_a
+                    actions_nav.handle_goto_key(['kitten', 'goto_key', 'm'], 101, boss, w_a_code, t_a_code)
+                    m_act.assert_called_once_with(boss, tm_a, t_a_mail)
+        finally:
+            td.cleanup()
+
     def test_kitty_mux_conf_binds_goto_key_dispatchers(self) -> None:
         conf_p = os.path.join(os.path.dirname(_TESTS_DIR), 'kitty_mux.conf')
         with open(conf_p, encoding='utf-8') as f:

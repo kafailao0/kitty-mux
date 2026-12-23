@@ -1008,9 +1008,91 @@ def resolve_host_alias(host_or_alias: str) -> str:
     return raw
 
 
-def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
+_GOTO_RESERVED_KEYS = frozenset(('hosts',))
+
+
+def _is_local_host_name(host: str) -> bool:
+    low = (host or '').strip().lower()
+    return not low or low in ('local', 'localhost')
+
+
+def _parse_goto_scope_selector(selector: str) -> tuple[str, str]:
+    """Split a `[goto.hosts.<selector>]` key into `(host_pattern, workspace)`."""
+    raw = (selector or '').strip()
+    if not raw:
+        return ('', '')
+    if ':' in raw and not raw.startswith('['):
+        host_pat, ws_pat = raw.split(':', 1)
+        return (host_pat.strip(), ws_pat.strip())
+    return (raw, '')
+
+
+def _match_goto_host_pattern(host: str, pattern: str) -> tuple[int, int]:
+    """Match `host` against a `[goto]` host pattern, returning `(tier, specificity)` (`0` = no match)."""
+    pat = (pattern or '').strip()
+    if not pat:
+        return (0, 0)
+    h = (host or '').strip()
+    if _is_local_host_name(pat):
+        return (2, len('local')) if _is_local_host_name(h) else (0, 0)
+    if _is_local_host_name(h):
+        return (0, 0)
+    alias = display_host_alias(h).strip()
+    low_pat = pat.lower()
+    if any(ch in pat for ch in ('*', '?', '[')):
+        if fnmatch.fnmatchcase(h.lower(), low_pat) or (alias and fnmatch.fnmatchcase(alias.lower(), low_pat)):
+            non_wild = sum(1 for ch in pat if ch not in '*?[]')
+            return (1, non_wild)
+        return (0, 0)
+    resolved = resolve_host_alias(pat).strip()
+    if h.lower() in (low_pat, resolved.lower()) or (alias and alias.lower() == low_pat):
+        return (2, len(pat))
+    return (0, 0)
+
+
+def _match_goto_scope(
+    selector: str,
+    host: str,
+    workspaces: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+) -> tuple[int, int, int] | None:
+    """Return `(ws_tier, host_tier, host_spec)` if `selector` matches `(host, workspaces)`, else `None`."""
+    sel_host, sel_ws = _parse_goto_scope_selector(selector)
+    if not sel_host and not sel_ws:
+        return None
+    if sel_host:
+        host_tier, host_spec = _match_goto_host_pattern(host, sel_host)
+        if host_tier == 0:
+            return None
+    else:
+        host_tier, host_spec = (0, 0)
+    ws_tier = 0
+    if sel_ws:
+        ws_set = {str(w).strip().lower() for w in (workspaces or ()) if str(w).strip()}
+        if sel_ws.lower() not in ws_set:
+            return None
+        ws_tier = 1
+    return (ws_tier, host_tier, host_spec)
+
+
+def _is_goto_disabled(raw: Any) -> bool:
+    if raw is False or raw is None:
+        return True
+    if isinstance(raw, str):
+        return not raw.strip()
+    if isinstance(raw, dict):
+        return raw.get('disabled') is True
+    return False
+
+
+def _normalize_goto_entry(
+    key: str,
+    raw: Any,
+    *,
+    default_host: str = '',
+    default_workspace: str = '',
+) -> dict[str, Any] | None:
     k = str(key or '').strip()
-    if not k:
+    if not k or _is_goto_disabled(raw):
         return None
     if isinstance(raw, str):
         act = raw.strip()
@@ -1036,9 +1118,15 @@ def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
     cwd_regex = str(raw.get('cwd_regex') or '').strip()
     action = str(raw.get('action') or '').strip()
     cmd = str(raw.get('cmd') or '').strip()
-    host = str(raw.get('host') or '').strip()
+    if 'host' in raw:
+        host = str(raw.get('host') or '').strip()
+    else:
+        host = '' if action else (default_host or '').strip()
     cwd = str(raw.get('cwd') or '').strip()
-    workspace = str(raw.get('workspace') or '').strip()
+    if 'workspace' in raw:
+        workspace = str(raw.get('workspace') or '').strip()
+    else:
+        workspace = '' if action else (default_workspace or '').strip()
     ltype = str(raw.get('launch_type') or raw.get('type') or 'tab').strip().lower()
     if ltype not in ('tab', 'overlay'):
         ltype = 'tab'
@@ -1060,26 +1148,111 @@ def _normalize_goto_entry(key: str, raw: Any) -> dict[str, Any] | None:
     }
 
 
-def get_goto_entries() -> dict[str, dict[str, Any]]:
-    """Return ordered `[goto]` jump-table entries from `kitty_mux.toml`."""
+def _normalize_goto_contexts(
+    host: str = '',
+    workspaces: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    os_window_contexts: Any = None,
+) -> list[tuple[str, set[str]]]:
+    out: list[tuple[str, set[str]]] = []
+    if os_window_contexts:
+        for item in os_window_contexts:
+            ctx_h = ''
+            ctx_ws_raw: Any = ()
+            if isinstance(item, dict):
+                ctx_h = str(item.get('host') or '').strip()
+                ctx_ws_raw = item.get('workspaces') or ()
+            elif isinstance(item, (list, tuple)) and len(item) >= 1:
+                ctx_h = str(item[0] or '').strip()
+                ctx_ws_raw = item[1] if len(item) >= 2 else ()
+            elif isinstance(item, str):
+                ctx_h = item.strip()
+            if isinstance(ctx_ws_raw, str):
+                ws_set = {ctx_ws_raw.strip().lower()} if ctx_ws_raw.strip() else set()
+            elif isinstance(ctx_ws_raw, (list, tuple, set, frozenset)):
+                ws_set = {str(w).strip().lower() for w in ctx_ws_raw if str(w).strip()}
+            else:
+                ws_set = set()
+            if ctx_h or ws_set:
+                out.append((ctx_h or 'local', ws_set))
+    elif host or workspaces:
+        ws_set = (
+            {workspaces.strip().lower()}
+            if isinstance(workspaces, str) and workspaces.strip()
+            else {str(w).strip().lower() for w in (workspaces or ()) if str(w).strip()}
+        )
+        out.append(((host or '').strip() or 'local', ws_set))
+    return out
+
+
+def get_goto_entries(
+    *,
+    host: str = '',
+    workspaces: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    os_window_contexts: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Return ordered `[goto]` jump-table entries from `kitty_mux.toml`, applying any matching `[goto.hosts.<selector>]` overrides."""
     cfg = load_config()
     raw_goto = cfg.get('goto')
     if not isinstance(raw_goto, dict):
         return {}
     out: dict[str, dict[str, Any]] = {}
     for k, v in raw_goto.items():
-        norm = _normalize_goto_entry(str(k), v)
+        ks = str(k or '').strip()
+        if not ks or ks in _GOTO_RESERVED_KEYS:
+            continue
+        norm = _normalize_goto_entry(ks, v)
         if norm is not None:
             out[norm['key']] = norm
+
+    contexts = _normalize_goto_contexts(host=host, workspaces=workspaces, os_window_contexts=os_window_contexts)
+    raw_hosts = raw_goto.get('hosts')
+    if contexts and isinstance(raw_hosts, dict):
+        matched_scopes: list[tuple[tuple[int, int, int, int, int], str, dict[str, Any]]] = []
+        for sel_idx, (raw_sel, raw_table) in enumerate(raw_hosts.items()):
+            if not isinstance(raw_table, dict):
+                continue
+            sel_str = str(raw_sel or '').strip()
+            if not sel_str:
+                continue
+            best_prec: tuple[int, int, int, int, int] | None = None
+            for ctx_idx, (ctx_host, ctx_ws) in enumerate(contexts):
+                m = _match_goto_scope(sel_str, ctx_host, ctx_ws)
+                if m is not None:
+                    ws_tier, host_tier, host_spec = m
+                    cand_prec = (-ctx_idx, ws_tier, host_tier, host_spec, sel_idx)
+                    if best_prec is None or cand_prec > best_prec:
+                        best_prec = cand_prec
+            if best_prec is not None:
+                matched_scopes.append((best_prec, sel_str, raw_table))
+
+        matched_scopes.sort(key=lambda item: item[0])
+        for _prec, sel_str, raw_table in matched_scopes:
+            sel_host, sel_ws = _parse_goto_scope_selector(sel_str)
+            for k, v in raw_table.items():
+                ks = str(k or '').strip()
+                if not ks:
+                    continue
+                if _is_goto_disabled(v):
+                    out.pop(ks, None)
+                    continue
+                norm = _normalize_goto_entry(ks, v, default_host=sel_host, default_workspace=sel_ws)
+                if norm is not None:
+                    out[norm['key']] = norm
     return out
 
 
-def get_goto_entry(key: str) -> dict[str, Any] | None:
+def get_goto_entry(
+    key: str,
+    *,
+    host: str = '',
+    workspaces: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    os_window_contexts: Any = None,
+) -> dict[str, Any] | None:
     """Look up a `[goto]` entry by key (exact match first, then lowercase fallback for single uppercase keys)."""
     k = (key or '').strip()
     if not k:
         return None
-    entries = get_goto_entries()
+    entries = get_goto_entries(host=host, workspaces=workspaces, os_window_contexts=os_window_contexts)
     hit = entries.get(k)
     if hit is not None:
         return hit

@@ -183,6 +183,14 @@ t = { icon = "", label = "htop", cmd = "htop", host = "devbox", launch_type =
 
 # Dispatch any built-in or plugin (`kitty_mux.d/*.py`) kitten action
 p = { icon = "󰓅", label = "workspaces", action = "pick" }
+
+# Per-OS-window overrides keyed by host (exact, alias, "local", glob) or "host:workspace".
+# Entries omit `host`/`workspace` to inherit the scope selector, and set `k = false` to unbind a global key.
+[goto.hosts.personal]
+m = { icon = "󰇮", title_regex = "^mail([·(].*)?$", label = "personal mail" }
+
+[goto.hosts."devbox:alt"]
+m = { icon = "󰇮", title_regex = "^mail([·(].*)?$", label = "alt mail" }
 ```
 
 *(Any explicit `map --mode goto <key> ...` placed below `include kitty_mux/kitty_mux.conf` in `kitty.conf` continues to work and takes precedence.)*

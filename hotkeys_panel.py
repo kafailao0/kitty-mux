@@ -323,12 +323,20 @@ def _load_effective_known_actions() -> dict[str, tuple[str, str, int]]:
     return actions
 
 
-def _load_goto_table() -> dict[str, dict[str, Any]]:
+def _load_goto_table(context: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     with suppress(Exception):
         pkg_parent = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         if pkg_parent not in sys.path:
             sys.path.insert(0, pkg_parent)
         from kitty_mux import config as mux_config
+        if isinstance(context, dict):
+            ow_ctxs = context.get('os_window_contexts')
+            if ow_ctxs:
+                return mux_config.get_goto_entries(os_window_contexts=ow_ctxs)
+            ctx_host = str(context.get('host') or '').strip()
+            ctx_ws = context.get('workspaces') or ()
+            if ctx_host or ctx_ws:
+                return mux_config.get_goto_entries(host=ctx_host, workspaces=ctx_ws)
         return mux_config.get_goto_entries()
     return {}
 
@@ -476,7 +484,11 @@ def _format_mode_title(mode_name: str) -> str:
     return ' '.join(w.capitalize() for w in cleaned.split()) or 'Mode'
 
 
-def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str, str]]]:
+def parse_kitty_hotkeys(
+    conf_path: str = KITTY_CONF,
+    *,
+    context: dict[str, Any] | None = None,
+) -> dict[str, list[tuple[str, str]]]:
     """Parse ~/.config/kitty/kitty.conf (following `include` directives) into categorized bindings."""
     raw_maps: list[tuple[str, str]] = []
     prefix_mode_raw = ''
@@ -645,7 +657,8 @@ def parse_kitty_hotkeys(conf_path: str = KITTY_CONF) -> dict[str, list[tuple[str
         goto_rows: dict[str, tuple[int, str]] = {}
         seq_g = 0
 
-        for gkey, gent in _load_goto_table().items():
+        goto_table = _load_goto_table(context) if context else _load_goto_table()
+        for gkey, gent in goto_table.items():
             g_icon = (gent.get('icon') or '').strip()
             g_label = (gent.get('label') or '').strip()
             g_act = (gent.get('action') or '').strip()
@@ -1081,9 +1094,13 @@ def parse_markdown_cheatsheet(
     return tabs
 
 
-def load_all_tabs(conf_path: str = KITTY_CONF) -> list[CheatsheetTab]:
+def load_all_tabs(
+    conf_path: str = KITTY_CONF,
+    *,
+    context: dict[str, Any] | None = None,
+) -> list[CheatsheetTab]:
     """Load the dynamic Kitty tab followed by any configured external Markdown cheatsheet tabs."""
-    kitty_data = parse_kitty_hotkeys(conf_path)
+    kitty_data = parse_kitty_hotkeys(conf_path, context=context) if context else parse_kitty_hotkeys(conf_path)
     tabs: list[CheatsheetTab] = [_kitty_data_to_tab(kitty_data, conf_path)]
     for src in _load_hotkeys_sources():
         src_path = src.get('path') or ''
@@ -1756,8 +1773,9 @@ def run_panel(
     if sys.platform == 'darwin' and parent_pid > 1:
         threading.Thread(target=_init_macos_activator, name='hotkeys-appkit-init', daemon=True).start()
     sync_theme()
-    tabs = load_all_tabs(conf_path)
-    active_tab = select_initial_tab(tabs, _read_context_file(context_file))
+    pane_ctx = _read_context_file(context_file)
+    tabs = load_all_tabs(conf_path, context=pane_ctx)
+    active_tab = select_initial_tab(tabs, pane_ctx)
     fd = sys.stdin.fileno()
     wake = tui_term.WakePipe()
     decoder = tui_term.IncrementalKeyDecoder()
@@ -1812,8 +1830,9 @@ def run_panel(
                 if needs_reload or sync_theme():
                     sync_theme()
                     needs_reload = False
-                    tabs = load_all_tabs(conf_path)
-                    active_tab = select_initial_tab(tabs, _read_context_file(context_file))
+                    pane_ctx = _read_context_file(context_file)
+                    tabs = load_all_tabs(conf_path, context=pane_ctx)
+                    active_tab = select_initial_tab(tabs, pane_ctx)
                     scroll = 0
                     query = ''
                     searching = False

@@ -1328,6 +1328,70 @@ def _resolve_tab_host_and_workspaces(primary_win: Any, live_ws: list[Any]) -> tu
     return (tab_host, ws_ids)
 
 
+def _collect_os_window_goto_contexts(boss: Any, active_window: Any) -> list[tuple[str, set[str]]]:
+    """Return ordered `(host, workspace_ids)` context signals for the focused OS window.
+
+    Index 0 is the active pane/tab context (highest precedence), followed by distinct
+    sibling tab contexts within the same OS window.
+    """
+    cur_tm = None
+    active_tab = None
+    if active_window is not None:
+        with suppress(Exception):
+            tabref = getattr(active_window, 'tabref', None)
+            active_tab = tabref() if callable(tabref) else None
+        if active_tab is not None:
+            with suppress(Exception):
+                tmref = getattr(active_tab, 'tab_manager_ref', None)
+                cur_tm = tmref() if callable(tmref) else None
+        if cur_tm is None and boss is not None:
+            cur_ow = shpool_state.os_window_id_for_window(active_window)
+            if cur_ow is not None:
+                cur_tm = getattr(boss, 'os_window_map', {}).get(cur_ow)
+    if cur_tm is None and boss is not None:
+        cur_tm = getattr(boss, 'active_tab_manager', None)
+    if active_window is None and cur_tm is not None:
+        active_tab = getattr(cur_tm, 'active_tab', None)
+        active_window = getattr(active_tab, 'active_window', None) if active_tab is not None else None
+
+    contexts: list[tuple[str, set[str]]] = []
+    seen: set[tuple[str, frozenset[str]]] = set()
+
+    def _add_ctx(host_val: str, ws_ids: set[str]) -> None:
+        eff_host = (host_val or '').strip() or ssh_util.LOCAL_HOST_ALIAS
+        ws_clean = {str(w).strip().lower() for w in (ws_ids or ()) if str(w).strip()}
+        sig = (eff_host.lower(), frozenset(ws_clean))
+        if sig in seen:
+            return
+        seen.add(sig)
+        contexts.append((eff_host, ws_clean))
+
+    if active_window is not None:
+        live_active = (
+            [w for w in getattr(active_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if active_tab is not None
+            else [active_window]
+        ) or [active_window]
+        act_host, act_ws = _resolve_tab_host_and_workspaces(active_window, live_active)
+        _add_ctx(act_host, act_ws)
+
+    if cur_tm is not None:
+        for cand_tab in getattr(cur_tm, 'tabs', ()):
+            live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+            if not live_ws:
+                continue
+            primary_win = tab_model.select_primary_window(
+                live_ws,
+                getattr(cand_tab, 'active_window', None),
+                is_aux_fn=registry.is_aux_window,
+                is_managed_fn=_is_managed_window,
+            ) or live_ws[0]
+            tab_host, tab_ws = _resolve_tab_host_and_workspaces(primary_win, live_ws)
+            _add_ctx(tab_host, tab_ws)
+
+    return contexts
+
+
 def _find_pinned_tab(
     boss: Any,
     icon: str,
@@ -1443,67 +1507,67 @@ def _find_pinned_tab(
                 if primary_has_pin or pin_title_match or title_pat is None:
                     rank = (
                         0,
+                        ow_pen,
                         ws_pen,
                         0 if primary_has_pin else 1,
                         0 if single_non_aux else 1,
                         0 if (title_pat is None or pin_title_match) else 1,
                         0 if primary_cwd_match else 1,
-                        ow_pen,
                         seq,
                     )
                 else:
                     rank = (
                         1,
+                        ow_pen,
                         ws_pen,
                         0 if any_title_match else 1,
                         0 if single_non_aux else 1,
                         0 if primary_cwd_match else 1,
                         0,
-                        ow_pen,
                         seq,
                     )
             elif primary_title_match:
                 rank = (
                     2,
+                    ow_pen,
                     ws_pen,
                     0 if primary_cwd_match else 1,
                     0 if single_non_aux else 1,
                     0,
                     0,
-                    ow_pen,
                     seq,
                 )
             elif primary_cwd_match:
                 rank = (
                     3,
+                    ow_pen,
                     ws_pen,
                     0 if any_title_match else 1,
                     0 if single_non_aux else 1,
                     0,
                     0,
-                    ow_pen,
                     seq,
                 )
             elif any_title_match:
                 rank = (
                     4,
+                    ow_pen,
                     ws_pen,
                     0 if any_cwd_match else 1,
                     0 if single_non_aux else 1,
                     0,
                     0,
-                    ow_pen,
                     seq,
                 )
             elif any_cwd_match:
                 rank = (
                     5,
+                    ow_pen,
                     ws_pen,
                     0 if single_non_aux else 1,
                     0,
                     0,
                     0,
-                    ow_pen,
                     seq,
                 )
             else:
@@ -1713,13 +1777,14 @@ def _launch_goto_fallback(boss: Any, window: Any, entry: dict[str, Any]) -> None
 
 
 def handle_goto_key(args: list[str], target_window_id: int, boss: Any, window: Any, tab: Any) -> None:
-    """Dispatch `Cmd+G <key>` using `[goto]` entries from `kitty_mux.toml`."""
+    """Dispatch `Cmd+G <key>` using `[goto]` (and per-OS-window `[goto.hosts.<selector>]`) entries."""
     if len(args) < 3:
         return
     key = args[2].strip()
     if not key:
         return
-    entry = mux_config.get_goto_entry(key)
+    ow_contexts = _collect_os_window_goto_contexts(boss, window)
+    entry = mux_config.get_goto_entry(key, os_window_contexts=ow_contexts)
     if entry is None:
         return
     act = (entry.get('action') or '').strip()

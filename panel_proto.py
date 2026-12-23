@@ -1462,11 +1462,73 @@ def detect_hotkeys_pane_context(window: Any) -> dict[str, Any]:
             if saw_proc and not saw_non_shell:
                 shell_idle = True
 
+    active_host = ''
+    active_workspaces: list[str] = []
+    os_window_contexts: list[list[Any]] = []
+    seen_ctxs: set[tuple[str, tuple[str, ...]]] = set()
+
+    def _collect_win_host_ws(w: Any) -> tuple[str, list[str]]:
+        w_host = ''
+        ws_vals: list[str] = []
+        with suppress(Exception):
+            from . import state as mux_state
+            ws_meta = mux_state.get_workspace_for_window(w)
+            if isinstance(ws_meta, dict):
+                w_host = str(ws_meta.get('host') or '').strip()
+                for k_ws in ('ws_name', 'ws_id'):
+                    val_ws = str(ws_meta.get(k_ws) or '').strip().lower()
+                    if val_ws and val_ws not in ws_vals:
+                        ws_vals.append(val_ws)
+        uv_w = getattr(w, 'user_vars', None)
+        if isinstance(uv_w, dict):
+            if not w_host:
+                w_host = str(uv_w.get('shpool_host') or '').strip()
+            for k_ws in ('shpool_ws_name', 'shpool_ws_id'):
+                val_ws = str(uv_w.get(k_ws) or '').strip().lower()
+                if val_ws and val_ws not in ws_vals:
+                    ws_vals.append(val_ws)
+        if not w_host:
+            with suppress(Exception):
+                from . import telemetry
+                c_w = telemetry.detect_remote_context(w)
+                w_host = str((c_w or {}).get('host') or '').strip()
+        return (w_host or 'local', ws_vals)
+
+    def _add_ow_ctx(h_val: str, ws_list: list[str]) -> None:
+        eff_h = (h_val or '').strip() or 'local'
+        clean_ws = sorted({str(x).strip().lower() for x in (ws_list or ()) if str(x).strip()})
+        sig = (eff_h.lower(), tuple(clean_ws))
+        if sig in seen_ctxs:
+            return
+        seen_ctxs.add(sig)
+        os_window_contexts.append([eff_h, clean_ws])
+
+    with suppress(Exception):
+        active_host, active_workspaces = _collect_win_host_ws(window)
+        _add_ow_ctx(active_host, active_workspaces)
+        tabref = getattr(window, 'tabref', None)
+        cur_tab = tabref() if callable(tabref) else None
+        tmref = getattr(cur_tab, 'tab_manager_ref', None) if cur_tab is not None else None
+        cur_tm = tmref() if callable(tmref) else None
+        if cur_tm is not None:
+            for cand_tab in getattr(cur_tm, 'tabs', ()):
+                live_ws = [w for w in getattr(cand_tab, 'windows', ()) if not getattr(w, 'destroyed', False)]
+                if not live_ws:
+                    continue
+                ref_w = getattr(cand_tab, 'active_window', None)
+                if ref_w is None or getattr(ref_w, 'destroyed', False):
+                    ref_w = live_ws[0]
+                ch, cws = _collect_win_host_ws(ref_w)
+                _add_ow_ctx(ch, cws)
+
     return {
         'commands': commands,
         'app': app,
         'title': title,
         'shell_idle': shell_idle,
+        'host': active_host,
+        'workspaces': active_workspaces,
+        'os_window_contexts': os_window_contexts,
     }
 
 
