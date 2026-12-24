@@ -82,11 +82,13 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux new-tab --cwd "$PWD" --title "logs" -- tail -f app.log
   kmux new-tab --location after --cwd "$PWD" --title "editor" -- nvim file.py
   ```
-- **Open a modal overlay popup (optionally sized in cells or `%` of the originating OS window, and optionally blocking until it closes):**
+- **Open a modal overlay popup (floating `os-panel` by default, `--in-pane` over just the caller pane, or `--in-tab` covering the entire originating tab and restoring splits/focus on exit):**
   ```sh
   kmux overlay --title "Review" --wait -- bash -lc "git diff | less -R"
   kmux overlay --title "Confirm" --columns 60 --lines 5 --wait -- ./confirm.sh
   kmux overlay --title "Preview" --width 80% --height 70% --wait -- ./preview.sh
+  kmux overlay --in-pane --title "Edit" -- nvim file.py
+  kmux overlay --in-tab --title "Edit" -- nvim file.py
   ```
 - **Focus or close a pane/session on the same host:**
   ```sh

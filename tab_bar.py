@@ -488,13 +488,21 @@ def _tab_summary(tab: TabBarData, snapshot: dict[str, Any] | None = None) -> dic
                 return live
         return (ctx.get('cwd') or '').strip()
 
+    eff_layout_name = tab.layout_name
+    with suppress(Exception):
+        ctl_mod = sys.modules.get('kitty_mux.ctl_server')
+        get_st = getattr(ctl_mod, 'get_in_tab_overlay_tab_state', None) if ctl_mod is not None else None
+        in_tab_st = get_st(tab.tab_id) if callable(get_st) else None
+        if in_tab_st and in_tab_st.get('switched_to_stack') and str(eff_layout_name or '').split(':', 1)[0] == 'stack':
+            eff_layout_name = in_tab_st.get('prev_layout_name') or 'splits'
+
     summary = tab_model.summarize_tab(
         windows,
         active_window=active_win,
         explicit_name=explicit_name,
         raw_tab_title=(tab.title or '').strip(),
         tab_obj_title=tab_obj_title,
-        layout_name=tab.layout_name,
+        layout_name=eff_layout_name,
         num_windows=tab.num_windows,
         tab_needs_attention=bool(tab.needs_attention),
         is_aux_fn=registry.is_aux_window,

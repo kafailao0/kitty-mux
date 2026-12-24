@@ -17,7 +17,7 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket; cross-host opt-in via 
              [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
              [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
   kmux overlay [--host HOST] [--columns N|P%] [--lines N|P%] [--cwd DIR] [--title TITLE]
-               [--in-pane] [--ephemeral] [--wait] [-- CMD...]
+               [--in-pane | --in-tab] [--ephemeral] [--wait] [-- CMD...]
   kmux focus <session_or_ws> [--host HOST]
   kmux close [session] [--host HOST]
   kmux set-var <key> <value> [--target SESSION] [--host HOST]
@@ -52,7 +52,7 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '7'
+KMUX_CTL_VERSION = '8'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _CAPTURE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -302,6 +302,7 @@ def _rpc_call(
         ov_caller = (os.environ.get('KMUX_CALLER_WID') or '').strip()
         if ov_caller.isdigit():
             req['caller_wid'] = int(ov_caller)
+            req['caller_wid_from_overlay'] = True
         elif not req.get('caller_token') and not req.get('caller_session'):
             cwid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
             if cwid.isdigit():
@@ -2340,6 +2341,7 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         'ephemeral': bool(getattr(args, 'ephemeral', False)),
         'wait': bool(args.wait),
         'in_pane': bool(getattr(args, 'in_pane', False)),
+        'in_tab': bool(getattr(args, 'in_tab', False)),
     }, target_host)
     if getattr(args, 'columns', None) is not None:
         req['columns'] = args.columns
@@ -2675,7 +2677,17 @@ def main(argv: list[str] | None = None) -> int:
     sp_ov.add_argument('--cwd', default='')
     sp_ov.add_argument('--title', default='')
     sp_ov.add_argument('--env', action='append', default=[])
-    sp_ov.add_argument('--in-pane', action='store_true', help='Overlay directly over the originating pane (Kitty --type=overlay) instead of a floating popup')
+    ov_mode = sp_ov.add_mutually_exclusive_group()
+    ov_mode.add_argument(
+        '--in-pane',
+        action='store_true',
+        help='Overlay directly over the originating pane (Kitty --type=overlay) instead of a floating popup',
+    )
+    ov_mode.add_argument(
+        '--in-tab',
+        action='store_true',
+        help='Overlay across the entire originating tab (all splits) instead of a floating popup',
+    )
     sp_ov.add_argument('--ephemeral', action='store_true', help='Run ephemerally without zmx persistence (automatic when --wait is set)')
     sp_ov.add_argument('--wait', action='store_true')
     sp_ov.add_argument('--json', action='store_true')

@@ -705,6 +705,12 @@ def _pop_overlay_to_tab(
                 with suppress(Exception):
                     dst_tab.goto_layout('splits')
             src_tab.remove_window(overlay_win, destroy=False, do_post_removal_update=True)
+            ctl_server.release_in_tab_overlay(
+                boss,
+                getattr(overlay_win, 'id', None),
+                restore_layout=(dst_tab is not src_tab),
+                restore_focus=(dst_tab is not src_tab),
+            )
             if (
                 next_to is not None
                 and not getattr(next_to, 'destroyed', False)
@@ -860,16 +866,33 @@ def handle_toggle_overlay_float(args: list[str], target_window_id: int, boss: An
         dst_tm, caller_tab, caller_win = caller
         caller_ow = getattr(dst_tm, 'os_window_id', None)
         caller_sname = shpool_state.tab_session_name(caller_tab)
+        want_in_tab = registry.is_in_tab_overlay_window(window)
+        in_tab_prep = (
+            ctl_server._prepare_in_tab_overlay(
+                caller_tab,
+                getattr(caller_tab, 'active_window', None),
+                allow_stack_switch=True,
+            )
+            if want_in_tab
+            else None
+        )
         suppress_ctx = (
             boss.suppress_focus_change_events()
             if hasattr(boss, 'suppress_focus_change_events')
             else nullcontext()
         )
-        with suppress_ctx:
-            src_tab.remove_window(window, destroy=False, do_post_removal_update=True)
-            caller_tab.attach_window(window, overlay_for=caller_win.id)
-            if hasattr(boss, '_cleanup_tab_after_window_removal'):
-                boss._cleanup_tab_after_window_removal(src_tab)
+        try:
+            with suppress_ctx:
+                src_tab.remove_window(window, destroy=False, do_post_removal_update=True)
+                caller_tab.attach_window(window, overlay_for=caller_win.id)
+                if hasattr(boss, '_cleanup_tab_after_window_removal'):
+                    boss._cleanup_tab_after_window_removal(src_tab)
+        except Exception:
+            if in_tab_prep is not None:
+                ctl_server._rollback_in_tab_overlay(caller_tab, in_tab_prep)
+            raise
+        if in_tab_prep is not None:
+            ctl_server.register_in_tab_overlay(boss, caller_tab, caller_win, window, in_tab_prep)
         uv = getattr(window, 'user_vars', None)
         if isinstance(uv, dict):
             uv.pop('kmux_ephemeral_panel', None)
@@ -924,6 +947,12 @@ def handle_toggle_overlay_float(args: list[str], target_window_id: int, boss: An
         )
         with suppress_ctx:
             src_tab.remove_window(window, destroy=False, do_post_removal_update=True)
+            ctl_server.release_in_tab_overlay(
+                boss,
+                getattr(window, 'id', None),
+                restore_layout=True,
+                restore_focus=True,
+            )
             panel_tab.attach_window(window)
         uv = getattr(window, 'user_vars', None)
         if isinstance(uv, dict):

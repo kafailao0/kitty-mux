@@ -726,10 +726,19 @@ OVERLAY_PANEL_VARS: tuple[str, ...] = (
     'kmux_overlay_bar',
     'kmux_overlay_cols',
     'kmux_overlay_lines',
+    'kmux_in_tab_overlay',
     'kmux_caller_wid',
     'kmux_return_os_wid',
     'hide_tab_bar',
 )
+
+
+def is_in_tab_overlay_window(window: Any) -> bool:
+    """Return True if `window` is a whole-tab (`--in-tab`) overlay."""
+    if window is None or getattr(window, 'destroyed', False):
+        return False
+    uv = getattr(window, 'user_vars', None) or {}
+    return str(uv.get('kmux_in_tab_overlay') or '').strip() == '1'
 
 
 def is_overlay_panel_window(window: Any) -> bool:

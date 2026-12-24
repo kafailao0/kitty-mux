@@ -71,6 +71,7 @@ _TAB_BIAS_MIN = 0.05
 _TAB_BIAS_MAX = 0.95
 _TAB_BIAS_RESIZE_DEBOUNCE_SECS = 0.22
 _TAB_BIAS_CLOSE_DEBOUNCE_SECS = 0.05
+_RECENT_PANEL_CALLER_TTL_SECS = 15.0
 _IN_TAB_BIAS_SYNC = False
 
 
@@ -110,6 +111,9 @@ class _CtlStore:
         self.conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
         self.tab_bias_state: dict[int, dict[str, Any]] = {}
         self.tab_bias_timers: dict[int, int] = {}
+        self.in_tab_overlays: dict[int, dict[str, Any]] = {}
+        self.in_tab_tab_state: dict[int, dict[str, Any]] = {}
+        self.recent_panel_callers: dict[str, tuple[int, float]] = {}
         self.screenshot_lock = threading.Lock()
         self.screenshot_switch_depth: int = 0
 
@@ -361,6 +365,65 @@ def _resolve_target_window(
     return None
 
 
+def _record_recent_panel_caller(window: Any) -> None:
+    """Remember a closing floating `os-panel`'s originating `kmux_caller_wid` briefly.
+
+    Allows a floating popup that spawns `kmux overlay`/`split`/`new-tab` and exits
+    immediately to still resolve back to its originating workspace pane.
+    """
+    if window is None:
+        return
+    uv = getattr(window, 'user_vars', None) or {}
+    if str(uv.get('kmux_ephemeral_panel') or '').strip() != '1':
+        return
+    raw_orig = str(uv.get('kmux_caller_wid') or '').strip()
+    if not raw_orig.isdigit():
+        return
+    orig_wid = int(raw_orig)
+    wid = getattr(window, 'id', None)
+    ident = registry.get_pane_identity(wid) if wid is not None else None
+    keys: list[str] = []
+    if ident:
+        ptok = str(ident.get('pane_token') or '').strip()
+        if ptok:
+            keys.append(f'tok:{ptok}')
+        psess = str(ident.get('session') or '').strip()
+        if psess:
+            keys.append(f'sess:{psess}')
+    uv_sess = str(uv.get('shpool_session') or '').strip()
+    if uv_sess:
+        sk = f'sess:{uv_sess}'
+        if sk not in keys:
+            keys.append(sk)
+    if not keys:
+        return
+    now = time.monotonic()
+    with _LOCK:
+        stale = [
+            k for k, (_ow, ts) in _STORE.recent_panel_callers.items()
+            if (now - ts) > _RECENT_PANEL_CALLER_TTL_SECS
+        ]
+        for k in stale:
+            _STORE.recent_panel_callers.pop(k, None)
+        for k in keys:
+            _STORE.recent_panel_callers[k] = (orig_wid, now)
+
+
+def _lookup_recent_panel_caller_wid(key: str) -> int | None:
+    if not key:
+        return None
+    now = time.monotonic()
+    with _LOCK:
+        rec = _STORE.recent_panel_callers.get(key)
+        if rec is None:
+            return None
+        orig_wid, ts = rec
+        if (now - ts) > _RECENT_PANEL_CALLER_TTL_SECS:
+            _STORE.recent_panel_callers.pop(key, None)
+            return None
+        return int(orig_wid)
+
+
 def _find_caller_context(
     boss: Any,
     bound_host: str,
@@ -373,6 +436,7 @@ def _find_caller_context(
     allow_ws_id_fallback: bool = True,
     strict_match: bool = False,
     include_ephemeral_panels: bool = False,
+    allow_overlay_caller_wid: bool = False,
 ) -> tuple[Any, Any, Any] | None:
     """Locate the ``(tm, tab, window)`` on ``bound_host`` that originated a ``kmux-ctl`` call.
 
@@ -406,14 +470,18 @@ def _find_caller_context(
             panel_rec = registry.find_pane_by_token(caller_token)
             panel_wid = panel_rec.get('window_id') if panel_rec else None
             panel_win = (getattr(boss, 'window_id_map', None) or {}).get(panel_wid) if panel_wid is not None else None
+            orig_wid: int | None = None
             if panel_win is not None:
                 raw_orig = (getattr(panel_win, 'user_vars', None) or {}).get('kmux_caller_wid', '')
                 if isinstance(raw_orig, str) and raw_orig.strip().isdigit():
                     orig_wid = int(raw_orig.strip())
-                    for tm, t, w in candidates:
-                        if getattr(w, 'id', None) == orig_wid:
-                            return (tm, t, w)
-        if strict_match:
+            if orig_wid is None:
+                orig_wid = _lookup_recent_panel_caller_wid(f'tok:{caller_token}')
+            if orig_wid is not None:
+                for tm, t, w in candidates:
+                    if getattr(w, 'id', None) == orig_wid:
+                        return (tm, t, w)
+        if strict_match and not (allow_overlay_caller_wid and caller_wid is not None):
             return None
     if caller_session:
         for tm, t, w in candidates:
@@ -424,14 +492,18 @@ def _find_caller_context(
             panel_rec = registry.find_pane_by_session(caller_session)
             panel_wid = panel_rec.get('window_id') if panel_rec else None
             panel_win = (getattr(boss, 'window_id_map', None) or {}).get(panel_wid) if panel_wid is not None else None
+            orig_wid_s: int | None = None
             if panel_win is not None and registry.is_overlay_panel_window(panel_win):
                 raw_orig = (getattr(panel_win, 'user_vars', None) or {}).get('kmux_caller_wid', '')
                 if isinstance(raw_orig, str) and raw_orig.strip().isdigit():
-                    orig_wid = int(raw_orig.strip())
-                    for tm, t, w in candidates:
-                        if getattr(w, 'id', None) == orig_wid:
-                            return (tm, t, w)
-        if strict_match:
+                    orig_wid_s = int(raw_orig.strip())
+            if orig_wid_s is None:
+                orig_wid_s = _lookup_recent_panel_caller_wid(f'sess:{caller_session}')
+            if orig_wid_s is not None:
+                for tm, t, w in candidates:
+                    if getattr(w, 'id', None) == orig_wid_s:
+                        return (tm, t, w)
+        if strict_match and not (allow_overlay_caller_wid and caller_wid is not None):
             return None
     if caller_wid is not None:
         for tm, t, w in candidates:
@@ -483,6 +555,8 @@ def reap_closed_waiters(boss: Any) -> int:
     for waiter, code in finished:
         if _complete_waiter(waiter, code):
             completed += 1
+    with suppress(Exception):
+        reap_stale_in_tab_overlays(boss)
     return completed
 
 
@@ -669,6 +743,9 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
     tab_bias = bool(req.get('tab_bias'))
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
+    in_tab = bool(req.get('in_tab'))
+    if op == 'overlay' and in_pane and in_tab:
+        return (None, 'in_pane and in_tab are mutually exclusive')
     wait_mode = bool(req.get('wait'))
     ov_cols: int | str | None = None
     ov_lines: int | str | None = None
@@ -699,6 +776,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'title': title,
         'dont_take_focus': dont_take_focus,
         'in_pane': in_pane,
+        'in_tab': in_tab,
         'ephemeral': ephemeral,
         'columns': ov_cols,
         'lines': ov_lines,
@@ -2454,6 +2532,288 @@ def on_window_resized(boss: Any, window: Any) -> None:
         schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_RESIZE_DEBOUNCE_SECS)
 
 
+def _tab_current_layout_name(tab: Any) -> str:
+    if tab is None:
+        return ''
+    cur_name = str(getattr(tab, '_current_layout_name', '') or '').strip()
+    if cur_name:
+        return cur_name
+    cur_layout = getattr(tab, 'current_layout', None)
+    return str(getattr(cur_layout, 'name', '') or '').strip()
+
+
+def _is_stack_layout_name(name: str) -> bool:
+    s = (name or '').strip().lower()
+    return s == 'stack' or s.startswith('stack:')
+
+
+def _ensure_stack_layout_enabled(tab: Any) -> bool:
+    """Ensure `'stack'` is present in `tab.enabled_layouts`; return True if appended."""
+    enabled = getattr(tab, 'enabled_layouts', None)
+    if not isinstance(enabled, list):
+        return False
+    for item in enabled:
+        if isinstance(item, str) and _is_stack_layout_name(item):
+            return False
+    enabled.append('stack')
+    return True
+
+
+def _find_tab_by_id(boss: Any, tab_id: int | None) -> Any:
+    if boss is None or tab_id is None:
+        return None
+    itid = int(tab_id)
+    for tm in getattr(boss, 'all_tab_managers', ()) or ():
+        for t in getattr(tm, 'tabs', ()) or ():
+            if getattr(t, 'id', None) == itid:
+                return t
+    return None
+
+
+def get_in_tab_overlay_tab_state(tab_id: int | None) -> dict[str, Any] | None:
+    """Return a copy of the active whole-tab (`--in-tab`) overlay state for `tab_id`, or None."""
+    if tab_id is None:
+        return None
+    with _LOCK:
+        st = _STORE.in_tab_tab_state.get(int(tab_id))
+        if st is None or not st.get('overlay_wids'):
+            return None
+        return {
+            'tab_id': int(tab_id),
+            'prev_layout_name': str(st.get('prev_layout_name') or ''),
+            'prev_active_wid': st.get('prev_active_wid'),
+            'switched_to_stack': bool(st.get('switched_to_stack')),
+            'overlay_wids': list(st.get('overlay_wids') or ()),
+        }
+
+
+def _prepare_in_tab_overlay(
+    tab: Any,
+    prev_tab_active_win: Any,
+    *,
+    allow_stack_switch: bool = True,
+) -> dict[str, Any]:
+    """Snapshot tab layout/focus and switch `tab` to `stack` before launching an `--in-tab` overlay."""
+    tab_id = getattr(tab, 'id', None)
+    prev_layout = _tab_current_layout_name(tab)
+    prev_last_used = str(getattr(tab, '_last_used_layout', '') or '').strip()
+    prev_active_wid = getattr(prev_tab_active_win, 'id', None)
+    added_stack = False
+    switched_to_stack = False
+    if allow_stack_switch and not _is_stack_layout_name(prev_layout):
+        added_stack = _ensure_stack_layout_enabled(tab)
+        goto_fn = getattr(tab, 'goto_layout', None)
+        if callable(goto_fn):
+            with suppress(Exception):
+                goto_fn('stack')
+                if _is_stack_layout_name(_tab_current_layout_name(tab)):
+                    switched_to_stack = True
+        if not switched_to_stack and added_stack:
+            enabled = getattr(tab, 'enabled_layouts', None)
+            if isinstance(enabled, list) and 'stack' in enabled:
+                with suppress(ValueError):
+                    enabled.remove('stack')
+            added_stack = False
+    return {
+        'tab_id': int(tab_id) if tab_id is not None else None,
+        'prev_layout_name': prev_layout,
+        'prev_last_used_layout': prev_last_used,
+        'prev_active_wid': int(prev_active_wid) if prev_active_wid is not None else None,
+        'added_stack_layout': added_stack,
+        'switched_to_stack': switched_to_stack,
+    }
+
+
+def _rollback_in_tab_overlay(tab: Any, prep: dict[str, Any] | None) -> None:
+    """Undo a pre-launch `stack` switch if launching an `--in-tab` overlay fails."""
+    if tab is None or not prep:
+        return
+    if prep.get('switched_to_stack'):
+        prev_layout = str(prep.get('prev_layout_name') or '').strip()
+        if prev_layout and _is_stack_layout_name(_tab_current_layout_name(tab)):
+            with suppress(Exception):
+                tab.goto_layout(prev_layout)
+            prev_lul = str(prep.get('prev_last_used_layout') or '').strip()
+            if prev_lul and prev_lul != prev_layout and hasattr(tab, '_last_used_layout'):
+                with suppress(Exception):
+                    tab._last_used_layout = prev_lul
+    if prep.get('added_stack_layout'):
+        enabled = getattr(tab, 'enabled_layouts', None)
+        if isinstance(enabled, list) and 'stack' in enabled:
+            with suppress(ValueError):
+                enabled.remove('stack')
+
+
+def register_in_tab_overlay(
+    boss: Any,
+    tab: Any,
+    orig_win: Any,
+    new_win: Any,
+    prep: dict[str, Any],
+) -> None:
+    """Track an active whole-tab (`--in-tab`) overlay window and hook post-removal restoration."""
+    n_wid = getattr(new_win, 'id', None)
+    tab_id = prep.get('tab_id')
+    if tab_id is None:
+        tab_id = getattr(tab, 'id', None)
+    if n_wid is None or tab_id is None:
+        return
+    in_wid = int(n_wid)
+    itid = int(tab_id)
+    orig_wid = getattr(orig_win, 'id', None)
+
+    has_removal_hook = False
+    removal_list = getattr(new_win, 'actions_on_removal', None)
+    if isinstance(removal_list, list):
+        if not any(getattr(cb, '_kmux_in_tab_removal_hook', False) for cb in removal_list):
+            def _on_removal(_w: Any, _b: Any = boss, _wid: int = in_wid) -> None:
+                mod = sys.modules.get('kitty_mux.ctl_server')
+                fn = getattr(mod, 'release_in_tab_overlay', None) if mod is not None else None
+                if callable(fn):
+                    fn(_b, _wid, restore_layout=True, restore_focus=True)
+                else:
+                    release_in_tab_overlay(_b, _wid, restore_layout=True, restore_focus=True)
+
+            setattr(_on_removal, '_kmux_in_tab_removal_hook', True)
+            removal_list.append(_on_removal)
+        has_removal_hook = True
+
+    with _LOCK:
+        _STORE.in_tab_overlays[in_wid] = {
+            'window_id': in_wid,
+            'tab_id': itid,
+            'orig_wid': int(orig_wid) if orig_wid is not None else None,
+            'prev_active_wid': prep.get('prev_active_wid'),
+            'has_removal_hook': has_removal_hook,
+            'was_active_on_close': None,
+        }
+        tst = _STORE.in_tab_tab_state.get(itid)
+        if tst is None:
+            _STORE.in_tab_tab_state[itid] = {
+                'tab_id': itid,
+                'prev_layout_name': str(prep.get('prev_layout_name') or ''),
+                'prev_last_used_layout': str(prep.get('prev_last_used_layout') or ''),
+                'prev_active_wid': prep.get('prev_active_wid'),
+                'added_stack_layout': bool(prep.get('added_stack_layout')),
+                'switched_to_stack': bool(prep.get('switched_to_stack')),
+                'overlay_wids': [in_wid],
+            }
+        else:
+            wids = tst.setdefault('overlay_wids', [])
+            if in_wid not in wids:
+                wids.append(in_wid)
+            if prep.get('added_stack_layout'):
+                tst['added_stack_layout'] = True
+            if prep.get('switched_to_stack') and not tst.get('switched_to_stack'):
+                tst['switched_to_stack'] = True
+                if not tst.get('prev_layout_name'):
+                    tst['prev_layout_name'] = str(prep.get('prev_layout_name') or '')
+
+
+def release_in_tab_overlay(
+    boss: Any,
+    window_id: int | None,
+    *,
+    restore_layout: bool = True,
+    restore_focus: bool = True,
+) -> bool:
+    """Release an `--in-tab` overlay and restore the originating tab's layout & focus when last one closes."""
+    if window_id is None:
+        return False
+    in_wid = int(window_id)
+    tab_state_to_restore: dict[str, Any] | None = None
+    next_overlay_wid: int | None = None
+    with _LOCK:
+        entry = _STORE.in_tab_overlays.pop(in_wid, None)
+        if entry is None:
+            return False
+        itid = int(entry['tab_id'])
+        tst = _STORE.in_tab_tab_state.get(itid)
+        if tst is not None:
+            wids = tst.get('overlay_wids') or []
+            if in_wid in wids:
+                wids.remove(in_wid)
+            if not wids:
+                tab_state_to_restore = _STORE.in_tab_tab_state.pop(itid, None)
+            else:
+                next_overlay_wid = int(wids[-1])
+
+    tab = _find_tab_by_id(boss, entry['tab_id'])
+    if tab is None:
+        return True
+
+    live_wins = [
+        w for w in (getattr(tab, 'windows', ()) or ())
+        if not getattr(w, 'destroyed', False) and getattr(w, 'id', None) != in_wid
+    ]
+    if not live_wins:
+        return True
+
+    was_active = entry.get('was_active_on_close')
+    orig_wid = entry.get('orig_wid')
+    cur_active = getattr(tab, 'active_window', None)
+    cur_active_wid = getattr(cur_active, 'id', None)
+
+    if tab_state_to_restore is None:
+        if restore_focus and next_overlay_wid is not None and (was_active is not False):
+            target_next = next((w for w in live_wins if getattr(w, 'id', None) == next_overlay_wid), None)
+            if target_next is not None:
+                with suppress(Exception):
+                    tab.set_active_window(target_next)
+        _mark_all_tab_bars_dirty(boss)
+        return True
+
+    if restore_layout and tab_state_to_restore.get('switched_to_stack'):
+        prev_layout = str(tab_state_to_restore.get('prev_layout_name') or '').strip()
+        if prev_layout and _is_stack_layout_name(_tab_current_layout_name(tab)):
+            with suppress(Exception):
+                tab.goto_layout(prev_layout)
+            prev_lul = str(tab_state_to_restore.get('prev_last_used_layout') or '').strip()
+            if prev_lul and prev_lul != prev_layout and hasattr(tab, '_last_used_layout'):
+                with suppress(Exception):
+                    tab._last_used_layout = prev_lul
+
+    if tab_state_to_restore.get('added_stack_layout'):
+        enabled = getattr(tab, 'enabled_layouts', None)
+        if isinstance(enabled, list) and 'stack' in enabled and not _is_stack_layout_name(_tab_current_layout_name(tab)):
+            with suppress(ValueError):
+                enabled.remove('stack')
+
+    if restore_focus:
+        should_restore_focus = (
+            (was_active is True)
+            or (was_active is None and cur_active_wid in (None, orig_wid, in_wid))
+        )
+        if should_restore_focus:
+            prev_awid = tab_state_to_restore.get('prev_active_wid')
+            if prev_awid is not None:
+                target_win = next((w for w in live_wins if getattr(w, 'id', None) == int(prev_awid)), None)
+                if target_win is not None:
+                    with suppress(Exception):
+                        tab.set_active_window(target_win)
+
+    _mark_all_tab_bars_dirty(boss)
+    return True
+
+
+def reap_stale_in_tab_overlays(boss: Any) -> int:
+    """Fallback cleanup for `--in-tab` overlays whose window vanished without firing `actions_on_removal`."""
+    if boss is None:
+        return 0
+    wmap = getattr(boss, 'window_id_map', None) or {}
+    stale_wids: list[int] = []
+    with _LOCK:
+        for wid in list(_STORE.in_tab_overlays.keys()):
+            w = wmap.get(wid)
+            if w is None or getattr(w, 'destroyed', False):
+                stale_wids.append(wid)
+    reaped = 0
+    for wid in stale_wids:
+        if release_in_tab_overlay(boss, wid, restore_layout=True, restore_focus=True):
+            reaped += 1
+    return reaped
+
+
 def on_window_closed(boss: Any, window: Any) -> None:
     if window is None:
         return
@@ -2462,11 +2822,30 @@ def on_window_closed(boss: Any, window: Any) -> None:
         _STORE.tab_bias_state.pop(int(wid), None)
     uv = getattr(window, 'user_vars', None) or {}
     was_overlay_panel = str(uv.get('kmux_ephemeral_panel') or '').strip() == '1'
+    if was_overlay_panel:
+        _record_recent_panel_caller(window)
     tabref = getattr(window, 'tabref', None)
     tab = tabref() if callable(tabref) else None
+    was_in_tab_overlay = False
+    release_now = False
+    if wid is not None:
+        iwid = int(wid)
+        with _LOCK:
+            entry = _STORE.in_tab_overlays.get(iwid)
+            if entry is not None:
+                was_in_tab_overlay = True
+                cur_tab = tab if tab is not None else _find_tab_by_id(boss, entry.get('tab_id'))
+                cur_active = getattr(cur_tab, 'active_window', None) if cur_tab is not None else None
+                entry['was_active_on_close'] = (
+                    cur_active is window
+                    or (cur_active is not None and getattr(cur_active, 'id', None) == iwid)
+                )
+                release_now = not bool(entry.get('has_removal_hook'))
+    if release_now and wid is not None:
+        release_in_tab_overlay(boss, int(wid), restore_layout=True, restore_focus=True)
     if tab is not None and _tab_has_tab_bias_windows(tab, exclude_wid=wid):
         schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_CLOSE_DEBOUNCE_SECS)
-    if was_overlay_panel or (tab is not None and registry.in_pane_overlay_parent(tab, window) is not None):
+    if was_overlay_panel or was_in_tab_overlay or (tab is not None and registry.in_pane_overlay_parent(tab, window) is not None):
         _mark_all_tab_bars_dirty(boss)
 
 
@@ -2684,6 +3063,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             allow_fallback=(not strict_overlay),
             allow_ws_id_fallback=(not strict_overlay),
             strict_match=strict_overlay,
+            allow_overlay_caller_wid=bool(req.get('caller_wid_from_overlay')),
         )
     if ctx is None:
         if op == 'overlay':
@@ -2701,6 +3081,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     tab_bias = validated['tab_bias']
     dont_take_focus = validated['dont_take_focus']
     in_pane = validated['in_pane']
+    in_tab = validated['in_tab']
     ephemeral = validated['ephemeral']
     location = validated['location']
 
@@ -2713,6 +3094,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     launch_args: list[str] = []
     use_os_panel = False
     tab_bias_var_key = ''
+    in_tab_prep: dict[str, Any] | None = None
     if op == 'overlay':
         ov_cols = validated.get('columns')
         ov_lines = validated.get('lines')
@@ -2721,14 +3103,18 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             ov_size_req['columns'] = ov_cols
         if ov_lines is not None:
             ov_size_req['lines'] = ov_lines
-        if not in_pane and not dont_take_focus and _can_use_os_panel():
+        if not in_pane and not in_tab and not dont_take_focus and _can_use_os_panel():
             use_os_panel = True
             launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, ov_size_req))
         else:
             launch_args.append('--type=overlay')
             launch_args.append('--var=kmux_aux_pane=1')
+            if in_tab:
+                launch_args.append('--var=kmux_in_tab_overlay=1')
             if getattr(orig_win, 'id', None) is not None:
                 launch_args.append(f'--next-to=id:{orig_win.id}')
+                if in_tab:
+                    launch_args.append(f'--var=kmux_caller_wid={int(orig_win.id)}')
         if ov_cols is not None:
             launch_args.append(f'--var=kmux_overlay_cols={ov_cols}')
         if ov_lines is not None:
@@ -2821,15 +3207,32 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
 
         child_death_cb = _on_child_death
 
-    new_win = _invoke_kitty_launch(
-        boss,
-        launch_args,
-        op=op,
-        target_tab=tab,
-        orig_win=orig_win,
-        use_os_panel=use_os_panel,
-        child_death_callback=child_death_cb,
-    )
+    if op == 'overlay' and in_tab:
+        in_tab_prep = _prepare_in_tab_overlay(
+            tab,
+            prev_tab_active_win,
+            allow_stack_switch=(not dont_take_focus or prev_tab is not tab),
+        )
+
+    try:
+        new_win = _invoke_kitty_launch(
+            boss,
+            launch_args,
+            op=op,
+            target_tab=tab,
+            orig_win=orig_win,
+            use_os_panel=use_os_panel,
+            child_death_callback=child_death_cb,
+        )
+    except Exception:
+        if in_tab_prep is not None:
+            _rollback_in_tab_overlay(tab, in_tab_prep)
+        raise
+
+    if new_win is None and in_tab_prep is not None:
+        _rollback_in_tab_overlay(tab, in_tab_prep)
+    elif new_win is not None and in_tab_prep is not None:
+        register_in_tab_overlay(boss, tab, orig_win, new_win, in_tab_prep)
 
     if wait_token:
         pid_monitored = bool(getattr(child_death_cb, '_kmux_pid_monitored', False))
@@ -2944,7 +3347,7 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
             ) else orig_win
             with suppress(Exception):
                 tab.set_active_window(restore_win)
-    elif op == 'overlay' and dont_take_focus and prev_tab_active_win is not None:
+    elif op == 'overlay' and dont_take_focus and prev_tab_active_win is not None and not (in_tab and prev_tab is not tab):
         if not getattr(prev_tab_active_win, 'destroyed', False):
             with suppress(Exception):
                 tab.set_active_window(prev_tab_active_win)
@@ -2958,7 +3361,10 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
         if getattr(tm, 'active_tab', None) is not tab:
             with suppress(Exception):
                 tm.set_active_tab(tab)
-        if os_wid is not None and op == 'split':
+        if op == 'overlay' and not use_os_panel and new_win is not None:
+            with suppress(Exception):
+                tab.set_active_window(new_win)
+        if os_wid is not None and (op == 'split' or (op == 'overlay' and not use_os_panel)):
             with suppress(Exception):
                 from kitty.fast_data_types import focus_os_window
                 focus_os_window(os_wid)
@@ -4200,6 +4606,9 @@ def reset_for_tests() -> None:
     with _LOCK:
         _STORE.boss_ref[0] = None
         _STORE.screenshot_switch_depth = 0
+        _STORE.in_tab_overlays.clear()
+        _STORE.in_tab_tab_state.clear()
+        _STORE.recent_panel_callers.clear()
 
 
 def send_local_signal_ex(

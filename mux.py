@@ -705,8 +705,29 @@ def serialize_tab_manager_to_workspace(
         if tab is active_tab:
             active_tab_idx = len(tabs_out)
 
+        in_tab_state: dict[str, Any] | None = None
+        with suppress(Exception):
+            ctl_mod = sys.modules.get('kitty_mux.ctl_server')
+            get_st = getattr(ctl_mod, 'get_in_tab_overlay_tab_state', None) if ctl_mod is not None else None
+            if callable(get_st):
+                in_tab_state = get_st(getattr(tab, 'id', None))
+
+        if active_win is not None and getattr(active_win, 'id', None) not in id_map:
+            prev_awid = in_tab_state.get('prev_active_wid') if in_tab_state else None
+            if prev_awid in id_map:
+                active_pid = id_map[prev_awid]
+            else:
+                parent_w = registry.in_pane_overlay_parent(tab, active_win)
+                parent_wid = getattr(parent_w, 'id', None) if parent_w is not None else None
+                if parent_wid in id_map:
+                    active_pid = id_map[parent_wid]
+
         cur_layout = getattr(tab, 'current_layout', None)
         layout_name = getattr(tab, '_current_layout_name', '') or getattr(cur_layout, 'name', '') or 'splits:split_axis=vertical'
+        if in_tab_state and in_tab_state.get('switched_to_stack') and layout_name.split(':', 1)[0] == 'stack':
+            prev_ln = str(in_tab_state.get('prev_layout_name') or '').strip()
+            if prev_ln:
+                layout_name = prev_ln
         if layout_name == 'splits':
             layout_name = 'splits:split_axis=vertical'
 
