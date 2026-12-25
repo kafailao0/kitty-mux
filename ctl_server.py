@@ -3462,7 +3462,8 @@ def _snapshot_host_windows(boss: Any, target_host: str) -> list[dict[str, Any]]:
                     or getattr(w, 'title', '')
                     or ''
                 ).strip()
-                out.append({
+                ps_rec = tab_model.extract_program_status_record(w)
+                entry: dict[str, Any] = {
                     'window_id': int(getattr(w, 'id', 0) or 0),
                     'tab_id': int(getattr(t, 'id', 0) or 0),
                     'tab_idx': tidx,
@@ -3475,7 +3476,10 @@ def _snapshot_host_windows(boss: Any, target_host: str) -> list[dict[str, Any]]:
                     'fg_cmd': _window_fg_cmd_hint(w),
                     'is_active_tab': (t is active_tab),
                     'is_active_pane': (w is active_win),
-                })
+                }
+                if ps_rec is not None:
+                    entry['program_status'] = ps_rec
+                out.append(entry)
     return out
 
 
@@ -3668,6 +3672,18 @@ def _handle_ls_conn(
     if not ok:
         return {'ok': False, 'error': str(wins_res)}
     live_wins: list[dict[str, Any]] = wins_res if isinstance(wins_res, list) else []
+    host_alias = 'local' if target_host == 'local' else (mux_config.display_host_alias(target_host) or target_host)
+
+    # Lightweight fast-path (e.g. local `kmux ls --with-status`): return only live
+    # Kitty window metadata (including OSC 7501 `program_status`) without spawning
+    # local `zmx` or SSHing back to a remote host.
+    if bool(req.get('windows_only')):
+        return {
+            'ok': True,
+            'host': target_host,
+            'host_alias': host_alias,
+            'windows': live_wins,
+        }
 
     include_all = True if is_cross_host else bool(req.get('all'))
     if target_host == 'local':
@@ -3691,10 +3707,12 @@ def _handle_ls_conn(
     live_by_sess: dict[str, dict[str, Any]] = {}
     for lw in live_wins:
         s = str(lw.get('session') or '').strip()
-        if s and s not in live_by_sess:
+        if not s:
+            continue
+        prev = live_by_sess.get(s)
+        if prev is None or (prev.get('program_status') is None and lw.get('program_status') is not None):
             live_by_sess[s] = lw
 
-    host_alias = 'local' if target_host == 'local' else (mux_config.display_host_alias(target_host) or target_host)
     seen_sessions: set[str] = set()
     merged: list[dict[str, Any]] = []
     for row in rows:
@@ -3719,6 +3737,8 @@ def _handle_ls_conn(
                 item['cwd'] = lw['cwd']
             if not item.get('fg_cmd') and lw.get('fg_cmd'):
                 item['fg_cmd'] = lw['fg_cmd']
+            if lw.get('program_status') is not None:
+                item['program_status'] = lw['program_status']
         merged.append(item)
 
     # Append live Kitty windows on target_host not represented in workspace/zmx panes
@@ -3730,7 +3750,7 @@ def _handle_ls_conn(
         wid = int(lw.get('window_id') or 0)
         if wid <= 0:
             continue
-        merged.append({
+        extra_item: dict[str, Any] = {
             'host': target_host,
             'host_alias': host_alias,
             'ws_id': lw.get('ws_id') or '',
@@ -3753,7 +3773,10 @@ def _handle_ls_conn(
             'is_current': False,
             'is_active_tab': bool(lw.get('is_active_tab')),
             'is_active_pane': bool(lw.get('is_active_pane')),
-        })
+        }
+        if lw.get('program_status') is not None:
+            extra_item['program_status'] = lw['program_status']
+        merged.append(extra_item)
 
     return {
         'ok': True,

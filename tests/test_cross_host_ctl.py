@@ -56,12 +56,14 @@ class _FakeWindow:
         cwd: str = '',
         fg_cmd: str = '',
         screen_text: str = 'line1\nline2\nline3\n',
+        program_status: object = None,
     ) -> None:
         self.id = wid
         self.destroyed = False
         self.title = title
         self.cwd_of_child = cwd
         self.is_visible_in_layout = True
+        self.program_status = program_status if program_status is not None else []
         self.user_vars: dict[str, str] = {}
         if host:
             self.user_vars['kmux_ctl_host'] = host
@@ -693,6 +695,208 @@ class CrossHostCtlServerTests(unittest.TestCase):
         )
         self.assertTrue(res_pane['ok'])
 
+    def test_ls_exposes_program_status_and_windows_only_fast_path(self) -> None:
+        self._write_cfg(
+            '[statusbar.host_aliases]\n'
+            '"devbox.example.com" = "devbox"\n'
+            '[ctl.allow_hosts]\n'
+            '"devbox.example.com" = ["local"]\n'
+        )
+        sock_devbox = self._start_srv('devbox.example.com', 'devbox')
+        sock_local = self._start_srv('local', 'local')
+
+        # Simulate Kitty's ProgramStatus object with most_urgent() + app_for() inheritance
+        class _FakeEnum:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+        class _FakeProgramStatus:
+            def most_urgent(self) -> object:
+                return types.SimpleNamespace(
+                    id='sub',
+                    state=_FakeEnum('blocked'),
+                    kind=_FakeEnum('permission'),
+                    progress=50,
+                    app='',
+                    title='Review patch',
+                    msg='Approve command?',
+                )
+
+            def app_for(self, _rec: object) -> str:
+                return 'agent'
+
+        self.w_local_zmx.program_status = _FakeProgramStatus()
+        self.w_local_plain.program_status = [
+            {'state': 'idle', 'app': 'agent', 'title': 'Existing chat', 'msg': ''},
+        ]
+        self.w_devbox.program_status = [
+            {'state': 'idle', 'app': 'agent', 'title': 'Old title'},
+            {'state': 'working', 'app': 'agent', 'title': 'Active task', 'msg': 'Running tests'},
+        ]
+        self.w_other.program_status = [
+            {'state': 'error', 'app': 'agent', 'title': 'Secret error'},
+        ]
+
+        # 1) Cross-host bridge `ls` includes program_status on both managed and ad-hoc panes,
+        #    and omits it on panes without an active OSC 7501 record.
+        fake_local_panes = [
+            {
+                'ws_id': 'main',
+                'ws_name': 'main',
+                'tab_idx': 0,
+                'tab_title': 'agent',
+                'pane_id': 1,
+                'session': 'kmux_main_p1',
+                'cwd': '/Users/dev/project',
+                'shell_pid': 111,
+                'fg_cmd': 'agent',
+                'fg_pid': 112,
+                'live': True,
+                'attached': True,
+                'is_current': True,
+                'is_active_tab': True,
+                'is_active_pane': True,
+            },
+            {
+                'ws_id': 'main',
+                'ws_name': 'main',
+                'tab_idx': 1,
+                'tab_title': 'shell',
+                'pane_id': 2,
+                'session': 'kmux_main_p2',
+                'cwd': '/Users/dev/project',
+                'shell_pid': 222,
+                'fg_cmd': 'zsh',
+                'fg_pid': 222,
+                'live': True,
+                'attached': False,
+                'is_current': False,
+                'is_active_tab': False,
+                'is_active_pane': False,
+            },
+        ]
+        with mock.patch.object(kmux_ctl, 'collect_local_panes', return_value=fake_local_panes):
+            res_ls = _send_sock_rpc(sock_devbox, {'op': 'ls', 'target_host': 'local'})
+        self.assertTrue(res_ls['ok'])
+        by_target = {p['target']: p for p in res_ls['panes']}
+        self.assertEqual(
+            by_target['kmux_main_p1']['program_status'],
+            {
+                'id': 'sub',
+                'state': 'blocked',
+                'kind': 'permission',
+                'progress': 50,
+                'app': 'agent',
+                'title': 'Review patch',
+                'msg': 'Approve command?',
+            },
+        )
+        self.assertNotIn('program_status', by_target['kmux_main_p2'])
+        self.assertEqual(
+            by_target['win:11']['program_status'],
+            {
+                'id': '',
+                'state': 'idle',
+                'kind': '',
+                'progress': None,
+                'app': 'agent',
+                'title': 'Existing chat',
+                'msg': '',
+            },
+        )
+
+        # Unset program_status on ad-hoc window omits the key cleanly
+        self.w_local_plain.program_status = []
+        with mock.patch.object(kmux_ctl, 'collect_local_panes', return_value=fake_local_panes):
+            res_ls2 = _send_sock_rpc(sock_devbox, {'op': 'ls', 'target_host': 'local'})
+        by_target2 = {p['target']: p for p in res_ls2['panes']}
+        self.assertNotIn('program_status', by_target2['win:11'])
+
+        # 2) `windows_only: True` skips remote SSH and local zmx scans and enforces host isolation
+        with mock.patch.object(ctl_server, '_collect_remote_host_panes') as mock_remote, \
+             mock.patch.object(kmux_ctl, 'collect_local_panes') as mock_local:
+            res_win_remote = _send_sock_rpc(sock_devbox, {'op': 'ls', 'windows_only': True})
+            res_win_local = _send_sock_rpc(sock_local, {'op': 'ls', 'windows_only': True})
+        mock_remote.assert_not_called()
+        mock_local.assert_not_called()
+
+        self.assertTrue(res_win_remote['ok'])
+        self.assertEqual(res_win_remote['host'], 'devbox.example.com')
+        self.assertEqual(res_win_remote['host_alias'], 'devbox')
+        rem_wins = res_win_remote['windows']
+        self.assertEqual([w['session'] for w in rem_wins], ['kmux_dev_p2'])
+        self.assertEqual(
+            rem_wins[0]['program_status'],
+            {
+                'id': '',
+                'state': 'working',
+                'kind': '',
+                'progress': None,
+                'app': 'agent',
+                'title': 'Active task',
+                'msg': 'Running tests',
+            },
+        )
+
+        self.assertTrue(res_win_local['ok'])
+        local_wids = [w['window_id'] for w in res_win_local['windows']]
+        self.assertIn(10, local_wids)
+        self.assertNotIn(20, local_wids)
+        self.assertNotIn(30, local_wids)
+
+        # 3) End-to-end local `kmux ls --all --json --with-status` over live ctl socket
+        fake_dev_panes = [
+            {
+                'ws_id': 'dev',
+                'ws_name': 'dev',
+                'tab_idx': 0,
+                'tab_title': 'agent',
+                'pane_id': 2,
+                'session': 'kmux_dev_p2',
+                'cwd': '/home/dev/repo',
+                'shell_pid': 100,
+                'fg_cmd': 'agent',
+                'fg_pid': 101,
+                'live': True,
+                'attached': True,
+                'is_current': False,
+                'is_active_tab': True,
+                'is_active_pane': True,
+            },
+            {
+                'ws_id': 'dev',
+                'ws_name': 'dev',
+                'tab_idx': 1,
+                'tab_title': 'shell',
+                'pane_id': 3,
+                'session': 'kmux_dev_p3',
+                'cwd': '/home/dev/repo',
+                'shell_pid': 102,
+                'fg_cmd': 'zsh',
+                'fg_pid': 102,
+                'live': True,
+                'attached': True,
+                'is_current': False,
+                'is_active_tab': False,
+                'is_active_pane': False,
+            },
+        ]
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {'KMUX_CTL_SOCK': sock_devbox}, clear=False), \
+             mock.patch.object(kmux_ctl, 'collect_local_panes', return_value=fake_dev_panes), \
+             mock.patch.object(ctl_server, '_collect_remote_host_panes') as mock_remote2, \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = kmux_ctl.main(['ls', '--all', '--json', '--with-status'])
+        self.assertEqual(rc, 0)
+        mock_remote2.assert_not_called()
+        out_json = json.loads(buf.getvalue())
+        self.assertTrue(out_json['ok'])
+        by_sess = {p['session']: p for p in out_json['panes']}
+        self.assertEqual(by_sess['kmux_dev_p2']['program_status']['state'], 'working')
+        self.assertEqual(by_sess['kmux_dev_p2']['program_status']['title'], 'Active task')
+        self.assertEqual(by_sess['kmux_dev_p2']['program_status']['app'], 'agent')
+        self.assertNotIn('program_status', by_sess['kmux_dev_p3'])
+
 
 class CrossHostKmuxCliTests(unittest.TestCase):
     def test_cli_flag_positions_and_rpc_payloads(self) -> None:
@@ -793,6 +997,132 @@ class CrossHostKmuxCliTests(unittest.TestCase):
                 rc = kmux_ctl.main(['set-var', '--host', 'local', 'tab_badge', '3', '--target', 'kmux_main_p1'])
             self.assertEqual(rc, 0)
             mock_persist.assert_not_called()
+
+    def test_local_ls_zero_rtt_default_and_with_status_graceful_degrade(self) -> None:
+        fake_panes = [
+            {
+                'ws_id': 'w1',
+                'ws_name': 'work',
+                'tab_idx': 0,
+                'tab_title': 'agent',
+                'pane_id': 1,
+                'session': 'kmux_w1_p1',
+                'cwd': '/tmp/repo',
+                'shell_pid': 10,
+                'fg_cmd': 'agent',
+                'fg_pid': 11,
+                'live': True,
+                'attached': True,
+                'is_current': True,
+                'is_active_tab': True,
+                'is_active_pane': True,
+            },
+            {
+                'ws_id': 'w1',
+                'ws_name': 'work',
+                'tab_idx': 1,
+                'tab_title': 'stopped',
+                'pane_id': 2,
+                'session': 'kmux_w1_p2',
+                'cwd': '/tmp/repo',
+                'shell_pid': 0,
+                'fg_cmd': '',
+                'fg_pid': 0,
+                'live': False,
+                'attached': False,
+                'is_current': False,
+                'is_active_tab': False,
+                'is_active_pane': False,
+            },
+        ]
+
+        # 1) Plain `kmux ls --all --json` stays strictly 0-RTT local (never calls _rpc_call)
+        buf = io.StringIO()
+        with mock.patch.object(kmux_ctl, 'collect_local_panes', side_effect=lambda **kw: [dict(p) for p in fake_panes]), \
+             mock.patch.object(kmux_ctl, '_rpc_call', side_effect=AssertionError('must not call RPC')), \
+             mock.patch.object(sys, 'stdout', buf):
+            rc = kmux_ctl.main(['ls', '--all', '--json'])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed['ok'])
+        self.assertEqual(len(parsed['panes']), 2)
+        self.assertNotIn('program_status', parsed['panes'][0])
+
+        # 2) `--with-status` merges live program_status for live panes and skips stopped panes
+        rpc_calls: list[dict[str, object]] = []
+
+        def _fake_status_rpc(req: dict[str, object], timeout: float = 18.0, **kwargs: object) -> dict[str, object]:
+            rpc_calls.append(dict(req))
+            return {
+                'ok': True,
+                'windows': [
+                    {
+                        'session': 'kmux_w1_p1',
+                        'program_status': {
+                            'id': '',
+                            'state': 'blocked',
+                            'kind': 'question',
+                            'progress': None,
+                            'app': 'agent',
+                            'title': 'Clarify design',
+                            'msg': 'Pick option A or B',
+                        },
+                    },
+                    {
+                        'session': 'kmux_w1_p2',
+                        'program_status': {
+                            'id': '',
+                            'state': 'idle',
+                            'kind': '',
+                            'progress': None,
+                            'app': 'agent',
+                            'title': 'Stale',
+                            'msg': '',
+                        },
+                    },
+                ],
+            }
+
+        buf_json = io.StringIO()
+        with mock.patch.object(kmux_ctl, 'collect_local_panes', side_effect=lambda **kw: [dict(p) for p in fake_panes]), \
+             mock.patch.object(kmux_ctl, '_rpc_call', side_effect=_fake_status_rpc), \
+             mock.patch.object(sys, 'stdout', buf_json):
+            rc = kmux_ctl.main(['ls', '--all', '--json', '--with-status'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rpc_calls, [{'op': 'ls', 'windows_only': True}])
+        out = json.loads(buf_json.getvalue())
+        self.assertEqual(out['panes'][0]['program_status']['state'], 'blocked')
+        self.assertEqual(out['panes'][0]['program_status']['kind'], 'question')
+        self.assertEqual(out['panes'][0]['program_status']['title'], 'Clarify design')
+        self.assertNotIn('program_status', out['panes'][1])
+
+        # Human-readable output includes compact status suffix
+        buf_txt = io.StringIO()
+        with mock.patch.object(kmux_ctl, 'collect_local_panes', side_effect=lambda **kw: [dict(p) for p in fake_panes]), \
+             mock.patch.object(kmux_ctl, '_rpc_call', side_effect=_fake_status_rpc), \
+             mock.patch.object(sys, 'stdout', buf_txt):
+            rc = kmux_ctl.main(['ls', '--all', '--with-status'])
+        self.assertEqual(rc, 0)
+        self.assertIn('[blocked:question: Clarify design]', buf_txt.getvalue())
+
+        # 3) Detached / RPC failure gracefully omits program_status with exit 0 and empty stderr
+        for bad_rpc in (
+            lambda req, **kw: {'ok': False, 'error': 'kmux-ctl socket not found'},
+            lambda req, **kw: (_ for _ in ()).throw(OSError('broken pipe')),
+        ):
+            buf_det = io.StringIO()
+            err_det = io.StringIO()
+            with mock.patch.object(kmux_ctl, 'collect_local_panes', side_effect=lambda **kw: [dict(p) for p in fake_panes]), \
+                 mock.patch.object(kmux_ctl, '_rpc_call', side_effect=bad_rpc), \
+                 mock.patch.object(sys, 'stdout', buf_det), \
+                 mock.patch.object(sys, 'stderr', err_det):
+                rc = kmux_ctl.main(['ls', '--all', '--json', '--with-status'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err_det.getvalue(), '')
+            det_out = json.loads(buf_det.getvalue())
+            self.assertTrue(det_out['ok'])
+            self.assertEqual(len(det_out['panes']), 2)
+            self.assertNotIn('program_status', det_out['panes'][0])
 
 
 if __name__ == '__main__':

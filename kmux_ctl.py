@@ -3,7 +3,7 @@
 
 0-RTT local server-side commands (work headless, even when detached; pass --host HOST to target another host via Kitty):
   kmux [attach|a] [query] [--all] [--once] [--no-preview]
-  kmux ls [--all] [--host HOST] [--json]
+  kmux ls [--all] [--with-status] [--host HOST] [--json]
   kmux capture <session> [--host HOST] [--ansi] [--screen] [--scrollback N] [--lines N]
   kmux send <session> [--host HOST] [--no-enter] <text...>
   kmux wait <session> [--host HOST] [--timeout SECS]
@@ -52,10 +52,11 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '8'
+KMUX_CTL_VERSION = '9'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _CAPTURE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+_STATUS_RPC_TIMEOUT_SECS = 2.5
 
 # Durable per-session pane vars persisted server-side so badges & notification
 # state survive Kitty restarts, workspace reattach, and headless background updates.
@@ -749,7 +750,45 @@ def _print_pane_rows(rows: list[dict[str, Any]]) -> None:
         tidx = int(r.get('tab_idx') or 0) + 1
         fg_cmd = str(r.get('fg_cmd') or '-')
         cwd = str(r.get('cwd') or '')
-        print(f"{mark} {ws_name}[{tidx}]  {ident:<16}  {fg_cmd:<14}  {st:<8}  {cwd}")
+        ps = r.get('program_status')
+        ps_str = ''
+        if isinstance(ps, dict) and ps.get('state'):
+            pstate = str(ps.get('state') or '')
+            pkind = str(ps.get('kind') or '')
+            ptitle = str(ps.get('title') or '')
+            tag = f'{pstate}:{pkind}' if pkind else pstate
+            ps_str = f'  [{tag}: {ptitle}]' if ptitle else f'  [{tag}]'
+        print(f"{mark} {ws_name}[{tidx}]  {ident:<16}  {fg_cmd:<14}  {st:<8}  {cwd}{ps_str}")
+
+
+def _fetch_live_program_status_map(timeout: float = _STATUS_RPC_TIMEOUT_SECS) -> dict[str, dict[str, Any]]:
+    """Best-effort fetch of `{session: program_status}` from Kitty over `$KMUX_CTL_SOCK`."""
+    try:
+        res = _rpc_call(
+            {'op': 'ls', 'windows_only': True},
+            timeout=timeout,
+            max_response_bytes=_CAPTURE_MAX_RESPONSE_BYTES,
+        )
+    except Exception:
+        return {}
+    if not isinstance(res, dict) or not res.get('ok'):
+        return {}
+    items = res.get('windows')
+    if not isinstance(items, list):
+        items = res.get('panes')
+    if not isinstance(items, list):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sess = str(item.get('session') or '').strip()
+        ps = item.get('program_status')
+        if not sess or not isinstance(ps, dict) or not ps.get('state'):
+            continue
+        if sess not in out:
+            out[sess] = ps
+    return out
 
 
 def cmd_ls(args: argparse.Namespace) -> int:
@@ -768,7 +807,27 @@ def cmd_ls(args: argparse.Namespace) -> int:
 
     cur_sess = (os.environ.get('ZMX_SESSION') or os.environ.get('KMUX_SESSION') or '').strip()
     cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
+    want_status = bool(getattr(args, 'with_status', False))
+    ps_holder: dict[str, dict[str, Any]] = {}
+    ps_thread: threading.Thread | None = None
+    if want_status:
+        def _load_status() -> None:
+            ps_holder.update(_fetch_live_program_status_map(timeout=_STATUS_RPC_TIMEOUT_SECS))
+        ps_thread = threading.Thread(target=_load_status, name='kmux-ls-status', daemon=True)
+        ps_thread.start()
+
     rows = collect_local_panes(include_all=bool(args.all), cur_sess=cur_sess, cur_ws=cur_ws)
+
+    if ps_thread is not None:
+        ps_thread.join()
+        if ps_holder:
+            for row in rows:
+                if not row.get('live', True):
+                    continue
+                sess = str(row.get('session') or '').strip()
+                ps = ps_holder.get(sess) if sess else None
+                if ps is not None:
+                    row['program_status'] = ps
 
     if args.json:
         print(json.dumps({'ok': True, 'panes': rows}, indent=2))
@@ -2565,6 +2624,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sp_ls = sub.add_parser('ls', help='List panes in current workspace (0-RTT local, or via Kitty with --host)')
     sp_ls.add_argument('--all', action='store_true', help='List panes across all workspaces on the target host')
+    sp_ls.add_argument(
+        '--with-status',
+        action='store_true',
+        help='Merge live Kitty OSC 7501 program_status over the UI bridge when attached (omitted gracefully when detached)',
+    )
     _add_host_arg(sp_ls)
     sp_ls.add_argument('--json', action='store_true')
     sp_ls.set_defaults(func=cmd_ls)

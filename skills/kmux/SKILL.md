@@ -13,9 +13,10 @@ These read workspace JSON + `zmx` + `/proc` locally on the server with zero netw
 
 - **List panes in current workspace (or all workspaces on this host):**
   ```sh
-  kmux ls              # current workspace
-  kmux ls --all        # all workspaces on this host
-  kmux ls --all --json # structured JSON (ws_id, tab_idx, session, cwd, fg_cmd, fg_pid, attached)
+  kmux ls                           # current workspace (0-RTT local)
+  kmux ls --all                     # all workspaces on this host (0-RTT local)
+  kmux ls --all --json              # structured JSON (ws_id, tab_idx, session, cwd, fg_cmd, fg_pid, attached)
+  kmux ls --all --json --with-status # also merge live Kitty OSC 7501 program_status when attached (gracefully omitted if detached)
   ```
 - **Interactive workspace/tab/pane attach picker (for raw SSH without Kitty):**
   ```sh
@@ -53,8 +54,8 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   ```
 - **Target panes on another host via `--host <host>` (or `-H <host>`, accepting `"local"`, raw SSH hostnames, or configured `[statusbar.host_aliases]`):**
   ```sh
-  kmux ls --host local --all --json                # inspect local panes from a remote host
-  kmux ls --host devbox --all --json               # inspect remote panes from local
+  kmux ls --host local --all --json                # inspect local panes (with program_status) from a remote host
+  kmux ls --host devbox --all --json               # inspect remote panes (with program_status) from local
   kmux capture --host local <session_or_win_id> --lines 40
   kmux send --host local <session_or_win_id> "message for local agent"
   kmux send --host local <session_or_win_id> --no-enter "draft text"
