@@ -68,11 +68,55 @@ _HOTKEYS_PANEL_FILES: tuple[str, ...] = (
     'paths.py',
 )
 
-# Cached last applied os-panel geometry per rc_sock so repeated opens on the same
+# Cached last applied os-panel geometry & font size per rc_sock so repeated opens on the same
 # OS window/mode skip redundant AppKit resize RPCs + SIGWINCH reflows.
 _LAST_PANEL_GEOMETRY: dict[str, tuple[str, ...]] = {}
+_LAST_PANEL_FONT_SIZE: dict[str, float] = {}
 _CG_LIB_CACHE: Any = None
 _CG_LIB_INIT = False
+
+
+def get_kitty_font_size(
+    boss: Any,
+    *,
+    os_wid: int | None = None,
+    window: Any = None,
+) -> float | None:
+    """Return the active Kitty OS window's current font size in pts, or None outside Kitty."""
+    try:
+        from kitty import fast_data_types as fdt
+    except ImportError:
+        return None
+    ow_id = os_wid or getattr(window or getattr(boss, 'active_window', None), 'os_window_id', None)
+    if ow_id is None and boss is not None:
+        ow_id = getattr(getattr(boss, 'active_tab_manager', None), 'os_window_id', None)
+    for getter in (
+        (lambda: fdt.os_window_font_size(ow_id)) if ow_id is not None else None,
+        fdt.global_font_size,
+        lambda: getattr(fdt.get_options(), 'font_size', 0.0),
+    ):
+        if getter is None:
+            continue
+        with suppress(Exception):
+            val = float(getter() or 0.0)
+            if val > 0.0:
+                return round(val, 2)
+    return None
+
+
+def sync_panel_font_size(rc_sock: str, font_size: float | None) -> bool:
+    """Push `set-font-size` when changed; returns True if caller must run non-incremental os-panel resize."""
+    if not rc_sock or font_size is None or font_size <= 0.0:
+        return False
+    norm = round(float(font_size), 2)
+    if _LAST_PANEL_FONT_SIZE.get(rc_sock) == norm:
+        return False
+    if send_panel_rc(rc_sock, 'set-font-size', {'size': norm, 'all': True}) is None:
+        return False
+    _LAST_PANEL_FONT_SIZE[rc_sock] = norm
+    _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+    time.sleep(0.05)
+    return True
 
 
 def find_kitten() -> str:
@@ -211,6 +255,7 @@ def _read_verified_panel_pid(pid_file: str, rc_sock: str, *, use_persistent: boo
         if not probe_rc_sock(rc_sock):
             cleanup_panel_files([pid_file, rc_sock])
             _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+            _LAST_PANEL_FONT_SIZE.pop(rc_sock, None)
             return None
         return cand_pid
     try:
@@ -244,6 +289,7 @@ def _close_verified_panel(panel_pid: int, pid_file: str, rc_sock: str, *, use_pe
         time.sleep(0.03)
     cleanup_panel_files([pid_file, rc_sock])
     _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+    _LAST_PANEL_FONT_SIZE.pop(rc_sock, None)
 
 
 def close_panel_if_live(kind: str, kitty_pid: int) -> bool:
@@ -269,6 +315,7 @@ def close_panel_if_live(kind: str, kitty_pid: int) -> bool:
             time.sleep(0.03)
     cleanup_panel_files(list(pdict.values()))
     _LAST_PANEL_GEOMETRY.pop(rc_sock, None)
+    _LAST_PANEL_FONT_SIZE.pop(rc_sock, None)
     return closed
 
 
@@ -893,6 +940,7 @@ def _build_panel_base_cmd(
     rc_sock: str,
     popup_conf: str,
     use_persistent: bool,
+    font_size: float | None = None,
 ) -> list[str]:
     cmd = [find_kitten(), 'panel']
     if use_persistent:
@@ -908,6 +956,8 @@ def _build_panel_base_cmd(
         cmd.append(f'--listen-on=unix:{rc_sock}')
     if popup_conf and os.path.exists(popup_conf):
         cmd.extend(['-c', popup_conf])
+    if font_size is not None and font_size > 0.0:
+        cmd.extend(['-o', f'font_size={round(float(font_size), 2):g}'])
     with suppress(Exception):
         from . import theme as mux_theme
         cmd.extend(mux_theme.panel_launch_overrides())
@@ -970,6 +1020,9 @@ def _toggle_or_show_existing_panel(
                 timeout=0.15,
             )
 
+    # Keep persistent floating panel font size matched to the main Kitty OS window.
+    need_full_resize = sync_panel_font_size(rc_sock, get_kitty_font_size(boss, os_wid=os_wid))
+
     # Write visible_flag atomically BEFORE waking the panel via SIGUSR1 so `kmux.py`'s
     # `reload_for_wake()` always reads the calling `os_wid` on the very first refresh.
     with suppress(OSError):
@@ -1002,11 +1055,11 @@ def _toggle_or_show_existing_panel(
 
     geom_key = tuple(os_panel_opts)
     r1_ok = True
-    if _LAST_PANEL_GEOMETRY.get(rc_sock) != geom_key:
+    if need_full_resize or _LAST_PANEL_GEOMETRY.get(rc_sock) != geom_key:
         r1 = send_panel_rc(
             rc_sock,
             'resize-os-window',
-            {'action': 'os-panel', 'incremental': True, 'os_panel': os_panel_opts},
+            {'action': 'os-panel', 'incremental': not need_full_resize, 'os_panel': os_panel_opts},
         )
         r1_ok = bool(r1 and r1.get('ok'))
         if r1_ok:
@@ -1079,6 +1132,7 @@ def prewarm_sp_panel(
     panel_cols = TAB_FINDER_COLUMNS
     panel_lines = TAB_FINDER_LINES
     _os_wid, placement = compute_centered_panel_placement(boss, panel_cols, panel_lines)
+    cur_fs = get_kitty_font_size(boss, os_wid=_os_wid)
 
     cleanup_panel_files([rc_sock, visible_flag])
     json_store.atomic_write_json(tabs_file, [])
@@ -1094,6 +1148,7 @@ def prewarm_sp_panel(
         rc_sock=rc_sock,
         popup_conf=popup_conf,
         use_persistent=True,
+        font_size=cur_fs,
     )
     cmd.append('--start-as-hidden')
     cmd.extend([
@@ -1135,6 +1190,8 @@ def prewarm_sp_panel(
             start_new_session=True,
         )
         _LAST_PANEL_GEOMETRY[rc_sock] = tuple(os_panel_opts)
+        if cur_fs:
+            _LAST_PANEL_FONT_SIZE[rc_sock] = cur_fs
         with suppress(Exception):
             from . import theme as mux_theme
             mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
@@ -1268,6 +1325,7 @@ def open_sp_panel(
                 f.write(vis_token)
         start_focus_watcher(boss, '_sp_focus_timer_id', visible_flag, os_wid, handle_opened_token=True)
 
+        cur_fs = get_kitty_font_size(boss, os_wid=os_wid, window=window)
         cmd = _build_panel_base_cmd(
             panel_group=panel_group,
             placement=placement,
@@ -1276,6 +1334,7 @@ def open_sp_panel(
             rc_sock=rc_sock,
             popup_conf=popup_conf,
             use_persistent=use_persistent,
+            font_size=cur_fs,
         )
         cmd.extend([
             python_bin,
@@ -1301,6 +1360,8 @@ def open_sp_panel(
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            if use_persistent and cur_fs:
+                _LAST_PANEL_FONT_SIZE[rc_sock] = cur_fs
             with suppress(Exception):
                 from . import theme as mux_theme
                 mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
@@ -1593,6 +1654,7 @@ def open_hotkeys_panel(boss: Any, window: Any = None, config_dir: str = '') -> N
             f.write(os_wid_str)
     start_focus_watcher(boss, '_hotkeys_focus_timer_id', visible_flag, os_wid, handle_opened_token=False)
 
+    cur_fs = get_kitty_font_size(boss, os_wid=os_wid, window=win)
     cmd = _build_panel_base_cmd(
         panel_group=panel_group,
         placement=placement,
@@ -1601,6 +1663,7 @@ def open_hotkeys_panel(boss: Any, window: Any = None, config_dir: str = '') -> N
         rc_sock=rc_sock,
         popup_conf=popup_conf,
         use_persistent=use_persistent,
+        font_size=cur_fs,
     )
     cmd.extend([
         python_bin,
@@ -1621,6 +1684,8 @@ def open_hotkeys_panel(boss: Any, window: Any = None, config_dir: str = '') -> N
             start_new_session=True,
         )
         if use_persistent:
+            if cur_fs:
+                _LAST_PANEL_FONT_SIZE[rc_sock] = cur_fs
             with suppress(Exception):
                 from . import theme as mux_theme
                 mux_theme.sync_panel_rc_when_ready(rc_sock, config_dir=config_dir)
