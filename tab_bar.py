@@ -822,7 +822,7 @@ def _build_right_pills_with_meta(
         if kb_mode == 'prefix':
             mode_text = f'{ICON_PREFIX}'
         elif kb_mode == 'move_pane':
-            mode_text = f'{ICON_PREFIX} pop (hjkl/!/f)' if active_is_in_pane_overlay else f'{ICON_PREFIX} move'
+            mode_text = f'{ICON_PREFIX} pop (hjkl/n/f)' if active_is_in_pane_overlay else f'{ICON_PREFIX} move'
         elif kb_mode == '__visual_select__':
             vs_label = mux_state.get_visual_select_label(os_window_id)
             mode_text = f'{ICON_PREFIX} {vs_label or "pick pane"}'
@@ -1262,8 +1262,8 @@ def _draw_overlay_panel_footer(
     if is_last and not for_layout:
         avail = screen.columns - (left_end + 1)
         if kb_mode == 'move_pane':
-            full_segs = [(f'{ICON_PREFIX} pop: hjkl split · ! tab · f dock', C_CRUST, True)]
-            short_segs = [(f'{ICON_PREFIX} pop (hjkl/!/f)', C_CRUST, True)]
+            full_segs = [(f'{ICON_PREFIX} pop: hjkl split · n new tab · f dock', C_CRUST, True)]
+            short_segs = [(f'{ICON_PREFIX} pop (hjkl/n/f)', C_CRUST, True)]
             right_bg = C_YELLOW
         elif kb_mode == 'prefix':
             full_segs = [(f'{ICON_PREFIX} ! tab · w close', C_CRUST, True)]
@@ -1277,8 +1277,8 @@ def _draw_overlay_panel_footer(
             full_segs = [
                 ('⌘M', C_TEXT, True),
                 (' hjkl split · ', C_SUBTEXT0, False),
-                ('!', C_TEXT, True),
-                (' tab · ', C_SUBTEXT0, False),
+                ('n', C_TEXT, True),
+                (' new tab · ', C_SUBTEXT0, False),
                 ('f', C_TEXT, True),
                 (' dock', C_SUBTEXT0, False),
             ]

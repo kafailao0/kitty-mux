@@ -642,7 +642,7 @@ def parse_kitty_hotkeys(
     if resize_mode_chord:
         by_cat['splits'].append((50, resize_mode_chord, 'Resize mode (h/j/k/l, =, Esc)'))
     if move_pane_mode_chord:
-        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane / pop overlay (h/j/k/l split, H/J/K/L edge, ,/., 1-9, t, !, f float/dock)'))
+        by_cat['splits'].append((64, move_pane_mode_chord, 'Move pane / pop overlay (h/j/k/l split, H/J/K/L edge, ,/., 1-9, t, n new tab, f float/dock)'))
     for (cat, order, desc), chords in grouped.items():
         by_cat.setdefault(cat, []).append((order, _merge_chords(chords), desc))
 
