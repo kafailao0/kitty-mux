@@ -298,6 +298,64 @@ class LinkPickerViewAndRenderTests(unittest.TestCase):
         self.assertTrue(view.should_quit)
         self.assertEqual(view.result_action, {'action': 'relaunch_centered', 'mode': 'list_search'})
 
+    def test_badge_shifts_left_into_whitespace_without_covering_link_or_neighbors(self) -> None:
+        # Row 0: col-0 link (no room), punctuation-prefixed link (no room), spaced link (1 space)
+        # Row 1: indented link (3 spaces), wide-char + space + link
+        raw = (
+            '\x1b]8;;https://a.example\x1b\\atcol0\x1b]8;;\x1b\\ '
+            '(\x1b]8;;https://b.example\x1b\\paren\x1b]8;;\x1b\\) '
+            '\x1b]8;;https://c.example\x1b\\spaced\x1b]8;;\x1b\\\n'
+            '   \x1b]8;;https://d.example\x1b\\indent\x1b]8;;\x1b\\ '
+            '中文 \x1b]8;;https://e.example\x1b\\cjk\x1b]8;;\x1b\\\n'
+        )
+        plain, links, occs = lp.extract_positioned_links(raw, pane_width=80)
+        st = lp.LinkPickerState(cwd='/tmp', host='local', plain_lines=plain, links=links, occurrences=occs)
+        view = lp.LinkPickerView(st)
+        starts = lp.compute_badge_start_cols(view, 80, 10)
+        by_label = {view.links[occ.link_idx].label: (occ.badge_col, starts[i]) for i, occ in enumerate(view.occurrences)}
+        # col 0 -> stays at 0
+        self.assertEqual(by_label['atcol0'], (0, 0))
+        # preceded by '(' -> stays at badge_col
+        self.assertEqual(by_label['paren'][1], by_label['paren'][0])
+        # preceded by ' ' -> shifts left by 1 into the space
+        self.assertEqual(by_label['spaced'][1], by_label['spaced'][0] - 1)
+        # preceded by 3 spaces -> shifts left by 1 (1-char hint) right beside link
+        self.assertEqual(by_label['indent'][1], by_label['indent'][0] - 1)
+        # preceded by '中文 ' -> shifts left by 1 into the space, never splitting '文'
+        self.assertEqual(by_label['cjk'][1], by_label['cjk'][0] - 1)
+
+        # Verify 2-char hints: full shift with >=2 spaces, partial shift with 1 space, no badge collision
+        plain2 = ['   alpha beta', 'x y']
+        links2 = [
+            lp.LinkEntry(1, 'alpha', 'https://1.example'),
+            lp.LinkEntry(2, 'beta', 'https://2.example'),
+            lp.LinkEntry(3, 'x', 'https://3.example'),
+            lp.LinkEntry(4, 'y', 'https://4.example'),
+        ]
+        occs2 = [
+            lp.PositionedLinkOccurrence(0, 0, 3, [lp.VisualLinkSegment(0, 3, 8)]),
+            lp.PositionedLinkOccurrence(1, 0, 9, [lp.VisualLinkSegment(0, 9, 13)]),
+            lp.PositionedLinkOccurrence(2, 1, 0, [lp.VisualLinkSegment(1, 0, 1)]),
+            lp.PositionedLinkOccurrence(3, 1, 2, [lp.VisualLinkSegment(1, 2, 3)]),
+        ]
+        st2 = lp.LinkPickerState(cwd='/tmp', host='local', plain_lines=plain2, links=links2, occurrences=occs2)
+        view2 = lp.LinkPickerView(st2)
+        # Force 2-char hint codes for all 4 links
+        view2.link_hints = ['sa', 'sd', 'sf', 'sj']
+        starts2 = lp.compute_badge_start_cols(view2, 40, 5)
+        by_lbl2 = {view2.links[occ.link_idx].label: starts2[i] for i, occ in enumerate(view2.occurrences)}
+        # 'alpha' at col 3 with 3 spaces before it -> shifts left by 2 to col 1
+        self.assertEqual(by_lbl2['alpha'], 1)
+        # 'beta' at col 9 with 1 space before it -> partial shift by 1 to col 8 (covers 'b' only)
+        self.assertEqual(by_lbl2['beta'], 8)
+        # 'x' at col 0 has 2-char badge occupying cols 0..2, so 'y' at col 2 cannot shift into col 1
+        self.assertEqual(by_lbl2['x'], 0)
+        self.assertEqual(by_lbl2['y'], 2)
+
+        # HUD overlap check respects left-shifted badge column
+        self.assertTrue(lp._rect_overlaps_occurrences(0, 1, 2, view2, starts2))
+        self.assertFalse(lp._rect_overlaps_occurrences(0, 0, 1, view2, starts2))
+
     def test_cell_buffer_wide_char_safe_overwrite_and_rendering(self) -> None:
         buf = lp.CellBuffer(10, 1)
         buf.set_string(0, 0, '中文abc', 10, '\033[0m')
@@ -610,8 +668,8 @@ fallback = "none"
                     break
                 chunks.extend(data)
             self.assertEqual(proc.returncode, 0)
-            # First letter 'B' is replaced in-place by the 's' hint badge, leaving 'eta Link'
-            self.assertIn(b'eta Link', bytes(chunks))
+            # Space before 'Beta Link' allows placing the 's' badge to the left without covering 'B'
+            self.assertIn(b'Beta Link', bytes(chunks))
             with open(act_path, encoding='utf-8') as f:
                 act = json.load(f)
             self.assertEqual(act['action'], 'open_url')

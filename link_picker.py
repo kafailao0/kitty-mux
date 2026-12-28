@@ -2251,16 +2251,86 @@ def _list_modal_layout(
     return ((pop_x, pop_y, pop_w, pop_h), scroll_offset, max_visible, eff_header_rows)
 
 
+def compute_badge_start_cols(
+    view: LinkPickerView,
+    width: int,
+    height: int,
+) -> list[int]:
+    """Compute display start column for each occurrence's Vimium hint badge.
+
+    Moves the badge immediately to the left of `occ.badge_col` into consecutive
+    unoccupied whitespace cells (up to `len(code)` columns) so link text stays
+    uncovered whenever there is room. Falls back to covering the start of the
+    link when no free space exists to the left.
+    """
+    n = len(view.occurrences)
+    starts = [0] * n
+    if width <= 0 or height <= 0 or n == 0:
+        return starts
+
+    rows_to_occ: dict[int, list[int]] = {}
+    segments_by_row: dict[int, list[tuple[int, int]]] = {}
+    for occ_idx, occ in enumerate(view.occurrences):
+        if 0 <= occ.badge_row < height:
+            rows_to_occ.setdefault(occ.badge_row, []).append(occ_idx)
+        for seg in occ.segments:
+            if 0 <= seg.row < height:
+                segments_by_row.setdefault(seg.row, []).append((seg.col_start, seg.col_end))
+
+    for row, occ_indices in rows_to_occ.items():
+        occupied = [False] * width
+        if row < len(view.plain_lines):
+            col = 0
+            for _s, _e, cluster, cw in iter_clusters(view.plain_lines[row]):
+                if cw <= 0:
+                    continue
+                if col + cw > width:
+                    break
+                if cluster.strip():
+                    for k in range(col, col + cw):
+                        occupied[k] = True
+                col += cw
+        for c_start, c_end in segments_by_row.get(row, ()):
+            for k in range(max(0, c_start), min(width, c_end)):
+                occupied[k] = True
+
+        occ_indices.sort(key=lambda i: (view.occurrences[i].badge_col, i))
+        for occ_idx in occ_indices:
+            occ = view.occurrences[occ_idx]
+            code = view.link_hints[occ.link_idx] if occ.link_idx < len(view.link_hints) else ''
+            code_len = len(code) if code else 1
+            if width < code_len:
+                starts[occ_idx] = 0
+                continue
+            anchor = occ.badge_col
+            shift = 0
+            if 0 < anchor < width:
+                while shift < code_len:
+                    cand = anchor - 1 - shift
+                    if cand < 0 or occupied[cand]:
+                        break
+                    shift += 1
+            start_col = max(0, min(anchor - shift, width - code_len))
+            starts[occ_idx] = start_col
+            if code:
+                for k in range(start_col, min(width, start_col + code_len)):
+                    occupied[k] = True
+
+    return starts
+
+
 def _rect_overlaps_occurrences(
     row: int,
     col_start: int,
     col_end: int,
     view: LinkPickerView,
+    badge_starts: list[int] | None = None,
 ) -> bool:
-    for occ in view.occurrences:
+    for idx, occ in enumerate(view.occurrences):
         code_len = len(view.link_hints[occ.link_idx]) if occ.link_idx < len(view.link_hints) else 1
         if occ.badge_row == row:
-            if occ.badge_col < col_end and (occ.badge_col + code_len) > col_start:
+            b_start = badge_starts[idx] if badge_starts is not None else occ.badge_col
+            if b_start < col_end and (b_start + code_len) > col_start:
                 return True
         for seg in occ.segments:
             if seg.row == row and seg.col_start < col_end and seg.col_end > col_start:
@@ -2381,8 +2451,10 @@ def render_hints_frame(view: LinkPickerView, width: int, height: int, pal: _Pale
             if 0 <= seg.row < height:
                 buf.set_style_range(seg.row, seg.col_start, seg.col_end, span_style)
 
-    # 2. Overwrite the start of each matching link in-place with its Vimium hint badge.
-    for occ in view.occurrences:
+    badge_starts = compute_badge_start_cols(view, width, height)
+
+    # 2. Place each matching link's Vimium hint badge (to the left of the link when space permits).
+    for occ_idx, occ in enumerate(view.occurrences):
         if occ.link_idx >= len(view.link_hints):
             continue
         code = view.link_hints[occ.link_idx]
@@ -2391,7 +2463,7 @@ def render_hints_frame(view: LinkPickerView, width: int, height: int, pal: _Pale
         code_len = len(code)
         if width < code_len:
             continue
-        start_col = min(occ.badge_col, width - code_len)
+        start_col = badge_starts[occ_idx]
         for idx, ch in enumerate(code):
             x = start_col + idx
             if idx < len(view.typed_prefix):
@@ -2415,7 +2487,11 @@ def render_hints_frame(view: LinkPickerView, width: int, height: int, pal: _Pale
                 (bottom_row, left_col),
             ]
             chosen = next(
-                ((r, c) for r, c in candidates if not _rect_overlaps_occurrences(r, c, c + pill_w, view)),
+                (
+                    (r, c)
+                    for r, c in candidates
+                    if not _rect_overlaps_occurrences(r, c, c + pill_w, view, badge_starts)
+                ),
                 None,
             )
             if chosen is not None:
