@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
+import shlex
 import sys
 import threading
 from typing import Any
@@ -453,7 +454,10 @@ def _merge_chords(chords: list[str]) -> str:
 
 def _strip_map_options(rest: str) -> tuple[str, str]:
     """Parse `map [--opt ...] <chord> [<action>]`, returning (chord_raw, action) or ('', '')."""
-    toks = rest.split()
+    try:
+        toks = shlex.split(rest)
+    except ValueError:
+        toks = rest.split()
     i = 0
     val_opts = {'--mode', '--new-mode', '--on-unknown', '--on-action', '--when-focus-on', '--allow-fallback'}
     while i < len(toks) and toks[i].startswith('--'):
@@ -583,6 +587,8 @@ def parse_kitty_hotkeys(
                                     if action and action not in ('no_op', 'pop_keyboard_mode'):
                                         mlist.append((full_raw, action))
                             continue
+                        if '--when-focus-on' in toks or any(t.startswith('--when-focus-on=') for t in toks):
+                            continue
                         chord_raw, action = _strip_map_options(rest)
                         if chord_raw:
                             norm_c = _format_chord(chord_raw, kitty_mod)
@@ -625,7 +631,7 @@ def parse_kitty_hotkeys(
         meta = known_actions.get(action)
         if meta is None and (action == 'kitten resize_window' or action.startswith('kitten resize_window ')):
             if '--strategy=edge' in action or '--strategy edge' in action:
-                meta = ('splits', 'Resize pane border (h/j/k/l pick & move, r restore, Esc)', 50)
+                meta = ('splits', 'Resize pane border (h/j/k/l pick & move, e/= equalize, r restore, Esc)', 50)
             else:
                 meta = ('splits', 'Interactive pane resize mode', 50)
         if meta is not None:
