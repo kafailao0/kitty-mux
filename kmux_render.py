@@ -112,21 +112,50 @@ def pad_box_line(content: str, inner_w: int, bg: str = '') -> str:
     return f'{content}{" " * pad}{RST}'
 
 
-def fit_footer(hints: list[tuple[str, str]], max_w: int) -> str:
+def fit_footer_lines(
+    hints: list[tuple[str, str]],
+    max_w: int,
+    *,
+    max_lines: int = 2,
+) -> list[str]:
     sep = f' {FG_SURFACE1}·{RST} '
     sep_w = 3
+    limit = max(1, int(max_lines))
+    rows: list[str] = []
     parts: list[str] = []
     used = 0
     for key, desc in hints:
+        piece = f'{FG_LAVENDER}{BOLD}{key}{RST} {FG_OVERLAY0}{desc}{RST}'
         piece_w = vis_len(key) + 1 + vis_len(desc)
         needed = piece_w if not parts else sep_w + piece_w
         if used + needed > max_w:
             if not parts:
-                parts.append(f'{FG_OVERLAY0}{truncate_plain(f"{key} {desc}", max_w)}{RST}')
-            break
-        parts.append(f'{FG_LAVENDER}{BOLD}{key}{RST} {FG_OVERLAY0}{desc}{RST}')
-        used += needed
-    return sep.join(parts)
+                rows.append(f'{FG_OVERLAY0}{truncate_plain(f"{key} {desc}", max_w)}{RST}')
+                if len(rows) >= limit:
+                    return rows
+                continue
+            rows.append(sep.join(parts))
+            if len(rows) >= limit:
+                return rows
+            parts = []
+            used = 0
+            if piece_w > max_w:
+                rows.append(f'{FG_OVERLAY0}{truncate_plain(f"{key} {desc}", max_w)}{RST}')
+                if len(rows) >= limit:
+                    return rows
+                continue
+            parts.append(piece)
+            used = piece_w
+        else:
+            parts.append(piece)
+            used += needed
+    if parts:
+        rows.append(sep.join(parts))
+    return rows or ['']
+
+
+def fit_footer(hints: list[tuple[str, str]], max_w: int) -> str:
+    return fit_footer_lines(hints, max_w, max_lines=1)[0]
 
 
 _AGENT_GLYPH_STYLE: dict[str, tuple[str, str]] = {
@@ -1043,7 +1072,13 @@ def _render_workspaces_rows(st: kmux_tree.TuiState, inner_w: int, body_h: int) -
     return (card_rows, scroll_info)
 
 
-def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) -> tuple[str, str]:
+def _render_status_and_hints(
+    st: kmux_tree.TuiState,
+    box_w: int,
+    left_pad: str,
+    *,
+    max_footer_lines: int = 2,
+) -> tuple[str, list[str]]:
     if st.mode == 'prompt_host':
         label = 'Host (alias or user@host): ' if box_w >= 42 else 'Host: '
         val = st.input_buf[-max(1, box_w - vis_len(label) - 1):]
@@ -1130,10 +1165,21 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
         cur_item = t_items[st.tree_idx] if (t_items and 0 <= st.tree_idx < len(t_items)) else None
         cur_kind = cur_item.get('kind') if cur_item else ''
         if st.group_by == 'window':
-            hints = [
-                ('Enter', 'jump'), ('K/J', 'reorder'), ('Space', 'expand'),
-                ('Tab', 'all'), ('m', 'move'), ('v', 'by host'), ('c', 'color'), ('d', 'detach'),
-            ]
+            if cur_item and cur_kind == 'tab':
+                hints = [
+                    ('Enter', 'jump'), ('m', 'move'), ('n', 'new'), ('Tab', 'all'), ('v', 'by host'),
+                ]
+            elif cur_item and cur_kind == 'session' and not cur_item.get('is_shpool'):
+                hints = [
+                    ('Enter', 'jump'), ('K/J', 'reorder'), ('Space', 'expand'), ('Tab', 'all'),
+                    ('n', 'new'), ('v', 'by host'),
+                ]
+            else:
+                hints = [
+                    ('Enter', 'jump'), ('K/J', 'reorder'), ('Space', 'expand'), ('Tab', 'all'),
+                    ('m', 'move'), ('d', 'detach'), ('e', 'rename'), ('x', 'kill'),
+                    ('c', 'color'), ('v', 'by host'),
+                ]
         elif cur_kind == 'host_header':
             if cur_item and cur_item.get('connecting'):
                 hints = [
@@ -1161,14 +1207,29 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
                     ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
                 ]
         elif cur_item and cur_kind in ('session', 'tab') and not cur_item.get('attached_here'):
+            if cur_kind == 'tab':
+                hints = [
+                    ('Enter', 'attach…'), ('A', 'attach all'), ('Tab', 'all'), ('n', 'new'),
+                    ('v', 'by win'),
+                ]
+            else:
+                hints = [
+                    ('Enter', 'attach…'), ('A', 'attach all'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
+                    ('e', 'rename'), ('x', 'kill'), ('v', 'by win'),
+                ]
+        elif cur_item and cur_kind == 'tab':
             hints = [
-                ('Enter', 'attach…'), ('A', 'attach all'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
-                ('e', 'rename'), ('x', 'kill'), ('v', 'by win'),
+                ('Enter', 'jump'), ('m', 'move'), ('n', 'new'), ('Tab', 'all'), ('v', 'by win'),
+            ]
+        elif cur_item and cur_kind == 'session' and not cur_item.get('is_shpool'):
+            hints = [
+                ('Enter', 'jump'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'), ('v', 'by win'),
             ]
         else:
             hints = [
                 ('Enter', 'jump'), ('Space', 'expand'), ('Tab', 'all'), ('n', 'new'),
-                ('m', 'move'), ('v', 'by win'), ('c', 'color'), ('d', 'detach'), ('x', 'kill'),
+                ('m', 'move'), ('d', 'detach'), ('e', 'rename'), ('x', 'kill'),
+                ('c', 'color'), ('v', 'by win'),
             ]
     elif st.view == 'hosts':
         hints = [
@@ -1181,7 +1242,8 @@ def _render_status_and_hints(st: kmux_tree.TuiState, box_w: int, left_pad: str) 
             ('o', 'new win'), ('n', 'new'), ('e', 'rename'),
             ('x', 'kill'), ('r', 'refresh'), ('Esc', 'back' if st.return_to_tree else 'hosts'),
         ]
-    return (status_line, f'{left_pad}{fit_footer(hints, box_w)}')
+    footer_lines = [f'{left_pad}{ln}' for ln in fit_footer_lines(hints, box_w, max_lines=max_footer_lines)]
+    return (status_line, footer_lines)
 
 
 def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
@@ -1201,7 +1263,8 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
         else (st.host_filter if st.view == 'hosts' else st.ws_filter)
     )
     show_filter = (st.mode == 'filter') or bool(active_filter)
-    overhead = 6 + (1 if show_filter else 0)
+    max_footer_lines = 2 if (st.view == 'tree' and lines >= 14) else 1
+    overhead = 5 + max_footer_lines + (1 if show_filter else 0)
     body_h = max(3, min(48, lines - overhead))
 
     tree_visible_cnt = 0
@@ -1234,9 +1297,11 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
         else:
             filter_line = f'{left_pad}{FG_OVERLAY0}/ {FG_SUBTEXT0}{q_disp}{RST}'
 
-    status_line, footer_line = _render_status_and_hints(st, box_w, left_pad)
+    status_line, footer_lines = _render_status_and_hints(
+        st, box_w, left_pad, max_footer_lines=max_footer_lines,
+    )
 
-    total_h = 1 + (1 if show_filter else 0) + 1 + len(card_rows) + 1 + 1 + 1
+    total_h = 1 + (1 if show_filter else 0) + 1 + len(card_rows) + 1 + 1 + max_footer_lines
     top_blank = max(1, (lines - total_h) // 3)
     header_row = 1 + top_blank
 
@@ -1273,5 +1338,5 @@ def render_tui(st: kmux_tree.TuiState, cols: int, lines: int) -> str:
         out.append(f'{left_pad}{FG_SURFACE1}│{RST}{row}{FG_SURFACE1}│{RST}\r\n')
     out.append(bot_border + '\r\n')
     out.append(status_line + '\r\n')
-    out.append(footer_line)
+    out.append('\r\n'.join(footer_lines))
     return ''.join(out)

@@ -144,7 +144,96 @@ class TestKmuxHeaderAndTooltips(unittest.TestCase):
         win_hdr_lines = [ln for ln in lines if 'Window 1' in ln]
         self.assertTrue(win_hdr_lines)
         self.assertNotIn('reorder', win_hdr_lines[0])
-        self.assertIn('K/J reorder', lines[-1])
+        footer_text = '\n'.join(lines[-2:])
+        self.assertIn('K/J reorder', footer_text)
+        self.assertIn('d detach', footer_text)
+
+    def test_session_footer_wraps_to_show_detach_and_all_actions(self) -> None:
+        st = kmux_tree.TuiState([kmux_tree.HostEntry(alias='devbox')], None, start_in_tree=True)
+        sess_att = _sample_session(
+            host='devbox',
+            ws_id='w1',
+            ws_name='main',
+            attached_here=True,
+        )
+        sess_det = _sample_session(
+            host='devbox',
+            ws_id='w2',
+            ws_name='bg',
+            attached_here=False,
+            os_wid=None,
+            win_num=0,
+        )
+        sess_local = _sample_session(
+            host='local',
+            ws_id='',
+            ws_name='local',
+            is_shpool=False,
+            attached_here=True,
+            session_name='__local__',
+        )
+        st.host_groups = [
+            {'host': 'devbox', 'os_icon': '', 'sessions': [sess_att, sess_det]},
+            {'host': 'local', 'os_icon': '', 'sessions': [sess_local]},
+        ]
+        st.expanded_sessions.add(sess_att['session_key'])
+
+        items = st.filtered_tree()
+        idx_att = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and it.get('ws_name') == 'main')
+        idx_tab = next(i for i, it in enumerate(items) if it.get('kind') == 'tab' and it.get('title') == 'alpha')
+        idx_det = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and it.get('ws_name') == 'bg')
+        idx_local = next(i for i, it in enumerate(items) if it.get('kind') == 'session' and not it.get('is_shpool'))
+
+        # Attached managed session (by host) at default 82x40 panel shows d detach + all trailing hints
+        st.tree_idx = idx_att
+        frame_att = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        hdr_row_att = st.ui_buttons['search_tabs'][0]
+        footer_att = '\n'.join([ln for ln in frame_att.split('\r\n') if ln.strip()][-2:])
+        for tok in ('Enter jump', 'Space expand', 'Tab all', 'm move', 'd detach', 'e rename', 'x kill', 'c color', 'v by win'):
+            self.assertIn(tok, footer_att)
+
+        # Attached tab row shows tab-valid actions (no inapplicable d detach) and keeps stable vertical layout
+        st.tree_idx = idx_tab
+        frame_tab = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        hdr_row_tab = st.ui_buttons['search_tabs'][0]
+        self.assertEqual(hdr_row_tab, hdr_row_att)
+        footer_tab = [ln for ln in frame_tab.split('\r\n') if ln.strip()][-1]
+        self.assertIn('Enter jump', footer_tab)
+        self.assertIn('m move', footer_tab)
+        self.assertNotIn('d detach', footer_tab)
+
+        # Detached/unattached session shows x kill and v by win (no longer truncated)
+        st.tree_idx = idx_det
+        frame_det = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        footer_det = '\n'.join([ln for ln in frame_det.split('\r\n') if ln.strip()][-2:])
+        for tok in ('Enter attach…', 'A attach all', 'e rename', 'x kill', 'v by win'):
+            self.assertIn(tok, footer_det)
+
+        # Local unmanaged session omits inapplicable d detach / c color / x kill
+        st.tree_idx = idx_local
+        frame_local = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        footer_local = [ln for ln in frame_local.split('\r\n') if ln.strip()][-1]
+        self.assertIn('Enter jump', footer_local)
+        self.assertNotIn('d detach', footer_local)
+
+        # Attached managed session (by window) shows K/J reorder + d detach + all trailing hints
+        st.group_by = 'window'
+        items_w = st.filtered_tree()
+        st.tree_idx = next(i for i, it in enumerate(items_w) if it.get('kind') == 'session' and it.get('ws_name') == 'main')
+        frame_win = _strip_ansi(kmux_render.render_tui(st, 82, 40))
+        footer_win = '\n'.join([ln for ln in frame_win.split('\r\n') if ln.strip()][-2:])
+        for tok in ('Enter jump', 'K/J reorder', 'm move', 'd detach', 'e rename', 'x kill', 'c color', 'v by host'):
+            self.assertIn(tok, footer_win)
+
+        # Every wrapped footer line strictly respects box_w
+        wrapped = kmux_render.fit_footer_lines(
+            [('Enter', 'jump'), ('Space', 'expand'), ('d', 'detach'), ('x', 'kill')],
+            28,
+            max_lines=2,
+        )
+        self.assertEqual(len(wrapped), 2)
+        for ln in wrapped:
+            self.assertLessEqual(kmux_render.vis_len(ln), 28)
 
 
 class TestDisconnectedHostsInline(unittest.TestCase):
@@ -1450,7 +1539,7 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
             st.tree_idx = 1
             frame0 = _strip_ansi(kmux_render.render_tui(st, 82, 32))
             self.assertIn('Tab ▾ Expand all', frame0)
-            self.assertIn('Tab all', frame0.split('\r\n')[-1])
+            self.assertIn('Tab all', '\n'.join(frame0.split('\r\n')[-2:]))
             self.assertNotIn('a-tab-1', frame0)
             self.assertNotIn('b-tab-1', frame0)
 
