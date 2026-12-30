@@ -100,11 +100,16 @@ def read_local_workspace_owners() -> dict[str, dict[str, Any]]:
 # --- Remote SSH JSON operations (stateless, backed by remote_helper.py) ---
 
 
-def maybe_wake_host(host: str, quiet: bool = True) -> bool:
-    """Wake a sleeping LAN host via ssh.py's Wake-on-LAN support before explicit SSH ops."""
+def maybe_wake_host(host: str, quiet: bool = True, *, force: bool = False) -> bool:
+    """Wake a sleeping LAN host via Wake-on-LAN only when forced or `# wol-auto yes` is set."""
     try:
         from . import ssh as shpool_ssh
-        return bool(shpool_ssh._maybe_wake_host(host, SSH_BIN, force=False, quiet=quiet))
+        cfg = shpool_ssh._load_wol_config(host)
+        if not cfg:
+            return False
+        if not force and not bool(cfg.get('auto_wake', False)):
+            return False
+        return bool(shpool_ssh._maybe_wake_host(host, SSH_BIN, wol_cfg=cfg, force=force, quiet=quiet))
     except Exception:
         return False
 

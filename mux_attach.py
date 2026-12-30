@@ -42,6 +42,7 @@ def _parse_cli(argv: list[str]) -> dict[str, object]:
         'prefill_cmd': '',
         'connect_timeout': 10,
         'auto': False,
+        'auto_wake': True,
         'once': False,
         'bridge_sock': mux_proto.default_bridge_sock_path(),
         'no_autostart': False,
@@ -78,6 +79,7 @@ def _parse_cli(argv: list[str]) -> dict[str, object]:
             i += 1
             continue
         if tok == '--no-auto-wake':
+            out['auto_wake'] = False
             i += 1
             continue
         if tok.startswith('--') and '=' in tok:
@@ -398,32 +400,41 @@ def _format_banner_bytes(
     rows: int = 24,
     headline: str = '',
     meta: str = '',
+    can_wake: bool = False,
 ) -> bytes:
     """Format an alternate-screen TUI frame guaranteed never to wrap or scroll on updates."""
     import reconnect_ui  # Lazy import so steady-state startup/RSS is unaffected
 
     lbl = session or 'auto'
+    default_actions: list[tuple[str, str]] = [('Enter', 'retry')]
+    if can_wake:
+        default_actions.append(('w', 'wake'))
+    default_actions.extend([('r', 'reset'), ('q', 'close')])
+
     if state == 'host_rebooted':
         eff_headline = headline or 'Host rebooted — remote sessions lost'
         actions = [('Enter', 'resurrect'), ('n', 'new shell'), ('q', 'close')]
     elif state == 'session_gone':
         eff_headline = headline or 'Remote session ended'
         actions = [('Enter', 'new shell'), ('q', 'close')]
+    elif state == 'waking':
+        eff_headline = headline or f'Waking {host} via Wake-on-LAN…'
+        actions = default_actions
     elif state == 'paused':
         eff_headline = headline or 'Auto-reconnect paused'
-        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+        actions = default_actions
     elif state == 'bridge-down':
         eff_headline = headline or 'Local mux bridge unavailable'
-        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+        actions = default_actions
     elif state == 'disconnected':
         eff_headline = headline or 'Connection lost'
-        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+        actions = default_actions
     elif state in ('connecting', 'reconnecting'):
         eff_headline = headline or 'Reconnecting…'
-        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+        actions = default_actions
     else:
         eff_headline = headline or 'Connection error'
-        actions = [('Enter', 'retry'), ('r', 'reset'), ('q', 'close')]
+        actions = default_actions
 
     frame = reconnect_ui.render_reconnect_screen(
         host,
@@ -460,6 +471,7 @@ def _write_banner(
     in_place: bool = False,
     headline: str = '',
     meta: str = '',
+    can_wake: bool = False,
 ) -> None:
     cols, rows = _get_term_size(stdout_fd)
     data = _format_banner_bytes(
@@ -473,8 +485,23 @@ def _write_banner(
         include_cleanup=not in_place,
         headline=headline,
         meta=meta,
+        can_wake=can_wake,
     )
     _write_all_fd(stdout_fd, data)
+
+
+def _self_code_mtime() -> float:
+    best = 0.0
+    for p in (__file__, getattr(mux_proto, '__file__', '')):
+        if not p:
+            continue
+        try:
+            mt = os.path.getmtime(p)
+            if mt > best:
+                best = mt
+        except OSError:
+            pass
+    return best
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -541,20 +568,34 @@ def main(argv: list[str] | None = None) -> int:
             saved_termios = None
 
     auto_key = f'{os.getpid()}_{int(time.time())}'
+    start_code_mtime = _self_code_mtime()
     current_session = session
     is_reconnect = False
     session_lost_mode = ''
     exit_code = 0
     fallback_to_ssh = False
+    reexec_self = False
     banner_shown = False
-    last_banner_key: tuple[str, str, str, str] | None = None
+    last_banner_key: tuple[str, str, str, str, bool] | None = None
     last_banner_state = ''
     last_banner_detail = ''
     last_banner_headline = ''
     last_banner_meta = ''
     last_disconnect_detail = ''
     last_auth_failed = False
+    can_wake: bool | None = None
     use_tui_banner = is_tty and os.isatty(stdout_fd) and not once
+
+    def _effective_can_wake() -> bool:
+        nonlocal can_wake
+        if can_wake is not None:
+            return can_wake
+        try:
+            import ssh_util  # Lazy import so steady-state startup/RSS is unaffected
+            can_wake = bool(ssh_util.is_wol_host(host))
+        except Exception:
+            can_wake = False
+        return can_wake
 
     def _show_banner(
         state: str,
@@ -569,7 +610,8 @@ def main(argv: list[str] | None = None) -> int:
         clean_det = ' '.join((detail or '').split())
         clean_hl = ' '.join((headline or '').split())
         clean_meta = ' '.join((meta or '').split())
-        key = (state, clean_det, clean_hl, clean_meta)
+        eff_wake = _effective_can_wake()
+        key = (state, clean_det, clean_hl, clean_meta, eff_wake)
         last_banner_state = state
         last_banner_detail = clean_det
         last_banner_headline = clean_hl
@@ -588,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
             in_place=banner_shown,
             headline=clean_hl,
             meta=clean_meta,
+            can_wake=eff_wake,
         )
         banner_shown = True
         last_banner_key = key
@@ -634,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
                     'resurrect_cmd': '' if (reconn or bare_shell) else str(opts['resurrect_cmd'] or ''),
                     'prefill_cmd': '' if (reconn or bare_shell) else str(opts['prefill_cmd'] or ''),
                     'auto': bool(opts['auto']),
+                    'auto_wake': bool(opts['auto_wake']),
                     'auto_key': auto_key,
                     'once': once,
                     'connect_timeout': int(opts['connect_timeout']),
@@ -768,6 +812,18 @@ def main(argv: list[str] | None = None) -> int:
                                 session_lost_mode = ''
                                 out_buf.extend(_make_attach_frame(False, force_create=True, bare_shell=True))
                                 _show_banner('connecting', 'starting new shell…')
+                            elif not session_lost_mode and ch in (ord('w'), ord('W')) and _effective_can_wake():
+                                if attach_retry_at is not None:
+                                    attach_retry_at = None
+                                    out_buf.extend(_make_attach_frame(is_reconnect))
+                                out_buf.extend(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                                    'host': host, 'reset': True, 'wake': True, 'force_wake': True,
+                                }))
+                                _show_banner(
+                                    'waking',
+                                    last_disconnect_detail,
+                                    headline=f'Waking {host} via Wake-on-LAN…',
+                                )
                             elif not session_lost_mode and ch in (ord('r'), ord('R')):
                                 if attach_retry_at is not None:
                                     attach_retry_at = None
@@ -880,7 +936,9 @@ def main(argv: list[str] | None = None) -> int:
                             ts = mux_proto.decode_json_payload(payload)
                             st_str = str(ts.get('state') or '')
                             det = ' '.join(str(ts.get('detail') or '').split())
-                            if st_str in ('disconnected', 'paused', 'error', 'connecting') and (is_reconnect or st_str != 'connecting'):
+                            if 'can_wake' in ts:
+                                can_wake = bool(ts.get('can_wake'))
+                            if st_str in ('disconnected', 'paused', 'error', 'connecting', 'waking') and (is_reconnect or st_str != 'connecting'):
                                 attached = False
                                 pending_in.clear()
                                 disp_det = det
@@ -902,10 +960,16 @@ def main(argv: list[str] | None = None) -> int:
                                     last_auth_failed = bool(ts.get('auth_failed'))
                                     if last_auth_failed:
                                         disp_hl = 'Auth required — auto-reconnect paused'
+                                elif st_str == 'waking':
+                                    disp_hl = det or f'Waking {host} via Wake-on-LAN…'
+                                    disp_det = last_disconnect_detail
                                 elif st_str == 'connecting':
                                     if ts.get('preparing'):
                                         disp_hl = 'Preparing connection…'
                                         disp_det = det or last_disconnect_detail
+                                    elif det and 'is awake' in det:
+                                        disp_hl = det
+                                        disp_det = ''
                                     else:
                                         disp_hl = f'Reconnecting ({det})…' if det else 'Reconnecting…'
                                         disp_det = last_disconnect_detail
@@ -978,6 +1042,15 @@ def main(argv: list[str] | None = None) -> int:
             if once:
                 exit_code = 255
                 break
+            if (
+                start_code_mtime > 0.0
+                and sys.argv
+                and _self_code_mtime() > start_code_mtime
+                and os.path.realpath(sys.argv[0]) == os.path.realpath(__file__)
+                and (not bool(opts['auto']) or bool(current_session))
+            ):
+                reexec_self = True
+                break
             is_reconnect = True
             _show_banner('reconnecting', 'bridge connection lost')
             time.sleep(0.2)
@@ -995,9 +1068,9 @@ def main(argv: list[str] | None = None) -> int:
         if os.isatty(stdout_fd):
             if banner_shown:
                 _clear_banner_in_place(stdout_fd)
-            if not fallback_to_ssh:
+            if not fallback_to_ssh and not reexec_self:
                 _write_all_fd(stdout_fd, mux_proto.TTY_CLEANUP_SEQ)
-        if not fallback_to_ssh and not banner_shown and exit_code != 0 and last_banner_detail:
+        if not fallback_to_ssh and not reexec_self and not banner_shown and exit_code != 0 and last_banner_detail:
             try:
                 sys.stderr.write(f'mux_attach.py: {host}: {last_banner_detail}\n')
                 sys.stderr.flush()
@@ -1006,6 +1079,32 @@ def main(argv: list[str] | None = None) -> int:
 
     if fallback_to_ssh:
         _exec_ssh_py_fallback(raw_argv)
+    if reexec_self:
+        reexec_args: list[str] = []
+        replaced_sess = False
+        i_a = 0
+        while i_a < len(raw_argv):
+            tok = raw_argv[i_a]
+            if tok == '--auto' and current_session:
+                i_a += 1
+                continue
+            if tok in ('-s', '--session') and i_a + 1 < len(raw_argv) and current_session:
+                reexec_args.extend(['--session', current_session])
+                replaced_sess = True
+                i_a += 2
+                continue
+            if tok.startswith('--session=') and current_session:
+                reexec_args.append(f'--session={current_session}')
+                replaced_sess = True
+                i_a += 1
+                continue
+            reexec_args.append(tok)
+            i_a += 1
+        if current_session and not replaced_sess:
+            reexec_args.insert(0, f'--session={current_session}')
+        if '--no-auto-wake' not in reexec_args:
+            reexec_args.insert(0, '--no-auto-wake')
+        os.execv(sys.executable, [sys.executable, sys.argv[0], *reexec_args])
     return exit_code
 
 

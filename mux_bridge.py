@@ -580,6 +580,8 @@ class HostTunnel:
         self._pending_rpcs: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._retry_ev = _LazyEvent()
         self._force_reset = False
+        self._wake_req: str = ''  # '' | 'auto' | 'force'
+        self._connected_at: float | None = None
         self._skip_next_hook = False
         self._hook_wake_proceed = False
         self._manual_retry_requested = False
@@ -625,12 +627,13 @@ class HostTunnel:
         self.ensure_running()
         if self.state == 'connected':
             self._send_attach_for_client(client, is_reconnect=client.attached_once)
-        elif self.state in ('connecting', 'disconnected', 'paused', 'error'):
+        elif self.state in ('connecting', 'waking', 'disconnected', 'paused', 'error'):
             client.enqueue(mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
                 'host': self.host,
                 'state': self.state,
                 'detail': self.last_error,
                 'paused': self.state == 'paused',
+                'can_wake': self._can_wake(),
             }))
 
     def remove_client(self, stream_id: int, *, send_detach: bool = True) -> None:
@@ -652,6 +655,8 @@ class HostTunnel:
         detail: str = '',
         auth_failed: bool = False,
         manual: bool = False,
+        wake: bool = False,
+        force_wake: bool = False,
     ) -> None:
         if pause:
             if self.state != 'connected':
@@ -665,14 +670,19 @@ class HostTunnel:
             self._manual_retry_requested = False
         elif manual:
             self._manual_retry_requested = True
+        if wake:
+            if force_wake or self._wake_req != 'force':
+                self._wake_req = 'force' if force_wake else 'auto'
+            if force_wake:
+                self._force_reset = True
         if reset:
             self._force_reset = True
             proc = self._proc
             if proc is not None and proc.returncode is None:
                 with suppress(ProcessLookupError, OSError):
                     proc.terminate()
-        elif skip_hook and self.state != 'connected':
-            # Post-hook wakeup (e.g. fresh auth just completed): interrupt any stale pre-auth SSH attempt
+        elif (skip_hook or wake) and self.state != 'connected':
+            # Post-hook wakeup or explicit WoL: interrupt any stale in-flight SSH attempt
             proc = self._proc
             if proc is not None and proc.returncode is None:
                 with suppress(ProcessLookupError, OSError):
@@ -799,6 +809,98 @@ class HostTunnel:
             return mux_config.resolve_mux_tunnel_options(self.host)
         return {}
 
+    def _load_wol_config(self) -> dict[str, Any] | None:
+        with suppress(Exception):
+            return ssh_util.load_wol_config(self.host)
+        return None
+
+    def _can_wake(self) -> bool:
+        return self._load_wol_config() is not None
+
+    async def _tcp_port_open_async(self, target: str, port: int, timeout: float = 0.5) -> bool:
+        writer = None
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(target, port),
+                timeout=timeout,
+            )
+            return True
+        except (OSError, asyncio.TimeoutError):
+            return False
+        finally:
+            if writer is not None:
+                with suppress(Exception):
+                    writer.close()
+                    await writer.wait_closed()
+
+    async def _wake_host(self, *, force: bool) -> bool:
+        """Asynchronously wake a suspended LAN host via WoL; returns True if a WoL packet was sent."""
+        cfg = self._load_wol_config()
+        if not cfg:
+            return False
+        ip = str(cfg.get('ip') or '')
+        mac = str(cfg.get('mac') or '')
+        broadcast = str(cfg.get('broadcast') or '255.255.255.255')
+        mdns = str(cfg.get('mdns') or '')
+        port = int(cfg.get('port') or 22)
+        wait_secs = float(cfg.get('wait_secs') or ssh_util.DEFAULT_WOL_WAIT_SECS)
+        probe_target = ip or mdns
+        if not mac or not probe_target:
+            return False
+
+        if not force:
+            if await self._tcp_port_open_async(probe_target, port, timeout=0.4):
+                return False
+            if ip and not ssh_util.is_same_lan(ip):
+                return False
+
+        if not ssh_util.send_wol_packet(mac, broadcast):
+            return False
+
+        started = time.monotonic()
+        deadline = started + max(0.2, wait_secs)
+        resent = False
+        last_shown = -1
+        loop = asyncio.get_running_loop()
+
+        while not self._stop and self.clients and time.monotonic() < deadline:
+            elapsed = time.monotonic() - started
+            if not resent and elapsed >= 5.0:
+                ssh_util.send_wol_packet(mac, broadcast)
+                resent = True
+
+            secs = int(elapsed)
+            if secs != last_shown:
+                last_shown = secs
+                self._broadcast_state(
+                    'waking',
+                    f'Waking {self.host} via Wake-on-LAN ({secs}s)…',
+                )
+
+            if await self._tcp_port_open_async(probe_target, port, timeout=0.5):
+                # Give Avahi/mDNS a brief moment if needed so HostName <host>.local resolves
+                if mdns and mdns != probe_target:
+                    mdns_deadline = time.monotonic() + 2.5
+                    while not self._stop and time.monotonic() < mdns_deadline:
+                        try:
+                            await asyncio.wait_for(loop.getaddrinfo(mdns, port), timeout=0.5)
+                            break
+                        except (OSError, asyncio.TimeoutError):
+                            await asyncio.sleep(0.2)
+                with suppress(Exception):
+                    ssh_util.unlink_dead_cm_sockets()
+                total = time.monotonic() - started
+                self._broadcast_state('connecting', f'{self.host} is awake ({total:.1f}s)')
+                return True
+            await asyncio.sleep(0.3)
+
+        if not self._stop and self.clients:
+            self._broadcast_state(
+                'disconnected',
+                f'{self.host} did not respond within {int(wait_secs)}s',
+            )
+        return True
+
     def _broadcast_state(self, state: str, detail: str = '', **extra: Any) -> None:
         self.state = state
         self.last_error = detail
@@ -806,6 +908,7 @@ class HostTunnel:
             'host': self.host,
             'state': state,
             'detail': detail,
+            'can_wake': self._can_wake(),
         }
         if extra:
             payload.update(extra)
@@ -1061,6 +1164,24 @@ class HostTunnel:
             self._hook_wake_proceed = False
             manual_retry = self._manual_retry_requested
             self._manual_retry_requested = False
+
+            wake_req = self._wake_req
+            self._wake_req = ''
+            if wake_req:
+                # Wake-on-LAN is strictly manual-only (triggered only by explicit [w] wake).
+                woke = await self._wake_host(force=(wake_req == 'force'))
+                if self._stop:
+                    return
+                if not self.clients:
+                    self.state = 'idle'
+                    return
+                if woke:
+                    backoff_idx = 0
+                    disconnect_attempt = 0
+                    disconnect_since = None
+                    auth_fail_count = 0
+                    self._force_reset = True
+
             should_run_hook = (
                 not skip_hook
                 and (
@@ -1104,9 +1225,9 @@ class HostTunnel:
                 attempt=disconnect_attempt,
             )
 
-            started_at = time.monotonic()
             reason, fatal_code = await self._run_single_connection(force_no_cm=force_no_cm)
-            uptime = time.monotonic() - started_at
+            now = time.monotonic()
+            uptime = (now - self._connected_at) if self._connected_at is not None else 0.0
 
             if self._stop:
                 break
@@ -1131,7 +1252,6 @@ class HostTunnel:
                 self.state = 'idle'
                 return
 
-            now = time.monotonic()
             if uptime >= STABLE_UPTIME_SECS:
                 backoff_idx = 0
                 disconnect_attempt = 0
@@ -1153,7 +1273,7 @@ class HostTunnel:
                 auth_fail_count = 0
                 last_was_auth_fail = False
 
-            if self._skip_next_hook:
+            if self._skip_next_hook or self._wake_req:
                 backoff_idx = 0
                 disconnect_attempt = 0
                 disconnect_since = None
@@ -1230,6 +1350,7 @@ class HostTunnel:
         self._proc = proc
         self.ssh_pid = proc.pid
         self.remote_pid = None
+        self._connected_at = None
         self.remote_caps.clear()
         self.last_rtt_ms = None
         self._latency.reset()
@@ -1552,6 +1673,7 @@ class HostTunnel:
             if new_boot_id:
                 self.remote_boot_id = new_boot_id
             self.state = 'connected'
+            self._connected_at = time.monotonic()
             self.last_error = ''
             self._hello_ack_ev.set()
             # Re-attach all active panes over the newly established tunnel (never spawning empty
@@ -1720,6 +1842,8 @@ class MuxBridge:
                     reset = bool(cmd.get('reset'))
                     skip_hook = bool(cmd.get('skip_hook'))
                     pause = bool(cmd.get('pause'))
+                    wake = bool(cmd.get('wake'))
+                    force_wake = bool(cmd.get('force_wake'))
                     detail = str(cmd.get('detail') or '')
                     auth_failed = bool(cmd.get('auth_failed'))
                     manual = not skip_hook and not pause
@@ -1732,6 +1856,8 @@ class MuxBridge:
                             detail=detail,
                             auth_failed=auth_failed,
                             manual=manual,
+                            wake=wake,
+                            force_wake=force_wake,
                         )
                     if client is None:
                         # Control-only client (e.g. wake_host_panes / pause_host_panes)

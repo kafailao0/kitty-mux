@@ -13,7 +13,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 import errno
 import fcntl
+import fnmatch
 import glob
+import ipaddress
 import os
 import re
 import shutil
@@ -905,3 +907,170 @@ def ensure_control_master(
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         with suppress(OSError):
             lf.close()
+
+
+DEFAULT_WOL_WAIT_SECS = 25.0
+
+
+def _is_ipv4(val: str) -> bool:
+    try:
+        ipaddress.IPv4Address(val)
+        return True
+    except ValueError:
+        return False
+
+
+def _host_patterns_match(host: str, patterns: list[str]) -> bool:
+    matched = False
+    for pat in patterns:
+        if pat.startswith('!'):
+            if fnmatch.fnmatch(host, pat[1:]):
+                return False
+        elif fnmatch.fnmatch(host, pat):
+            matched = True
+    return matched
+
+
+def load_wol_config(host: str, config_path: str | None = None) -> dict[str, object] | None:
+    """Read optional `# wol-*` directives for `host` from `~/.ssh/config` (following `Include`)."""
+    if not host or is_local_host(host) or not is_valid_host(host):
+        return None
+    cfg: dict[str, object] = {}
+    visited: set[str] = set()
+    ssh_dir = os.path.expanduser('~/.ssh')
+    root = config_path or os.path.join(ssh_dir, 'config')
+
+    def _parse(path: str) -> None:
+        real = os.path.realpath(path)
+        if real in visited or not os.path.isfile(real):
+            return
+        visited.add(real)
+        try:
+            with open(real, encoding='utf-8', errors='replace') as f:
+                lines = f.readlines()
+        except OSError:
+            return
+
+        in_match = False
+        for raw in lines:
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith('#'):
+                if not in_match:
+                    continue
+                m = re.match(r'^#\s*wol-([a-z0-9_-]+)\s*[:=\s]\s*(.+?)\s*$', s, re.IGNORECASE)
+                if m:
+                    key = m.group(1).lower()
+                    val = m.group(2).strip()
+                    cfg.setdefault(key, val)
+                continue
+
+            parts = s.split(None, 1)
+            if len(parts) < 2:
+                continue
+            kw = parts[0].lower()
+            arg = parts[1].strip()
+            if kw == 'include':
+                for pat in arg.split():
+                    expanded = os.path.expanduser(pat)
+                    if not os.path.isabs(expanded):
+                        expanded = os.path.join(ssh_dir, expanded)
+                    for inc in sorted(glob.glob(expanded)):
+                        _parse(inc)
+            elif kw == 'host':
+                in_match = _host_patterns_match(host, arg.split())
+            elif kw == 'match':
+                in_match = False
+            elif in_match:
+                if kw == 'hostname':
+                    cfg.setdefault('hostname', arg)
+                elif kw == 'port':
+                    with suppress(ValueError):
+                        cfg.setdefault('port', int(arg))
+
+    _parse(root)
+    mac = str(cfg.get('mac') or '').strip()
+    if not mac:
+        return None
+
+    hostname = str(cfg.get('hostname') or '').strip()
+    ip = str(cfg.get('ip') or '').strip()
+    if not ip and _is_ipv4(hostname):
+        ip = hostname
+    mdns = str(cfg.get('mdns') or '').strip()
+    if not mdns and hostname and not _is_ipv4(hostname):
+        mdns = hostname
+    broadcast = str(cfg.get('broadcast') or '').strip()
+    if not broadcast and _is_ipv4(ip):
+        broadcast = f"{ip.rsplit('.', 1)[0]}.255"
+    if not broadcast:
+        broadcast = '255.255.255.255'
+    port = int(cfg.get('port') or 22)
+    wait_secs = DEFAULT_WOL_WAIT_SECS
+    if 'wait' in cfg:
+        with suppress(ValueError):
+            wait_secs = float(str(cfg['wait']))
+    auto_wake = False
+    if 'auto' in cfg:
+        raw_auto = str(cfg['auto']).strip().lower()
+        if raw_auto in ('0', 'no', 'false', 'off', 'manual', 'demand'):
+            auto_wake = False
+        elif raw_auto in ('1', 'yes', 'true', 'on', 'auto'):
+            auto_wake = True
+
+    return {
+        'mac': mac,
+        'broadcast': broadcast,
+        'ip': ip,
+        'mdns': mdns,
+        'port': port,
+        'wait_secs': wait_secs,
+        'auto_wake': auto_wake,
+    }
+
+
+def is_wol_host(host: str, config_path: str | None = None) -> bool:
+    """Return True if `host` has Wake-on-LAN (`# wol-mac`) configured in `~/.ssh/config`."""
+    return load_wol_config(host, config_path=config_path) is not None
+
+
+def is_same_lan(target_ip: str) -> bool:
+    """Return True if our primary route to `target_ip` originates from the same /24 subnet."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((target_ip, 9))
+            local_ip = s.getsockname()[0]
+        return local_ip.rsplit('.', 1)[0] == target_ip.rsplit('.', 1)[0]
+    except OSError:
+        return False
+
+
+def tcp_port_open(ip: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def send_wol_packet(mac: str, broadcast: str) -> bool:
+    clean = mac.replace(':', '').replace('-', '').strip()
+    if len(clean) != 12:
+        return False
+    try:
+        payload = b'\xff' * 6 + bytes.fromhex(clean) * 16
+    except ValueError:
+        return False
+    sent = False
+    for addr in (broadcast, '255.255.255.255'):
+        if not addr:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.sendto(payload, (addr, 9))
+            sent = True
+        except OSError:
+            continue
+    return sent

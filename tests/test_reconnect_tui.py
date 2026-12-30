@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import fcntl
 import json
 import os
@@ -919,6 +920,350 @@ class TestBeforeReconnectHook(unittest.TestCase):
                 ctl_stop.set()
                 ctl_srv.close()
                 ctl_thr.join(timeout=2.0)
+
+
+class TestMuxWakeOnLan(unittest.TestCase):
+    def test_wol_config_defaults_to_manual_only(self) -> None:
+        from kitty_mux import ssh_util
+        with tempfile.TemporaryDirectory(prefix='km-wol-cfg-', dir='/tmp') as td:
+            cfg_path = os.path.join(td, 'config')
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(
+                    'Host sleepbox\n'
+                    '    HostName sleepbox.local\n'
+                    '    # wol-mac 11:22:33:44:55:66\n'
+                    '    # wol-ip 192.168.1.50\n'
+                    'Host autobox\n'
+                    '    HostName 192.168.1.51\n'
+                    '    # wol-mac aa:bb:cc:dd:ee:ff\n'
+                    '    # wol-auto yes\n'
+                )
+            cfg = ssh_util.load_wol_config('sleepbox', config_path=cfg_path)
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertFalse(cfg['auto_wake'])
+            self.assertEqual(cfg['mac'], '11:22:33:44:55:66')
+            self.assertEqual(cfg['ip'], '192.168.1.50')
+            self.assertEqual(cfg['mdns'], 'sleepbox.local')
+            self.assertEqual(cfg['broadcast'], '192.168.1.255')
+
+            auto_cfg = ssh_util.load_wol_config('autobox', config_path=cfg_path)
+            self.assertIsNotNone(auto_cfg)
+            assert auto_cfg is not None
+            self.assertTrue(auto_cfg['auto_wake'])
+
+    def test_mux_attach_banner_includes_wake_action_only_when_can_wake(self) -> None:
+        from kitty_mux import mux_attach
+        b_wake = mux_attach._format_banner_bytes(
+            'sleepbox', 'p1', 'disconnected', 'Could not resolve hostname', 80,
+            in_place=False, include_cleanup=False, can_wake=True,
+        )
+        plain_wake = _ANSI_RE.sub('', b_wake.decode('utf-8'))
+        self.assertIn('[w]', plain_wake)
+        self.assertIn('wake', plain_wake)
+
+        b_no_wake = mux_attach._format_banner_bytes(
+            'devbox', 'p1', 'disconnected', 'Connection refused', 80,
+            in_place=False, include_cleanup=False, can_wake=False,
+        )
+        plain_no_wake = _ANSI_RE.sub('', b_no_wake.decode('utf-8'))
+        self.assertNotIn('[w]', plain_no_wake)
+
+        b_reboot = mux_attach._format_banner_bytes(
+            'sleepbox', 'p1', 'host_rebooted', 'Host rebooted', 80,
+            in_place=False, include_cleanup=False, can_wake=True,
+        )
+        plain_reboot = _ANSI_RE.sub('', b_reboot.decode('utf-8'))
+        self.assertNotIn('[w]', plain_reboot)
+
+        b_waking = mux_attach._format_banner_bytes(
+            'sleepbox', 'p1', 'waking', '', 80,
+            in_place=True, include_cleanup=False, headline='Waking sleepbox via Wake-on-LAN (2s)…',
+            can_wake=True,
+        )
+        plain_waking = _ANSI_RE.sub('', b_waking.decode('utf-8'))
+        self.assertIn('[waking]', plain_waking)
+        self.assertIn('Waking sleepbox via Wake-on-LAN (2s)', plain_waking)
+
+    def test_mux_attach_manual_w_key_only_triggers_wol(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='km-ma-wol-', dir='/tmp') as td:
+            bridge_sock = os.path.join(td, 'bridge.sock')
+            retries: list[dict[str, object]] = []
+            bstop = threading.Event()
+            bsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bsrv.bind(bridge_sock)
+            bsrv.listen(4)
+            bsrv.settimeout(0.1)
+
+            def _serve_bridge() -> None:
+                while not bstop.is_set():
+                    try:
+                        conn, _ = bsrv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conn.settimeout(0.1)
+                    buf = bytearray()
+                    try:
+                        while not bstop.is_set():
+                            try:
+                                chunk = conn.recv(4096)
+                            except socket.timeout:
+                                continue
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            for _sid, mt, _fl, payload in mux_proto.drain_frames(buf):
+                                if mt == mux_proto.MSG_ATTACH:
+                                    conn.sendall(mux_proto.encode_json_frame(0, mux_proto.MSG_TUNNEL_STATE, {
+                                        'host': 'sleepbox',
+                                        'state': 'paused',
+                                        'detail': 'Could not resolve hostname sleepbox.local',
+                                        'paused': True,
+                                        'can_wake': True,
+                                    }))
+                                elif mt == mux_proto.MSG_RETRY_NOW:
+                                    retries.append(mux_proto.decode_json_payload(payload))
+                                elif mt == mux_proto.MSG_DETACH:
+                                    return
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+
+            bthr = threading.Thread(target=_serve_bridge, daemon=True)
+            bthr.start()
+
+            env = dict(os.environ)
+            env['KITTY_MUX_STATE_DIR'] = td
+            env.pop('KITTY_WINDOW_ID', None)
+            mfd, sfd = pty.openpty()
+            _set_pty_winsize(mfd, 24, 90)
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [
+                        _PY_BIN,
+                        os.path.join(os.path.dirname(mux_proto.__file__), 'mux_attach.py'),
+                        '--no-autostart', '--no-fallback', '--bridge-sock', bridge_sock,
+                        '--session', 'p1', '--no-auto-wake', 'sleepbox',
+                    ],
+                    stdin=sfd, stdout=sfd, stderr=sfd, env=env, close_fds=True,
+                )
+                os.close(sfd)
+                sfd = -1
+
+                out = bytearray(_read_pty_until(mfd, b'\x1b[?2026l', timeout=4.0))
+                self.assertIn(b'[w]', bytes(out))
+
+                # 1. Enter on paused WoL host must NOT set wake=True (manual WoL only)
+                os.write(mfd, b'\r')
+                out.extend(_read_pty_until(mfd, b'Reconnecting', timeout=3.0))
+                out.extend(_read_pty_until(mfd, b'\x1b[?2026l', timeout=1.0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(retries) < 1:
+                    time.sleep(0.02)
+                self.assertEqual(len(retries), 1)
+                self.assertFalse(retries[0].get('wake'))
+                self.assertFalse(retries[0].get('reset'))
+
+                # 2. 'r' reset must NOT set wake=True
+                os.write(mfd, b'r')
+                out.extend(_read_pty_until(mfd, b'Resetting SSH', timeout=3.0))
+                out.extend(_read_pty_until(mfd, b'\x1b[?2026l', timeout=1.0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(retries) < 2:
+                    time.sleep(0.02)
+                self.assertEqual(len(retries), 2)
+                self.assertTrue(retries[1].get('reset'))
+                self.assertFalse(retries[1].get('wake'))
+
+                # 3. 'w' explicitly triggers Wake-on-LAN
+                os.write(mfd, b'w')
+                out.extend(_read_pty_until(mfd, b'Wake-on-LAN', timeout=3.0))
+                out.extend(_read_pty_until(mfd, b'\x1b[?2026l', timeout=1.0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(retries) < 3:
+                    time.sleep(0.02)
+                self.assertEqual(len(retries), 3)
+                self.assertTrue(retries[2].get('wake'))
+                self.assertTrue(retries[2].get('force_wake'))
+                self.assertTrue(retries[2].get('reset'))
+                self.assertIn(b'Wake-on-LAN', bytes(out))
+
+                os.write(mfd, b'q')
+                rc = proc.wait(timeout=4.0)
+                self.assertEqual(rc, 0)
+            finally:
+                if sfd >= 0:
+                    os.close(sfd)
+                os.close(mfd)
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                bstop.set()
+                bsrv.close()
+                bthr.join(timeout=2.0)
+
+    def test_mux_bridge_wol_strictly_manual_and_wakes_on_explicit_request(self) -> None:
+        from kitty_mux import ssh_util
+        with tempfile.TemporaryDirectory(prefix='km-mb-wol-', dir='/tmp') as td:
+            sock_path = os.path.join(td, 'bridge.sock')
+            awake_flag = os.path.join(td, 'awake.flag')
+            relay_py = os.path.join(td, 'wol_relay.py')
+            with open(relay_py, 'w', encoding='utf-8') as f:
+                f.write(
+                    'import json, os, struct, sys\n'
+                    f'if not os.path.exists({awake_flag!r}):\n'
+                    '    sys.stderr.write("ssh: Could not resolve hostname sleepbox.local: nodename nor servname provided\\n")\n'
+                    '    sys.stderr.flush()\n'
+                    '    sys.exit(255)\n'
+                    'HDR = struct.Struct(">IBBI")\n'
+                    'def wf(sid, mt, pl=b""):\n'
+                    '    sys.stdout.buffer.write(HDR.pack(sid, mt, 0, len(pl)) + pl)\n'
+                    '    sys.stdout.buffer.flush()\n'
+                    'def rx(n):\n'
+                    '    b = bytearray()\n'
+                    '    while len(b) < n:\n'
+                    '        c = sys.stdin.buffer.read(n - len(b))\n'
+                    '        if not c: return None\n'
+                    '        b.extend(c)\n'
+                    '    return bytes(b)\n'
+                    'while True:\n'
+                    '    h = rx(10)\n'
+                    '    if h is None: break\n'
+                    '    sid, mt, _fl, plen = HDR.unpack(h)\n'
+                    '    pl = rx(plen) if plen else b""\n'
+                    '    if mt == 0x01:\n'
+                    '        wf(0, 0x02, json.dumps({"version": 1, "server_pid": os.getpid(), "caps": ["rpc"]}).encode())\n'
+                    '    elif mt == 0x10:\n'
+                    '        req = json.loads(pl.decode())\n'
+                    '        wf(sid, 0x11, json.dumps({"session": req.get("session") or "p1", "reconnected": False}).encode())\n'
+                    '    elif mt == 0x0A:\n'
+                    '        break\n'
+                )
+
+            wol_packets: list[tuple[str, str]] = []
+
+            def _fake_send_wol(mac: str, broadcast: str) -> bool:
+                wol_packets.append((mac, broadcast))
+                with open(awake_flag, 'w', encoding='utf-8') as af:
+                    af.write('1')
+                return True
+
+            async def _fake_tcp_open(_self: object, _target: str, _port: int, timeout: float = 0.5) -> bool:
+                return os.path.exists(awake_flag)
+
+            wol_cfg = {
+                'mac': '11:22:33:44:55:66',
+                'broadcast': '192.168.1.255',
+                'ip': '192.168.1.50',
+                'mdns': '',
+                'port': 22,
+                'wait_secs': 3.0,
+                'auto_wake': True,  # Even if True, mux_bridge must NEVER auto-wake
+            }
+
+            async def _run() -> None:
+                bridge = mux_bridge.MuxBridge(
+                    sock_path,
+                    ping_interval=60.0,
+                    auto_reconnect_max_secs=0.0,
+                    host_idle_secs=10.0,
+                    bridge_idle_secs=30.0,
+                    relay_cmd_override=[_PY_BIN, relay_py],
+                )
+                with mock.patch.object(ssh_util, 'load_wol_config', return_value=wol_cfg), \
+                     mock.patch.object(ssh_util, 'send_wol_packet', side_effect=_fake_send_wol), \
+                     mock.patch.object(ssh_util, 'unlink_dead_cm_sockets'), \
+                     mock.patch.object(mux_bridge.HostTunnel, '_tcp_port_open_async', _fake_tcp_open):
+                    srv_task = asyncio.create_task(bridge.serve())
+                    for _ in range(100):
+                        if os.path.exists(sock_path):
+                            break
+                        await asyncio.sleep(0.02)
+
+                    reader, writer = await asyncio.open_unix_connection(sock_path)
+                    try:
+                        writer.write(mux_proto.encode_json_frame(1, mux_proto.MSG_ATTACH, {
+                            'host': 'sleepbox',
+                            'session': 'p1',
+                            'auto_wake': True,
+                            'cols': 80,
+                            'rows': 24,
+                        }))
+                        await writer.drain()
+
+                        # Wait for disconnected state — must advertise can_wake=True and NOT send WoL
+                        saw_disconnected = False
+                        for _ in range(10):
+                            item = await asyncio.wait_for(mux_bridge._read_frame_async(reader), timeout=3.0)
+                            self.assertIsNotNone(item)
+                            assert item is not None
+                            _sid, mt, _fl, pl = item
+                            if mt == mux_proto.MSG_TUNNEL_STATE:
+                                ts = mux_proto.decode_json_payload(pl)
+                                self.assertTrue(ts.get('can_wake'))
+                                if ts.get('state') == 'disconnected':
+                                    saw_disconnected = True
+                                    break
+                        self.assertTrue(saw_disconnected)
+                        self.assertEqual(wol_packets, [], 'initial connect/retry must never auto-send WoL')
+
+                        # Plain manual retry (Enter) must also NOT send WoL
+                        writer.write(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                            'host': 'sleepbox',
+                            'reset': False,
+                        }))
+                        await writer.drain()
+                        saw_retry_disc = False
+                        for _ in range(10):
+                            item = await asyncio.wait_for(mux_bridge._read_frame_async(reader), timeout=3.0)
+                            assert item is not None
+                            _sid, mt, _fl, pl = item
+                            if mt == mux_proto.MSG_TUNNEL_STATE:
+                                ts = mux_proto.decode_json_payload(pl)
+                                if ts.get('state') == 'disconnected':
+                                    saw_retry_disc = True
+                                    break
+                        self.assertTrue(saw_retry_disc)
+                        self.assertEqual(wol_packets, [], 'plain retry must never send WoL')
+
+                        # Explicit manual wake ([w]) sends WoL, broadcasts waking, and attaches!
+                        writer.write(mux_proto.encode_json_frame(0, mux_proto.MSG_RETRY_NOW, {
+                            'host': 'sleepbox',
+                            'reset': True,
+                            'wake': True,
+                            'force_wake': True,
+                        }))
+                        await writer.drain()
+
+                        saw_waking = False
+                        saw_attach_ok = False
+                        for _ in range(20):
+                            item = await asyncio.wait_for(mux_bridge._read_frame_async(reader), timeout=4.0)
+                            assert item is not None
+                            _sid, mt, _fl, pl = item
+                            if mt == mux_proto.MSG_TUNNEL_STATE:
+                                ts = mux_proto.decode_json_payload(pl)
+                                if ts.get('state') == 'waking':
+                                    saw_waking = True
+                            elif mt == mux_proto.MSG_ATTACH_OK:
+                                saw_attach_ok = True
+                                break
+                        self.assertTrue(saw_waking)
+                        self.assertTrue(saw_attach_ok)
+                        self.assertEqual(wol_packets, [('11:22:33:44:55:66', '192.168.1.255')])
+                    finally:
+                        writer.close()
+                        with suppress(Exception):
+                            await writer.wait_closed()
+                        if bridge._stop_ev is not None:
+                            bridge._stop_ev.set()
+                        await asyncio.wait_for(srv_task, timeout=4.0)
+
+            asyncio.run(_run())
 
 
 if __name__ == '__main__':
