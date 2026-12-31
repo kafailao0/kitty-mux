@@ -855,15 +855,42 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
 
     def test_agent_cmd_matching_restricts_to_executable_and_interpreter_script(self) -> None:
         cmds = {'claude', 'myagent', 'aider'}
-        # Non-matches: arbitrary file arguments must NEVER false-positive
+        # Non-matches: arbitrary file arguments and unrelated binaries/scripts under an agent data dir must NEVER false-positive
         self.assertFalse(telemetry._is_remote_agent_cmd('nvim', 'nvim /Users/alice/.config/myagent/cli/statusline.py', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('less', 'less /tmp/claude/out.log', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('python3', 'python3 /home/alice/report.py /tmp/claude/data.txt', cmds))
         self.assertFalse(telemetry._is_remote_agent_cmd('git', 'git --work-tree=/tmp/claude status', cmds))
+        self.assertFalse(telemetry._is_remote_agent_cmd(
+            'verify_tool',
+            '/home/alice/.config/myagent/work/11111111-2222-3333-4444-555555555555/scratch/verify_tool --poll-interval 0',
+            cmds,
+        ))
+        self.assertFalse(telemetry._is_remote_agent_cmd(
+            'env',
+            'env USER=verify /home/alice/.config/myagent/work/11111111-2222-3333-4444-555555555555/scratch/verify_tool',
+            cmds,
+        ))
+        self.assertFalse(telemetry._is_remote_agent_cmd(
+            'helper_bin',
+            '/home/alice/.config/myagent/helper_bin --serve',
+            cmds,
+        ))
+        self.assertFalse(telemetry._is_remote_agent_cmd(
+            'python3',
+            'python3 /home/alice/.config/myagent/work/11111111-2222-3333-4444-555555555555/scratch/verify.py',
+            cmds,
+        ))
+        self.assertFalse(telemetry._is_remote_agent_cmd(
+            'python3',
+            'python3 /Users/alice/.config/myagent/cli/statusline.py',
+            cmds,
+        ))
 
-        # True matches: direct exec, interpreter script, -m module, env wrapper, --app_data_dir
+        # True matches: direct exec, interpreter script (parent or bin/dist grandparent), -m module, env wrapper, --app_data_dir
         self.assertTrue(telemetry._is_remote_agent_cmd('claude', 'claude --resume', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('node', 'node --max-old-space-size=4096 /opt/lib/claude/cli.js --help', cmds))
+        self.assertTrue(telemetry._is_remote_agent_cmd('node', 'node /opt/lib/claude/bin/cli.js --resume', cmds))
+        self.assertTrue(telemetry._is_remote_agent_cmd('node', 'node /opt/lib/claude/dist/cli.js', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('python3', 'python3 -m aider --dark', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('env', 'env FOO=1 node /opt/claude/cli.js', cmds))
         self.assertTrue(telemetry._is_remote_agent_cmd('cli_bin', '/opt/bin/cli_bin --app_data_dir=myagent', cmds))
@@ -871,8 +898,12 @@ class TestTelemetryZoomGraceAndAgents(unittest.TestCase):
         # Enriched local non-zmx detection
         w_node = _FakeWin(81, fg_procs=[{'cmdline': ['node', '/opt/claude/cli.js']}])
         w_nvim = _FakeWin(82, fg_procs=[{'cmdline': ['nvim', '/Users/alice/.config/myagent/cli/statusline.py']}])
+        w_scratch = _FakeWin(84, fg_procs=[{'cmdline': ['/home/alice/.config/myagent/work/abc/scratch/verify_tool']}])
+        w_statusline = _FakeWin(85, fg_procs=[{'cmdline': ['python3', '/Users/alice/.config/myagent/cli/statusline.py']}])
         self.assertTrue(telemetry._is_local_agent_running(w_node, cmds))
         self.assertFalse(telemetry._is_local_agent_running(w_nvim, cmds))
+        self.assertFalse(telemetry._is_local_agent_running(w_scratch, cmds))
+        self.assertFalse(telemetry._is_local_agent_running(w_statusline, cmds))
 
     def test_local_zmx_cold_start_preserves_running_status(self) -> None:
         w_zmx = _FakeWin(

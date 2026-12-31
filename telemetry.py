@@ -2334,18 +2334,25 @@ _ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 _PYTHON_VER_RE = re.compile(r'^python\d+(?:\.\d+)*$')
 _TIMEOUT_DUR_RE = re.compile(r'^\d+(?:\.\d+)?[smhd]?$')
 _APP_ID_FLAGS = frozenset({'--app_data_dir', '--app-data-dir', '--app_name', '--app-name'})
+_AGENT_ENTRYPOINT_SUBDIRS = frozenset({'bin', 'dist'})
 
 
-def _tok_is_agent_exec(tok: str, agent_cmds: set[str]) -> bool:
+def _tok_is_agent_exec(tok: str, agent_cmds: set[str], *, allow_parent: bool = False) -> bool:
     t = (tok or '').strip().rstrip('/')
     if not t:
         return False
     base = os.path.basename(t).lstrip('-')
     if base in agent_cmds:
         return True
-    for ac in agent_cmds:
-        if f'/{ac}/' in t:
+    if allow_parent:
+        parent_dir = os.path.dirname(t).rstrip('/')
+        parent = os.path.basename(parent_dir)
+        if parent in agent_cmds:
             return True
+        if parent in _AGENT_ENTRYPOINT_SUBDIRS:
+            grandparent = os.path.basename(os.path.dirname(parent_dir).rstrip('/'))
+            if grandparent in agent_cmds:
+                return True
     return False
 
 
@@ -2427,7 +2434,7 @@ def _argv_matches_agent(argv: list[str] | tuple[str, ...] | None, agent_cmds: se
                     j += 1
                     continue
                 # First non-flag positional token is the executed script/package; stop before data args.
-                return _tok_is_agent_exec(arg, agent_cmds)
+                return _tok_is_agent_exec(arg, agent_cmds, allow_parent=True)
             return False
 
         # Non-interpreter binary: only check explicit app-identity flags (e.g. --app_data_dir=myagent),
