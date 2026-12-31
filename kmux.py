@@ -40,6 +40,11 @@ HostEntry = kmux_tree.HostEntry
 discover_ssh_hosts = kmux_tree.discover_ssh_hosts
 _known_ssh_hosts = kmux_tree.known_ssh_hosts
 _display_host = kmux_tree.display_host
+
+
+def _format_waking_badge(msg: str) -> str:
+    m = re.search(r'\(\d+s\)', msg or '')
+    return f'waking {m.group(0)}…' if m else 'waking…'
 _find_workspace = kmux_tree.find_workspace
 _load_remote_ws_cache = kmux_tree.load_remote_ws_cache
 _save_remote_ws_cache = kmux_tree.save_remote_ws_cache
@@ -1127,19 +1132,56 @@ class _TuiController:
             self.st.mode = 'normal'
             self.st.toast = ''
 
-    def start_fetch(self, host: str) -> None:
+    def start_fetch(self, host: str, *, wake: bool = False, force_wake: bool = False) -> None:
         with self.st.lock:
             self.st.fetch_gen += 1
             gen = self.st.fetch_gen
             self.st.ws_loading = True
             self.st.ws_error = None
+            if force_wake:
+                self.st.busy_msg = f'Waking {_display_host(host)} via Wake-on-LAN…'
         self.notify()
 
         def worker() -> None:
-            try:
-                rows, err = shpool_mux.list_workspaces(host)
-            except Exception as exc:
-                rows, err = ([], str(exc))
+            rows: list[dict[str, Any]] = []
+            err: str | None = None
+            should_wake = (
+                (wake or force_wake)
+                and bool(host)
+                and not shpool_mux.is_local_host(host)
+                and (force_wake or self.st.host_can_wake(host))
+            )
+            if should_wake:
+                def _on_wol_status(state: str, msg: str) -> None:
+                    with self.st.lock:
+                        if gen != self.st.fetch_gen or self.st.view != 'workspaces' or self.st.host != host:
+                            return
+                        if state == 'waking':
+                            self.st.busy_msg = msg or f'Waking {_display_host(host)} via Wake-on-LAN…'
+                        elif state == 'ok':
+                            self.st.busy_msg = ''
+                            if msg:
+                                self.st.set_toast(msg, 'info')
+                        else:
+                            self.st.busy_msg = ''
+                    self.notify()
+
+                attempted, awake_ok, wake_msg = shpool_mux.wake_host_interactive(
+                    host,
+                    force=force_wake,
+                    on_status=_on_wol_status,
+                )
+                with self.st.lock:
+                    if gen == self.st.fetch_gen and self.st.view == 'workspaces' and self.st.host == host:
+                        self.st.busy_msg = ''
+                if attempted and not awake_ok:
+                    err = wake_msg or f'{_display_host(host)}: Wake-on-LAN timed out'
+
+            if err is None:
+                try:
+                    rows, err = shpool_mux.list_workspaces(host)
+                except Exception as exc:
+                    rows, err = ([], str(exc))
             cache_payload: tuple[
                 dict[str, list[dict[str, Any]]],
                 dict[str, str],
@@ -1236,7 +1278,7 @@ class _TuiController:
 
         threading.Thread(target=worker, name='kmux-action', daemon=True).start()
 
-    def enter_host(self, host: str) -> None:
+    def enter_host(self, host: str, *, force_wake: bool = False) -> None:
         with self.st.lock:
             self.st.host = host
             self.st.view = 'workspaces'
@@ -1247,14 +1289,23 @@ class _TuiController:
             self.st.ws_filter = ''
             self.st.mode = 'normal'
             self.st.toast = ''
-        self.start_fetch(host)
+        self.start_fetch(host, wake=True, force_wake=force_wake)
 
-    def start_host_connect_inline(self, host: str, *, add_custom: bool = False) -> None:
+    def start_host_connect_inline(
+        self,
+        host: str,
+        *,
+        add_custom: bool = False,
+        wake: bool = True,
+        force_wake: bool = False,
+    ) -> None:
         """Wake/connect `host` in the background and expand its sessions inline in the main tree."""
         target_host = (host or '').strip()
         if not target_host:
             return
         switched_group = False
+        already = False
+        gen = 0
         with self.st.lock:
             if add_custom:
                 known = {(e.alias or '').strip() for e in self.st.hosts}
@@ -1263,11 +1314,20 @@ class _TuiController:
                 if self.st.group_by != 'host':
                     self.st.group_by = 'host'
                     switched_group = True
-            already = target_host in self.st.connecting_hosts
-            if already:
+            if target_host in self.st.waking_hosts:
+                already = True
+                self.st.set_toast(f'Already waking {_display_host(target_host)}…', 'info')
+            elif target_host in self.st.connecting_hosts and not force_wake:
+                already = True
                 self.st.set_toast(f'Already connecting to {_display_host(target_host)}…', 'info')
             else:
+                gen = self.st.connect_gens.get(target_host, 0) + 1
+                self.st.connect_gens[target_host] = gen
                 self.st.connecting_hosts.add(target_host)
+                if force_wake:
+                    self.st.waking_hosts[target_host] = 'waking…'
+                else:
+                    self.st.waking_hosts.pop(target_host, None)
                 self.st.toast = ''
             if add_custom:
                 flat_now = self.st.filtered_tree()
@@ -1281,6 +1341,49 @@ class _TuiController:
             return
 
         def worker() -> None:
+            should_wake = (
+                (wake or force_wake)
+                and not shpool_mux.is_local_host(target_host)
+                and (force_wake or self.st.host_can_wake(target_host))
+            )
+            if should_wake:
+                def _on_wol_status(state: str, msg: str) -> None:
+                    with self.st.lock:
+                        if self.st.connect_gens.get(target_host) != gen:
+                            return
+                        if state == 'waking':
+                            self.st.waking_hosts[target_host] = _format_waking_badge(msg)
+                        elif state == 'ok':
+                            self.st.waking_hosts.pop(target_host, None)
+                            if msg:
+                                self.st.set_toast(msg, 'info')
+                        else:
+                            self.st.waking_hosts.pop(target_host, None)
+                    self.notify()
+
+                attempted, awake_ok, wake_msg = shpool_mux.wake_host_interactive(
+                    target_host,
+                    force=force_wake,
+                    on_status=_on_wol_status,
+                )
+                if attempted and not awake_ok:
+                    with self.st.lock:
+                        if self.st.connect_gens.get(target_host) != gen:
+                            return
+                        self.st.waking_hosts.pop(target_host, None)
+                        self.st.connecting_hosts.discard(target_host)
+                        self.st.set_toast(
+                            wake_msg or f'{_display_host(target_host)}: Wake-on-LAN timed out',
+                            'err',
+                        )
+                    self.notify()
+                    return
+                with self.st.lock:
+                    if self.st.connect_gens.get(target_host) != gen:
+                        return
+                    self.st.waking_hosts.pop(target_host, None)
+                self.notify()
+
             try:
                 rows, err = shpool_mux.list_workspaces(target_host)
             except Exception as exc:
@@ -1290,6 +1393,9 @@ class _TuiController:
             cache_to_save = None
             still_on_host = False
             with self.st.lock:
+                if self.st.connect_gens.get(target_host) != gen:
+                    return
+                self.st.waking_hosts.pop(target_host, None)
                 self.st.connecting_hosts.discard(target_host)
                 if err is not None:
                     first_line = str(err).strip().splitlines()[0] if str(err).strip() else 'connection failed'
@@ -1332,6 +1438,8 @@ class _TuiController:
                 )
             self.refresh_tree(select_active=False)
             with self.st.lock:
+                if self.st.connect_gens.get(target_host) != gen:
+                    return
                 new_flat = self.st.filtered_tree()
                 first_sess_idx = next(
                     (
@@ -1363,6 +1471,15 @@ class _TuiController:
             self.notify()
 
         threading.Thread(target=worker, name=f'kmux-connect-{target_host}', daemon=True).start()
+
+    def _trigger_wake_host(self, host: str) -> None:
+        target_host = (host or '').strip()
+        if not target_host:
+            return
+        if not self.st.host_can_wake(target_host):
+            self.st.set_toast(f'{_display_host(target_host)} has no Wake-on-LAN configured', 'info')
+            return
+        self.start_host_connect_inline(target_host, wake=True, force_wake=True)
 
     def dismiss_popup(self, opened: bool = False) -> bool:
         """Hide persistent popup and return True if staying resident, False to exit."""
@@ -1941,6 +2058,11 @@ class _TuiController:
             self.refresh_tree(select_active=False)
             self.start_remote_tree_sync()
             st.set_toast('Refreshed', 'ok')
+        elif ev in ('CHAR:w', 'CHAR:W'):
+            if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab') and cur_item.get('host'):
+                self._trigger_wake_host(str(cur_item['host']))
+            else:
+                st.set_toast('Select a host to Wake-on-LAN', 'info')
         elif ev == 'CHAR:R':
             if cur_item and cur_item.get('kind') in ('host_header', 'session', 'tab') and cur_item.get('host'):
                 th = cur_item['host']
@@ -2196,7 +2318,7 @@ class _TuiController:
                 st.input_buf = ''
                 st.mode = 'prompt_new'
             else:
-                self.start_host_connect_inline(host)
+                self.start_host_connect_inline(host, wake=bool(cur_item.get('disconnected')))
         elif kind == 'session':
             if cur_item.get('attached_here'):
                 if not cur_item.get('snapshot_verified', True):
@@ -2255,6 +2377,13 @@ class _TuiController:
             st.host_idx = max(0, len(items) - 1)
         elif ev == 'CHAR:c':
             st.mode, st.input_buf = 'prompt_host', ''
+        elif ev in ('CHAR:w', 'CHAR:W'):
+            if items and st.host_idx < len(items) and items[st.host_idx] is not None:
+                th = items[st.host_idx].alias
+                if st.host_can_wake(th):
+                    self.enter_host(th, force_wake=True)
+                else:
+                    st.set_toast(f'{_display_host(th)} has no Wake-on-LAN configured', 'info')
         elif ev == 'CHAR:R':
             if items and st.host_idx < len(items) and items[st.host_idx] is not None:
                 th = items[st.host_idx].alias
@@ -2302,6 +2431,11 @@ class _TuiController:
             st.ws_idx = max(0, len(rows) - 1)
         elif ev == 'CHAR:r':
             self.start_fetch(st.host)
+        elif ev in ('CHAR:w', 'CHAR:W'):
+            if st.host_can_wake(st.host):
+                self.start_fetch(st.host, wake=True, force_wake=True)
+            else:
+                st.set_toast(f'{_display_host(st.host)} has no Wake-on-LAN configured', 'info')
         elif ev == 'CHAR:R':
             host = st.host
             self.start_action(

@@ -728,12 +728,19 @@ def _render_tree_row_with_buttons(
         h_name = item.get('host', '')
         h_disp = kmux_tree.display_host(h_name)
         os_ic = item.get('os_icon') or kmux_tree.os_icon_for_host(h_name)
+        waking_msg = str(item.get('waking') or '')
         connecting = bool(item.get('connecting'))
         disconnected = bool(item.get('disconnected'))
         sess_cnt = int(item.get('session_count') or 0)
         att_ids = [str(w) for w in (item.get('attachable_ws_ids') or ()) if w]
         att_cnt = len(att_ids)
-        if connecting:
+        if waking_msg:
+            glyph = '⚡'
+            left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
+            right_t = waking_msg
+            lfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
+            rfg = f'{FG_YELLOW}{BOLD}' if selected else FG_YELLOW
+        elif connecting:
             glyph = '◌'
             left_t = f'{glyph} {os_ic} {h_disp}' if os_ic else f'{glyph} {h_disp}'
             right_t = 'connecting…'
@@ -758,7 +765,7 @@ def _render_tree_row_with_buttons(
             lfg = f'{FG_BLUE}{BOLD}' if selected else f'{FG_SUBTEXT0}{BOLD}'
             rfg = FG_OVERLAY0
 
-        if not connecting and not disconnected and att_cnt > 0:
+        if not waking_msg and not connecting and not disconnected and att_cnt > 0:
             left_min = max(4, min(vis_len(left_t), 12))
             btn_budget = avail - left_min - 2
             btn_styled = _build_attach_all_button(att_cnt, selected, btn_budget)
@@ -1181,14 +1188,20 @@ def _render_status_and_hints(
                     ('c', 'color'), ('v', 'by host'),
                 ]
         elif cur_kind == 'host_header':
-            if cur_item and cur_item.get('connecting'):
+            can_wake = bool(cur_item and cur_item.get('can_wake'))
+            if cur_item and cur_item.get('waking'):
                 hints = [
                     ('n', 'new'), ('N', 'new win'), ('R', 'reset SSH'),
                     ('H', 'custom'), ('v', 'by win'),
                 ]
+            elif cur_item and cur_item.get('connecting'):
+                hints = ([('w', 'wake')] if can_wake else []) + [
+                    ('n', 'new'), ('N', 'new win'), ('R', 'reset SSH'),
+                    ('H', 'custom'), ('v', 'by win'),
+                ]
             elif cur_item and cur_item.get('disconnected'):
-                hints = [
-                    ('Enter', 'connect'), ('n', 'new'), ('N', 'new win'),
+                hints = [('Enter', 'connect')] + ([('w', 'wake')] if can_wake else []) + [
+                    ('n', 'new'), ('N', 'new win'),
                     ('R', 'reset SSH'), ('H', 'custom'), ('v', 'by win'),
                 ]
             elif cur_item and int(cur_item.get('session_count') or 0) == 0:
@@ -1232,16 +1245,24 @@ def _render_status_and_hints(
                 ('c', 'color'), ('v', 'by win'),
             ]
     elif st.view == 'hosts':
-        hints = [
-            ('Enter', 'select'), ('c', 'custom'), ('/', 'filter'), ('R', 'reset SSH'),
+        h_items = st.filtered_hosts()
+        cur_h = h_items[st.host_idx] if (h_items and 0 <= st.host_idx < len(h_items)) else None
+        hints = [('Enter', 'select')]
+        if cur_h is not None and bool(getattr(cur_h, 'can_wake', False)):
+            hints.append(('w', 'wake'))
+        hints.extend([
+            ('c', 'custom'), ('/', 'filter'), ('R', 'reset SSH'),
             ('Esc', 'sessions' if st.return_to_tree else 'quit'),
-        ]
+        ])
     else:
         hints = [
             ('Enter', 'attach' if st.attach_target != 'new' else 'open'),
             ('o', 'new win'), ('n', 'new'), ('e', 'rename'),
-            ('x', 'kill'), ('r', 'refresh'), ('Esc', 'back' if st.return_to_tree else 'hosts'),
+            ('x', 'kill'), ('r', 'refresh'),
         ]
+        if st.host_can_wake(st.host):
+            hints.append(('w', 'wake'))
+        hints.append(('Esc', 'back' if st.return_to_tree else 'hosts'))
     footer_lines = [f'{left_pad}{ln}' for ln in fit_footer_lines(hints, box_w, max_lines=max_footer_lines)]
     return (status_line, footer_lines)
 

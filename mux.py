@@ -19,7 +19,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import config as mux_config
 from . import manifest
@@ -112,6 +112,59 @@ def maybe_wake_host(host: str, quiet: bool = True, *, force: bool = False) -> bo
         return bool(shpool_ssh._maybe_wake_host(host, SSH_BIN, wol_cfg=cfg, force=force, quiet=quiet))
     except Exception:
         return False
+
+
+def wake_host_interactive(
+    host: str,
+    *,
+    force: bool = False,
+    on_status: Callable[[str, str], None] | None = None,
+) -> tuple[bool, bool, str]:
+    """Wake a WoL-configured host for an explicit user connect/wake action (e.g. kmux picker).
+
+    Returns `(attempted, awake_ok, detail)`:
+      - `attempted=False`: host has no WoL config, is already reachable, or is off-LAN (when
+        `force=False`); caller should proceed straight to connecting.
+      - `attempted=True, awake_ok=True`: WoL was sent and the host responded on SSH.
+      - `attempted=True, awake_ok=False`: WoL failed to send or timed out waiting for the host.
+    """
+    if not host or is_local_host(host):
+        return (False, True, '')
+    try:
+        from . import ssh as shpool_ssh
+        cfg = shpool_ssh._load_wol_config(host)
+        if not cfg:
+            return (False, True, '')
+        last_status: list[tuple[str, str]] = []
+
+        def _track_status(state: str, msg: str) -> None:
+            last_status.append((state, msg))
+            if on_status is not None:
+                with suppress(Exception):
+                    on_status(state, msg)
+
+        sent = bool(
+            shpool_ssh._maybe_wake_host(
+                host,
+                SSH_BIN,
+                wol_cfg=cfg,
+                force=force,
+                quiet=True,
+                on_status=_track_status,
+            )
+        )
+        if not sent:
+            if force:
+                return (True, False, f'Failed to send Wake-on-LAN packet to {host}')
+            return (False, True, '')
+        if last_status and last_status[-1][0] == 'ok':
+            return (True, True, last_status[-1][1])
+        detail = last_status[-1][1] if last_status else f'{host} did not respond'
+        return (True, False, detail)
+    except Exception as exc:
+        if force:
+            return (True, False, str(exc))
+        return (False, True, '')
 
 
 def is_wol_host(host: str) -> bool:

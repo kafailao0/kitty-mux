@@ -159,6 +159,7 @@ class HostEntry:
     hostname: str = ''
     user: str = ''
     port: str = ''
+    can_wake: bool = False
 
     @property
     def subtitle(self) -> str:
@@ -253,6 +254,9 @@ def discover_ssh_hosts() -> list[HostEntry]:
         )
         order.append(shpool_mux.LOCAL_HOST_ALIAS)
     _parse_ssh_config_file(os.path.expanduser('~/.ssh/config'), entries, order, set())
+    for a in order:
+        if not shpool_mux.is_local_host(a):
+            entries[a].can_wake = bool(shpool_mux.is_wol_host(a))
     return [entries[a] for a in order]
 
 
@@ -1581,6 +1585,8 @@ class TuiState:
         self.session_cwds_fetched_at: dict[str, float] = cwds_fetched_cache
         self.remote_syncing: bool = False
         self.connecting_hosts: set[str] = set()
+        self.waking_hosts: dict[str, str] = {}
+        self.connect_gens: dict[str, int] = {}
         self.custom_hosts: list[str] = []
         self.tree_error: str | None = None
         self.tree_idx: int = 0
@@ -1664,6 +1670,15 @@ class TuiState:
             self.session_cwds_cache.pop(h, None)
             self.session_cwds_fetched_at.pop(h, None)
         return bool(expired or expired_cwds)
+
+    def host_can_wake(self, host: str) -> bool:
+        target = (host or '').strip()
+        if not target or shpool_mux.is_local_host(target):
+            return False
+        for entry in self.hosts:
+            if (entry.alias or '').strip() == target:
+                return bool(entry.can_wake)
+        return bool(shpool_mux.is_wol_host(target))
 
     def filtered_tree(self) -> list[dict[str, Any]]:
         q = self.tree_filter.strip().lower()
@@ -1785,6 +1800,8 @@ class TuiState:
                     'attachable_count': len(attachable_ws_ids),
                     'disconnected': is_disc,
                     'connecting': host in self.connecting_hosts,
+                    'waking': self.waking_hosts.get(host, ''),
+                    'can_wake': self.host_can_wake(host),
                     'has_open': any(s.get('attached_here') for s in sessions),
                 })
                 out.extend(matched_rows)
@@ -1807,7 +1824,8 @@ class TuiState:
             sub_low = (entry.subtitle or '').lower()
             is_git_only = (entry.user or '').strip().lower() == 'git'
             is_conn = h in self.connecting_hosts
-            if is_git_only and not is_conn and (not q or (q not in h.lower() and q not in sub_low)):
+            waking_txt = self.waking_hosts.get(h, '')
+            if is_git_only and not is_conn and not waking_txt and (not q or (q not in h.lower() and q not in sub_low)):
                 continue
             is_local = shpool_mux.is_local_host(h)
             is_probed_empty = (not is_local) and (h in self.remote_fetched_at)
@@ -1818,6 +1836,7 @@ class TuiState:
                 or q in sub_low
                 or (is_disc and (q in 'disconnected' or q in 'offline'))
                 or (is_conn and q in 'connecting')
+                or (bool(waking_txt) and q in 'waking')
             ):
                 continue
             out.append({
@@ -1829,6 +1848,8 @@ class TuiState:
                 'attachable_count': 0,
                 'disconnected': is_disc,
                 'connecting': is_conn,
+                'waking': waking_txt,
+                'can_wake': bool(entry.can_wake) if entry.alias == h else self.host_can_wake(h),
                 'has_open': False,
                 'subtitle': entry.subtitle,
             })

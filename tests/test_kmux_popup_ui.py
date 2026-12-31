@@ -2098,6 +2098,188 @@ class TestExpandAllButtonAndMouse(unittest.TestCase):
         self.assertIn('1/2', msg_part)
         self.assertIn('boom', msg_part)
 
+    def test_disconnected_wol_host_enter_and_w_key_wake_with_live_progress_and_expand(self) -> None:
+        hosts = [
+            kmux_tree.HostEntry(alias='devbox', hostname='devbox.example.com', user='alice', can_wake=False),
+            kmux_tree.HostEntry(alias='sleepbox', hostname='sleepbox.local', user='alice', can_wake=True),
+        ]
+        with mock.patch.object(kmux, 'discover_ssh_hosts', return_value=hosts):
+            ctrl = kmux._TuiController()
+        st = ctrl.st
+        st.remote_ws_cache = {}
+        st.remote_fetched_at = {}
+        st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+        try:
+            flat = st.filtered_tree()
+            dev_idx = next(i for i, it in enumerate(flat) if it.get('kind') == 'host_header' and it.get('host') == 'devbox')
+            sleep_idx = next(i for i, it in enumerate(flat) if it.get('kind') == 'host_header' and it.get('host') == 'sleepbox')
+
+            # Footer shows 'w wake' only for WoL-capable disconnected hosts
+            st.tree_idx = dev_idx
+            frame_dev = _strip_ansi(kmux_render.render_tui(st, 82, 24))
+            self.assertNotIn('w wake', frame_dev)
+            ctrl._handle_tree_event('CHAR:w')
+            self.assertIn('no Wake-on-LAN', st.toast)
+
+            st.tree_idx = sleep_idx
+            frame_sleep = _strip_ansi(kmux_render.render_tui(st, 82, 24))
+            self.assertIn('w wake', frame_sleep)
+
+            # 1. Enter on disconnected WoL host calls wake_host_interactive(force=False),
+            #    streams live waking progress, and then expands workspaces inline.
+            wake_calls: list[tuple[str, bool]] = []
+            waking_seen = threading.Event()
+            release_wake = threading.Event()
+            done_conn = threading.Event()
+            remote_rows = [{'id': 'ws1', 'name': 'work', 'tabs_count': 1, 'panes_count': 1, 'attached_panes': 0}]
+
+            def _fake_wake(host: str, *, force: bool = False, on_status: Any = None) -> tuple[bool, bool, str]:
+                wake_calls.append((host, force))
+                if on_status is not None:
+                    on_status('waking', f'Waking {host} via Wake-on-LAN (3s)…')
+                waking_seen.set()
+                release_wake.wait(timeout=2.0)
+                if on_status is not None:
+                    on_status('ok', f'{host} is awake (4.2s)')
+                return (True, True, f'{host} is awake (4.2s)')
+
+            def _fake_query_tree(**kwargs: Any) -> tuple[list[dict[str, Any]], None, None]:
+                r_cache = kwargs.get('remote_ws_by_host') or {}
+                groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+                if r_cache.get('sleepbox'):
+                    groups.append({
+                        'host': 'sleepbox',
+                        'os_icon': '',
+                        'sessions': [
+                            _sample_session(
+                                host='sleepbox',
+                                ws_id=r['id'],
+                                ws_name=r['name'],
+                                attached_here=False,
+                                detached=True,
+                                os_wid=None,
+                                win_num=0,
+                                in_current_win=False,
+                                is_active=False,
+                            )
+                            for r in r_cache['sleepbox']
+                        ],
+                    })
+                return (groups, None, None)
+
+            orig_notify = ctrl.notify
+
+            def _notify_enter() -> None:
+                orig_notify()
+                if 'sleepbox' not in st.connecting_hosts and 'sleepbox' not in st.waking_hosts:
+                    done_conn.set()
+
+            ctrl.notify = _notify_enter
+            with mock.patch.object(kmux.shpool_mux, 'wake_host_interactive', side_effect=_fake_wake), \
+                 mock.patch.object(kmux.shpool_mux, 'list_workspaces', return_value=(remote_rows, None)), \
+                 mock.patch.object(kmux, 'query_host_tree', side_effect=_fake_query_tree), \
+                 mock.patch.object(kmux_tree, 'save_remote_ws_cache'):
+                ctrl._handle_tree_event('ENTER')
+                self.assertTrue(waking_seen.wait(timeout=2.0))
+                frame_waking = _strip_ansi(kmux_render.render_tui(st, 82, 24))
+                self.assertIn('waking (3s)…', frame_waking)
+                self.assertIn('⚡', frame_waking)
+                # Duplicate Enter/w while waking shows info toast instead of spawning duplicate
+                ctrl._handle_tree_event('CHAR:w')
+                self.assertIn('Already waking', st.toast)
+                release_wake.set()
+                self.assertTrue(done_conn.wait(timeout=2.0))
+
+            self.assertEqual(wake_calls, [('sleepbox', False)])
+            self.assertEqual(st.remote_ws_cache.get('sleepbox'), remote_rows)
+            after_flat = st.filtered_tree()
+            self.assertEqual(after_flat[st.tree_idx]['kind'], 'session')
+            self.assertEqual(after_flat[st.tree_idx]['host'], 'sleepbox')
+
+            # 2. Explicit 'w' key sends force=True and fails fast without calling list_workspaces on WoL timeout
+            st.remote_ws_cache.pop('sleepbox', None)
+            st.remote_fetched_at.pop('sleepbox', None)
+            st.host_groups = [{'host': 'devbox', 'os_icon': '', 'sessions': [_sample_session(host='devbox')]}]
+            flat2 = st.filtered_tree()
+            st.tree_idx = next(i for i, it in enumerate(flat2) if it.get('kind') == 'host_header' and it.get('host') == 'sleepbox')
+            done_timeout = threading.Event()
+            wake_calls.clear()
+
+            def _notify_timeout() -> None:
+                orig_notify()
+                if 'sleepbox' not in st.connecting_hosts and 'sleepbox' not in st.waking_hosts:
+                    done_timeout.set()
+
+            ctrl.notify = _notify_timeout
+            with mock.patch.object(
+                kmux.shpool_mux,
+                'wake_host_interactive',
+                side_effect=lambda h, *, force=False, on_status=None: (
+                    wake_calls.append((h, force)),
+                    (True, False, f'{h} did not respond within 25s'),
+                )[1],
+            ), mock.patch.object(kmux.shpool_mux, 'list_workspaces') as m_list:
+                ctrl._handle_tree_event('CHAR:w')
+                self.assertTrue(done_timeout.wait(timeout=2.0))
+                m_list.assert_not_called()
+
+            self.assertEqual(wake_calls, [('sleepbox', True)])
+            self.assertIn('did not respond within 25s', st.toast)
+            self.assertEqual(st.toast_kind, 'err')
+            ctrl.notify = orig_notify
+        finally:
+            ctrl.wake.close()
+
+    def test_wake_host_interactive_helper_reports_awake_timeout_and_non_wol(self) -> None:
+        from kitty_mux import mux as shpool_mux
+        from kitty_mux import ssh as shpool_ssh
+
+        with mock.patch.object(shpool_ssh, '_load_wol_config', return_value=None):
+            self.assertEqual(shpool_mux.wake_host_interactive('devbox'), (False, True, ''))
+
+        wol_cfg = {
+            'mac': '11:22:33:44:55:66',
+            'broadcast': '192.168.1.255',
+            'ip': '192.168.1.50',
+            'mdns': 'sleepbox.local',
+            'port': 22,
+            'wait_secs': 10.0,
+            'auto_wake': False,
+        }
+        statuses: list[tuple[str, str]] = []
+
+        def _fake_ok(host: str, _ssh: str, *, wol_cfg: Any = None, force: bool = False, quiet: bool = False, on_status: Any = None) -> bool:
+            if on_status:
+                on_status('waking', f'Waking {host} via Wake-on-LAN (1s)…')
+                on_status('ok', f'{host} is awake (1.2s)')
+            return True
+
+        with mock.patch.object(shpool_ssh, '_load_wol_config', return_value=wol_cfg), \
+             mock.patch.object(shpool_ssh, '_maybe_wake_host', side_effect=_fake_ok):
+            res_ok = shpool_mux.wake_host_interactive('sleepbox', force=False, on_status=lambda s, m: statuses.append((s, m)))
+        self.assertEqual(res_ok, (True, True, 'sleepbox is awake (1.2s)'))
+        self.assertEqual(statuses[0][0], 'waking')
+        self.assertEqual(statuses[1][0], 'ok')
+
+        def _fake_timeout(host: str, _ssh: str, *, wol_cfg: Any = None, force: bool = False, quiet: bool = False, on_status: Any = None) -> bool:
+            if on_status:
+                on_status('waking', f'Waking {host} via Wake-on-LAN (0s)…')
+                on_status('disconnected', f'{host} did not respond within 10s')
+            return True
+
+        with mock.patch.object(shpool_ssh, '_load_wol_config', return_value=wol_cfg), \
+             mock.patch.object(shpool_ssh, '_maybe_wake_host', side_effect=_fake_timeout):
+            res_to = shpool_mux.wake_host_interactive('sleepbox', force=True)
+        self.assertEqual(res_to, (True, False, 'sleepbox did not respond within 10s'))
+
+        with mock.patch.object(shpool_ssh, '_load_wol_config', return_value=wol_cfg), \
+             mock.patch.object(shpool_ssh, '_maybe_wake_host', return_value=False):
+            self.assertEqual(shpool_mux.wake_host_interactive('sleepbox', force=False), (False, True, ''))
+            attempted, ok, detail = shpool_mux.wake_host_interactive('sleepbox', force=True)
+            self.assertTrue(attempted)
+            self.assertFalse(ok)
+            self.assertIn('Failed to send', detail)
+
 
 if __name__ == '__main__':
     unittest.main()
