@@ -14,7 +14,7 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket; cross-host opt-in via 
   kmux new-tab [--host HOST] [--location after|before|first|last] [--target SESSION] [--cwd DIR] [--title TITLE]
                [--ephemeral] [--dont-take-focus] [--wait] [-- CMD...]
   kmux split [--host HOST] [--dir left|right|up|down] [--edge top|bottom|left|right] [--bias PCT]
-             [--tab-bias] [--target SESSION] [--cwd DIR] [--title TITLE]
+             [--tab-bias] [--zoom] [--target SESSION] [--cwd DIR] [--title TITLE]
              [--dont-take-focus] [--ephemeral] [--wait] [-- CMD...]
   kmux overlay [--host HOST] [--columns N|P%] [--lines N|P%] [--cwd DIR] [--title TITLE]
                [--in-pane | --in-tab] [--ephemeral] [--wait] [-- CMD...]
@@ -52,7 +52,7 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '9'
+KMUX_CTL_VERSION = '10'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _CAPTURE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -2348,6 +2348,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         'edge': args.edge or '',
         'bias': args.bias,
         'tab_bias': bool(getattr(args, 'tab_bias', False)),
+        'zoom': bool(getattr(args, 'zoom', False)),
         'target': (getattr(args, 'target', '') or '').strip(),
         'cwd': args.cwd or ('' if target_host else os.getcwd()),
         'title': args.title or '',
@@ -2704,6 +2705,11 @@ def main(argv: list[str] | None = None) -> int:
         '--tab-bias',
         action='store_true',
         help='Interpret --bias as percentage of the full tab along the split axis and insert between target and sibling panes',
+    )
+    sp_split.add_argument(
+        '--zoom',
+        action='store_true',
+        help='Immediately zoom the tab (stack layout, same as Cmd+Z) onto the new split pane (ignored with --dont-take-focus)',
     )
     sp_split.add_argument(
         '--target',

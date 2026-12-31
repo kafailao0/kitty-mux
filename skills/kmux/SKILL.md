@@ -71,11 +71,12 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux ping
   kmux ping --host local
   ```
-- **Open a split pane:**
+- **Open a split pane (pass `--zoom` to immediately zoom the tab in `stack` layout onto the new pane; ignored with `--dont-take-focus`):**
   ```sh
   kmux split --dir right --cwd "$PWD" -- nvim file.py
   kmux split --edge top --bias 15 --dont-take-focus --ephemeral -- htop
   kmux split --dir down --bias 50 --tab-bias -- nvim file.py
+  kmux split --dir down --bias 50 --tab-bias --zoom -- nvim file.py
   kmux split --dir down --wait -- bash -lc "make test"
   ```
 - **Open a new tab (optionally positioned via `--location after|before|first|last`, defaulting to `last`; `after`/`before` from a pinned tab skip past the contiguous pinned group rather than splitting it):**

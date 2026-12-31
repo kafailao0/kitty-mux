@@ -741,6 +741,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         elif not location:
             location = 'last'
     tab_bias = bool(req.get('tab_bias'))
+    zoom = bool(req.get('zoom'))
     dont_take_focus = bool(req.get('dont_take_focus'))
     in_pane = bool(req.get('in_pane'))
     in_tab = bool(req.get('in_tab'))
@@ -770,6 +771,7 @@ def _validate_launch_request(op: str, req: dict[str, Any]) -> tuple[dict[str, An
         'edge': edge,
         'bias': bias_val,
         'tab_bias': tab_bias,
+        'zoom': zoom,
         'target': target,
         'location': location,
         'cwd': cwd,
@@ -2167,16 +2169,22 @@ def _set_pair_child_tab_fraction(
     is_horizontal: bool,
 ) -> tuple[bool, int]:
     """Adjust `pair.bias` so `win` occupies `target_frac` of the full tab along `is_horizontal`."""
+    raw_child_frac = target_frac / max(1e-6, pair_span)
+    clamped = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, raw_child_frac))
+    new_bias = clamped if child_is_one else (1.0 - clamped)
+    old_bias = float(getattr(pair, 'bias', 0.5) or 0.5)
+    if getattr(tab, 'allow_relayouts', True) is False:
+        changed = abs(new_bias - old_bias) >= 1e-4
+        if changed:
+            pair.bias = new_bias
+        return (changed, 0)
+
     total_cells = _tab_total_cells(tab, is_horizontal)
     cur_cells = _window_cells(win, is_horizontal)
     target_cells = max(2, int(round(total_cells * target_frac))) if total_cells > 0 else 0
     if target_cells > 0 and cur_cells == target_cells:
         return (False, cur_cells)
 
-    raw_child_frac = target_frac / max(1e-6, pair_span)
-    clamped = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, raw_child_frac))
-    new_bias = clamped if child_is_one else (1.0 - clamped)
-    old_bias = float(getattr(pair, 'bias', 0.5) or 0.5)
     changed = False
     # Only jump to the analytic ratio when we have no cell reading yet or are >2 cells off;
     # for 1-2 cell differences, fine-tune directly from `old_bias` to avoid resetting past
@@ -2270,6 +2278,7 @@ def _apply_tab_bias_split(
     after = direction in ('down', 'right', 'hsplit', 'vsplit')
     target_frac = max(_TAB_BIAS_MIN, min(_TAB_BIAS_MAX, float(bias) / 100.0))
 
+    relayout_paused = getattr(tab, 'allow_relayouts', True) is False
     if edge in ('top', 'bottom', 'left', 'right'):
         _IN_TAB_BIAS_SYNC = True
         try:
@@ -2292,8 +2301,13 @@ def _apply_tab_bias_split(
                     target_frac=target_frac,
                     is_horizontal=axis_horizontal,
                 )
-                _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
-            else:
+                if relayout_paused:
+                    n_wid = getattr(new_win, 'id', None)
+                    if n_wid is not None:
+                        _STORE.tab_bias_state.pop(int(n_wid), None)
+                else:
+                    _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
+            elif not relayout_paused:
                 _record_tab_bias_state(
                     tab,
                     new_win,
@@ -2371,7 +2385,12 @@ def _apply_tab_bias_split(
     finally:
         _IN_TAB_BIAS_SYNC = False
 
-    _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
+    if relayout_paused:
+        n_wid = getattr(new_win, 'id', None)
+        if n_wid is not None:
+            _STORE.tab_bias_state.pop(int(n_wid), None)
+    else:
+        _record_tab_bias_state(tab, new_win, axis_horizontal, pair_span=pair_span, applied_cells=applied)
     return True
 
 
@@ -2814,6 +2833,93 @@ def reap_stale_in_tab_overlays(boss: Any) -> int:
     return reaped
 
 
+def _is_closing_in_pane_overlay(tab: Any, window: Any) -> bool:
+    """Return True if closing `window` shares its window group with another live window."""
+    if tab is None or window is None:
+        return False
+    wlist = getattr(tab, 'windows', None)
+    if wlist is None or not hasattr(wlist, 'windows_in_group_of'):
+        return False
+    wid = getattr(window, 'id', None)
+    try:
+        g_wins = list(wlist.windows_in_group_of(window) or ())
+    except Exception:
+        return False
+    for other in g_wins:
+        if other is None or other is window:
+            continue
+        if wid is not None and getattr(other, 'id', None) == wid:
+            continue
+        if not getattr(other, 'destroyed', False):
+            return True
+    return False
+
+
+def _unzoom_target_layout_name(tab: Any) -> str:
+    enabled = getattr(tab, 'enabled_layouts', None)
+    if isinstance(enabled, list):
+        for item in enabled:
+            if isinstance(item, str) and item.strip().lower().split(':', 1)[0] == 'splits':
+                return 'splits'
+        prev_lul = str(getattr(tab, '_last_used_layout', '') or '').strip()
+        if prev_lul and not _is_stack_layout_name(prev_lul):
+            return prev_lul
+        for item in enabled:
+            if isinstance(item, str) and item.strip() and not _is_stack_layout_name(item):
+                return item.strip()
+    return 'splits'
+
+
+def _unzoom_tab_on_pane_close(tab: Any, window: Any) -> bool:
+    """Restore `splits` layout when a non-overlay pane closes in a zoomed (`stack`) tab.
+
+    Unzooms when the closing pane was the active (zoomed) pane or when closing it leaves
+    <=1 live pane in the tab. Preserves zoom when closing an in-pane overlay over a zoomed
+    pane, when an `--in-tab` overlay owns the tab's stack state, or when a hidden sibling
+    exits while >=2 panes remain.
+    """
+    if tab is None or window is None:
+        return False
+    if not _is_stack_layout_name(_tab_current_layout_name(tab)):
+        return False
+    tab_id = getattr(tab, 'id', None)
+    if tab_id is not None and get_in_tab_overlay_tab_state(int(tab_id)) is not None:
+        return False
+    if _is_closing_in_pane_overlay(tab, window):
+        return False
+    wid = getattr(window, 'id', None)
+    remaining_wins = [
+        w for w in (getattr(tab, 'windows', ()) or ())
+        if w is not None
+        and w is not window
+        and (wid is None or getattr(w, 'id', None) != wid)
+        and not getattr(w, 'destroyed', False)
+    ]
+    if not remaining_wins:
+        return False
+    cur_active = getattr(tab, 'active_window', None)
+    was_active = (
+        cur_active is window
+        or (wid is not None and cur_active is not None and getattr(cur_active, 'id', None) == wid)
+    )
+    if not was_active and len(remaining_wins) > 1:
+        return False
+    goto_fn = getattr(tab, 'goto_layout', None)
+    if not callable(goto_fn):
+        return False
+    target_layout = _unzoom_target_layout_name(tab)
+    prev_allow = getattr(tab, 'allow_relayouts', None)
+    if isinstance(prev_allow, bool):
+        tab.allow_relayouts = False
+    try:
+        with suppress(Exception):
+            goto_fn(target_layout)
+    finally:
+        if isinstance(prev_allow, bool):
+            tab.allow_relayouts = prev_allow
+    return not _is_stack_layout_name(_tab_current_layout_name(tab))
+
+
 def on_window_closed(boss: Any, window: Any) -> None:
     if window is None:
         return
@@ -2843,9 +2949,17 @@ def on_window_closed(boss: Any, window: Any) -> None:
                 release_now = not bool(entry.get('has_removal_hook'))
     if release_now and wid is not None:
         release_in_tab_overlay(boss, int(wid), restore_layout=True, restore_focus=True)
+    unzoomed_on_close = False
+    if tab is not None and not was_in_tab_overlay and not was_overlay_panel:
+        unzoomed_on_close = _unzoom_tab_on_pane_close(tab, window)
     if tab is not None and _tab_has_tab_bias_windows(tab, exclude_wid=wid):
         schedule_tab_bias_sync(boss, tab, delay=_TAB_BIAS_CLOSE_DEBOUNCE_SECS)
-    if was_overlay_panel or was_in_tab_overlay or (tab is not None and registry.in_pane_overlay_parent(tab, window) is not None):
+    if (
+        was_overlay_panel
+        or was_in_tab_overlay
+        or unzoomed_on_close
+        or (tab is not None and (_is_closing_in_pane_overlay(tab, window) or registry.in_pane_overlay_parent(tab, window) is not None))
+    ):
         _mark_all_tab_bars_dirty(boss)
 
 
@@ -3079,278 +3193,310 @@ def _op_launch(boss: Any, bound_host: str, op: str, req: dict[str, Any], wait_to
     edge = validated['edge']
     bias = validated['bias']
     tab_bias = validated['tab_bias']
+    zoom = validated['zoom']
     dont_take_focus = validated['dont_take_focus']
     in_pane = validated['in_pane']
     in_tab = validated['in_tab']
     ephemeral = validated['ephemeral']
     location = validated['location']
+    effective_zoom = (op == 'split') and zoom and (not dont_take_focus)
 
     os_wid = getattr(tm, 'os_window_id', None)
     ws_meta = shpool_state.get_workspace_for_window(orig_win)
     tab_session = shpool_state.tab_session_name(tab)
     prev_tab = getattr(tm, 'active_tab', None)
     prev_tab_active_win = getattr(tab, 'active_window', None)
+    split_prev_layout = _tab_current_layout_name(tab) if effective_zoom else ''
+    split_prev_allow_relayouts = getattr(tab, 'allow_relayouts', None) if effective_zoom else None
+    split_relayout_paused = False
+    new_win: Any = None
 
     launch_args: list[str] = []
     use_os_panel = False
     tab_bias_var_key = ''
     in_tab_prep: dict[str, Any] | None = None
-    if op == 'overlay':
-        ov_cols = validated.get('columns')
-        ov_lines = validated.get('lines')
-        ov_size_req: dict[str, Any] = {}
-        if ov_cols is not None:
-            ov_size_req['columns'] = ov_cols
-        if ov_lines is not None:
-            ov_size_req['lines'] = ov_lines
-        if not in_pane and not in_tab and not dont_take_focus and _can_use_os_panel():
-            use_os_panel = True
-            launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, ov_size_req))
-        else:
-            launch_args.append('--type=overlay')
-            launch_args.append('--var=kmux_aux_pane=1')
-            if in_tab:
-                launch_args.append('--var=kmux_in_tab_overlay=1')
+    try:
+        if op == 'overlay':
+            ov_cols = validated.get('columns')
+            ov_lines = validated.get('lines')
+            ov_size_req: dict[str, Any] = {}
+            if ov_cols is not None:
+                ov_size_req['columns'] = ov_cols
+            if ov_lines is not None:
+                ov_size_req['lines'] = ov_lines
+            if not in_pane and not in_tab and not dont_take_focus and _can_use_os_panel():
+                use_os_panel = True
+                launch_args.extend(_build_overlay_panel_launch_args(boss, orig_win, os_wid, ov_size_req))
+            else:
+                launch_args.append('--type=overlay')
+                launch_args.append('--var=kmux_aux_pane=1')
+                if in_tab:
+                    launch_args.append('--var=kmux_in_tab_overlay=1')
+                if getattr(orig_win, 'id', None) is not None:
+                    launch_args.append(f'--next-to=id:{orig_win.id}')
+                    if in_tab:
+                        launch_args.append(f'--var=kmux_caller_wid={int(orig_win.id)}')
+            if ov_cols is not None:
+                launch_args.append(f'--var=kmux_overlay_cols={ov_cols}')
+            if ov_lines is not None:
+                launch_args.append(f'--var=kmux_overlay_lines={ov_lines}')
+        elif op == 'new_tab':
+            launch_args.append('--type=tab')
             if getattr(orig_win, 'id', None) is not None:
                 launch_args.append(f'--next-to=id:{orig_win.id}')
-                if in_tab:
-                    launch_args.append(f'--var=kmux_caller_wid={int(orig_win.id)}')
-        if ov_cols is not None:
-            launch_args.append(f'--var=kmux_overlay_cols={ov_cols}')
-        if ov_lines is not None:
-            launch_args.append(f'--var=kmux_overlay_lines={ov_lines}')
-    elif op == 'new_tab':
-        launch_args.append('--type=tab')
-        if getattr(orig_win, 'id', None) is not None:
-            launch_args.append(f'--next-to=id:{orig_win.id}')
-    else:
-        axis = 'vsplit' if direction in ('left', 'right', 'vsplit') else 'hsplit'
-        launch_args.append(f'--location={axis}')
-        if getattr(orig_win, 'id', None) is not None:
-            launch_args.append(f'--next-to=id:{orig_win.id}')
-        if bias is not None and not tab_bias:
-            launch_args.append(f'--bias={bias:g}')
-        if tab_bias and bias is not None:
-            tab_bias_var_key = 'kmux_tab_bias_w' if axis == 'vsplit' else 'kmux_tab_bias_h'
-            launch_args.append(f'--var={tab_bias_var_key}={bias:g}')
-        with suppress(Exception):
-            tab.goto_layout('splits')
-
-    if tab_session and op in ('new_tab', 'split'):
-        launch_args.append(f'--add-to-session={tab_session}')
-    if title:
-        launch_args.append(f'--title={title}')
-        if op == 'new_tab':
-            launch_args.append(f'--tab-title={title}')
-            launch_args.append(f'--var=tab_name={title}')
-    if dont_take_focus:
-        launch_args.append('--keep-focus')
-    launch_args.append(f'--var=kmux_ctl_host={bound_host}')
-    if wait_token:
-        launch_args.append(f'--var=kmux_wait_token={wait_token}')
-
-    new_sess_name = ''
-    pane_token = ''
-    managed_exec_cmd = ''
-    if not ephemeral and ws_meta and os_wid is not None:
-        ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
-            ws_meta['host'], ws_meta['ws_id']
-        )
-        seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
-        new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
-        managed_env = dict(env_map)
-        if use_os_panel and getattr(orig_win, 'id', None) is not None:
-            managed_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
-        if cmd_args or managed_env:
-            managed_exec_cmd = _build_managed_exec_cmd(cmd_args, managed_env)
-        launch_args = manifest.build_managed_pane_launch_args(
-            ws_meta['host'],
-            new_sess_name,
-            cwd=cwd,
-            ws_id=ws_meta['ws_id'],
-            ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
-            client_id=ws_meta.get('client_id') or '',
-            aux=(op == 'overlay'),
-            title=title,
-            exec_cmd=managed_exec_cmd,
-            extra_opts=launch_args,
-        )
-    else:
-        pane_token = uuid.uuid4().hex[:16]
-        if ws_meta and op in ('new_tab', 'split'):
-            launch_args.extend([
-                f'--var=shpool_host={ws_meta["host"]}',
-                f'--var=shpool_ws_id={ws_meta["ws_id"]}',
-                f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
-            ])
-            if cwd:
-                launch_args.append(f'--var=remote_cwd={cwd}')
-        exec_env = dict(env_map)
-        if use_os_panel and getattr(orig_win, 'id', None) is not None:
-            exec_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
-        launch_args.extend(
-            _build_remote_exec_cmd(bound_host, cwd, cmd_args, exec_env, pane_token=pane_token)
-        )
-
-    child_death_cb: Any = None
-    if wait_token:
-        def _on_child_death(
-            exit_status: Any,
-            exc: BaseException | None = None,
-            _tok: str = wait_token,
-        ) -> None:
-            code = _waitstatus_to_exitcode(exit_status, exc)
-            with _LOCK:
-                w_rec = _STORE.waiters.get(_tok)
-            if w_rec is not None:
-                _complete_waiter(w_rec, code)
-
-        child_death_cb = _on_child_death
-
-    if op == 'overlay' and in_tab:
-        in_tab_prep = _prepare_in_tab_overlay(
-            tab,
-            prev_tab_active_win,
-            allow_stack_switch=(not dont_take_focus or prev_tab is not tab),
-        )
-
-    try:
-        new_win = _invoke_kitty_launch(
-            boss,
-            launch_args,
-            op=op,
-            target_tab=tab,
-            orig_win=orig_win,
-            use_os_panel=use_os_panel,
-            child_death_callback=child_death_cb,
-        )
-    except Exception:
-        if in_tab_prep is not None:
-            _rollback_in_tab_overlay(tab, in_tab_prep)
-        raise
-
-    if new_win is None and in_tab_prep is not None:
-        _rollback_in_tab_overlay(tab, in_tab_prep)
-    elif new_win is not None and in_tab_prep is not None:
-        register_in_tab_overlay(boss, tab, orig_win, new_win, in_tab_prep)
-
-    if wait_token:
-        pid_monitored = bool(getattr(child_death_cb, '_kmux_pid_monitored', False))
-        failed_waiter: _Waiter | None = None
-        with _LOCK:
-            waiter = _STORE.waiters.get(wait_token)
-            if waiter is not None:
-                if pid_monitored:
-                    waiter.has_pid_monitor = True
-                if new_win is not None and getattr(new_win, 'id', None) is not None:
-                    waiter.window_id = int(new_win.id)
-                elif not waiter.done:
-                    failed_waiter = waiter
-        if failed_waiter is not None:
-            _complete_waiter(failed_waiter, -1)
-
-    if new_win is not None:
-        n_wid = getattr(new_win, 'id', None)
-        if n_wid is not None:
-            registry.register_pane(
-                n_wid,
-                host=(ws_meta['host'] if ws_meta else bound_host),
-                session=new_sess_name,
-                ws_id=(ws_meta['ws_id'] if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
-                ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
-                is_placeholder=False,
-                ctl_host=bound_host,
-                wait_token=wait_token,
-                pane_token=pane_token,
-                aux=(op == 'overlay'),
-                exec_cmd=managed_exec_cmd,
-                pane_title=title,
-            )
-        if tab_session and not use_os_panel:
+        else:
+            axis = 'vsplit' if direction in ('left', 'right', 'vsplit') else 'hsplit'
+            launch_args.append(f'--location={axis}')
+            if getattr(orig_win, 'id', None) is not None:
+                launch_args.append(f'--next-to=id:{orig_win.id}')
+            if bias is not None and not tab_bias:
+                launch_args.append(f'--bias={bias:g}')
+            if tab_bias and bias is not None:
+                tab_bias_var_key = 'kmux_tab_bias_w' if axis == 'vsplit' else 'kmux_tab_bias_h'
+                launch_args.append(f'--var={tab_bias_var_key}={bias:g}')
+            if effective_zoom and isinstance(split_prev_allow_relayouts, bool):
+                tab.allow_relayouts = False
+                split_relayout_paused = True
             with suppress(Exception):
-                new_win.created_in_session_name = tab_session
+                tab.goto_layout('splits')
+
+        if tab_session and op in ('new_tab', 'split'):
+            launch_args.append(f'--add-to-session={tab_session}')
+        if title:
+            launch_args.append(f'--title={title}')
             if op == 'new_tab':
+                launch_args.append(f'--tab-title={title}')
+                launch_args.append(f'--var=tab_name={title}')
+        if dont_take_focus:
+            launch_args.append('--keep-focus')
+        launch_args.append(f'--var=kmux_ctl_host={bound_host}')
+        if wait_token:
+            launch_args.append(f'--var=kmux_wait_token={wait_token}')
+
+        new_sess_name = ''
+        pane_token = ''
+        managed_exec_cmd = ''
+        if not ephemeral and ws_meta and os_wid is not None:
+            ws_sname = ws_meta.get('session_name') or shpool_state.make_kitty_session_name(
+                ws_meta['host'], ws_meta['ws_id']
+            )
+            seq = shpool_state.allocate_next_pane_seq(os_wid, session_name=ws_sname)
+            new_sess_name = shpool_mux.make_pty_name(ws_meta['ws_id'], seq)
+            managed_env = dict(env_map)
+            if use_os_panel and getattr(orig_win, 'id', None) is not None:
+                managed_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
+            if cmd_args or managed_env:
+                managed_exec_cmd = _build_managed_exec_cmd(cmd_args, managed_env)
+            launch_args = manifest.build_managed_pane_launch_args(
+                ws_meta['host'],
+                new_sess_name,
+                cwd=cwd,
+                ws_id=ws_meta['ws_id'],
+                ws_name=ws_meta.get('ws_name') or ws_meta['ws_id'],
+                client_id=ws_meta.get('client_id') or '',
+                aux=(op == 'overlay'),
+                title=title,
+                exec_cmd=managed_exec_cmd,
+                extra_opts=launch_args,
+            )
+        else:
+            pane_token = uuid.uuid4().hex[:16]
+            if ws_meta and op in ('new_tab', 'split'):
+                launch_args.extend([
+                    f'--var=shpool_host={ws_meta["host"]}',
+                    f'--var=shpool_ws_id={ws_meta["ws_id"]}',
+                    f'--var=shpool_ws_name={ws_meta.get("ws_name") or ws_meta["ws_id"]}',
+                ])
+                if cwd:
+                    launch_args.append(f'--var=remote_cwd={cwd}')
+            exec_env = dict(env_map)
+            if use_os_panel and getattr(orig_win, 'id', None) is not None:
+                exec_env.setdefault('KMUX_CALLER_WID', str(orig_win.id))
+            launch_args.extend(
+                _build_remote_exec_cmd(bound_host, cwd, cmd_args, exec_env, pane_token=pane_token)
+            )
+
+        child_death_cb: Any = None
+        if wait_token:
+            def _on_child_death(
+                exit_status: Any,
+                exc: BaseException | None = None,
+                _tok: str = wait_token,
+            ) -> None:
+                code = _waitstatus_to_exitcode(exit_status, exc)
+                with _LOCK:
+                    w_rec = _STORE.waiters.get(_tok)
+                if w_rec is not None:
+                    _complete_waiter(w_rec, code)
+
+            child_death_cb = _on_child_death
+
+        if op == 'overlay' and in_tab:
+            in_tab_prep = _prepare_in_tab_overlay(
+                tab,
+                prev_tab_active_win,
+                allow_stack_switch=(not dont_take_focus or prev_tab is not tab),
+            )
+
+        try:
+            new_win = _invoke_kitty_launch(
+                boss,
+                launch_args,
+                op=op,
+                target_tab=tab,
+                orig_win=orig_win,
+                use_os_panel=use_os_panel,
+                child_death_callback=child_death_cb,
+            )
+        except Exception:
+            if in_tab_prep is not None:
+                _rollback_in_tab_overlay(tab, in_tab_prep)
+            raise
+
+        if new_win is None and in_tab_prep is not None:
+            _rollback_in_tab_overlay(tab, in_tab_prep)
+        elif new_win is not None and in_tab_prep is not None:
+            register_in_tab_overlay(boss, tab, orig_win, new_win, in_tab_prep)
+
+        if wait_token:
+            pid_monitored = bool(getattr(child_death_cb, '_kmux_pid_monitored', False))
+            failed_waiter: _Waiter | None = None
+            with _LOCK:
+                waiter = _STORE.waiters.get(wait_token)
+                if waiter is not None:
+                    if pid_monitored:
+                        waiter.has_pid_monitor = True
+                    if new_win is not None and getattr(new_win, 'id', None) is not None:
+                        waiter.window_id = int(new_win.id)
+                    elif not waiter.done:
+                        failed_waiter = waiter
+            if failed_waiter is not None:
+                _complete_waiter(failed_waiter, -1)
+
+        if new_win is not None:
+            n_wid = getattr(new_win, 'id', None)
+            if n_wid is not None:
+                registry.register_pane(
+                    n_wid,
+                    host=(ws_meta['host'] if ws_meta else bound_host),
+                    session=new_sess_name,
+                    ws_id=(ws_meta['ws_id'] if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
+                    ws_name=((ws_meta.get('ws_name') or ws_meta['ws_id']) if (ws_meta and (op in ('new_tab', 'split') or not ephemeral)) else ''),
+                    is_placeholder=False,
+                    ctl_host=bound_host,
+                    wait_token=wait_token,
+                    pane_token=pane_token,
+                    aux=(op == 'overlay'),
+                    exec_cmd=managed_exec_cmd,
+                    pane_title=title,
+                )
+            if tab_session and not use_os_panel:
+                with suppress(Exception):
+                    new_win.created_in_session_name = tab_session
+                if op == 'new_tab':
+                    with suppress(Exception):
+                        tref = getattr(new_win, 'tabref', None)
+                        new_tab_s = tref() if callable(tref) else None
+                        if new_tab_s is not None:
+                            new_tab_s.created_in_session_name = tab_session
+            if use_os_panel:
+                with suppress(Exception):
+                    panel_tm = None
+                    n_os_wid = getattr(new_win, 'os_window_id', None)
+                    if n_os_wid is not None:
+                        panel_tm = (getattr(boss, 'os_window_map', None) or {}).get(n_os_wid)
+                    if panel_tm is None:
+                        tref = getattr(new_win, 'tabref', None)
+                        ptab = tref() if callable(tref) else None
+                        tmref = getattr(ptab, 'tab_manager_ref', None) if ptab is not None else None
+                        panel_tm = tmref() if callable(tmref) else None
+                    if panel_tm is not None:
+                        telemetry.apply_tab_bar_visibility_for_tm(panel_tm, False)
+                        panel_tm.mark_tab_bar_dirty()
+                with suppress(Exception):
+                    telemetry.sync_all_tab_bars(boss)
+                _mark_all_tab_bars_dirty(boss, fallback_tm=tm)
+            if op == 'new_tab' and title:
                 with suppress(Exception):
                     tref = getattr(new_win, 'tabref', None)
-                    new_tab_s = tref() if callable(tref) else None
-                    if new_tab_s is not None:
-                        new_tab_s.created_in_session_name = tab_session
-        if use_os_panel:
-            with suppress(Exception):
-                panel_tm = None
-                n_os_wid = getattr(new_win, 'os_window_id', None)
-                if n_os_wid is not None:
-                    panel_tm = (getattr(boss, 'os_window_map', None) or {}).get(n_os_wid)
-                if panel_tm is None:
+                    new_tab = tref() if callable(tref) else getattr(tm, 'active_tab', None)
+                    if new_tab is not None and new_tab is not tab:
+                        new_tab.set_title(title)
+            if op == 'new_tab' and location and location != 'last':
+                with suppress(Exception):
                     tref = getattr(new_win, 'tabref', None)
-                    ptab = tref() if callable(tref) else None
-                    tmref = getattr(ptab, 'tab_manager_ref', None) if ptab is not None else None
-                    panel_tm = tmref() if callable(tmref) else None
-                if panel_tm is not None:
-                    telemetry.apply_tab_bar_visibility_for_tm(panel_tm, False)
-                    panel_tm.mark_tab_bar_dirty()
-            with suppress(Exception):
-                telemetry.sync_all_tab_bars(boss)
-            _mark_all_tab_bars_dirty(boss, fallback_tm=tm)
-        if op == 'new_tab' and title:
-            with suppress(Exception):
-                tref = getattr(new_win, 'tabref', None)
-                new_tab = tref() if callable(tref) else getattr(tm, 'active_tab', None)
-                if new_tab is not None and new_tab is not tab:
-                    new_tab.set_title(title)
-        if op == 'new_tab' and location and location != 'last':
-            with suppress(Exception):
-                tref = getattr(new_win, 'tabref', None)
-                new_tab_p = tref() if callable(tref) else None
-                if new_tab_p is not None and new_tab_p is not tab:
-                    _place_new_tab(
-                        tm,
-                        tab,
-                        new_tab_p,
-                        location,
-                        os_wid=os_wid,
-                        tab_session=tab_session,
-                    )
+                    new_tab_p = tref() if callable(tref) else None
+                    if new_tab_p is not None and new_tab_p is not tab:
+                        _place_new_tab(
+                            tm,
+                            tab,
+                            new_tab_p,
+                            location,
+                            os_wid=os_wid,
+                            tab_session=tab_session,
+                        )
 
-    if op == 'split' and new_win is not None:
-        if tab_bias_var_key and bias is not None:
-            uv_new = getattr(new_win, 'user_vars', None)
-            if isinstance(uv_new, dict):
-                uv_new.setdefault(tab_bias_var_key, f'{bias:g}')
-        if tab_bias and bias is not None:
-            _apply_tab_bias_split(
-                tab,
-                orig_win,
-                new_win,
-                direction=direction,
-                bias=bias,
-                edge=edge,
-            )
-            if not dont_take_focus:
+        if op == 'split' and new_win is not None:
+            if tab_bias_var_key and bias is not None:
+                uv_new = getattr(new_win, 'user_vars', None)
+                if isinstance(uv_new, dict):
+                    uv_new.setdefault(tab_bias_var_key, f'{bias:g}')
+            if tab_bias and bias is not None:
+                _apply_tab_bias_split(
+                    tab,
+                    orig_win,
+                    new_win,
+                    direction=direction,
+                    bias=bias,
+                    edge=edge,
+                )
+                if not dont_take_focus:
+                    with suppress(Exception):
+                        tab.set_active_window(new_win)
+            elif edge in ('top', 'bottom', 'left', 'right') or direction in ('left', 'up'):
                 with suppress(Exception):
                     tab.set_active_window(new_win)
-        elif edge in ('top', 'bottom', 'left', 'right') or direction in ('left', 'up'):
-            with suppress(Exception):
-                tab.set_active_window(new_win)
-            if edge in ('top', 'bottom', 'left', 'right'):
-                with suppress(Exception):
-                    tab.layout_action('move_to_screen_edge', (edge,))
-                if bias is not None:
+                if edge in ('top', 'bottom', 'left', 'right'):
                     with suppress(Exception):
-                        tab.layout_action('bias', (f'{bias:g}',))
-            elif direction in ('left', 'up'):
+                        tab.layout_action('move_to_screen_edge', (edge,))
+                    if bias is not None:
+                        with suppress(Exception):
+                            tab.layout_action('bias', (f'{bias:g}',))
+                elif direction in ('left', 'up'):
+                    with suppress(Exception):
+                        tab.layout_action('rotate', ('180',))
+            if effective_zoom:
                 with suppress(Exception):
-                    tab.layout_action('rotate', ('180',))
-        if dont_take_focus:
-            restore_win = prev_tab_active_win if (
-                prev_tab_active_win is not None and not getattr(prev_tab_active_win, 'destroyed', False)
-            ) else orig_win
-            with suppress(Exception):
-                tab.set_active_window(restore_win)
-    elif op == 'overlay' and dont_take_focus and prev_tab_active_win is not None and not (in_tab and prev_tab is not tab):
-        if not getattr(prev_tab_active_win, 'destroyed', False):
-            with suppress(Exception):
-                tab.set_active_window(prev_tab_active_win)
+                    tab.set_active_window(new_win)
+                _ensure_stack_layout_enabled(tab)
+                if split_relayout_paused:
+                    tab.allow_relayouts = split_prev_allow_relayouts
+                    split_relayout_paused = False
+                with suppress(Exception):
+                    tab.goto_layout('stack')
+                if not _is_stack_layout_name(_tab_current_layout_name(tab)):
+                    with suppress(Exception):
+                        tab.relayout()
+            if dont_take_focus:
+                restore_win = prev_tab_active_win if (
+                    prev_tab_active_win is not None and not getattr(prev_tab_active_win, 'destroyed', False)
+                ) else orig_win
+                with suppress(Exception):
+                    tab.set_active_window(restore_win)
+        elif op == 'overlay' and dont_take_focus and prev_tab_active_win is not None and not (in_tab and prev_tab is not tab):
+            if not getattr(prev_tab_active_win, 'destroyed', False):
+                with suppress(Exception):
+                    tab.set_active_window(prev_tab_active_win)
+    finally:
+        if split_relayout_paused:
+            tab.allow_relayouts = split_prev_allow_relayouts
+            split_relayout_paused = False
+            if new_win is None and split_prev_layout and _tab_current_layout_name(tab) != split_prev_layout:
+                with suppress(Exception):
+                    tab.goto_layout(split_prev_layout)
+            else:
+                with suppress(Exception):
+                    tab.relayout()
 
     if dont_take_focus:
         if prev_tab is not None and getattr(tm, 'active_tab', None) is not prev_tab:
