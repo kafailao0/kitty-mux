@@ -658,11 +658,36 @@ def begin_startup_auto_reattach(boss: Any) -> int:
         return len(_STORE.pending_reattach)
 
 
-def _drop_pending_reattach(host: str, ws_id: str, *, persist: bool = False) -> None:
+def clear_pending_reattach(host: str, ws_id: str, *, persist: bool = False) -> None:
     with _LOCK:
         _STORE.pending_reattach.pop(_ws_key(host, ws_id), None)
     if persist:
         save_desired_open_workspaces()
+
+
+_drop_pending_reattach = clear_pending_reattach
+
+
+def manifest_sessions(ws_data: Any) -> set[str]:
+    """Return all non-empty pane session names referenced by a workspace manifest."""
+    out: set[str] = set()
+    if not isinstance(ws_data, dict):
+        return out
+    for tab in ws_data.get('tabs') or ():
+        if not isinstance(tab, dict):
+            continue
+        for pane in tab.get('panes') or ():
+            if not isinstance(pane, dict):
+                continue
+            sess = str(pane.get('shpool_session') or pane.get('session') or '').strip()
+            if sess:
+                out.add(sess)
+    return out
+
+
+def _record_group_os_wid_locked(group: int, os_wid: int) -> None:
+    if group and group not in _STORE.reattach_group_os_wids:
+        _STORE.reattach_group_os_wids[group] = int(os_wid)
 
 
 def process_auto_reattach_tick(
@@ -683,12 +708,27 @@ def process_auto_reattach_tick(
     from . import mux as shpool_mux
     from . import state as shpool_state
 
+    with _LOCK:
+        if not _STORE.pending_reattach:
+            return 0
+
+    live_by_ws, _live_by_sess = registry.collect_live_workspace_panes(boss)
     t_now = time.monotonic() if now is None else float(now)
     due_by_host: dict[str, list[_ReattachEntry]] = {}
     with _LOCK:
         for key, entry in list(_STORE.pending_reattach.items()):
-            if registry.find_workspace(entry.host, entry.ws_id) is not None:
+            loc = registry.find_workspace(entry.host, entry.ws_id)
+            if loc is not None:
+                _record_group_os_wid_locked(entry.os_window_group, loc[0])
                 _STORE.pending_reattach.pop(key, None)
+                continue
+            # Defer auto-reattach while Kitty-restored panes are already open on screen
+            # or host membership recovery / another attach is in flight so we recover
+            # restored tabs in place instead of spawning duplicates.
+            if key in live_by_ws:
+                _record_group_os_wid_locked(entry.os_window_group, live_by_ws[key])
+                continue
+            if registry.is_attaching(entry.host, entry.ws_id) or registry.is_host_recovering(entry.host):
                 continue
             if entry.attempts >= REATTACH_MAX_ATTEMPTS:
                 continue
@@ -706,8 +746,18 @@ def process_auto_reattach_tick(
     def _launch_entries(entries: list[_ReattachEntry]) -> int:
         cnt = 0
         for entry in entries:
-            if registry.find_workspace(entry.host, entry.ws_id) is not None:
+            loc = registry.find_workspace(entry.host, entry.ws_id)
+            if loc is not None:
+                with _LOCK:
+                    _record_group_os_wid_locked(entry.os_window_group, loc[0])
                 _drop_pending_reattach(entry.host, entry.ws_id, persist=True)
+                continue
+            live_ow = registry.find_live_workspace_pane_os_wid(boss, entry.host, entry.ws_id)
+            if live_ow is not None:
+                with _LOCK:
+                    _record_group_os_wid_locked(entry.os_window_group, live_ow)
+                continue
+            if registry.is_host_recovering(entry.host):
                 continue
             if not registry.mark_attaching(entry.host, entry.ws_id):
                 continue
@@ -739,9 +789,16 @@ def process_auto_reattach_tick(
                         ws_data, err = res
 
                     if ws_data is not None:
-                        # Re-check in case user manually attached while our claim was in flight (P0-6)
+                        # Re-check in case user manually attached or restored panes are already present (P0-6)
                         if registry.find_workspace(ent.host, ent.ws_id) is not None:
                             _drop_pending_reattach(ent.host, ent.ws_id, persist=True)
+                            return
+                        live_ow = registry.find_live_workspace_pane_os_wid(
+                            boss, ent.host, ent.ws_id, sessions=manifest_sessions(ws_data)
+                        )
+                        if live_ow is not None:
+                            with _LOCK:
+                                _record_group_os_wid_locked(ent.os_window_group, live_ow)
                             return
                         target_os_wid: int | None = None
                         claimed_startup_win = False
@@ -754,7 +811,7 @@ def process_auto_reattach_tick(
                                 active_tm = getattr(boss, 'active_tab_manager', None)
                                 if active_tm is not None:
                                     awid = getattr(active_tm, 'os_window_id', None)
-                                    if awid is not None:
+                                    if awid is not None and awid not in _STORE.reattach_group_os_wids.values():
                                         target_os_wid = awid
                                         _STORE.reattach_reused_startup_win = True
                                         claimed_startup_win = True

@@ -106,6 +106,18 @@ def handle_attach_workspace(args: list[str], target_window_id: int, boss: Any, w
                 if already is not None and already[0] in boss.os_window_map:
                     shpool_mux.switch_to_workspace_session(boss, already[0], already[1], focus_tab_idx=focus_idx_at)
                     return
+                from . import ws_sync
+                live_ow = registry.find_live_workspace_pane_os_wid(
+                    boss, ws_host, sessions=ws_sync.manifest_sessions(ws_d)
+                )
+                if live_ow is not None and live_ow in boss.os_window_map:
+                    shpool_mux.switch_to_workspace_session(
+                        boss,
+                        live_ow,
+                        shpool_state.make_kitty_session_name(ws_host, ws_id),
+                        focus_tab_idx=focus_idx_at,
+                    )
+                    return
                 if target_wid is not None and target_wid in boss.os_window_map:
                     ok = shpool_mux.open_workspace_in_os_window(
                         boss, target_wid, ws_host, ws_d, shpool_state,

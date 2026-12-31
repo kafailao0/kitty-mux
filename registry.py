@@ -104,6 +104,7 @@ class _RegistryStore:
         self.session_orders: dict[int, list[str]] = {}
         self.session_orders_loaded: bool = False
         self.attaching: set[tuple[str, str]] = set()
+        self.recovering_hosts: set[str] = set()
         self.snapshot_enabled: bool = True
         self.snapshot_dirty: bool = True
         self.snapshot_last_write: float = 0.0
@@ -1146,6 +1147,82 @@ def is_attaching(host: str, ws_id: str) -> bool:
         return key in _STORE.attaching
 
 
+def mark_host_recovering(host: str) -> bool:
+    h = (host or '').strip()
+    if not h:
+        return False
+    with _LOCK:
+        if h in _STORE.recovering_hosts:
+            return False
+        _STORE.recovering_hosts.add(h)
+        return True
+
+
+def clear_host_recovering(host: str) -> None:
+    h = (host or '').strip()
+    with _LOCK:
+        _STORE.recovering_hosts.discard(h)
+
+
+def is_host_recovering(host: str) -> bool:
+    h = (host or '').strip()
+    with _LOCK:
+        return h in _STORE.recovering_hosts
+
+
+def collect_live_workspace_panes(boss: Any) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+    """Return ``(by_ws, by_session)`` OS window maps for live non-placeholder workspace panes.
+
+    Includes panes restored by Kitty (e.g. ``restore_session_after_logout``) whose
+    workspace has not yet been registered in ``_STORE.workspaces``. Uses read-only
+    identity resolution so calling it does not mutate the pane registry.
+    """
+    by_ws: dict[tuple[str, str], int] = {}
+    by_session: dict[tuple[str, str], int] = {}
+    if boss is None:
+        return (by_ws, by_session)
+    for os_wid, tm in list((getattr(boss, 'os_window_map', None) or {}).items()):
+        for t in getattr(tm, 'tabs', ()) or ():
+            for w in getattr(t, 'windows', ()) or ():
+                if getattr(w, 'destroyed', False):
+                    continue
+                ident = resolve_pane_identity(w, register=False)
+                if not ident or ident.get('is_placeholder'):
+                    continue
+                h = (ident.get('host') or '').strip()
+                sess = (ident.get('session') or '').strip()
+                if not (h and sess):
+                    continue
+                iow = int(os_wid)
+                by_session.setdefault((h, sess), iow)
+                wid = (ident.get('ws_id') or '').strip()
+                if wid:
+                    by_ws.setdefault((h, wid), iow)
+    return (by_ws, by_session)
+
+
+def find_live_workspace_pane_os_wid(
+    boss: Any,
+    host: str,
+    ws_id: str = '',
+    *,
+    sessions: Any = None,
+) -> int | None:
+    """Return the first OS window ID holding a live non-placeholder pane for ``(host, ws_id)`` or ``sessions``."""
+    h = (host or '').strip()
+    wid = (ws_id or '').strip()
+    sess_set = {str(s).strip() for s in (sessions or ()) if str(s).strip()}
+    if boss is None or not h or (not wid and not sess_set):
+        return None
+    by_ws, by_session = collect_live_workspace_panes(boss)
+    if wid and (h, wid) in by_ws:
+        return by_ws[(h, wid)]
+    for sess in sess_set:
+        if (h, sess) in by_session:
+            return by_session[(h, sess)]
+    return None
+
+
 def update_os_window_workspace_name(
     os_wid: int,
     new_name: str,
@@ -1491,6 +1568,7 @@ def reset_for_tests(*, disable_snapshots: bool = True) -> None:
         _STORE.session_orders.clear()
         _STORE.session_orders_loaded = False
         _STORE.attaching.clear()
+        _STORE.recovering_hosts.clear()
         _STORE.snapshot_enabled = not disable_snapshots
         _STORE.snapshot_dirty = True
         _STORE.snapshot_last_write = 0.0

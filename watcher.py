@@ -79,7 +79,6 @@ _TIMER_STARTED = bool(globals().get('_TIMER_STARTED', False))
 _LAST_SEEN_TELEMETRY_VERSION = int(globals().get('_LAST_SEEN_TELEMETRY_VERSION', -1))
 _LAST_SEEN_PLUGIN_DIRTY_VERSION = int(globals().get('_LAST_SEEN_PLUGIN_DIRTY_VERSION', -1))
 _FALLBACK_POLL_INFLIGHT: set[str] = set()
-_RECOVERY_INFLIGHT: set[str] = set()
 _RECOVERY_BACKOFF: dict[str, float] = {}
 _LAST_TICK_WALL: float = 0.0
 _LAST_TICK_MONO: float = 0.0
@@ -354,16 +353,22 @@ def _fallback_poll_host_owners(host: str) -> None:
 def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
     """Resolve true manifest membership for unregistered panes on ``host`` and re-claim cleanly (P0-4 / D-6)."""
     now = time.monotonic()
-    if host in _RECOVERY_INFLIGHT or now < _RECOVERY_BACKOFF.get(host, 0.0):
+    if now < _RECOVERY_BACKOFF.get(host, 0.0) or not registry.mark_host_recovering(host):
         return
-    _RECOVERY_INFLIGHT.add(host)
     cid, ohost = shpool_mux.get_client_identity()
 
     def _worker() -> tuple[bool, dict[str, dict[str, Any]], str]:
         return shpool_mux.resolve_host_memberships(host, timeout=5.0)
 
     def _on_done(res: Any, exc: BaseException | None) -> None:
-        _RECOVERY_INFLIGHT.discard(host)
+        try:
+            _handle_memberships(res, exc)
+        finally:
+            # Clear only AFTER mark_attaching() has been acquired for every workspace
+            # to register so ws_sync cannot race between membership resolution and claim.
+            registry.clear_host_recovering(host)
+
+    def _handle_memberships(res: Any, exc: BaseException | None) -> None:
         if exc is not None or not isinstance(res, tuple):
             _RECOVERY_BACKOFF[host] = time.monotonic() + 15.0
             return
@@ -498,14 +503,20 @@ def _reclaim_recovered_workspaces(boss: Boss, host: str) -> None:
                         detached=False,
                         session_name=sn,
                     )
-                    ws_sync.save_desired_open_workspaces()
+                    ws_sync.clear_pending_reattach(host, wid, persist=True)
+                    with suppress(Exception):
+                        shpool_state.sync_tab_bar_filter(boss)
                     _mark_all_tab_bars_dirty(boss)
                 finally:
                     registry.clear_attaching(host, wid)
 
             mainthread.run_async(_claim_worker, _on_claimed, name=f'kitty-mux-recover-{ws_id}')
 
-    mainthread.run_async(_worker, _on_done, name=f'kitty-mux-memberships-{host}')
+    try:
+        mainthread.run_async(_worker, _on_done, name=f'kitty-mux-memberships-{host}')
+    except Exception:
+        registry.clear_host_recovering(host)
+        raise
 
 
 def _recover_unregistered_workspaces(boss: Boss) -> bool:
@@ -946,9 +957,9 @@ def _periodic_tick(boss: Boss) -> None:
 
     if mux_config.feature_enabled('workspaces', True):
         _tick_step('ws_save_tick', lambda: ws_sync.process_save_tick(boss))
-        _tick_step('ws_reattach_tick', lambda: ws_sync.process_auto_reattach_tick(boss))
         if _tick_step('sync_ws_owners', lambda: _sync_workspace_owners(boss)):
             dirty = True
+        _tick_step('ws_reattach_tick', lambda: ws_sync.process_auto_reattach_tick(boss))
 
     if _tick_step('plugin_tick', lambda: mux_plugins.dispatch_lifecycle('on_tick', boss, hosts)):
         dirty = True
@@ -1030,7 +1041,11 @@ def on_load(boss: Boss, data: dict[str, Any]) -> None:
 
         add_timer(_tick_dispatch, _REFRESH_INTERVAL_SECONDS, True)
         if mux_config.feature_enabled('workspaces', True):
-            add_timer(lambda _tid: ws_sync.begin_startup_auto_reattach(boss), 1.0, False)
+            def _startup_workspaces(_tid: int) -> None:
+                _tick_step('startup_recover', lambda: _recover_unregistered_workspaces(boss))
+                _tick_step('startup_reattach', lambda: ws_sync.begin_startup_auto_reattach(boss))
+
+            add_timer(_startup_workspaces, 1.0, False)
         if sys.platform == 'darwin':
             add_timer(lambda _tid: panel_proto.prewarm_sp_panel(boss, config_dir=config_dir), 1.5, False)
 

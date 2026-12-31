@@ -461,5 +461,263 @@ sys.exit(255)
             self.assertEqual(seen_cwds, [good_dir, None, None])
 
 
+class TestRestoredWorkspaceDedup(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._env_patch = mock.patch.dict(os.environ, {'KITTY_MUX_STATE_DIR': self._td.name})
+        self._env_patch.start()
+        registry.reset_for_tests()
+        ws_sync.reset_for_tests()
+
+    def tearDown(self) -> None:
+        ws_sync.reset_for_tests()
+        registry.reset_for_tests()
+        self._env_patch.stop()
+        self._td.cleanup()
+
+    @staticmethod
+    def _make_restored_window(
+        win_id: int,
+        host: str,
+        ws_id: str,
+        session: str,
+        *,
+        script: str | None = None,
+    ) -> Any:
+        wrapper = script or remote_context._SSH_SCRIPT_REALPATH
+        argv = [
+            '/usr/bin/python3',
+            wrapper,
+            f'--session={session}',
+            f'--ws-id={ws_id}',
+            '--client-id=host-999-old',
+            '--',
+            host,
+        ]
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.id = win_id
+                self.destroyed = False
+                self.user_vars: dict[str, str] = {}
+                self.created_in_session_name = ''
+                self.child = types.SimpleNamespace(argv=argv)
+
+        return _FakeWin()
+
+    @staticmethod
+    def _make_placeholder_window(win_id: int, host: str, ws_id: str) -> Any:
+        argv = [
+            '/usr/bin/python3',
+            remote_context._REATTACH_SCRIPT_REALPATH,
+            f'--host={host}',
+            f'--ws-id={ws_id}',
+            '--ws-name=main',
+        ]
+        return types.SimpleNamespace(
+            id=win_id,
+            destroyed=False,
+            user_vars={'shpool_reattach_placeholder': '1'},
+            created_in_session_name='',
+            child=types.SimpleNamespace(argv=argv),
+        )
+
+    @staticmethod
+    def _make_boss(os_windows: dict[int, list[Any]], *, active_ow: int = 1) -> Any:
+        os_map: dict[int, Any] = {}
+        all_wins: list[Any] = []
+        wmap: dict[int, Any] = {}
+        for ow_id, tabs in os_windows.items():
+            tm = types.SimpleNamespace(
+                os_window_id=ow_id,
+                tabs=tabs,
+                active_tab=tabs[0] if tabs else None,
+                mark_tab_bar_dirty=lambda: None,
+            )
+            os_map[ow_id] = tm
+            for t in tabs:
+                for w in t.windows:
+                    all_wins.append(w)
+                    wmap[w.id] = w
+        return types.SimpleNamespace(
+            os_window_map=os_map,
+            active_tab_manager=os_map[active_ow],
+            active_window=all_wins[0] if all_wins else None,
+            window_id_map=wmap,
+            all_windows=all_wins,
+        )
+
+    def test_auto_reattach_defers_for_restored_local_and_remote_panes_without_claiming(self) -> None:
+        w_remote = self._make_restored_window(
+            1, 'devbox', 'w_rem', 'kmux_w_rem_p1', script=remote_context._MUX_ATTACH_SCRIPT_REALPATH
+        )
+        w_local = self._make_restored_window(2, 'local', 'w_loc', 'kmux_w_loc_p1')
+        t1 = types.SimpleNamespace(id=10, created_in_session_name='', windows=[w_remote], active_window=w_remote)
+        t2 = types.SimpleNamespace(id=20, created_in_session_name='', windows=[w_local], active_window=w_local)
+        boss = self._make_boss({1: [t1], 2: [t2]}, active_ow=2)
+
+        ws_sync._write_desired_open_workspaces([
+            {'host': 'devbox', 'ws_id': 'w_rem', 'ws_name': 'main', 'os_window_group': 1},
+            {'host': 'local', 'ws_id': 'w_loc', 'ws_name': 'main', 'os_window_group': 2},
+        ])
+
+        prep_calls: list[str] = []
+
+        with mock.patch.object(ws_sync.plugins, 'prepare_host_before_resurrect', side_effect=lambda _b, h, cb, **_kw: (prep_calls.append(h), cb(True), False)[2]), \
+             mock.patch.object(mux, 'claim_workspace', side_effect=AssertionError('must not claim restored workspace')), \
+             mock.patch.object(mux, 'open_workspace_in_os_window', side_effect=AssertionError('must not open duplicate tab')), \
+             mock.patch.object(mux, 'open_workspace_in_new_os_window', side_effect=AssertionError('must not open duplicate OS window')), \
+             mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            pending = ws_sync.begin_startup_auto_reattach(boss)
+
+        self.assertEqual(pending, 2)
+        self.assertEqual(prep_calls, [])
+        # Attempts stay 0 and entries remain in durable open-workspaces.json until recovery registers them
+        self.assertEqual({e.attempts for e in ws_sync._STORE.pending_reattach.values()}, {0})
+        self.assertEqual(
+            {(r['host'], r['ws_id']) for r in ws_sync._read_desired_open_workspaces()},
+            {('devbox', 'w_rem'), ('local', 'w_loc')},
+        )
+        # Group-to-OS-window mapping was seeded from the restored OS windows
+        self.assertEqual(ws_sync._STORE.reattach_group_os_wids, {1: 1, 2: 2})
+
+        # Once recovery re-keys a stale pane away from w_rem to another workspace, w_rem is eligible to reattach
+        registry.transfer_panes_workspace([w_remote], dst_host='devbox', dst_ws_id='w_other', dst_ws_name='other', dst_session_name='devbox:w_other', tab=t1)
+        claimed: list[str] = []
+        with mock.patch.object(ws_sync.plugins, 'get_plugins', return_value=[]), \
+             mock.patch.object(mux, 'is_wol_host', return_value=False), \
+             mock.patch.object(mux, 'claim_workspace', side_effect=lambda h, wid, **_kw: (claimed.append(f'{h}:{wid}'), (None, 'offline'))[1]), \
+             mock.patch.object(ws_sync.plugins, 'notify'), \
+             mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            launched = ws_sync.process_auto_reattach_tick(boss, now=9999.0)
+        self.assertEqual(launched, 1)
+        self.assertEqual(claimed, ['devbox:w_rem'])
+
+    def test_auto_reattach_defers_while_host_recovering_and_skips_live_session_and_preserves_groups(self) -> None:
+        # w_moved still carries stale --ws-id=w_old, though its session actually belongs to w_new
+        w_moved = self._make_restored_window(1, 'devbox', 'w_old', 'kmux_w_old_p9')
+        t1 = types.SimpleNamespace(id=10, created_in_session_name='', windows=[w_moved], active_window=w_moved)
+        boss = self._make_boss({1: [t1]}, active_ow=1)
+
+        ws_sync._write_desired_open_workspaces([
+            {'host': 'devbox', 'ws_id': 'w_old', 'ws_name': 'old', 'os_window_group': 1},
+            {'host': 'devbox', 'ws_id': 'w_new', 'ws_name': 'new', 'os_window_group': 1},
+            {'host': 'otherbox', 'ws_id': 'w_sep', 'ws_name': 'sep', 'os_window_group': 9},
+        ])
+
+        # While devbox is recovering, neither w_old nor w_new may be claimed
+        self.assertTrue(registry.mark_host_recovering('devbox'))
+        opened_new: list[str] = []
+        opened_existing: list[tuple[int, str]] = []
+        claimed_hosts: list[str] = []
+
+        def _fake_claim(h: str, wid: str, **_kw: Any) -> tuple[dict[str, Any] | None, str | None]:
+            claimed_hosts.append(f'{h}:{wid}')
+            if wid == 'w_sep':
+                return ({'id': 'w_sep', 'name': 'sep', 'tabs': [{'panes': [{'id': 1, 'shpool_session': 'kmux_w_sep_p1'}]}]}, None)
+            if wid == 'w_new':
+                return ({'id': 'w_new', 'name': 'new', 'tabs': [{'panes': [{'id': 1, 'shpool_session': 'kmux_w_old_p9'}]}]}, None)
+            return (None, 'unexpected')
+
+        with mock.patch.object(ws_sync.plugins, 'get_plugins', return_value=[]), \
+             mock.patch.object(mux, 'is_wol_host', return_value=False), \
+             mock.patch.object(mux, 'claim_workspace', side_effect=_fake_claim), \
+             mock.patch.object(mux, 'open_workspace_in_os_window', side_effect=lambda _b, ow, _h, d, _s, **_kw: (opened_existing.append((ow, d['id'])), True)[1]), \
+             mock.patch.object(mux, 'open_workspace_in_new_os_window', side_effect=lambda _b, _h, d, _s, **_kw: (opened_new.append(d['id']), 5)[1]), \
+             mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            ws_sync.begin_startup_auto_reattach(boss)
+
+            self.assertEqual(claimed_hosts, ['otherbox:w_sep'])
+            # Group 9 must NOT hijack active OS window 1 because OS window 1 holds restored group 1
+            self.assertEqual(opened_existing, [])
+            self.assertEqual(opened_new, ['w_sep'])
+
+            # After host recovery clears (without having adopted w_new yet), w_new claim sees
+            # kmux_w_old_p9 already live in OS window 1 and refuses to open a duplicate!
+            registry.clear_host_recovering('devbox')
+            ws_sync.process_auto_reattach_tick(boss, now=9999.0)
+            self.assertEqual(claimed_hosts, ['otherbox:w_sep', 'devbox:w_new'])
+            self.assertEqual(opened_existing, [])
+            self.assertEqual(opened_new, ['w_sep'])
+
+    def test_placeholder_pane_does_not_block_auto_reattach(self) -> None:
+        w_ph = self._make_placeholder_window(1, 'devbox', 'w1')
+        t1 = types.SimpleNamespace(id=10, created_in_session_name='', windows=[w_ph], active_window=w_ph)
+        boss = self._make_boss({1: [t1]}, active_ow=1)
+        ws_sync._write_desired_open_workspaces([
+            {'host': 'devbox', 'ws_id': 'w1', 'ws_name': 'main', 'os_window_group': 1},
+        ])
+        claimed: list[str] = []
+        with mock.patch.object(ws_sync.plugins, 'get_plugins', return_value=[]), \
+             mock.patch.object(mux, 'is_wol_host', return_value=False), \
+             mock.patch.object(mux, 'claim_workspace', side_effect=lambda _h, wid, **_kw: (claimed.append(wid), (None, 'offline'))[1]), \
+             mock.patch.object(ws_sync.plugins, 'notify'), \
+             mock.patch.object(ws_sync.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            launched = ws_sync.begin_startup_auto_reattach(boss)
+        self.assertEqual(launched, 1)
+        self.assertEqual(claimed, ['w1'])
+
+    def test_watcher_recovery_holds_recovering_flag_until_attaching_and_clears_pending(self) -> None:
+        from test_alt_screen_heal import _import_watcher
+        watcher = _import_watcher()
+        watcher._RECOVERY_BACKOFF.clear()
+
+        w1 = self._make_restored_window(1, 'devbox', 'w1', 'kmux_w1_p1')
+        t1 = types.SimpleNamespace(id=10, created_in_session_name='', windows=[w1], active_window=w1)
+        boss = self._make_boss({1: [t1]}, active_ow=1)
+        ws_sync._write_desired_open_workspaces([
+            {'host': 'devbox', 'ws_id': 'w1', 'ws_name': 'main', 'os_window_group': 1},
+        ])
+        ws_sync.load_startup_desired_set()
+
+        queued: list[tuple[Any, Any, str]] = []
+
+        def _capture_async(worker: Any, cb: Any, name: str = '') -> None:
+            queued.append((worker, cb, name))
+
+        with mock.patch.object(watcher.mainthread, 'run_async', side_effect=_capture_async), \
+             mock.patch.object(watcher.shpool_mux, 'resolve_host_memberships', return_value=(True, {'kmux_w1_p1': {'ws_id': 'w1', 'ws_name': 'main'}}, '')), \
+             mock.patch.object(watcher.shpool_mux, 'claim_workspace', return_value=({'id': 'w1', 'name': 'main', 'generation': 2, 'rev': 3, 'next_pane_seq': 4}, None)), \
+             mock.patch.object(watcher.shpool_state, 'sync_tab_bar_filter'), \
+             mock.patch.object(watcher, '_mark_all_tab_bars_dirty'):
+            watcher._recover_unregistered_workspaces(boss)
+            self.assertTrue(registry.is_host_recovering('devbox'))
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0][2], 'kitty-mux-memberships-devbox')
+
+            # Complete membership resolution: recovering flag clears, attaching flag is already held!
+            w_fn, cb_fn, _ = queued.pop(0)
+            cb_fn(w_fn(), None)
+            self.assertFalse(registry.is_host_recovering('devbox'))
+            self.assertTrue(registry.is_attaching('devbox', 'w1'))
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0][2], 'kitty-mux-recover-w1')
+
+            # Complete claim: workspace registered in place, pending_reattach cleared
+            cw_fn, ccb_fn, _ = queued.pop(0)
+            ccb_fn(cw_fn(), None)
+            self.assertFalse(registry.is_attaching('devbox', 'w1'))
+            self.assertEqual(registry.find_workspace('devbox', 'w1'), (1, 'devbox:w1'))
+            self.assertEqual(ws_sync.pending_reattach_count(), 0)
+            self.assertEqual(w1.created_in_session_name, 'devbox:w1')
+
+    def test_manual_attach_switches_to_restored_pane_instead_of_duplicating(self) -> None:
+        w1 = self._make_restored_window(1, 'devbox', 'w1', 'kmux_w1_p1')
+        t1 = types.SimpleNamespace(id=10, created_in_session_name='', windows=[w1], active_window=w1)
+        t2 = types.SimpleNamespace(id=20, created_in_session_name='', windows=[], active_window=None)
+        boss = self._make_boss({1: [t1], 2: [t2]}, active_ow=2)
+
+        switched: list[tuple[int, str]] = []
+        ws_payload = {'id': 'w1', 'name': 'main', 'tabs': [{'panes': [{'id': 1, 'shpool_session': 'kmux_w1_p1'}]}]}
+        with mock.patch.object(actions_workspace.mux_plugins, 'get_plugins', return_value=[]), \
+             mock.patch.object(actions_workspace.shpool_mux, 'claim_workspace', return_value=(ws_payload, None)), \
+             mock.patch.object(actions_workspace.shpool_mux, 'open_workspace_in_os_window', side_effect=AssertionError('must not duplicate')), \
+             mock.patch.object(actions_workspace.shpool_mux, 'open_workspace_in_new_os_window', side_effect=AssertionError('must not duplicate')), \
+             mock.patch.object(actions_workspace.shpool_mux, 'switch_to_workspace_session', side_effect=lambda _b, ow, sn, **_kw: (switched.append((ow, sn)), True)[1]), \
+             mock.patch.object(actions_workspace.mainthread, 'run_async', side_effect=lambda fn, cb, **_kw: cb(fn(), None)):
+            actions_workspace.handle_attach_workspace(['kitten', 'attach_workspace', 'devbox', 'w1', '2'], 1, boss, None, None)
+
+        self.assertEqual(switched, [(1, 'devbox:w1')])
+
+
 if __name__ == '__main__':
     unittest.main()
