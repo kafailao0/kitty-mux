@@ -606,36 +606,61 @@ def _read_fuse_mountpoints(mounts_path: str = '/proc/mounts') -> tuple[str, ...]
     return tuple(out)
 
 
-def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Best-effort scan mapping ZMX_SESSION -> {pid, cwd, cmd} (Linux `/proc` + macOS `ps`/`lsof`)."""
-    if not os.path.isdir('/proc'):
-        return _proc_session_info_macos(live if live is not None else _zmx_list_map())
-    uid = os.getuid()
+def _proc_session_info_linux(
+    live: dict[str, dict[str, Any]],
+    *,
+    proc_root: str = '/proc',
+) -> dict[str, dict[str, Any]]:
+    """Resolve Linux zmx session `{pid, cwd, cmd}` from shell PID + terminal `tpgid`.
+
+    Preferring the live shell PID's foreground process group avoids misattributing
+    unrelated child processes spawned by detached background daemons that inherited
+    `ZMX_SESSION` from whichever pane first started the daemon.
+    """
     by_sess: dict[str, dict[str, Any]] = {}
-    fuse_mounts: tuple[str, ...] | None = None
-    for entry in os.listdir('/proc'):
+    pairs: list[tuple[int, str]] = []
+    missing_pid = False
+    for sess, info in (live or {}).items():
+        fallback_cwd = str(info.get('cwd') or '')
+        if fallback_cwd:
+            by_sess[sess] = {'pid': 0, 'cwd': fallback_cwd, 'cmd': ''}
+        try:
+            spid = int(info.get('pid') or 0)
+        except (TypeError, ValueError):
+            spid = 0
+        if spid > 0:
+            pairs.append((spid, sess))
+        else:
+            missing_pid = True
+
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return by_sess
+
+    # pid -> (ppid, pgrp, tty_nr, tpgid)
+    procs: dict[int, tuple[int, int, int, int]] = {}
+    for entry in entries:
         if not entry.isdigit():
             continue
-        pdir = os.path.join('/proc', entry)
-        env_p = os.path.join(pdir, 'environ')
         try:
-            st = os.stat(env_p)
-            if st.st_uid != uid:
+            with open(os.path.join(proc_root, entry, 'stat'), encoding='utf-8', errors='replace') as f:
+                raw = f.read()
+            rp = raw.rfind(')')
+            if rp < 0:
                 continue
-            with open(env_p, 'rb') as f:
-                raw_env = f.read()
-        except OSError:
+            fields = raw[rp + 2:].split()
+            if len(fields) < 6:
+                continue
+            procs[int(entry)] = (int(fields[1]), int(fields[2]), int(fields[4]), int(fields[5]))
+        except (OSError, ValueError):
             continue
-        sess = ''
-        for part in raw_env.split(b'\x00'):
-            if part.startswith(b'ZMX_SESSION='):
-                sess = part[12:].decode('utf-8', errors='ignore').strip()
-                break
-        if not sess:
-            continue
-        pid = int(entry)
-        cwd = ''
-        cmd = ''
+
+    fuse_mounts: tuple[str, ...] | None = None
+
+    def _read_cwd(pid: int) -> str:
+        nonlocal fuse_mounts
+        pdir = os.path.join(proc_root, str(pid))
         try:
             cwd = os.readlink(os.path.join(pdir, 'cwd'))
             if cwd.startswith('/') and not cwd.endswith(' (deleted)') and not os.path.isdir(cwd):
@@ -644,20 +669,87 @@ def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[st
                 for mp in fuse_mounts:
                     cand = f'{mp}{cwd}'
                     if os.path.isdir(cand):
-                        cwd = cand
-                        break
+                        return cand
+            return cwd
         except OSError:
-            pass
+            return ''
+
+    def _read_comm(pid: int) -> str:
         try:
-            with open(os.path.join(pdir, 'comm'), encoding='utf-8') as f:
-                cmd = f.read().strip()
+            with open(os.path.join(proc_root, str(pid), 'comm'), encoding='utf-8', errors='replace') as f:
+                return f.read().strip()
         except OSError:
-            pass
-        prev = by_sess.get(sess)
-        # Highest PID in the session is typically the foreground child process
-        if prev is None or pid > prev['pid']:
-            by_sess[sess] = {'pid': pid, 'cwd': cwd, 'cmd': cmd}
+            return ''
+
+    resolved_from_live: set[str] = set()
+    for spid, sess in pairs:
+        sst = procs.get(spid)
+        if sst is None:
+            continue
+        _sppid, spgrp, stty_nr, tpgid = sst
+        fg_pid = spid
+        if tpgid > 0 and tpgid != spgrp and tpgid != spid:
+            cands = [
+                pid
+                for pid, (_pp, pg, tty_nr, _tg) in procs.items()
+                if pg == tpgid and pid != spid and (stty_nr == 0 or tty_nr == stty_nr)
+            ]
+            if cands:
+                direct = [pid for pid in cands if procs[pid][0] == spid]
+                if direct:
+                    fg_pid = min(direct)
+                elif tpgid in cands:
+                    fg_pid = tpgid
+                else:
+                    fg_pid = min(cands)
+        fallback_cwd = str((live.get(sess) or {}).get('cwd') or '')
+        cwd = _read_cwd(fg_pid) or _read_cwd(spid) or fallback_cwd
+        cmd = _read_comm(fg_pid) or _read_comm(spid)
+        by_sess[sess] = {'pid': fg_pid, 'cwd': cwd, 'cmd': cmd}
+        resolved_from_live.add(sess)
+
+    # Fallback scan for older zmx versions omitting `pid=` (or empty `live`),
+    # skipping detached daemon processes with no controlling terminal (`tty_nr == 0`).
+    if not live or missing_pid:
+        uid = os.getuid()
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            pst = procs.get(pid)
+            if pst is not None and pst[2] == 0:
+                continue
+            pdir = os.path.join(proc_root, entry)
+            env_p = os.path.join(pdir, 'environ')
+            try:
+                st = os.stat(env_p)
+                if st.st_uid != uid:
+                    continue
+                with open(env_p, 'rb') as f:
+                    raw_env = f.read()
+            except OSError:
+                continue
+            sess = ''
+            for part in raw_env.split(b'\x00'):
+                if part.startswith(b'ZMX_SESSION='):
+                    sess = part[12:].decode('utf-8', errors='ignore').strip()
+                    break
+            if not sess or sess in resolved_from_live:
+                continue
+            cwd = _read_cwd(pid)
+            cmd = _read_comm(pid)
+            prev = by_sess.get(sess)
+            if prev is None or pid > prev['pid']:
+                by_sess[sess] = {'pid': pid, 'cwd': cwd, 'cmd': cmd}
     return by_sess
+
+
+def _proc_session_info(live: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Best-effort scan mapping ZMX_SESSION -> {pid, cwd, cmd} (Linux `/proc` + macOS `ps`/`lsof`)."""
+    resolved_live = live if live is not None else _zmx_list_map()
+    if not os.path.isdir('/proc'):
+        return _proc_session_info_macos(resolved_live)
+    return _proc_session_info_linux(resolved_live)
 
 
 def _target_host_from_args(args: argparse.Namespace) -> str:

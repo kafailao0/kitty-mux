@@ -354,6 +354,68 @@ class TestKmuxCtlAttach(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(fake_home, '.agents', 'skills', 'kmux', 'SKILL.md')))
             self.assertFalse(os.path.exists(stale_skill))
 
+    def test_proc_session_info_linux_uses_tpgid_and_ignores_detached_daemon_children(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = os.path.join(td, 'proc')
+            cwd_app = os.path.join(td, 'work_app')
+            cwd_other = os.path.join(td, 'work_other')
+            cwd_idle = os.path.join(td, 'work_idle')
+            cwd_legacy = os.path.join(td, 'work_legacy')
+            for d in (proc_root, cwd_app, cwd_other, cwd_idle, cwd_legacy):
+                os.makedirs(d, exist_ok=True)
+
+            def _add_proc(
+                pid: int,
+                comm: str,
+                ppid: int,
+                pgrp: int,
+                tty_nr: int,
+                tpgid: int,
+                cwd: str,
+                env_sess: str = '',
+            ) -> None:
+                pdir = os.path.join(proc_root, str(pid))
+                os.makedirs(pdir, exist_ok=True)
+                with open(os.path.join(pdir, 'stat'), 'w', encoding='utf-8') as f:
+                    f.write(f'{pid} ({comm}) S {ppid} {pgrp} {pgrp} {tty_nr} {tpgid} 0\n')
+                with open(os.path.join(pdir, 'comm'), 'w', encoding='utf-8') as f:
+                    f.write(f'{comm}\n')
+                os.symlink(cwd, os.path.join(pdir, 'cwd'))
+                raw_env = f'ZMX_SESSION={env_sess}\x00'.encode('utf-8') if env_sess else b'PATH=/usr/bin\x00'
+                with open(os.path.join(pdir, 'environ'), 'wb') as f:
+                    f.write(raw_env)
+
+            # Session p1: shell(100) -> subshell(110) -> agent(120, fg leader) -> helper(125, same pgrp)
+            _add_proc(100, 'fish', 1, 100, 34817, 120, cwd_idle, 'kmux_w1_p1')
+            _add_proc(110, 'fish', 100, 110, 34817, 120, cwd_app, 'kmux_w1_p1')
+            _add_proc(120, 'agent', 110, 120, 34817, 120, cwd_app, 'kmux_w1_p1')
+            _add_proc(125, 'helper', 120, 120, 34817, 120, cwd_app, 'kmux_w1_p1')
+
+            # Detached daemon(200) that inherited ZMX_SESSION=kmux_w1_p1 and spawned worker(900) on another PTY
+            _add_proc(200, 'daemon', 1, 200, 0, -1, cwd_idle, 'kmux_w1_p1')
+            _add_proc(900, 'python', 200, 900, 34820, 900, cwd_other, 'kmux_w1_p1')
+
+            # Session p2: idle shell at prompt (tpgid == spgrp)
+            _add_proc(300, 'zsh', 1, 300, 34818, 300, cwd_idle, 'kmux_w1_p2')
+
+            # Session p3: legacy zmx row with no pid -> uses environ fallback, skipping detached tty_nr == 0
+            _add_proc(400, 'nvim', 399, 400, 34819, 400, cwd_legacy, 'kmux_w1_p3')
+            _add_proc(950, 'bg-daemon', 1, 950, 0, -1, cwd_other, 'kmux_w1_p3')
+
+            live = {
+                'kmux_w1_p1': {'clients': 1, 'attached': True, 'pid': '100', 'cmd': '', 'cwd': cwd_idle},
+                'kmux_w1_p2': {'clients': 1, 'attached': True, 'pid': '300', 'cmd': '', 'cwd': cwd_idle},
+                'kmux_w1_p3': {'clients': 1, 'attached': True, 'pid': '', 'cmd': '', 'cwd': cwd_idle},
+            }
+            info = kmux_ctl._proc_session_info_linux(live, proc_root=proc_root)
+
+            # p1 resolves to foreground group leader `agent` (120), NOT helper (125) or daemon child (900)
+            self.assertEqual(info['kmux_w1_p1'], {'pid': 120, 'cwd': cwd_app, 'cmd': 'agent'})
+            # p2 resolves to idle shell
+            self.assertEqual(info['kmux_w1_p2'], {'pid': 300, 'cwd': cwd_idle, 'cmd': 'zsh'})
+            # p3 falls back to environ scan for TTY process (400), ignoring detached daemon (950)
+            self.assertEqual(info['kmux_w1_p3'], {'pid': 400, 'cwd': cwd_legacy, 'cmd': 'nvim'})
+
 
 if __name__ == '__main__':
     unittest.main()
