@@ -111,6 +111,18 @@ These talk to the attached Kitty client over `$KMUX_CTL_SOCK` (`$XDG_RUNTIME_DIR
   kmux screenshot <session> --tab --json             # JSON metadata with saved `path`, `width`, `height`
   kmux screenshot <session> --focus                  # switch to tab and keep focus
   ```
+- **Open or manage ephemeral SSH port forwards (loopback-only, TTL-capped, configured via `[tunnels]` in `kitty_mux.toml`):**
+  ```sh
+  kmux tunnel open --to-local 8080 --label "preview" --ttl 2h   # expose remote :8080 -> http://localhost:8080 (falls back to free port if busy)
+  kmux tunnel open --to-local 3000 --local-port 0 --json        # auto-allocate a free local port
+  kmux tunnel open --to-local 8080 --wait                       # stay in foreground and close tunnel on exit / Ctrl-C
+  kmux tunnel open --to-remote 9222 --ttl 1h                    # expose an allowlisted local port on the remote host (SSH -R)
+  kmux tunnel ls                                                # list active tunnels (scoped to this host from remote)
+  kmux tunnel ls --json
+  kmux tunnel extend <id> --ttl 1h                              # extend TTL (capped at [tunnels].max_ttl)
+  kmux tunnel close <id>                                        # close a specific tunnel
+  kmux tunnel close --all                                       # close all tunnels for this host
+  ```
 
 ## Tips for Live TUI Testing
 

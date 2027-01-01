@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
@@ -42,12 +43,14 @@ from . import manifest
 from . import mux as shpool_mux
 from . import panel_proto
 from . import paths
+from . import plugins as mux_plugins
 from . import registry
 from . import remote_context
 from . import ssh_util
 from . import state as shpool_state
 from . import tab_model
 from . import telemetry
+from . import tunnels as mux_tunnels
 from . import ws_sync
 from . import zmx
 
@@ -3645,6 +3648,193 @@ def _snapshot_all_host_window_counts(boss: Any) -> dict[str, int]:
     return counts
 
 
+def _resolve_tunnel_target_host(
+    bound_host: str,
+    req: dict[str, Any],
+    *,
+    allow_all_for_local: bool = False,
+) -> tuple[str, str]:
+    """Resolve and scope the remote host for `tunnel_*` RPCs.
+
+    Remote callers may only ever target their own `bound_host`. Local callers
+    may target any validated remote host (or omit `--host` when listing/closing).
+    """
+    raw_target = str(req.get('target_host') or req.get('host') or '').strip()
+    if bound_host != 'local':
+        if not raw_target:
+            return (bound_host, '')
+        if ssh_util.is_local_host(raw_target):
+            return ('', 'remote tunnel commands may only target the caller host')
+        resolved = mux_config.resolve_host_alias(raw_target)
+        if _host_matches(resolved, bound_host):
+            return (bound_host, '')
+        return ('', 'remote tunnel commands may only target the caller host')
+
+    if not raw_target:
+        if allow_all_for_local:
+            return ('', '')
+        return ('', 'missing --host (specify a remote host for the tunnel)')
+    if ssh_util.is_local_host(raw_target):
+        return ('', "cannot target 'local' for an SSH tunnel")
+    resolved = mux_config.resolve_host_alias(raw_target)
+    if ssh_util.is_local_host(resolved):
+        return ('', "cannot target 'local' for an SSH tunnel")
+    try:
+        valid = ssh_util.validate_host(resolved)
+    except ValueError as err:
+        return ('', str(err))
+    return (valid, '')
+
+
+def _notify_tunnel_opened(boss: Any, tunnel: dict[str, Any]) -> None:
+    if boss is None or not isinstance(tunnel, dict):
+        return
+    host = str(tunnel.get('host') or '')
+    disp_host = mux_config.display_host_alias(host) or host
+    direction = str(tunnel.get('direction') or mux_tunnels.DIR_TO_LOCAL)
+    lport = int(tunnel.get('local_port') or 0)
+    rport = int(tunnel.get('remote_port') or 0)
+    ttl_str = mux_tunnels.format_duration_short(int(tunnel.get('ttl_secs') or 0))
+    label = str(tunnel.get('label') or '').strip()
+    if direction == mux_tunnels.DIR_TO_LOCAL:
+        mapping = f'{disp_host} :{rport} \u2192 localhost:{lport}'
+    else:
+        mapping = f'localhost:{lport} \u2192 {disp_host} :{rport}'
+    body = f'{mapping} ({ttl_str})' + (f' \u00b7 {label}' if label else '')
+    mainthread.call_on_main(lambda: mux_plugins.notify(boss, 'SSH Tunnel Opened', body))
+
+
+def _handle_tunnel_conn(
+    boss: Any,
+    srv: '_HostCtlServer',
+    conn: socket.socket,
+    op: str,
+    req: dict[str, Any],
+    conn_slot: list[bool] | None,
+) -> None:
+    """Handle `tunnel_open` / `tunnel_ls` / `tunnel_close` / `tunnel_extend` off the main thread."""
+    bound_host = srv.bound_host
+    if op == 'tunnel_ls':
+        filter_host, err = _resolve_tunnel_target_host(bound_host, req, allow_all_for_local=True)
+        if err:
+            srv._send_json(conn, {'ok': False, 'error': err})
+            return
+        res = mux_tunnels.list_tunnels(caller_host=bound_host, host=filter_host or None)
+        srv._send_json(conn, res)
+        return
+
+    if op == 'tunnel_close':
+        if bool(req.get('all')):
+            filter_host, err = _resolve_tunnel_target_host(bound_host, req, allow_all_for_local=True)
+            if err:
+                srv._send_json(conn, {'ok': False, 'error': err})
+                return
+            res = mux_tunnels.close_all_tunnels(caller_host=bound_host, host=filter_host or None)
+            srv._send_json(conn, res)
+            return
+        tid = str(req.get('id') or '').strip()
+        if not tid:
+            srv._send_json(conn, {'ok': False, 'error': 'missing tunnel id (or pass --all)'})
+            return
+        _filter_host, err = _resolve_tunnel_target_host(bound_host, req, allow_all_for_local=True)
+        if err:
+            srv._send_json(conn, {'ok': False, 'error': err})
+            return
+        res = mux_tunnels.close_tunnel(tid, caller_host=bound_host)
+        srv._send_json(conn, res)
+        return
+
+    if op == 'tunnel_extend':
+        tid = str(req.get('id') or '').strip()
+        if not tid:
+            srv._send_json(conn, {'ok': False, 'error': 'missing tunnel id'})
+            return
+        _filter_host, err = _resolve_tunnel_target_host(bound_host, req, allow_all_for_local=True)
+        if err:
+            srv._send_json(conn, {'ok': False, 'error': err})
+            return
+        res = mux_tunnels.extend_tunnel(tid, caller_host=bound_host, ttl=req.get('ttl'))
+        srv._send_json(conn, res)
+        return
+
+    # op == 'tunnel_open'
+    target_host, err = _resolve_tunnel_target_host(bound_host, req, allow_all_for_local=False)
+    if err:
+        srv._send_json(conn, {'ok': False, 'error': err})
+        return
+
+    want_wait = bool(req.get('wait'))
+    waiter_slot_held = False
+    if want_wait:
+        if not srv._waiter_sem.acquire(blocking=False):
+            srv._send_json(conn, {'ok': False, 'error': 'too many concurrent waiting requests'})
+            return
+        waiter_slot_held = True
+        if conn_slot is not None and conn_slot[0]:
+            conn_slot[0] = False
+            srv._conn_sem.release()
+
+    try:
+        res = mux_tunnels.open_tunnel(
+            host=target_host,
+            direction=str(req.get('direction') or ''),
+            target_port=req.get('target_port'),
+            bind_port=req.get('bind_port'),
+            ttl=req.get('ttl'),
+            label=str(req.get('label') or ''),
+            caller_host=bound_host,
+            caller_session=str(req.get('caller_session') or ''),
+        )
+        should_notify = bool(res.pop('_notify', False))
+        if not res.get('ok'):
+            srv._send_json(conn, res)
+            return
+        tunnel = res.get('tunnel') or {}
+        if should_notify:
+            with suppress(Exception):
+                _notify_tunnel_opened(boss, tunnel)
+        if want_wait:
+            res['waiting'] = True
+        tid = str(tunnel.get('id') or '')
+        try:
+            srv._send_json(conn, res)
+        except OSError:
+            if want_wait and tid:
+                mux_tunnels.close_tunnel(tid, caller_host=bound_host)
+            return
+        if not want_wait:
+            return
+        wait_ev = mux_tunnels.get_wait_event(tid)
+        if wait_ev is None:
+            return
+        # Hold connection open until caller disconnects/closes or tunnel ends/expires.
+        while not srv._stop.is_set() and not wait_ev.is_set():
+            mux_tunnels.reap_and_poll()
+            if wait_ev.is_set():
+                break
+            try:
+                rlist, _, _ = select.select([conn], [], [], 0.5)
+            except (OSError, ValueError):
+                break
+            if rlist:
+                try:
+                    data = conn.recv(64)
+                except OSError:
+                    data = b''
+                if not data:
+                    break
+        if wait_ev.is_set():
+            cur = mux_tunnels.get_tunnel(tid, caller_host=bound_host)
+            reason = 'dropped' if (cur and cur.get('status') == mux_tunnels.STATUS_DROPPED) else 'closed'
+            with suppress(OSError):
+                srv._send_json(conn, {'event': reason, 'id': tid, 'tunnel': cur})
+        else:
+            mux_tunnels.close_tunnel(tid, caller_host=bound_host)
+    finally:
+        if waiter_slot_held:
+            srv._waiter_sem.release()
+
+
 def _handle_hosts_conn(boss: Any, bound_host: str) -> dict[str, Any]:
     """List hosts reachable from `bound_host` according to `[ctl]` policy (worker thread)."""
     ok, counts_res = _run_on_main_thread(
@@ -4550,6 +4740,10 @@ def _dispatch_server_conn(
         if op == 'hosts':
             hosts_res = _handle_hosts_conn(boss, srv.bound_host)
             srv._send_json(conn, hosts_res)
+            return
+
+        if op in ('tunnel_open', 'tunnel_ls', 'tunnel_close', 'tunnel_extend'):
+            _handle_tunnel_conn(boss, srv, conn, op, req, conn_slot)
             return
 
         target_host, is_cross_host, host_err = _resolve_request_host(srv.bound_host, req, op)

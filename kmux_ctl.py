@@ -22,6 +22,10 @@ Kitty UI bridge commands (over SSH-forwarded Unix socket; cross-host opt-in via 
   kmux close [session] [--host HOST]
   kmux set-var <key> <value> [--target SESSION] [--host HOST]
   kmux screenshot [target] [--host HOST] [--tab] [--tab-bar] [-o PATH] [--max-width N | --scale F] [--focus]
+  kmux tunnel open (--to-local PORT [--local-port 0|N] | --to-remote PORT [--remote-port 0|N]) [--ttl DUR] [--label TEXT] [--wait] [--host HOST] [--json]
+  kmux tunnel ls [--host HOST] [--json]
+  kmux tunnel extend <id> [--ttl DUR] [--host HOST] [--json]
+  kmux tunnel close [id] [--all] [--host HOST] [--json]
 """
 
 from __future__ import annotations
@@ -52,7 +56,7 @@ from typing import Any
 import unicodedata
 import urllib.parse
 
-KMUX_CTL_VERSION = '10'
+KMUX_CTL_VERSION = '11'
 _DEFAULT_RPC_MAX_RESPONSE_BYTES = 1048576
 _CAPTURE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _SCREENSHOT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -311,7 +315,7 @@ def _rpc_call(
 
     raw = (json.dumps(req, separators=(',', ':')) + '\n').encode('utf-8')
     op_name = str(req.get('op') or '')
-    idempotent = op_name in ('ping', 'set_var', 'hosts', 'ls', 'capture')
+    idempotent = op_name in ('ping', 'set_var', 'hosts', 'ls', 'capture', 'tunnel_ls')
     dedup_paths: list[str] = []
     seen_real: set[str] = set()
     for p in paths_list:
@@ -2404,6 +2408,323 @@ def cmd_ping(args: argparse.Namespace) -> int:
     return 0 if res.get('ok') else 1
 
 
+def _rpc_open_stream(
+    req: dict[str, Any],
+    timeout: float = 20.0,
+    sock_path: str = '',
+    *,
+    max_response_bytes: int = _DEFAULT_RPC_MAX_RESPONSE_BYTES,
+) -> tuple[socket.socket | None, dict[str, Any], bytes]:
+    """Open a ctl Unix socket, send `req`, read the first JSON response line, and keep socket open.
+
+    Returns `(sock, first_response, leftover_bytes)`. On error `sock` is `None`.
+    """
+    paths_list = [sock_path] if sock_path else _candidate_ctl_socks()
+    if not paths_list:
+        return (None, {'ok': False, 'error': f'kmux-ctl socket not found ({_default_ctl_sock()})'}, b'')
+    payload = dict(req)
+    pane_tok = (os.environ.get('KMUX_PANE_TOKEN') or '').strip()
+    if pane_tok and 'caller_token' not in payload:
+        payload['caller_token'] = pane_tok
+    if 'caller_session' not in payload:
+        cur_sess = (
+            os.environ.get('ZMX_SESSION')
+            or os.environ.get('KMUX_SESSION')
+            or os.environ.get('SHPOOL_SESSION')
+            or ''
+        ).strip()
+        if cur_sess:
+            payload['caller_session'] = cur_sess
+    if 'caller_ws_id' not in payload:
+        cur_ws = (os.environ.get('KMUX_WS_ID') or '').strip()
+        if cur_ws:
+            payload['caller_ws_id'] = cur_ws
+    raw = (json.dumps(payload, separators=(',', ':')) + '\n').encode('utf-8')
+    seen_real: set[str] = set()
+    last_err = 'no reachable kmux-ctl socket'
+    for path in paths_list:
+        if not os.path.exists(path):
+            continue
+        rp = os.path.realpath(path)
+        if rp in seen_real:
+            continue
+        seen_real.add(rp)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(timeout)
+            try:
+                s.connect(path)
+            except OSError as err:
+                last_err = f'{path}: {err}'
+                with suppress(OSError):
+                    s.close()
+                continue
+            s.sendall(raw)
+            buf = bytearray()
+            while len(buf) < max_response_bytes:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b'\n' in chunk:
+                    break
+            if b'\n' in buf:
+                nl = buf.index(b'\n')
+                line = bytes(buf[:nl]).decode('utf-8', errors='replace').strip()
+                rest = bytes(buf[nl + 1 :])
+            else:
+                line = bytes(buf).decode('utf-8', errors='replace').strip()
+                rest = b''
+            if not line:
+                with suppress(OSError):
+                    s.close()
+                return (None, {'ok': False, 'error': 'empty response from Kitty'}, b'')
+            data = json.loads(line)
+            resp = data if isinstance(data, dict) else {'ok': True, 'result': data}
+            if not resp.get('ok'):
+                with suppress(OSError):
+                    s.close()
+                return (None, resp, b'')
+            return (s, resp, rest)
+        except Exception as err:
+            with suppress(OSError):
+                s.close()
+            return (None, {'ok': False, 'error': f'{path}: {err}'}, b'')
+    return (None, {'ok': False, 'error': last_err}, b'')
+
+
+def _format_tunnel_duration(secs: Any) -> str:
+    try:
+        s = max(0, int(secs or 0))
+    except (TypeError, ValueError):
+        return '0s'
+    if s < 60:
+        return f'{s}s'
+    mins, rem_s = divmod(s, 60)
+    hours, rem_m = divmod(mins, 60)
+    if hours > 0:
+        return f'{hours}h{rem_m}m' if rem_m else f'{hours}h'
+    return f'{rem_m}m' if rem_s < 30 or rem_m >= 5 else f'{rem_m}m{rem_s}s'
+
+
+def _format_tunnel_mapping(tun: dict[str, Any]) -> str:
+    host = str(tun.get('host') or '')
+    lport = int(tun.get('local_port') or 0)
+    rport = int(tun.get('remote_port') or 0)
+    if str(tun.get('direction') or '') == 'to_local':
+        return f'{host}:{rport} -> http://localhost:{lport}'
+    return f'localhost:{lport} -> {host}:{rport}'
+
+
+def cmd_tunnel_open(args: argparse.Namespace) -> int:
+    if args.to_local is not None:
+        if args.remote_port is not None:
+            sys.stderr.write('kmux: --remote-port cannot be used with --to-local (pass the remote port to --to-local)\n')
+            return 2
+        direction = 'to_local'
+        target_port = int(args.to_local)
+        bind_port = args.local_port
+    elif args.to_remote is not None:
+        if args.local_port is not None:
+            sys.stderr.write('kmux: --local-port cannot be used with --to-remote (pass the local port to --to-remote)\n')
+            return 2
+        direction = 'to_remote'
+        target_port = int(args.to_remote)
+        bind_port = args.remote_port
+    else:
+        sys.stderr.write('kmux: specify --to-local <port> or --to-remote <port>\n')
+        return 2
+
+    target_host = _target_host_from_args(args)
+    req: dict[str, Any] = _with_target_host({
+        'op': 'tunnel_open',
+        'direction': direction,
+        'target_port': target_port,
+        'bind_port': bind_port,
+        'ttl': args.ttl or '',
+        'label': args.label or '',
+        'wait': bool(args.wait),
+    }, target_host)
+
+    if not args.wait:
+        res = _rpc_call(req, timeout=20.0)
+        if args.json:
+            print(json.dumps(res))
+        elif res.get('ok'):
+            tun = res.get('tunnel') or {}
+            tid = tun.get('id', '')
+            rem = _format_tunnel_duration(tun.get('remaining_secs', tun.get('ttl_secs')))
+            lbl = str(tun.get('label') or '').strip()
+            lbl_s = f' [{lbl}]' if lbl else ''
+            print(f'Opened tunnel {tid}: {_format_tunnel_mapping(tun)} (ttl {rem}){lbl_s}')
+        else:
+            sys.stderr.write(f"kmux: {res.get('error')}\n")
+        return 0 if res.get('ok') else 1
+
+    sock, res, rest = _rpc_open_stream(req, timeout=20.0)
+    if sock is None or not res.get('ok'):
+        if sock is not None:
+            with suppress(OSError):
+                sock.close()
+        if args.json:
+            print(json.dumps(res))
+        else:
+            sys.stderr.write(f"kmux: {res.get('error')}\n")
+        return 1
+
+    tun = res.get('tunnel') or {}
+    tid = str(tun.get('id') or '')
+    if args.json:
+        print(json.dumps(res), flush=True)
+    else:
+        rem = _format_tunnel_duration(tun.get('remaining_secs', tun.get('ttl_secs')))
+        lbl = str(tun.get('label') or '').strip()
+        lbl_s = f' [{lbl}]' if lbl else ''
+        print(f'Opened tunnel {tid}: {_format_tunnel_mapping(tun)} (ttl {rem}){lbl_s}', flush=True)
+
+    stop_requested = [False]
+    prev_int = None
+    prev_term = None
+    is_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_requested[0] = True
+
+    if is_main_thread:
+        with suppress(ValueError, OSError):
+            prev_int = signal.signal(signal.SIGINT, _on_sig)
+        with suppress(ValueError, OSError):
+            prev_term = signal.signal(signal.SIGTERM, _on_sig)
+
+    event_msg: dict[str, Any] | None = None
+    buf = bytearray(rest)
+    try:
+        sock.settimeout(0.5)
+        while not stop_requested[0]:
+            if b'\n' in buf:
+                nl = buf.index(b'\n')
+                line = bytes(buf[:nl]).decode('utf-8', errors='replace').strip()
+                del buf[: nl + 1]
+                if line:
+                    with suppress(Exception):
+                        parsed = json.loads(line)
+                        if isinstance(parsed, dict):
+                            event_msg = parsed
+                    break
+            try:
+                rlist, _, _ = select.select([sock], [], [], 0.25)
+            except (InterruptedError, OSError, ValueError):
+                if stop_requested[0]:
+                    break
+                continue
+            if rlist:
+                try:
+                    chunk = sock.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+    except KeyboardInterrupt:
+        stop_requested[0] = True
+    finally:
+        with suppress(OSError):
+            sock.close()
+        if is_main_thread:
+            if prev_int is not None:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGINT, prev_int)
+            if prev_term is not None:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGTERM, prev_term)
+
+    if stop_requested[0] and tid:
+        with suppress(Exception):
+            _rpc_call(_with_target_host({'op': 'tunnel_close', 'id': tid}, target_host), timeout=3.0)
+        if not args.json:
+            sys.stderr.write(f'Closed tunnel {tid}.\n')
+        return 0
+
+    ev = str((event_msg or {}).get('event') or 'closed')
+    if args.json and event_msg is not None:
+        print(json.dumps(event_msg), flush=True)
+    elif not args.json:
+        if ev == 'dropped':
+            err = str(((event_msg or {}).get('tunnel') or {}).get('err') or '').strip()
+            detail = f' ({err})' if err else ''
+            sys.stderr.write(f'Tunnel {tid} dropped{detail}.\n')
+        else:
+            sys.stderr.write(f'Tunnel {tid} closed.\n')
+    return 1 if ev == 'dropped' else 0
+
+
+def cmd_tunnel_ls(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
+    res = _rpc_call(_with_target_host({'op': 'tunnel_ls'}, target_host), timeout=8.0)
+    if args.json:
+        print(json.dumps(res))
+        return 0 if res.get('ok') else 1
+    if not res.get('ok'):
+        sys.stderr.write(f"kmux: {res.get('error')}\n")
+        return 1
+    tunnels = res.get('tunnels') or []
+    if not tunnels:
+        print('No active tunnels.')
+        return 0
+    print(f"{'ID':<10} {'DIR':<9} {'STATUS':<8} {'TTL':<7} {'MAPPING':<42} {'LABEL'}")
+    for tun in tunnels:
+        tid = str(tun.get('id') or '')
+        direction = 'to-local' if tun.get('direction') == 'to_local' else 'to-remote'
+        status = str(tun.get('status') or '')
+        rem = _format_tunnel_duration(tun.get('remaining_secs'))
+        mapping = _format_tunnel_mapping(tun)
+        label = str(tun.get('label') or '')
+        if status == 'dropped' and tun.get('err') and not label:
+            label = str(tun.get('err'))
+        print(f'{tid:<10} {direction:<9} {status:<8} {rem:<7} {mapping:<42} {label}')
+    return 0
+
+
+def cmd_tunnel_extend(args: argparse.Namespace) -> int:
+    target_host = _target_host_from_args(args)
+    res = _rpc_call(
+        _with_target_host({'op': 'tunnel_extend', 'id': args.id, 'ttl': args.ttl or ''}, target_host),
+        timeout=8.0,
+    )
+    if args.json:
+        print(json.dumps(res))
+    elif res.get('ok'):
+        tun = res.get('tunnel') or {}
+        rem = _format_tunnel_duration(tun.get('remaining_secs'))
+        print(f"Extended tunnel {tun.get('id', args.id)}: ttl {rem}")
+    else:
+        sys.stderr.write(f"kmux: {res.get('error')}\n")
+    return 0 if res.get('ok') else 1
+
+
+def cmd_tunnel_close(args: argparse.Namespace) -> int:
+    if not args.all and not args.id:
+        sys.stderr.write('kmux: specify a tunnel id or --all\n')
+        return 2
+    target_host = _target_host_from_args(args)
+    req = _with_target_host(
+        {'op': 'tunnel_close', 'id': args.id or '', 'all': bool(args.all)},
+        target_host,
+    )
+    res = _rpc_call(req, timeout=10.0)
+    if args.json:
+        print(json.dumps(res))
+    elif res.get('ok'):
+        if args.all:
+            cnt = int(res.get('count') or 0)
+            print(f'Closed {cnt} tunnel(s).')
+        else:
+            print(f'Closed tunnel {args.id}.')
+    else:
+        sys.stderr.write(f"kmux: {res.get('error')}\n")
+    return 0 if res.get('ok') else 1
+
+
 def _strip_leading_dashdash(cmd: list[str] | None) -> list[str]:
     if not cmd:
         return []
@@ -2911,6 +3232,76 @@ def main(argv: list[str] | None = None) -> int:
     sp_shot.add_argument('--timeout', type=float, default=None, help='Optional capture timeout in seconds (1..30, default 8)')
     sp_shot.add_argument('--json', action='store_true', help='Output JSON metadata (including saved file path)')
     sp_shot.set_defaults(func=cmd_screenshot)
+
+    sp_tun = sub.add_parser(
+        'tunnel',
+        help='Manage ephemeral TTL-scoped SSH port forwards via Kitty (UI bridge)',
+    )
+    tun_sub = sp_tun.add_subparsers(dest='tunnel_subcmd', required=False)
+
+    sp_tun_open = tun_sub.add_parser('open', help='Open an ephemeral loopback-only SSH tunnel')
+    dir_grp = sp_tun_open.add_mutually_exclusive_group(required=True)
+    dir_grp.add_argument(
+        '--to-local',
+        '--expose',
+        dest='to_local',
+        type=int,
+        default=None,
+        metavar='REMOTE_PORT',
+        help='Expose a remote loopback port on the local machine (SSH -L)',
+    )
+    dir_grp.add_argument(
+        '--to-remote',
+        '--reverse',
+        dest='to_remote',
+        type=int,
+        default=None,
+        metavar='LOCAL_PORT',
+        help='Expose an allowlisted local loopback port on the remote host (SSH -R)',
+    )
+    sp_tun_open.add_argument(
+        '--local-port',
+        type=int,
+        default=None,
+        help='Local listen port for --to-local (0 to auto-allocate; defaults to remote port, falling back to 0 if busy)',
+    )
+    sp_tun_open.add_argument(
+        '--remote-port',
+        type=int,
+        default=None,
+        help='Remote listen port for --to-remote (0 to auto-allocate; defaults to local port)',
+    )
+    sp_tun_open.add_argument('--ttl', default='', help='Tunnel lifetime, e.g. 30m, 2h (default 1h, capped by [tunnels].max_ttl)')
+    sp_tun_open.add_argument('--label', default='', help='Optional short description shown in listings and panels')
+    sp_tun_open.add_argument('--wait', action='store_true', help='Stay alive until interrupted/closed, closing the tunnel on exit')
+    _add_host_arg(sp_tun_open)
+    sp_tun_open.add_argument('--json', action='store_true', help='Output JSON metadata')
+    sp_tun_open.set_defaults(func=cmd_tunnel_open)
+
+    sp_tun_ls = tun_sub.add_parser('ls', aliases=['list'], help='List active ephemeral SSH tunnels')
+    _add_host_arg(sp_tun_ls)
+    sp_tun_ls.add_argument('--json', action='store_true', help='Output JSON')
+    sp_tun_ls.set_defaults(func=cmd_tunnel_ls)
+
+    sp_tun_ext = tun_sub.add_parser('extend', help='Extend a live tunnel TTL (capped by [tunnels].max_ttl)')
+    sp_tun_ext.add_argument('id', help='Tunnel ID')
+    sp_tun_ext.add_argument('--ttl', default='', help='Duration to add (e.g. 1h; defaults to [tunnels].default_ttl)')
+    _add_host_arg(sp_tun_ext)
+    sp_tun_ext.add_argument('--json', action='store_true', help='Output JSON')
+    sp_tun_ext.set_defaults(func=cmd_tunnel_extend)
+
+    sp_tun_cls = tun_sub.add_parser('close', aliases=['rm'], help='Close one or all ephemeral SSH tunnels')
+    sp_tun_cls.add_argument('id', nargs='?', default='', help='Tunnel ID to close')
+    sp_tun_cls.add_argument('--all', action='store_true', help='Close all tunnels visible to this caller')
+    _add_host_arg(sp_tun_cls)
+    sp_tun_cls.add_argument('--json', action='store_true', help='Output JSON')
+    sp_tun_cls.set_defaults(func=cmd_tunnel_close)
+
+    def _cmd_tunnel_help(_args: argparse.Namespace) -> int:
+        sp_tun.print_help()
+        return 2
+
+    sp_tun.set_defaults(func=_cmd_tunnel_help)
 
     args = p.parse_args(argv)
     if not args.subcmd:

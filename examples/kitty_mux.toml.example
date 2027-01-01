@@ -113,3 +113,19 @@ default = "ssh"
 [ctl.allow_hosts]
 # "devbox" = ["local"]
 # "*.example.com" = { targets = ["local"], ops = ["ls", "capture", "send", "wait", "screenshot"] }
+
+[tunnels]
+# Ephemeral loopback-only (127.0.0.1) SSH port forwards requested via `kmux tunnel`.
+# Disabled by default for remote callers; local callers may still open tunnels via `--host <host>`.
+enabled = false
+# allow_hosts = ["devbox", "*.example.com"]
+allow_local_forward = true       # remote -> local (SSH -L)
+allow_remote_forward = false     # local -> remote (SSH -R); requires explicit allowed_local_ports below
+# allowed_local_ports = [9222]   # required allowlist for remote-initiated --to-remote tunnels
+# blocked_local_ports = []       # local ports rejected for remote-initiated forwards
+min_port = 1024
+default_ttl = "1h"
+max_ttl = "4h"
+max_per_host = 8
+max_total = 16
+notify = true                    # desktop notification when a remote caller opens a tunnel

@@ -56,6 +56,7 @@ from kitty_mux import theme as mux_theme
 from kitty_mux import state as shpool_state
 from kitty_mux import tab_model
 from kitty_mux import telemetry
+from kitty_mux import tunnels as mux_tunnels
 from kitty_mux import var_schema
 from kitty_mux import ws_sync
 from kitty_mux import zmx
@@ -964,6 +965,9 @@ def _periodic_tick(boss: Boss) -> None:
     if _tick_step('plugin_tick', lambda: mux_plugins.dispatch_lifecycle('on_tick', boss, hosts)):
         dirty = True
 
+    if _tick_step('tunnels', lambda: mux_tunnels.reap_and_poll()):
+        dirty = True
+
     pver = _tick_step('plugin_dirty_version', mux_plugins.get_dirty_version)
     if pver is not None and pver != _LAST_SEEN_PLUGIN_DIRTY_VERSION:
         _LAST_SEEN_PLUGIN_DIRTY_VERSION = pver
@@ -1065,6 +1069,8 @@ def on_quit(boss: Boss, window: Window, data: dict[str, Any]) -> None:
         shpool_state.mark_all_workspaces_detaching()
 
     registry.mark_quitting()
+    with suppress(Exception):
+        mux_tunnels.shutdown_all()
     with suppress(Exception):
         ctl_server.stop_all_servers()
     with suppress(Exception):

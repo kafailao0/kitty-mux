@@ -10,6 +10,7 @@ import ast
 from contextlib import suppress
 import fnmatch
 import hashlib
+import math
 import os
 import re
 import shlex
@@ -105,6 +106,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'ctl': {
         'allow_hosts': {},
         'allow_ops': [],
+    },
+    'tunnels': {
+        'enabled': False,
+        'allow_hosts': [],
+        'allow_local_forward': True,
+        'allow_remote_forward': False,
+        'allowed_local_ports': [],
+        'blocked_local_ports': [],
+        'min_port': 1024,
+        'default_ttl': '1h',
+        'max_ttl': '4h',
+        'max_per_host': 8,
+        'max_total': 16,
+        'notify': True,
     },
     'goto': {},
 }
@@ -1804,3 +1819,132 @@ def ctl_configured_target_hosts(source_host: str) -> list[str]:
             seen.add(resolved)
             out.append(resolved)
     return out
+
+
+_DURATION_TOKEN_RE = re.compile(r'(\d+)\s*([smhd]?)', re.IGNORECASE)
+_DURATION_FULL_RE = re.compile(r'^(?:\d+\s*[smhd]\s*)+$', re.IGNORECASE)
+_DURATION_UNITS_SECS: dict[str, int] = {
+    '': 1,
+    's': 1,
+    'm': 60,
+    'h': 3600,
+    'd': 86400,
+}
+
+DEFAULT_TUNNEL_TTL_SECS = 3600
+DEFAULT_TUNNEL_MAX_TTL_SECS = 14400
+HARD_MAX_TUNNEL_TTL_SECS = 86400
+MIN_TUNNEL_TTL_SECS = 60
+
+
+def parse_duration_secs(value: Any) -> int:
+    """Parse a positive duration (seconds int/float or string like '30m', '1h30m', '4h').
+
+    Raises `ValueError` on invalid, boolean, non-finite, or non-positive values.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f'invalid duration: {value!r}')
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if not math.isfinite(fval) or fval <= 0:
+            raise ValueError(f'duration must be positive: {value!r}')
+        return int(round(fval))
+    if not isinstance(value, str):
+        raise ValueError(f'invalid duration: {value!r}')
+    s = value.strip()
+    if not s:
+        raise ValueError('duration must not be empty')
+    if s.isdigit():
+        secs = int(s)
+        if secs <= 0:
+            raise ValueError(f'duration must be positive: {value!r}')
+        return secs
+    if _DURATION_FULL_RE.fullmatch(s) is None:
+        raise ValueError(f'invalid duration {value!r} (expected e.g. 30m, 1h, 1h30m, 3600)')
+    total = 0
+    seen_units: set[str] = set()
+    for num_s, unit_s in _DURATION_TOKEN_RE.findall(s):
+        u = unit_s.lower()
+        if u in seen_units:
+            raise ValueError(f'duplicate unit in duration {value!r}')
+        seen_units.add(u)
+        total += int(num_s) * _DURATION_UNITS_SECS[u]
+    if total <= 0:
+        raise ValueError(f'duration must be positive: {value!r}')
+    return total
+
+
+def _parse_port_set(raw: Any) -> frozenset[int]:
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    out: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            p = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            p = int(item.strip())
+        else:
+            continue
+        if 1 <= p <= 65535:
+            out.add(p)
+    return frozenset(out)
+
+
+def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+
+def get_tunnels_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return normalized `[tunnels]` policy configuration."""
+    root = load_config() if cfg is None else cfg
+    raw = root.get('tunnels') if isinstance(root, dict) else None
+    tcfg = raw if isinstance(raw, dict) else {}
+
+    try:
+        max_ttl = parse_duration_secs(tcfg.get('max_ttl', DEFAULT_TUNNEL_MAX_TTL_SECS))
+    except ValueError:
+        max_ttl = DEFAULT_TUNNEL_MAX_TTL_SECS
+    max_ttl = max(MIN_TUNNEL_TTL_SECS, min(HARD_MAX_TUNNEL_TTL_SECS, max_ttl))
+
+    try:
+        default_ttl = parse_duration_secs(tcfg.get('default_ttl', DEFAULT_TUNNEL_TTL_SECS))
+    except ValueError:
+        default_ttl = DEFAULT_TUNNEL_TTL_SECS
+    default_ttl = max(MIN_TUNNEL_TTL_SECS, min(max_ttl, default_ttl))
+
+    return {
+        'enabled': bool(tcfg.get('enabled', False)),
+        'allow_hosts': _normalize_ctl_target_list(tcfg.get('allow_hosts')),
+        'allow_local_forward': bool(tcfg.get('allow_local_forward', True)),
+        'allow_remote_forward': bool(tcfg.get('allow_remote_forward', False)),
+        'allowed_local_ports': _parse_port_set(tcfg.get('allowed_local_ports')),
+        'blocked_local_ports': _parse_port_set(tcfg.get('blocked_local_ports')),
+        'min_port': _clamp_int(tcfg.get('min_port', 1024), 1024, 1, 65535),
+        'default_ttl_secs': default_ttl,
+        'max_ttl_secs': max_ttl,
+        'max_per_host': _clamp_int(tcfg.get('max_per_host', 8), 8, 1, 64),
+        'max_total': _clamp_int(tcfg.get('max_total', 16), 16, 1, 128),
+        'notify': bool(tcfg.get('notify', True)),
+    }
+
+
+def is_tunnel_host_allowed(host: str, tcfg: dict[str, Any] | None = None) -> bool:
+    """Return True if remote caller `host` is permitted to open ephemeral tunnels."""
+    h = (host or '').strip()
+    if not h or h.lower() == 'local':
+        return True
+    eff = get_tunnels_config() if tcfg is None else tcfg
+    if not eff.get('enabled'):
+        return False
+    patterns = eff.get('allow_hosts') or []
+    if not patterns:
+        return False
+    return _ctl_target_matches_patterns(h, list(patterns))
