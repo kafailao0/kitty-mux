@@ -317,7 +317,7 @@ class TestHandleNextAlert(_BaseNotifyTest):
 
         self.assertEqual(visited, [(100, 12), (100, 13), (200, 21), (100, 11)])
 
-    def test_p0_1_active_tab_fallback_clears_stale_or_shows_empty_toast(self) -> None:
+    def test_p0_1_active_tab_fallback_clears_stale_or_stays_silent(self) -> None:
         # Case A: clearable stale alert on active pane -> calls clear_tab_alerts, no empty toast
         w_stale = _FakeWindow(51, needs_attention=True)
         t_stale = _FakeTab(500, [w_stale])
@@ -333,7 +333,7 @@ class TestHandleNextAlert(_BaseNotifyTest):
         self.assertGreaterEqual(tm_stale.dirty_count, 1)
         m_notify.assert_not_called()
 
-        # Case B: persistent non-clearable alert on sole active pane -> shows empty toast
+        # Case B: persistent non-clearable alert on sole active pane -> does not notify
         w_pers = _FakeWindow(52, user_vars={'notify_priority': 'high'})
         t_pers = _FakeTab(501, [w_pers])
         tm_pers = _FakeTabManager(1, [t_pers], active_tab_idx=0)
@@ -346,8 +346,22 @@ class TestHandleNextAlert(_BaseNotifyTest):
             actions_nav.handle_next_alert(['kitten', 'next_alert'], w_pers.id, boss_pers, w_pers, t_pers)
 
         m_clear.assert_not_called()
-        m_notify.assert_called_once()
-        self.assertIn('No active alerts', m_notify.call_args[0][3])
+        m_notify.assert_not_called()
+
+        # Case C: no active alerts anywhere -> does not notify
+        w_clean = _FakeWindow(53)
+        t_clean = _FakeTab(502, [w_clean])
+        tm_clean = _FakeTabManager(1, [t_clean], active_tab_idx=0)
+        boss_clean = _FakeBoss([tm_clean])
+
+        with mock.patch.object(telemetry, 'effective_agent_status', return_value=''), \
+             mock.patch.object(telemetry, 'is_window_in_shpool_attach_grace', return_value=False), \
+             mock.patch.object(telemetry, 'clear_tab_alerts') as m_clear, \
+             mock.patch.object(actions_nav.common, 'notify') as m_notify:
+            actions_nav.handle_next_alert(['kitten', 'next_alert'], w_clean.id, boss_clean, w_clean, t_clean)
+
+        m_clear.assert_not_called()
+        m_notify.assert_not_called()
 
     def test_p0_2_cross_os_window_traversal_order_and_focus(self) -> None:
         # Win 1: [t1_0 (low), t1_1 (active, clean), t1_2 (low)]

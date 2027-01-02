@@ -777,9 +777,6 @@ def handle_next_alert(args: list[str], target_window_id: int, boss: Any, window:
                 )
             if cleared:
                 _mark_all_tab_bars_dirty(boss, extra_tm=tm)
-                return
-
-    common.notify(boss, target_window_id, 'Kitty', 'No active alerts, pending items, or running agents')
 
 
 def _is_legacy_always_pane(w: Any) -> bool:
