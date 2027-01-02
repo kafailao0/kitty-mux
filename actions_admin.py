@@ -66,6 +66,7 @@ RELOAD_MODULES: tuple[str, ...] = (
     'kitty_mux.actions_nav',
     'kitty_mux.actions_transfer',
     'kitty_mux.actions_workspace',
+    'kitty_mux.actions_agent',
     'kitty_mux.watcher',
     'kitty_mux.actions_admin',
 )

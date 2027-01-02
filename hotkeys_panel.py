@@ -154,6 +154,8 @@ KNOWN_ACTIONS: dict[str, tuple[str, str, int]] = {
     'kitten kitty_mux/kitten.py popup_shell': ('tools', 'Overlay shell (same host/cwd)', 28),
     'kitten kitty_mux/kitten.py next_alert': ('tools', 'Jump to next alerted tab / agent', 30),
     'kitten kitty_mux/kitten.py toggle_notify_mode': ('tools', 'Toggle tab notify (regular/muted/always)', 31),
+    'kitten kitty_mux/kitten.py agent_slash /new': ('tools', 'Start /new agent conversation (keep draft)', 65),
+    'kitten kitty_mux/kitten.py agent_prefix /grill-me': ('tools', 'Prepend /grill-me to agent prompt', 66),
     'kitten broadcast --match-tab state:focused': ('splits', 'Broadcast input to panes in tab', 64),
     'kitten kitty_mux/kitten.py reset_ssh': ('tools', 'Reset SSH ControlMaster (active host; all on local)', 40),
     'kitten kitty_mux/kitten.py reset_ssh all': ('tools', 'Reset all SSH ControlMaster sockets', 41),

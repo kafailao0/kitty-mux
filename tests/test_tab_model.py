@@ -81,6 +81,7 @@ class TestTabModelPathAndBadges(unittest.TestCase):
         with open(self._cfg_path, 'w', encoding='utf-8') as f:
             f.write(
                 '[statusbar]\n'
+                'use_osc_title = false\n'
                 'home_dirs = ["/srv/home/alice"]\n'
                 'path_workspace_patterns = [\n'
                 '  "^/srv/workspaces/[^/]+/([^/]+)(?:/.*)?$",\n'
@@ -133,7 +134,7 @@ class TestTabModelPathAndBadges(unittest.TestCase):
             'use_osc_title': True,
             'ignore_title_patterns': [r'^Agent(:|$)', r'^\[[^\]]+\]\s'],
         }
-        # Default (use_osc_title=False): workspace pane ignores OSC title and keeps workspace name.
+        # With use_osc_title=False: workspace pane ignores OSC title and keeps workspace name.
         lbl_default, _ = tab_model.resolve_tab_label(
             raw_tab_title='\U000f0219 Design Doc…',
             host='box-1.example.net',
@@ -381,6 +382,7 @@ class TestCrossConsumerParity(unittest.TestCase):
         with open(self._cfg_path, 'w', encoding='utf-8') as f:
             f.write(
                 '[statusbar]\n'
+                'use_osc_title = false\n'
                 'home_dirs = ["/srv/home/alice"]\n'
                 'path_workspace_patterns = [\n'
                 '  "^/srv/workspaces/[^/]+/([^/]+)(?:/.*)?$",\n'

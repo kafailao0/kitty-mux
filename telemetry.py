@@ -2155,7 +2155,7 @@ def _is_tab_zoomed(tab: Any, live_windows: list[Any]) -> bool:
 def unzoom_tab_if_switching_pane(tab: Any, target_win: Any) -> bool:
     """Unzoom a `stack`-layout tab to `splits` when focusing a different pane than the zoomed one.
 
-    Prevents `Cmd+A` (`next_alert`) or `kmux-ctl focus` from focusing a hidden split pane while
+    Prevents `Cmd+D` (`next_alert`) or `kmux-ctl focus` from focusing a hidden split pane while
     still in `stack` layout (which would unexpectedly zoom that pane fullscreen). Preserves zoom
     when `target_win` is already the zoomed active pane.
     """

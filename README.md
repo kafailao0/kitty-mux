@@ -52,10 +52,11 @@ Automatically parses your `~/.config/kitty/kitty.conf`, included files, and `--m
   - Per-tab badges for pane zoom (`stack` layout), terminal activity, bells, unread OSC 99 notifications, and live AI agent states (`✦` running, `✧` idle, `?` needs input, `✔` done, `✖` error).
   - Right-aligned global alert pill (`󰂚 ✦N ✔N ?N ✖N N N`, aggregated across all Kitty OS windows and workspaces) + live **CPU / RAM / Disk** telemetry tray for both local and remote SSH hosts.
   - **External extensibility outside this repo**: Customize host aliases/colors/rules in `~/.config/kitty/kitty_mux.toml` and drop custom tab-bar chips, async pollers, or custom kitten actions into `~/.config/kitty/kitty_mux.d/*.py`.
-- **AI Agent Status, Alert Jumping (`Cmd+A`) & Per-Tab Notification Modes (`Cmd+Shift+A`)**:
+- **AI Agent Status, Alert Jumping (`Cmd+D`), Per-Tab Notification Modes (`Cmd+Shift+D`) & Agent Macros (`Cmd+A`)**:
   - Native **OSC 7501** (`program_status`, Kitty ≥ 0.51) support for agent badges and unfocused desktop notifications, plus a built-in lifecycle hook ([`hooks/kitty_agent_hook.py`](hooks/kitty_agent_hook.py)) emitting OSC 7501 (with tmux fallback).
-  - `Cmd+A` (`next_alert`) cycles globally across all tabs, splits, workspaces, and Kitty OS windows — prioritizing High-tier alerts (`needs_attention`, unread OSC 99 notifications, `done`/`needs_input`/`error` agents, `0m`/`now` pinned countdowns, `notify_priority=high`) before Low-tier items (`running` agents, numeric `pin_badge`, `tab_badge`, `notify_priority=low`).
-  - `Cmd+Shift+A` (`toggle_notify_mode`) cycles the current tab through `regular` → `muted` (`notify_suppress=1`, immediately clearing active alerts) → `always in Cmd+A` (`notify_priority=low`) → `regular`, persisting durably to per-session `pane-vars` across Kitty restarts and SSH reconnects.
+  - `Cmd+D` (`next_alert`) cycles globally across all tabs, splits, workspaces, and Kitty OS windows — prioritizing High-tier alerts (`needs_attention`, unread OSC 99 notifications, `done`/`needs_input`/`error` agents, `0m`/`now` pinned countdowns, `notify_priority=high`) before Low-tier items (`running` agents, numeric `pin_badge`, `tab_badge`, `notify_priority=low`).
+  - `Cmd+Shift+D` (`toggle_notify_mode`) cycles the current tab through `regular` → `muted` (`notify_suppress=1`, immediately clearing active alerts) → `always in alert cycle` (`notify_priority=low`) → `regular`, persisting durably to per-session `pane-vars` across Kitty restarts and SSH reconnects.
+  - `Cmd+A` enters one-shot `agent` mode for Vi-mode AI CLI prompt macros (`n` runs `/new` preserving any draft and re-entering Insert mode; `g` prepends `/grill-me `). Extend with additional `map --mode agent <key> ...` lines in `kitty.conf`.
 - **Built-in & Configurable Vimium Link Picker (`Cmd+O`) + Per-Host Browser Routing (`[open_url]`)**:
   - `Cmd+O` / `Cmd+B` → `o` dispatches per-host link picker commands configured in `[link_picker.hosts]`, falling back by default to the built-in zero-dependency client-side Vimium link picker (`link_picker.py`) on any local or remote host: dims the visible pane, underlines OSC 8 hyperlinks, plain/wrapped URLs, Markdown links, and `file:line` paths by semantic category, assigns bottom-up prefix-free home-row hints (`y`/`Y` copy, `w` browser, `Shift` new tab, `Tab`/`/` searchable list modal with clickable OSC 8 rows), and opens files in `nvim` on the pane's host.
   - Hooks `boss.open_url` so mouse clicks (`Shift+click`, plain click), `kitten hints`, and `OSC 1337 SetUserVar=open_url` all route through per-host / per-URL-pattern opener commands in `[open_url]` (e.g., separate work vs. personal browser profiles).
@@ -119,13 +120,9 @@ python3 ~/.config/kitty/kitty_mux/kmux.py local install-cli
 Include the bundled [`kitty_mux.conf`](kitty_mux.conf) (which wires the watcher, `tab_bar_filter session:~`, splits, session switching, `kmux`, Vi copy mode, and pane move/join/break shortcuts), and add any per-machine overrides below it:
 
 ```conf
-# Remote control (required for floating `kmux` popup and workspace hand-off)
-allow_remote_control socket-only
-listen_on unix:/tmp/kitty-{kitty_pid}       # macOS (or unix:${XDG_RUNTIME_DIR}/kitty on Linux)
-
-# Session restore
-restore_session_after_logout yes
-startup_session ~/.config/kitty/last.kitty-session
+# Per-OS control socket (remote control & session restore are enabled in kitty_mux.conf)
+listen_on unix:/tmp/kitty-{kitty_pid}                 # macOS
+# listen_on unix:${XDG_RUNTIME_DIR}/kitty-{kitty_pid}  # Linux
 
 # kitty-mux defaults & keybindings
 include kitty_mux/kitty_mux.conf

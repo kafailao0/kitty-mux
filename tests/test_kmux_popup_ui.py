@@ -632,6 +632,7 @@ class TestTabBarLabelMatching(unittest.TestCase):
         with open(self._cfg_path, 'w', encoding='utf-8') as f:
             f.write(
                 '[statusbar]\n'
+                'use_osc_title = false\n'
                 'home_dirs = ["/srv/home/alice"]\n'
                 'path_workspace_patterns = [\n'
                 '  "^/srv/workspaces/[^/]+/([^/]+)(?:/.*)?$",\n'
@@ -1166,9 +1167,18 @@ class TestP24SwitcherIndicators(unittest.TestCase):
             ],
         }]
         fake_ls = mock.Mock(returncode=0, stdout=json.dumps(ls_payload), stderr='')
-        with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
-             mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
-            groups, err, _warn = kmux_tree.query_host_tree(current_os_wid=1)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_p = os.path.join(td, 'kitty_mux.toml')
+                with open(cfg_p, 'w', encoding='utf-8') as f:
+                    f.write('[statusbar]\nuse_osc_title = false\n')
+                with mock.patch.dict(os.environ, {'KITTY_MUX_CONFIG': cfg_p}):
+                    mux_config.reload_config()
+                    with mock.patch.object(kmux_tree.subprocess, 'run', return_value=fake_ls), \
+                         mock.patch.object(kmux_tree.shpool_mux, 'list_workspaces', return_value=([], None)):
+                        groups, err, _warn = kmux_tree.query_host_tree(current_os_wid=1)
+        finally:
+            mux_config.reload_config()
         self.assertIsNone(err)
         self.assertEqual(len(groups), 1)
         sess = groups[0]['sessions'][0]

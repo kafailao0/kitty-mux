@@ -320,7 +320,7 @@ def _classify_alert_window_detail(w: Any, t_title: str, *, tab_name: str = '') -
 
     `has_pane_low` is True only for per-pane Low-tier signals (`running` agent, numeric
     `pin_badge`, or `tab_badge`) and False when Low-tier comes solely from the tab-wide
-    `notify_priority='low'` ("Always in Cmd+A") setting.
+    `notify_priority='low'` ("Always in alert cycle") setting.
     """
     pinfo = tab_model.classify_pane_alert(
         user_vars=getattr(w, 'user_vars', None) or {},
@@ -861,7 +861,7 @@ def handle_toggle_notify_mode(args: list[str], target_window_id: int, boss: Any,
     _mark_all_tab_bars_dirty(boss, extra_tm=tm_cur)
     label_map = {
         'muted': 'Muted (suppressed)',
-        'always': 'Always in Cmd+A (low priority)',
+        'always': 'Always in alert cycle (low priority)',
         'regular': 'Regular',
     }
     common.notify(boss, target_window_id, 'Tab Notifications', label_map[next_mode])

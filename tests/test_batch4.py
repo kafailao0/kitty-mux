@@ -1306,7 +1306,8 @@ class TestS1AndS4Decomposition(unittest.TestCase):
             'attach_workspace', 'new_workspace', 'switch_session', 'detach_session',
             'reorder_session', 'set_session_color', 'move_workspace_os_window',
             'pick', 'find_tab', 'hotkeys', 'popup_shell', 'next_alert',
-            'toggle_notify_mode', 'reset_ssh', 'save_session', 'link_picker',
+            'toggle_notify_mode', 'agent_slash', 'agent_prefix',
+            'reset_ssh', 'save_session', 'link_picker',
             'toggle_bar', 'reload_config', 'copy_mode', 'copy_mode_search',
         }
         self.assertTrue(required.issubset(set(mux_kitten.ACTION_HANDLERS.keys())))

@@ -17,6 +17,14 @@ home_dirs = []
 # Local process basenames recognized as AI agents for idle badge detection
 agent_commands = ["agy", "antigravity-cli", "claude", "codex"]
 
+# Allow meaningful OSC tab titles on workspace panes (default: true)
+use_osc_title = true
+# Regex patterns for noisy OSC titles that should fall back to workspace/dir name
+ignore_title_patterns = [
+  "Antigravity CLI(:|\\s*[·-]|$)",
+  "^\\[[^\\]]+\\]\\s",
+]
+
 # SSH tunnel latency indicator appended inside the sysstat pill on remote tabs:
 # "degraded" (default: only show when elevated/degraded), "always", or "off"
 # ssh_latency = "degraded"
@@ -44,8 +52,10 @@ prefill_unlisted = true
 # Glob patterns for per-command/pane env vars (added or overridden vs the pane's base shell)
 # to restore as `KEY=VAL` prefixes on resurrected commands (default: empty)
 # preserve_env = ["MY_APP_*"]
-commands = ["nvim", "vim", "htop", "btop", "lazygit", "yazi", "claude", "codex"]
+commands = ["nvim", "vim", "htop", "btop", "lazygit", "yazi", "agy", "antigravity-cli", "claude", "codex"]
 [resurrect.overrides]
+agy = "agy -c"
+antigravity-cli = "antigravity-cli -c"
 claude = "claude --continue"
 codex = "codex resume --last"
 # "re:--my-flag" = "my-tool --resume"

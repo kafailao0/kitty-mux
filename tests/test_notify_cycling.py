@@ -627,7 +627,7 @@ class TestToggleNotifyModeAndPinTab(_BaseNotifyTest):
             toasts,
             [
                 ('Tab Notifications', 'Muted (suppressed)'),
-                ('Tab Notifications', 'Always in Cmd+A (low priority)'),
+                ('Tab Notifications', 'Always in alert cycle (low priority)'),
                 ('Tab Notifications', 'Regular'),
             ],
         )

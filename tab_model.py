@@ -612,7 +612,7 @@ def summarize_tab(
     fallback_label: str = '',
     sb_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Produce the canonical tab summary shared by tab_bar, Cmd+A, Cmd+F, and Cmd+S."""
+    """Produce the canonical tab summary shared by tab_bar, Cmd+D, Cmd+F, and Cmd+S."""
     cfg = sb_cfg if sb_cfg is not None else statusbar_config()
     live_ws = [w for w in (windows or ()) if not _is_window_destroyed(w)]
     primary_win = select_primary_window(

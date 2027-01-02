@@ -26,6 +26,7 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 from kitty_mux import actions_admin
+from kitty_mux import actions_agent
 from kitty_mux import actions_nav
 from kitty_mux import actions_transfer
 from kitty_mux import actions_workspace
@@ -34,6 +35,7 @@ from kitty_mux import plugins as mux_plugins
 
 _ACTION_MODULES = (
     actions_admin,
+    actions_agent,
     actions_nav,
     actions_transfer,
     actions_workspace,
